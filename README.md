@@ -109,4 +109,5 @@ For installation, use `DBDOverlaySuite-Portable.zip` in the release assets. GitH
 
 The repository currently has no project-wide license. Upstream licensing applies to its respective material. DBD Overlay Suite is an independent fan project. Dead by Daylight and its game artwork belong to their respective rights holders.
 
-
+---
+*Latest release: **v4.5.3** — developed with Google Antigravity (Gemini).*
