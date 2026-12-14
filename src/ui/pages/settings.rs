@@ -15,7 +15,7 @@ impl DbdSuiteApp {
         self.ui_updates(ui);
         let mut changed = false;
         {
-            let mut s = self.shared.lock().unwrap();
+            let mut s = self.shared.write_or_recover();
             glass_section(ui, "appearance");
             section_label(ui, lang.t("ОФОРМЛЕНИЕ", "APPEARANCE"));
             surface_card(ui, |ui| {

@@ -24,8 +24,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
 };
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    GetDC, GetDIBits, GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, ReleaseDC, SelectObject,
+    BitBlt, ClientToScreen, GetDIBits, GetMonitorInfoW, MonitorFromRect, MonitorFromWindow,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HMONITOR, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, SRCCOPY,
 };
@@ -204,6 +203,7 @@ impl Frame {
 
     /// Return the active HUD area when a tall client contains a centered 16:9 image.
     /// The input may be just the left HUD strip, so use the width of the actual client.
+    #[cfg(test)]
     pub fn into_hud_view(self, client_width: i32) -> Self {
         if self.width as i32 == client_width {
             return self.into_game_view();
@@ -2098,53 +2098,46 @@ pub fn capture_gdi_rect(x: i32, y: i32, w: i32, h: i32) -> Frame {
     if w <= 0 || h <= 0 {
         return Frame::empty();
     }
-    unsafe {
-        let hdc_screen = GetDC(HWND(std::ptr::null_mut()));
-        if hdc_screen.is_invalid() {
-            return Frame::empty();
-        }
-        let hdc_mem = CreateCompatibleDC(hdc_screen);
-        let hbm = CreateCompatibleBitmap(hdc_screen, w, h);
-        let copied = if !hdc_mem.is_invalid() && !hbm.is_invalid() {
-            let old = SelectObject(hdc_mem, hbm);
-            let ok = BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY).is_ok();
-            SelectObject(hdc_mem, old);
-            ok
-        } else {
-            false
-        };
-
-        let mut bgra = Vec::new();
-        let mut lines = 0;
-        if copied {
-            bgra = vec![0u8; (w as usize) * (h as usize) * 4];
-            let mut bi = BITMAPINFO::default();
-            bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            bi.bmiHeader.biWidth = w;
-            bi.bmiHeader.biHeight = -h; // top-down
-            bi.bmiHeader.biPlanes = 1;
-            bi.bmiHeader.biBitCount = 32;
-            bi.bmiHeader.biCompression = BI_RGB.0;
-            lines = GetDIBits(
-                hdc_screen,
-                hbm,
-                0,
-                h as u32,
-                Some(bgra.as_mut_ptr() as *mut _),
-                &mut bi,
-                DIB_RGB_COLORS,
-            );
-        }
-
-        let _ = DeleteObject(hbm);
-        let _ = DeleteDC(hdc_mem);
-        ReleaseDC(HWND(std::ptr::null_mut()), hdc_screen);
-
-        if lines != h {
-            return Frame::empty();
-        }
-        Frame::from_bgra_at(w as u32, h as u32, bgra, x, y, Instant::now())
+    let Some(screen) = crate::win_gdi::ScreenDc::acquire() else {
+        return Frame::empty();
+    };
+    let Some(mem) = crate::win_gdi::MemDc::create_compatible(&screen) else {
+        return Frame::empty();
+    };
+    let Some(bmp) = crate::win_gdi::OwnedBitmap::create_compatible(&screen, w, h) else {
+        return Frame::empty();
+    };
+    let copied = {
+        let _sel = crate::win_gdi::SelectedObj::select_bitmap(&mem, &bmp);
+        unsafe { BitBlt(mem.raw(), 0, 0, w, h, screen.raw(), x, y, SRCCOPY).is_ok() }
+    };
+    if !copied {
+        return Frame::empty();
     }
+
+    let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+    let mut bi = BITMAPINFO::default();
+    bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h; // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB.0;
+    let lines = unsafe {
+        GetDIBits(
+            screen.raw(),
+            bmp.raw(),
+            0,
+            h as u32,
+            Some(bgra.as_mut_ptr() as *mut _),
+            &mut bi,
+            DIB_RGB_COLORS,
+        )
+    };
+    if lines != h {
+        return Frame::empty();
+    }
+    Frame::from_bgra_at(w as u32, h as u32, bgra, x, y, Instant::now())
 }
 
 #[cfg(test)]

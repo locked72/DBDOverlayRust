@@ -455,7 +455,7 @@ unsafe fn apply_wca_blur(hwnd: HWND, enable: bool) {
         ];
         let module = GetModuleHandleW(windows::core::PCWSTR(user32.as_ptr())).ok()?;
         let proc = GetProcAddress(module, windows::core::s!("SetWindowCompositionAttribute"))?;
-        Some(std::mem::transmute::<_, SetWcaFn>(proc))
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, SetWcaFn>(proc))
     }) else {
         return;
     };

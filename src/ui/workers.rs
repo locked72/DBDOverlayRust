@@ -70,21 +70,22 @@ pub(in crate::ui) fn queue_endgame_sample(
 #[cfg(test)]
 pub(in crate::ui) fn queue_endgame_ocr(
     tx: &std::sync::mpsc::SyncSender<OcrJob>,
-    shared: &Arc<Mutex<SharedRuntime>>,
+    shared: &Arc<RwLock<SharedRuntime>>,
     frame: Frame,
     lang_mode: i32,
 ) {
-    let s = shared.lock().unwrap();
+    let s = shared.read_or_recover();
     queue_endgame_sample(tx, frame, lang_mode, (s.match_state.epoch, s.vision_revision));
 }
 
 pub(in crate::ui) fn spawn_ocr_worker(
-    shared: Arc<Mutex<SharedRuntime>>,
+    shared: Arc<RwLock<SharedRuntime>>,
     egui_ctx: egui::Context,
 ) -> std::sync::mpsc::SyncSender<OcrJob> {
     spawn_ocr_worker_with(shared, egui_ctx, |shared, egui_ctx| {
         let win_ocr = WinOcr::new();
-        if let Ok(mut s) = shared.lock() {
+        {
+            let mut s = shared.write_or_recover();
             s.ocr_languages = win_ocr.installed_languages();
             s.ocr_status = if s.ocr_languages.is_empty() {
                 "Внимание: не найдены языковые пакеты Windows OCR".into()
@@ -98,12 +99,12 @@ pub(in crate::ui) fn spawn_ocr_worker(
 }
 
 pub(in crate::ui) fn spawn_ocr_worker_with<Init, Rec>(
-    shared: Arc<Mutex<SharedRuntime>>,
+    shared: Arc<RwLock<SharedRuntime>>,
     egui_ctx: egui::Context,
     init: Init,
 ) -> std::sync::mpsc::SyncSender<OcrJob>
 where
-    Init: FnOnce(&Arc<Mutex<SharedRuntime>>, &egui::Context) -> Rec + Send + 'static,
+    Init: FnOnce(&Arc<RwLock<SharedRuntime>>, &egui::Context) -> Rec + Send + 'static,
     Rec: Fn(&Frame, i32) -> Vec<String>,
 {
     let (tx, rx) = std::sync::mpsc::sync_channel::<OcrJob>(8);
@@ -166,7 +167,7 @@ where
                 } => {
                     let lines = recognize(&frame, lang_mode);
                     let (pref, allowed, primary) = {
-                        let mut s = shared.lock().unwrap();
+                        let mut s = shared.write_or_recover();
                         let wants_map = s.cfg.map.enabled && s.cfg.map_auto_detect;
                         if generation_before != s.map_requests.generation {
                             // Re-arm manual Ctrl+F8 if a map load/selection bumped generation mid-OCR
@@ -195,7 +196,7 @@ where
                     } else {
                         Vec::new()
                     };
-                    let mut s = shared.lock().unwrap();
+                    let mut s = shared.write_or_recover();
                     let wants_map = s.cfg.map.enabled && s.cfg.map_auto_detect;
                     let cleanup_only = !force_ocr && !wants_map;
                     if generation_before != s.map_requests.generation {
@@ -286,7 +287,7 @@ where
                 } => {
                     let lines = recognize(&frame, lang_mode);
                     if is_endgame_ocr(&lines) {
-                        let mut s = shared.lock().unwrap();
+                        let mut s = shared.write_or_recover();
                         if !s.match_state.accepts_endgame_ocr(match_epoch, frame.captured_at) {
                             continue;
                         }
@@ -300,7 +301,7 @@ where
                             crate::ui::request_ui_repaint_if_visible(&egui_ctx);
                         }
                     } else {
-                        let mut s = shared.lock().unwrap();
+                        let mut s = shared.write_or_recover();
                         s.match_state.note_lobby_ocr_clear(match_epoch, frame.captured_at);
                     }
                 }
@@ -443,11 +444,11 @@ pub(in crate::ui) fn map_already_selected(s: &SharedRuntime, entry: &MapEntry) -
 }
 
 pub(in crate::ui) fn apply_tab_map(
-    shared: &Arc<Mutex<SharedRuntime>>,
+    shared: &Arc<RwLock<SharedRuntime>>,
     job: &TabJob,
     lines: &[String],
 ) -> bool {
-    let mut s = shared.lock().unwrap();
+    let mut s = shared.write_or_recover();
     if !s.cfg.map.enabled || !s.cfg.map_detect_on_tab
         || !s.match_state.accepts_tab_epoch(job.revision.match_epoch, job.frame.captured_at)
         || s.vision_revision != job.revision.vision_revision
@@ -513,7 +514,7 @@ struct TabQueueState {
 }
 
 pub(in crate::ui) struct TabWorker {
-    shared: Arc<Mutex<SharedRuntime>>,
+    shared: Arc<RwLock<SharedRuntime>>,
     queue: Arc<(Mutex<TabQueueState>, std::sync::Condvar)>,
     completed_press_seq: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -531,7 +532,7 @@ impl Drop for TabWorker {
 }
 
 impl TabWorker {
-    pub(in crate::ui) fn spawn(shared: Arc<Mutex<SharedRuntime>>, egui_ctx: egui::Context) -> Self {
+    pub(in crate::ui) fn spawn(shared: Arc<RwLock<SharedRuntime>>, egui_ctx: egui::Context) -> Self {
         // Initialize WinRT OCR lazily on first Tab press instead of eagerly allocating an extra
         // COM/WinRT OCR engine and decoding 160+ perk PNGs at app launch, while still skipping
         // redundant scoreboard rescans once all 12 teammate perks are already resolved.
@@ -539,7 +540,7 @@ impl TabWorker {
     }
 
     #[cfg(test)]
-    pub(in crate::ui) fn spawn_with<F>(shared: Arc<Mutex<SharedRuntime>>, egui_ctx: egui::Context, recognize: F) -> Self
+    pub(in crate::ui) fn spawn_with<F>(shared: Arc<RwLock<SharedRuntime>>, egui_ctx: egui::Context, recognize: F) -> Self
     where
         F: Fn(&Frame, i32) -> TabReadAnalysis + Send + 'static,
     {
@@ -547,7 +548,7 @@ impl TabWorker {
     }
 
     pub(in crate::ui) fn spawn_inner<F>(
-        shared: Arc<Mutex<SharedRuntime>>,
+        shared: Arc<RwLock<SharedRuntime>>,
         egui_ctx: egui::Context,
         prewarm_ocr: bool,
         skip_complete_match: bool,
@@ -589,9 +590,9 @@ impl TabWorker {
                     LazyHud(LazyHudNameJob),
                 }
                 let item = {
-                    let mut q = lock.lock().unwrap();
+                    let mut q = lock.lock_or_recover();
                     while q.pending.is_none() && q.lazy_hud.is_none() && !q.closed {
-                        q = cvar.wait(q).unwrap();
+                        q = cvar.wait_or_recover(q);
                     }
                     if q.closed && q.pending.is_none() {
                         break;
@@ -633,7 +634,8 @@ impl TabWorker {
                             );
                             if matched.iter().any(Option::is_some) {
                                 let mut repaint_lazy = false;
-                                if let Ok(mut s) = shared_bg.lock() {
+                                {
+                                    let mut s = shared_bg.write_or_recover();
                                     if s.cfg.tp_enabled && s.accepts_tab_revision(lazy.revision, lazy.hud.captured_at) {
                                         if s.tp.apply_lazy_name_slots(matched) {
                                             s.overlays_dirty = true;
@@ -663,45 +665,43 @@ impl TabWorker {
 
                 // 1. Run Teammate Perks FIRST (fast visual analysis, ~15-35ms) and publish portrait-matched
                 //    teammates immediately BEFORE any WinRT OCR (~200-500ms) runs for ambiguous rows or Tab map!
-                let (read_perks, already_complete_match) = shared_bg
-                    .lock()
-                    .map(|s| {
-                        let skip_done = skip_complete_match
-                            && s.accepts_tab_revision(job.revision, job.frame.captured_at)
-                            && s.tp.has_all_twelve_perks()
-                            && s.tp.scoreboard_read_complete();
-                        (s.cfg.tp_enabled, skip_done)
-                    })
-                    .unwrap_or((false, false));
+                let (read_perks, already_complete_match) = {
+                    let s = shared_bg.read_or_recover();
+                    let skip_done = skip_complete_match
+                        && s.accepts_tab_revision(job.revision, job.frame.captured_at)
+                        && s.tp.has_all_twelve_perks()
+                        && s.tp.scoreboard_read_complete();
+                    (s.cfg.tp_enabled, skip_done)
+                };
                 let mut perks_done = !read_perks || perks_done_seq || already_complete_match;
                 if read_perks && !perks_done {
                     let mut analysis = recognize(&job.frame, job.ui_scale_pct);
-                    let (mask_for_names, hud_and_mask) = shared_bg
-                        .lock()
-                        .ok()
-                        .map(|s| {
-                            if !s.cfg.tp_enabled || !s.accepts_tab_revision(job.revision, job.frame.captured_at) {
-                                return ([false; 4], None);
-                            }
+                    let (mask_for_names, hud_and_mask) = {
+                        let s = shared_bg.read_or_recover();
+                        if !s.cfg.tp_enabled || !s.accepts_tab_revision(job.revision, job.frame.captured_at) {
+                            ([false; 4], None)
+                        } else {
                             let (mask, taken) = s.tp.unresolved_row_mask_and_taken(&analysis);
                             if !mask.iter().any(|&b| b) {
-                                return ([false; 4], None);
+                                ([false; 4], None)
+                            } else {
+                                let hud = s
+                                    .latest_tp_hud
+                                    .as_ref()
+                                    .filter(|(revision, _, _, _)| {
+                                        *revision == job.revision
+                                            || s.accepts_tab_revision(*revision, job.frame.captured_at)
+                                    })
+                                    .map(|(_, frame, scale, occ)| (frame.clone(), *scale, mask, taken, occ.clone()));
+                                (mask, hud)
                             }
-                            let hud = s
-                                .latest_tp_hud
-                                .as_ref()
-                                .filter(|(revision, _, _, _)| {
-                                    *revision == job.revision
-                                        || s.accepts_tab_revision(*revision, job.frame.captured_at)
-                                })
-                                .map(|(_, frame, scale, occ)| (frame.clone(), *scale, mask, taken, occ.clone()));
-                            (mask, hud)
-                        })
-                        .unwrap_or(([false; 4], None));
+                        }
+                    };
                     if let Some((hud, scale, mask, taken, occ)) = hud_and_mask {
                         // Publish confident portrait matches immediately so icons appear in ~15-30ms!
                         let mut preview_changed = false;
-                        if let Ok(mut s) = shared_bg.lock() {
+                        {
+                            let mut s = shared_bg.write_or_recover();
                             if s.cfg.tp_enabled && s.accepts_tab_revision(job.revision, job.frame.captured_at) {
                                 let preview_summary = s.tp.apply_tab_analysis(analysis.clone());
                                 if preview_summary.read_perks >= 4 {
@@ -735,7 +735,8 @@ impl TabWorker {
                         );
                     }
 
-                    if let Ok(mut s) = shared_bg.lock() {
+                    {
+                        let mut s = shared_bg.write_or_recover();
                         if !s.cfg.tp_enabled || !s.accepts_tab_revision(job.revision, job.frame.captured_at) {
                             let log_on = s.cfg.diag_log_enabled;
                             let (assigned_perks, assigned_teammates, hud_known_slots) = s.tp.hud_summary();
@@ -842,7 +843,7 @@ impl TabWorker {
 
     pub(in crate::ui) fn submit(&self, job: TabJob, tab_down: bool) {
         if !job.frame.is_valid() || job.frame.captured_at.elapsed() > Duration::from_millis(500) {
-            let mut s = self.shared.lock().unwrap();
+            let mut s = self.shared.write_or_recover();
             if !s.cfg.tp_enabled || s.tab_revision() != job.revision {
                 return;
             }
@@ -869,7 +870,7 @@ impl TabWorker {
             return;
         }
         let (lock, cvar) = &*self.queue;
-        let mut q = lock.lock().unwrap();
+        let mut q = lock.lock_or_recover();
         if !q.closed && q.pending.as_ref().is_none_or(|pending| tab_down || pending.press_seq != job.press_seq) {
             q.pending = Some(job);
             cvar.notify_one();
@@ -879,7 +880,7 @@ impl TabWorker {
     #[cfg(test)]
     pub(in crate::ui) fn submit_test_frame(&self, mut frame: Frame, ui_scale_pct: i32, since_press_ms: u64, press_seq: u64, tab_down: bool) {
         frame.captured_at = Instant::now();
-        let revision = self.shared.lock().unwrap().tab_revision();
+        let revision = self.shared.read_or_recover().tab_revision();
         self.submit(TabJob { revision, map_generation: None, map_ocr_lang_mode: 0, press_seq, since_press_ms, ui_scale_pct, frame }, tab_down);
     }
 
@@ -892,7 +893,7 @@ impl TabWorker {
 
     pub(in crate::ui) fn submit_lazy_hud_names(&self, job: LazyHudNameJob) {
         let (lock, cvar) = &*self.queue;
-        let mut q = lock.lock().unwrap();
+        let mut q = lock.lock_or_recover();
         if !q.closed && !q.in_flight && q.pending.is_none() && q.lazy_hud.is_none() {
             q.lazy_hud = Some(job);
             cvar.notify_one();
@@ -909,19 +910,19 @@ impl TabWorker {
 
     #[cfg(test)]
     pub(in crate::ui) fn queued_len(&self) -> usize {
-        usize::from(self.queue.0.lock().unwrap().pending.is_some())
+        usize::from(self.queue.0.lock_or_recover().pending.is_some())
     }
 
     #[cfg(test)]
     pub(in crate::ui) fn wait_until_idle(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let (lock, cvar) = &*self.queue;
-        let mut q = lock.lock().unwrap();
+        let mut q = lock.lock_or_recover();
         while q.in_flight || q.pending.is_some() {
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 return false;
             };
-            let (next_q, res) = cvar.wait_timeout(q, rem).unwrap();
+            let (next_q, res) = cvar.wait_timeout_or_recover(q, rem);
             q = next_q;
             if res.timed_out() && (q.in_flight || q.pending.is_some()) {
                 return false;

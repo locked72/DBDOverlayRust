@@ -30,11 +30,11 @@
             frame: Frame::empty(),
         };
         s.overlays_dirty = false;
-        let shared = Arc::new(Mutex::new(s));
+        let shared = Arc::new(RwLock::new(s));
         let nostromo = ["DVARKA DEEPWOOD - NOSTROMO WRECKAGE".into()];
         assert!(apply_tab_map(&shared, &job, &nostromo));
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             assert!(!s.cfg.map_hidden && s.overlays_dirty);
             assert!(s.match_state.hidden_by_endgame_at.is_none());
             assert_eq!(Some(s.map_requests.generation), job.map_generation);
@@ -43,14 +43,14 @@
         }
         assert!(apply_tab_map(&shared, &job, &nostromo));
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             assert!(s.cfg.map_hidden);
             s.cfg.map_hidden = false;
             job.map_generation = Some(s.map_requests.begin());
         }
         assert!(!apply_tab_map(&shared, &job, &["THE SUBDIVISIONS - ???".into()]));
         assert!(apply_tab_map(&shared, &job, &["THE SUBDIVISIONS - HARTSHORNE MALL".into()]));
-        let mut s = shared.lock().unwrap();
+        let mut s = shared.write_or_recover();
         assert!(s.loaded_map.is_none());
         assert!(s.ocr_status.contains("Hartshorne Mall"));
         assert!(!s.map_requests.finish(job.map_generation.unwrap()), "discard the earlier download");
@@ -74,14 +74,14 @@
             }
             assert_eq!(s.timer.auto_round_in_progress(), automatic);
             let epoch = s.match_state.epoch;
-            let shared = Arc::new(Mutex::new(s));
+            let shared = Arc::new(RwLock::new(s));
             let tx = spawn_ocr_worker_with(shared.clone(), egui::Context::default(), |_, _| {
                 |_: &Frame, _: i32| vec!["CONTINUE".into()]
             });
             queue_endgame_ocr(&tx, &shared, Frame::empty(), 0);
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
-                let s = shared.lock().unwrap();
+                let s = shared.read_or_recover();
                 if s.match_state.is_confirmed_lobby() {
                     if automatic {
                         assert_ne!(s.match_state.epoch, epoch);
@@ -124,10 +124,10 @@
             ui_scale_pct: 100,
             frame: Frame::empty(),
         };
-        let shared = Arc::new(Mutex::new(runtime));
+        let shared = Arc::new(RwLock::new(runtime));
         assert!(apply_tab_map(&shared, &job, &["DVARKA DEEPWOOD - NOSTROMO WRECKAGE".into()]));
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             assert_eq!(s.map_requests.generation, job.map_generation.unwrap());
             assert_eq!(s.loaded_map.as_ref().unwrap().file_path, current.file_path);
             s.advance_match();
@@ -135,12 +135,12 @@
         let other = ["DVARKA DEEPWOOD - TOBA LANDING".into()];
         assert!(!apply_tab_map(&shared, &job, &other));
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             job.revision = s.tab_revision();
             s.map_requests.begin();
         }
         assert!(!apply_tab_map(&shared, &job, &other));
-        assert_eq!(shared.lock().unwrap().loaded_map.as_ref().unwrap().file_path, current.file_path);
+        assert_eq!(shared.read_or_recover().loaded_map.as_ref().unwrap().file_path, current.file_path);
     }
 
     #[test]
@@ -218,7 +218,7 @@
         }
         let ready = Frame::from_bgra(w, h, pixels);
         let cfg = Config { tp_enabled: true, ..Config::default() };
-        let shared = Arc::new(Mutex::new(SharedRuntime::new(cfg, root, MapCatalog::load(root), None)));
+        let shared = Arc::new(RwLock::new(SharedRuntime::new(cfg, root, MapCatalog::load(root), None)));
         let worker = TabWorker::spawn(shared.clone(), egui::Context::default());
         let start = Instant::now();
         let mut capture = TabCapture::default();
@@ -227,13 +227,13 @@
         worker.submit_test_frame(Frame::from_bgra(w, h, vec![0; (w * h * 4) as usize]),
             100, elapsed, capture.press_seq, true);
         assert!(worker.wait_until_idle(Duration::from_secs(8)));
-        assert!(!shared.lock().unwrap().tp.has_match_perks());
+        assert!(!shared.read_or_recover().tp.has_match_perks());
         worker.sync_completed(&mut capture);
         let elapsed = capture.poll_elapsed(start + Duration::from_secs(9), true).unwrap();
         worker.submit_test_frame(ready.clone(), 100, elapsed, capture.press_seq, true);
         assert!(worker.wait_until_idle(Duration::from_secs(8)));
 
-        let mut s = shared.lock().unwrap();
+        let mut s = shared.write_or_recover();
         assert!(!s.tp.any_assigned(), "the loading sequence did not supply HUD portraits");
         s.tp.update_hud_portraits(&ready, 100, [false; 4]);
         assert!(s.tp.any_assigned(), "the queued reads must bind once the portraits are available");
@@ -261,7 +261,7 @@
             bw_catalog: Arc::new(IconCatalog::load(&root)),
             bw_detector: Arc::new(BloodwebDetector::load(&root)),
             bw_ctrl: Arc::new(Mutex::new(BloodwebController::new())),
-            root, tab: Tab::Bloodweb, shared: Arc::new(Mutex::new(shared)),
+            root, tab: Tab::Bloodweb, shared: Arc::new(RwLock::new(shared)),
             bw_search: String::new(), bw_killer_search: String::new(), bw_cat_filter: "all".into(), bw_drag_idx: None, map_search: String::new(),
             streak_char_search: String::new(), icon_textures: HashMap::new(), icon_decodes_this_frame: 0, map_preview_tex: None,
             editing_hotkey: None, hotkey_buf: String::new(), hotkey_just_opened: false,
@@ -273,7 +273,7 @@
             confirm_profile_reset: None,
         };
         {
-            let mut s = app.shared.lock().unwrap();
+            let mut s = app.shared.write_or_recover();
             let entry = s.map_catalog.match_tab_map(
                 &["SILENT HILL - MIDWICH ELEMENTARY SCHOOL".into()], "Hens333", &[],
             ).unwrap().clone();
@@ -309,12 +309,12 @@
                 egui::Event::PointerButton { pos: point, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
             ], minimum, 1.0);
         }
-        assert_eq!(app.shared.lock().unwrap().cfg.ui_theme, UiTheme::LiquidGlass);
+        assert_eq!(app.shared.read_or_recover().cfg.ui_theme, UiTheme::LiquidGlass);
         assert!(app.dirty_cfg);
         // Do not save the test's settings to the user's profile.
         app.dirty_cfg = false;
         for theme in [UiTheme::LiquidGlass, UiTheme::Graphite] {
-            app.shared.lock().unwrap().cfg.ui_theme = theme;
+            app.shared.write_or_recover().cfg.ui_theme = theme;
             for (size, dpi) in [
                 (minimum, 1.0),
                 (egui::vec2(1024.0, 819.2), 1.25), // 1280×1024
@@ -344,7 +344,7 @@
                         }).unwrap_or_else(|| panic!("missing {expected}"));
                         assert!(shape.visual_bounding_rect().right() <= size.x, "{expected} falls outside the window");
                     }
-                    let cfg = &app.shared.lock().unwrap().cfg;
+                    let cfg = &app.shared.read_or_recover().cfg;
                     let first = app.bw_catalog.filter(&cfg.bw_role, &cfg.bw_character)[0];
                     let texture = app
                         .icon_textures
@@ -387,7 +387,7 @@
             bw_catalog: Arc::new(IconCatalog::load(&root)),
             bw_detector: Arc::new(BloodwebDetector::load(&root)),
             bw_ctrl: Arc::new(Mutex::new(BloodwebController::new())),
-            root, tab: Tab::Bloodweb, shared: Arc::new(Mutex::new(shared)),
+            root, tab: Tab::Bloodweb, shared: Arc::new(RwLock::new(shared)),
             bw_search: String::new(), bw_killer_search: String::new(), bw_cat_filter: "all".into(), bw_drag_idx: None, map_search: String::new(),
             streak_char_search: String::new(), icon_textures: HashMap::new(), icon_decodes_this_frame: 0, map_preview_tex: None,
             editing_hotkey: None, hotkey_buf: String::new(), hotkey_just_opened: false,
@@ -401,8 +401,8 @@
         let mut frame = eframe::Frame::_new_kittest();
         let size = egui::vec2(960.0, 640.0);
         for theme in [UiTheme::LiquidGlass, UiTheme::Graphite] {
-            app.shared.lock().unwrap().cfg.ui_theme = theme;
-            app.shared.lock().unwrap().cfg.ui_lang = UiLang::En;
+            app.shared.write_or_recover().cfg.ui_theme = theme;
+            app.shared.write_or_recover().cfg.ui_lang = UiLang::En;
             for (tab, content) in [
                 (Tab::Bloodweb, "Start"), (Tab::Timer1v1, "1v1 Chase Timer"),
                 (Tab::Map, "Detect Now"), (Tab::Ds, "Counts down"),
@@ -437,7 +437,7 @@
             bw_catalog: Arc::new(IconCatalog::load(&root)),
             bw_detector: Arc::new(BloodwebDetector::load(&root)),
             bw_ctrl: Arc::new(Mutex::new(BloodwebController::new())),
-            root, tab: Tab::Map, shared: Arc::new(Mutex::new(shared)),
+            root, tab: Tab::Map, shared: Arc::new(RwLock::new(shared)),
             bw_search: String::new(), bw_killer_search: String::new(), bw_cat_filter: "all".into(), bw_drag_idx: None, map_search: String::new(),
             streak_char_search: String::new(), icon_textures: HashMap::new(), icon_decodes_this_frame: 0, map_preview_tex: None,
             editing_hotkey: None, hotkey_buf: String::new(), hotkey_just_opened: false,
@@ -453,7 +453,7 @@
             for lang in [UiLang::Ru, UiLang::En] {
                 for size in [egui::vec2(860.0, 580.0), egui::vec2(1060.0, 710.0)] {
                     {
-                        let mut s = app.shared.lock().unwrap();
+                        let mut s = app.shared.write_or_recover();
                         s.cfg.ui_theme = theme;
                         s.cfg.ui_lang = lang;
                     }
@@ -566,7 +566,7 @@
             bw_catalog: catalog,
             bw_detector: Arc::new(BloodwebDetector::load(&root)),
             bw_ctrl: Arc::new(Mutex::new(BloodwebController::new())),
-            root, tab: Tab::Bloodweb, shared: Arc::new(Mutex::new(shared)),
+            root, tab: Tab::Bloodweb, shared: Arc::new(RwLock::new(shared)),
             bw_search: String::new(), bw_killer_search: String::new(), bw_cat_filter: "all".into(), bw_drag_idx: None, map_search: String::new(),
             streak_char_search: String::new(), icon_textures: HashMap::new(), icon_decodes_this_frame: 0, map_preview_tex: None,
             editing_hotkey: None, hotkey_buf: String::new(), hotkey_just_opened: false,
@@ -611,7 +611,7 @@
             egui::Event::PointerButton { pos: target, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
         ]);
         assert_eq!(app.bw_drag_idx, None);
-        let after = app.shared.lock().unwrap().cfg.current_priorities();
+        let after = app.shared.read_or_recover().cfg.current_priorities();
         assert_eq!(after, vec![sample_ids[2].clone(), sample_ids[0].clone(), sample_ids[1].clone()]);
     }
 
@@ -630,13 +630,13 @@
             file_path: entry.file_path.clone(), md5: None, creator: entry.creator, title: entry.name_en,
             picture: image::RgbaImage::new(16, 16).into(),
         });
-        let shared = Arc::new(Mutex::new(s));
+        let shared = Arc::new(RwLock::new(s));
         let tx = spawn_ocr_worker_with(shared.clone(), egui::Context::default(), |_, _| {
             |_: &Frame, _: i32| vec!["MIDWICH ELEMENTARY SCHOOL".into()]
         });
         for _ in 0..2 {
             let (generation, epoch, revision) = {
-                let mut s = shared.lock().unwrap();
+                let mut s = shared.write_or_recover();
                 s.advance_match();
                 s.cfg.map_hidden = true;
                 s.match_state.hidden_by_endgame_at = Some(Instant::now());
@@ -646,7 +646,7 @@
                 generation, (epoch, revision), &mut false).unwrap();
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
-                let s = shared.lock().unwrap();
+                let s = shared.read_or_recover();
                 if s.match_state.map_read_for_match {
                     assert!(!s.cfg.map_hidden);
                     assert_eq!(s.map_requests.generation, generation);
@@ -739,7 +739,7 @@
             ui_scale_pct: 100,
             frame: Frame::from_bgra_at(4, 4, vec![255; 64], 0, 0, now),
         };
-        let shared = Arc::new(Mutex::new(s));
+        let shared = Arc::new(RwLock::new(s));
         let (ack_tx, ack_rx) = std::sync::mpsc::channel();
         let worker = spawn_ocr_worker_with(shared.clone(), egui::Context::default(), move |_, _| {
             move |_: &Frame, _| {
@@ -753,7 +753,7 @@
         ack_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         queue_endgame_sample(&worker, Frame::empty(), 0, (tab.revision.match_epoch, tab.revision.vision_revision));
         ack_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let s = shared.lock().unwrap();
+        let s = shared.read_or_recover();
         assert_eq!(s.map_requests.generation, tab.map_generation.unwrap());
         assert_eq!(s.loaded_map.as_ref().unwrap().file_path, entry.file_path);
     }
@@ -932,7 +932,7 @@
         cfg.chase_timer.enabled = true;
         cfg.pablo_auto_timer = true;
 
-        let shared = Arc::new(Mutex::new(SharedRuntime::new(
+        let shared = Arc::new(RwLock::new(SharedRuntime::new(
             cfg,
             root,
             MapCatalog::load(root),
@@ -960,7 +960,7 @@
 
         // 1. Current endgame OCR result properly finishes Match A1.
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             s.loaded_map = Some(LoadedMapImage {
                 file_path: "Hens333/CoalTower.png".into(),
                 md5: None,
@@ -985,7 +985,7 @@
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
 
         {
-            let s = shared.lock().unwrap();
+            let s = shared.read_or_recover();
             assert!(s.cfg.map_hidden, "current endgame result must hide Match A1 map");
             assert!(!s.tp.has_match_perks(), "current endgame result must clear Match A1 perks");
             assert!(!s.chase_detector.in_chase, "current endgame result must reset Match A1 detector");
@@ -995,7 +995,7 @@
         // 2. Match A2 queues endgame OCR, which is delayed until Match B has already started.
         let t0 = Instant::now();
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             s.note_hud_visibility(true, t0);
             s.loaded_map = Some(LoadedMapImage {
                 file_path: "Hens333/CoalTower.png".into(),
@@ -1016,7 +1016,7 @@
 
         // Match A2 ends (HUD disappears in lobby/loading) and Match B begins while job #3 is still in flight!
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             s.tp.clear_if_match_ended();
             s.chase_detector.reset();
             s.chase_timer.on_chase_ended();
@@ -1044,7 +1044,7 @@
         reply_tx.send(Vec::new()).unwrap();
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 4);
 
-        let s = shared.lock().unwrap();
+        let s = shared.read_or_recover();
         assert!(!s.cfg.map_hidden, "stale Match A endgame OCR must NOT hide Match B map");
         assert!(s.tp.has_match_perks() && s.tp.any_assigned(), "stale Match A endgame OCR must NOT clear Match B perks");
         assert!(s.chase_detector.in_chase && s.chase_timer.running, "stale Match A endgame OCR must NOT stop Match B Pablo");
@@ -1077,7 +1077,7 @@
         let mut rt = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
         rt.diag_log = DiagLog::with_path_and_limit(log_path.clone(), 64 * 1024);
         rt.tp.update_hud_portraits(&frame_a, 100, [false; 4]);
-        let shared = Arc::new(Mutex::new(rt));
+        let shared = Arc::new(RwLock::new(rt));
         let bw_cat = Arc::new(IconCatalog::load(root));
         let bw_det = Arc::new(BloodwebDetector::load(root));
         let bw_ctrl = Arc::new(Mutex::new(BloodwebController::new()));
@@ -1106,7 +1106,7 @@
         tab_worker.submit_test_frame(frame_a.clone(), 100, since_ms, tab_capture.press_seq, false);
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         handle_hotkey("c_toggle", &shared, &bw_cat, &bw_det, &bw_ctrl);
-        assert!(shared.lock().unwrap().cfg.crosshair.enabled, "hotkey must apply immediately");
+        assert!(shared.read_or_recover().cfg.crosshair.enabled, "hotkey must apply immediately");
 
         // Keep the worker occupied while rapid Tab presses replace the pending job.
         for i in 0..20u64 {
@@ -1142,7 +1142,7 @@
         // 3. Stale Tab recognition from Match A finishing after Match B starts must NOT touch Match B's perks!
         let m_t0 = Instant::now();
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             s.note_hud_visibility(true, m_t0);
         }
         // Submit Match A (`pair02`, 12 perks) right before Match A ends
@@ -1151,7 +1151,7 @@
 
         // Match B has an empty perk slot while the old Match A read is still in flight.
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             s.note_hud_visibility(false, m_t0 + Duration::from_secs(1));
             s.tp.clear_if_match_ended();
             s.note_hud_visibility(true, m_t0 + Duration::from_secs(5));
@@ -1164,7 +1164,7 @@
         assert!(tab_worker.wait_until_idle(Duration::from_secs(4)));
 
         {
-            let s = shared.lock().unwrap();
+            let s = shared.read_or_recover();
             assert!(
                 s.tp.slots[2].as_ref().unwrap().tiles[3].is_none(),
                 "stale Match A Tab result overwrote Match B perks!"
@@ -1182,11 +1182,11 @@
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut cfg = Config::default();
         cfg.tp_enabled = true;
-        let shared = Arc::new(Mutex::new(SharedRuntime::new(cfg, root, MapCatalog::load(root), None)));
+        let shared = Arc::new(RwLock::new(SharedRuntime::new(cfg, root, MapCatalog::load(root), None)));
         let tab_worker = TabWorker::spawn_with(shared.clone(), egui::Context::default(), |_, _| {
             panic!("stale frame reached the recognizer");
         });
-        let revision = shared.lock().unwrap().tab_revision();
+        let revision = shared.read_or_recover().tab_revision();
         let mut frame = Frame::from_bgra(2, 2, vec![0; 16]);
         frame.captured_at = Instant::now() - Duration::from_secs(1);
         tab_worker.submit(TabJob {
@@ -1194,7 +1194,7 @@
             ui_scale_pct: 100, frame,
         }, true);
         assert!(tab_worker.wait_until_idle(Duration::from_secs(1)));
-        assert!(shared.lock().unwrap().tp.status.contains("Не удалось захватить"));
+        assert!(shared.read_or_recover().tp.status.contains("Не удалось захватить"));
     }
 
     #[test]
@@ -1213,7 +1213,7 @@
         cfg.tp_enabled = true;
         let mut rt = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
         rt.tp.update_hud_portraits(&frame, 100, [false; 4]);
-        let shared = Arc::new(Mutex::new(rt));
+        let shared = Arc::new(RwLock::new(rt));
 
         let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -1232,7 +1232,7 @@
 
         // User clicks "Очистить текущий матч" while background Tab recognition is still running!
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             s.tp.clear();
             s.overlays_dirty = true;
         }
@@ -1241,7 +1241,7 @@
         release_tx.send(()).unwrap();
         assert!(tab_worker.wait_until_idle(Duration::from_secs(3)));
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             s.tp.update_hud_portraits(&frame, 100, [false; 4]);
             assert!(
                 !s.tp.any_assigned() && !s.tp.has_match_perks(),
@@ -1251,7 +1251,7 @@
 
         // Capture began before Clear, but the frame arrived at the queue afterward.
         let old_revision = {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             let revision = s.tab_revision();
             s.tp.clear();
             s.tp.update_hud_portraits(&frame, 100, [false; 4]);
@@ -1271,12 +1271,12 @@
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         release_tx.send(()).unwrap();
         assert!(tab_worker.wait_until_idle(Duration::from_secs(3)));
-        assert!(!shared.lock().unwrap().tp.has_match_perks());
+        assert!(!shared.read_or_recover().tp.has_match_perks());
 
         // Also verify disabling `tp_enabled` (e.g. Ctrl+F9) while TabWorker is in flight drops the result,
         // and `clear_pending()` flushes any queued frame.
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             s.tp.update_hud_portraits(&frame, 100, [false; 4]);
         }
         tab_worker.submit_test_frame(frame.clone(), 100, 40, 3, true);
@@ -1284,7 +1284,7 @@
         tab_worker.submit_test_frame(frame.clone(), 100, 140, 3, true);
         assert_eq!(tab_worker.queued_len(), 1);
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             s.cfg.tp_enabled = false;
             s.tp.bump_generation();
         }
@@ -1293,7 +1293,7 @@
         release_tx.send(()).unwrap();
         assert!(tab_worker.wait_until_idle(Duration::from_secs(3)));
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             s.tp.update_hud_portraits(&frame, 100, [false; 4]);
             assert!(!s.tp.any_assigned() && !s.tp.has_match_perks());
         }
@@ -1306,7 +1306,7 @@
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let mut cfg = Config::default();
         cfg.timer_show_ms = false;
-        let shared = Arc::new(Mutex::new(SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None)));
+        let shared = Arc::new(RwLock::new(SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None)));
         let mut app = DbdSuiteApp {
             bw_catalog: Arc::new(IconCatalog::load(&root)),
             bw_detector: Arc::new(BloodwebDetector::load(&root)),
@@ -1361,7 +1361,7 @@
             ),
         ] {
             {
-                let mut s = shared.lock().unwrap();
+                let mut s = shared.write_or_recover();
                 assert!(s.chase_timer.on_chase_started());
                 assert!(s.chase_timer.on_chase_ended_after(result));
             }
@@ -1435,7 +1435,7 @@
         cfg.map_auto_hide_endgame = true;
         cfg.tp_enabled = true;
 
-        let shared = Arc::new(Mutex::new(SharedRuntime::new(
+        let shared = Arc::new(RwLock::new(SharedRuntime::new(
             cfg,
             root,
             MapCatalog::load(root),
@@ -1459,7 +1459,7 @@
 
         // 1. Russian endgame button hides map & clears perks even when `map_ocr_lang_mode == 2` (EN-only).
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             s.cfg.map_ocr_lang_mode = 2;
             s.loaded_map = Some(LoadedMapImage {
                 file_path: "maps/Hens333/MacMillan/Coal Tower.webp".into(),
@@ -1479,14 +1479,14 @@
         queue_map_ocr(&ocr_tx, Frame::from_bgra(13, 13, vec![0; 13 * 13 * 4]), 2, 999, (0, 0), &mut dummy_force).unwrap();
         done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         {
-            let s = shared.lock().unwrap();
+            let s = shared.read_or_recover();
             assert!(s.cfg.map_hidden, "endgame must auto-hide map");
             assert!(!s.tp.has_match_perks(), "endgame must clear teammate perks");
         }
 
         // 2. Simulate stale perks surviving Alt+Tab into Match B's map intro (`force_ocr = false`):
         let (gen_before, match_epoch) = {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             let now = Instant::now();
             s.advance_match();
             s.note_hud_visibility(true, now - Duration::from_secs(8));
@@ -1502,7 +1502,7 @@
         queue_map_ocr(&ocr_tx, Frame::from_bgra(13, 13, vec![0; 13 * 13 * 4]), 2, 999_999, (0, 0), &mut dummy_force).unwrap();
         done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         {
-            let s = shared.lock().unwrap();
+            let s = shared.read_or_recover();
             assert!(!s.cfg.map_hidden, "new match map intro must auto-show map");
             assert!(!s.tp.has_match_perks(), "new match map intro must wipe leftover Match A perks");
         }
@@ -1532,9 +1532,9 @@
             cfg.map_creator = entry.creator.clone();
             cfg.chase_timer.enabled = true;
             catalog.entries = vec![entry];
-            let shared = Arc::new(Mutex::new(SharedRuntime::new(cfg, root, catalog, None)));
+            let shared = Arc::new(RwLock::new(SharedRuntime::new(cfg, root, catalog, None)));
             let (generation_before, match_epoch) = {
-                let mut s = shared.lock().unwrap();
+                let mut s = shared.write_or_recover();
                 s.loaded_map = Some(LoadedMapImage {
                     file_path: file_path.clone(),
                     md5: None,
@@ -1566,7 +1566,7 @@
 
             // The next match starts and acquires its own perks while old OCR is in flight.
             let current_epoch = {
-                let mut s = shared.lock().unwrap();
+                let mut s = shared.write_or_recover();
                 s.advance_match();
                 s.tp.update_hud_portraits(&frame, 100, [false; 4]);
                 assert!(s.tp.try_read_tab_scoreboard(&frame, 100));
@@ -1581,7 +1581,7 @@
             queue_endgame_ocr(&ocr_tx, &shared, Frame::empty(), 0);
             barrier_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-            let s = shared.lock().unwrap();
+            let s = shared.read_or_recover();
             assert_eq!(s.match_state.epoch, current_epoch, "stale map OCR advanced match, manual={manual}");
             assert!(s.tp.has_match_perks() && s.tp.any_assigned(), "stale map OCR cleared perks, manual={manual}");
             assert!(s.chase_detector.in_chase && s.chase_timer.running, "stale map OCR stopped Pablo, manual={manual}");
@@ -1609,7 +1609,7 @@
         cfg.tp_enabled = true;
         cfg.chase_timer.enabled = true;
 
-        let shared = Arc::new(Mutex::new(SharedRuntime::new(
+        let shared = Arc::new(RwLock::new(SharedRuntime::new(
             cfg,
             root,
             MapCatalog::load(root),
@@ -1632,7 +1632,7 @@
         // 1. Populate map, teammate perks, and two recorded Pablo chases in Match A.
         let t0 = Instant::now();
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             s.loaded_map = Some(LoadedMapImage {
                 file_path: "maps/Hens333/MacMillan/Coal Tower.webp".into(),
                 md5: None,
@@ -1659,7 +1659,7 @@
         done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
         let due_at = {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             assert!(s.cfg.map_hidden, "map must hide at match end");
             assert!(!s.tp.has_match_perks(), "teammate perks must clear at match end");
             let due = s.match_state.pablo_clear_due_at.expect("20s Pablo clear timer must be scheduled at match end");
@@ -1673,7 +1673,7 @@
 
         // At +20.0s, chase timer, breakdown, and history auto-clear!
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             s.overlays_dirty = false;
             assert!(s.poll_pablo_post_match_clear(due_at));
             assert!(s.overlays_dirty, "overlay must be marked dirty when history clears");
@@ -1686,7 +1686,7 @@
         // 2. Early new-match safety: if Match B begins at +8s (before +20s), old history flushes at +8s
         //    and a new chase in Match B is NEVER wiped when +20s arrives!
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             let end_a = Instant::now();
             assert!(s.chase_timer.on_chase_started_at(end_a));
             assert!(s.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
@@ -1841,10 +1841,10 @@
             ui_scale_pct: 100,
             frame: Frame::empty(),
         };
-        let shared = Arc::new(Mutex::new(s));
+        let shared = Arc::new(RwLock::new(s));
         assert!(apply_tab_map(&shared, &job, &["DVARKA DEEPWOOD - NOSTROMO WRECKAGE".into()]));
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             assert!(!s.cfg.map_hidden && !s.cfg.map_auto_hidden, "same map after auto-hide restart must unhide");
             // Manual hide during the same match must stay hidden when Tab reads the same map again.
             s.cfg.map_hidden = true;
@@ -1852,12 +1852,12 @@
             s.match_state.hidden_by_endgame_at = None;
         }
         assert!(apply_tab_map(&shared, &job, &["DVARKA DEEPWOOD - NOSTROMO WRECKAGE".into()]));
-        assert!(shared.lock().unwrap().cfg.map_hidden, "manual hide on same map must stay hidden");
+        assert!(shared.read_or_recover().cfg.map_hidden, "manual hide on same map must stay hidden");
 
         // Case 2: Detecting a DIFFERENT map via Tab while `map_hidden = true` and `hidden_by_endgame_at = None`
         // (e.g. legacy settings.json or new match) must unhide automatically when `map_auto_show_on_detect` is ON.
         let next_job = {
-            let s = shared.lock().unwrap();
+            let s = shared.read_or_recover();
             TabJob {
                 revision: s.tab_revision(),
                 map_generation: Some(s.map_requests.generation),
@@ -1869,7 +1869,7 @@
             }
         };
         assert!(apply_tab_map(&shared, &next_job, &["DVARKA DEEPWOOD - TOBA LANDING".into()]));
-        let s = shared.lock().unwrap();
+        let s = shared.read_or_recover();
         assert!(!s.cfg.map_hidden, "different map detected via Tab must unhide");
         assert_eq!(s.cfg.map_last_key, toba.file_path);
     }
@@ -2032,7 +2032,7 @@
         let frame_a = Frame::from_bgra(1920, 1080, bgra);
         rt.tp.update_hud_portraits(&frame_a, 100, [false; 4]);
         assert!(rt.tp.try_read_tab_scoreboard(&frame_a, 100));
-        let shared = Arc::new(Mutex::new(rt));
+        let shared = Arc::new(RwLock::new(rt));
 
         let (block_tx, block_rx) = std::sync::mpsc::channel::<()>();
         let (order_tx, order_rx) = std::sync::mpsc::channel::<u32>();
@@ -2052,7 +2052,7 @@
             }
         });
         let mut force = false;
-        let epoch = { let s = shared.lock().unwrap(); (s.match_state.epoch, s.vision_revision) };
+        let epoch = { let s = shared.read_or_recover(); (s.match_state.epoch, s.vision_revision) };
         // Job 1 (width 10) blocks worker while we enqueue Map (width 12) BEFORE Endgame (width 11).
         assert!(queue_map_ocr(&ocr_tx, Frame::from_bgra(10, 10, vec![0; 400]), 0, 0, epoch, &mut force).unwrap());
         assert_eq!(order_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 10);
@@ -2063,14 +2063,14 @@
         assert_eq!(order_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 11);
         assert_eq!(order_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 12);
         {
-            let s = shared.lock().unwrap();
+            let s = shared.read_or_recover();
             assert!(s.cfg.map_hidden, "Endgame OCR must hide map even when Map probes were queued ahead of it");
             assert!(!s.tp.has_match_perks(), "Endgame OCR must clear teammate perks");
         }
 
         // 3. Lobby Bloodweb cleanup clears lingering map & perks immediately!
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             s.cfg.map_hidden = false;
             s.tp.update_hud_portraits(&frame_a, 100, [false; 4]);
             assert!(s.tp.try_read_tab_scoreboard(&frame_a, 100));
@@ -2080,7 +2080,7 @@
 
         // 4. `confirm_new_map_intro` preserves perks read AFTER the intro timestamp!
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             let t_intro = Instant::now();
             s.tp.update_hud_portraits(&frame_a, 100, [false; 4]);
             assert!(s.tp.try_read_tab_scoreboard(&frame_a, 100));
@@ -2106,7 +2106,7 @@
                 bw_ctrl: Arc::new(Mutex::new(BloodwebController::new())),
                 root: root.clone(),
                 tab: Tab::Bloodweb,
-                shared: Arc::new(Mutex::new(shared)),
+                shared: Arc::new(RwLock::new(shared)),
                 bw_search: String::new(),
                 bw_killer_search: String::new(),
                 bw_cat_filter: "all".into(),
@@ -2177,7 +2177,7 @@
                 (UiLang::En, "Update Available", "Download", "Later", "Don't show again"),
             ] {
                 {
-                    let mut s = app.shared.lock().unwrap();
+                    let mut s = app.shared.write_or_recover();
                     s.cfg.ui_theme = theme;
                     s.cfg.ui_lang = lang;
                 }
@@ -2202,7 +2202,7 @@
 
         // 2. Clicking "Позже" hides for this session without persisting dismissed_update_version
         {
-            let mut s = app.shared.lock().unwrap();
+            let mut s = app.shared.write_or_recover();
             s.cfg.ui_theme = UiTheme::Graphite;
             s.cfg.ui_lang = UiLang::Ru;
         }
@@ -2231,7 +2231,7 @@
             ],
         );
         assert!(app.update_prompt_deferred);
-        assert!(app.shared.lock().unwrap().cfg.dismissed_update_version.is_empty());
+        assert!(app.shared.read_or_recover().cfg.dismissed_update_version.is_empty());
 
         // 3. Re-open on simulated next launch, then click "Больше не показывать"
         app.update_prompt_deferred = false;
@@ -2260,7 +2260,7 @@
             ],
         );
         assert!(app.dirty_cfg);
-        assert_eq!(app.shared.lock().unwrap().cfg.dismissed_update_version, "4.6.0");
+        assert_eq!(app.shared.read_or_recover().cfg.dismissed_update_version, "4.6.0");
 
         // Same version stays suppressed on fresh session; newer version reappears automatically!
         app.update_prompt_deferred = false;
@@ -2332,7 +2332,7 @@
         let s = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
         // Frame 0 in DBD (before bottom-right Lobby OCR has confirmed non-lobby): MUST NOT be clear!
         assert!(!s.is_lobby_ocr_clear_for_1v1());
-        let shared = Arc::new(Mutex::new(s));
+        let shared = Arc::new(RwLock::new(s));
 
         let (done_tx, done_rx) = std::sync::mpsc::channel::<u32>();
         let ocr_tx = spawn_ocr_worker_with(shared.clone(), egui::Context::default(), move |_, _| {
@@ -2350,16 +2350,16 @@
 
         // 1. Killer Lobby with incentive badge ("PLAY +100%"): sets confirmed_lobby, cancels Armed, NOT clear!
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             s.timer.arm();
             assert_eq!(s.timer.state, OneVOneState::Armed);
         }
-        let epoch0 = { let s = shared.lock().unwrap(); (s.match_state.epoch, s.vision_revision) };
+        let epoch0 = { let s = shared.read_or_recover(); (s.match_state.epoch, s.vision_revision) };
         queue_endgame_sample(&ocr_tx, Frame::from_bgra(10, 10, vec![0; 400]), 0, epoch0);
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 10);
         std::thread::sleep(Duration::from_millis(20));
         let epoch_after_lobby1 = {
-            let s = shared.lock().unwrap();
+            let s = shared.read_or_recover();
             assert!(s.match_state.is_confirmed_lobby());
             assert!(!s.is_lobby_ocr_clear_for_1v1());
             assert_eq!(s.timer.state, OneVOneState::Idle, "Lobby PLAY button must disarm 1v1");
@@ -2372,7 +2372,7 @@
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 11);
         std::thread::sleep(Duration::from_millis(20));
         {
-            let s = shared.lock().unwrap();
+            let s = shared.read_or_recover();
             assert!(s.match_state.is_confirmed_lobby());
             assert!(!s.is_lobby_ocr_clear_for_1v1());
             assert_eq!(s.match_state.epoch, epoch_after_lobby1.0, "idle Lobby ticks must not spam advance_match");
@@ -2383,7 +2383,7 @@
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 12);
         std::thread::sleep(Duration::from_millis(20));
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             assert!(!s.is_lobby_ocr_clear_for_1v1(), "negative OCR in confirmed Lobby must NOT allow 1v1");
             // Match HUD loads -> exits Lobby into InMatch!
             s.note_hud_visibility(true, Instant::now());
@@ -2394,7 +2394,7 @@
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 12);
         std::thread::sleep(Duration::from_millis(20));
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             assert!(s.is_lobby_ocr_clear_for_1v1(), "non-lobby bottom-right OCR must allow 1v1");
             s.advance_match();
             assert!(!s.is_lobby_ocr_clear_for_1v1(), "advance_match must invalidate prior match lobby-clear stamp");
@@ -2456,7 +2456,7 @@
         s.note_hud_visibility(true, t0 - Duration::from_secs(1));
         s.tp.update_hud_portraits(&frame, 100, [false; 4]);
         let pre_intro_rev = s.tab_revision();
-        let shared = Arc::new(Mutex::new(s));
+        let shared = Arc::new(RwLock::new(s));
 
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -2485,7 +2485,7 @@
 
         // While Tab OCR is in flight, delayed map intro OCR confirms Match B and bumps epoch!
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             s.confirm_new_map_intro(intro_at);
             assert_eq!(s.match_state.epoch, pre_intro_rev.match_epoch + 1);
             assert!(s.match_state.in_match_hud_visible(), "live Match B HUD must be preserved");
@@ -2493,7 +2493,7 @@
         release_tx.send(()).unwrap();
         assert!(worker.wait_until_idle(Duration::from_secs(15)));
 
-        let s = shared.lock().unwrap();
+        let s = shared.read_or_recover();
         assert!(
             s.tp.has_match_perks() && s.tp.any_assigned(),
             "Bug 4 regression: early-spawn Tab OCR must commit across confirm_new_map_intro epoch bump!"
@@ -2550,7 +2550,7 @@
         let s = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
         let gen0 = s.map_requests.generation;
         let epoch0 = (s.match_state.epoch, s.vision_revision);
-        let shared = Arc::new(Mutex::new(s));
+        let shared = Arc::new(RwLock::new(s));
 
         let (seen_tx, seen_rx) = std::sync::mpsc::channel::<u32>();
         let (block_tx, block_rx) = std::sync::mpsc::channel::<()>();
@@ -2573,7 +2573,7 @@
         assert!(queue_map_ocr(&ocr_tx, Frame::from_bgra(11, 11, vec![0; 484]), 0, gen0, epoch0, &mut auto).unwrap());
         assert!(queue_map_ocr(&ocr_tx, Frame::from_bgra(12, 12, vec![0; 576]), 0, gen0, epoch0, &mut auto).unwrap());
         assert!(queue_map_ocr(&ocr_tx, Frame::from_bgra(13, 13, vec![0; 676]), 0, gen0, epoch0, &mut auto).unwrap());
-        shared.lock().unwrap().map_requests.begin();
+        shared.write_or_recover().map_requests.begin();
         block_tx.send(()).unwrap();
 
         assert_eq!(
@@ -2583,7 +2583,7 @@
         );
         std::thread::sleep(Duration::from_millis(30));
         assert!(
-            shared.lock().unwrap().force_ocr_now,
+            shared.read_or_recover().force_ocr_now,
             "Bug 8 regression: manual Ctrl+F8 must re-arm force_ocr_now when generation changes mid-OCR!"
         );
     }
@@ -2612,7 +2612,7 @@
         // 2. Manual Ctrl+F8 Map OCR (`force_ocr = true`) runs AHEAD of queued Endgame OCR!
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let rt = SharedRuntime::new(Config::default(), &root, MapCatalog::load(&root), None);
-        let shared = Arc::new(Mutex::new(rt));
+        let shared = Arc::new(RwLock::new(rt));
         let (block_tx, block_rx) = std::sync::mpsc::channel::<()>();
         let (order_tx, order_rx) = std::sync::mpsc::channel::<u32>();
         let ocr_tx = spawn_ocr_worker_with(shared.clone(), egui::Context::default(), move |_, _| {
@@ -2626,7 +2626,7 @@
                 Vec::new()
             }
         });
-        let epoch = { let s = shared.lock().unwrap(); (s.match_state.epoch, s.vision_revision) };
+        let epoch = { let s = shared.read_or_recover(); (s.match_state.epoch, s.vision_revision) };
         let mut f_bg = false;
         assert!(queue_map_ocr(&ocr_tx, Frame::from_bgra(10, 10, vec![0; 400]), 0, 0, epoch, &mut f_bg).unwrap());
         assert_eq!(order_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 10);
@@ -2824,7 +2824,7 @@
             bw_catalog: catalog,
             bw_detector: Arc::new(BloodwebDetector::load(&root)),
             bw_ctrl: Arc::new(Mutex::new(BloodwebController::new())),
-            root, tab: Tab::Bloodweb, shared: Arc::new(Mutex::new(shared)),
+            root, tab: Tab::Bloodweb, shared: Arc::new(RwLock::new(shared)),
             bw_search: String::new(), bw_killer_search: String::new(), bw_cat_filter: "all".into(), bw_drag_idx: None, map_search: String::new(),
             streak_char_search: String::new(), icon_textures: HashMap::new(), icon_decodes_this_frame: 0, map_preview_tex: None,
             editing_hotkey: None, hotkey_buf: String::new(), hotkey_just_opened: false,
@@ -2845,7 +2845,7 @@
             ("preview_glass_settings.png", UiTheme::LiquidGlass, Tab::Settings, 1u8),
             ("preview_glass_bright_bg.png", UiTheme::LiquidGlass, Tab::Settings, 2u8),
         ] {
-            app.shared.lock().unwrap().cfg.ui_theme = theme;
+            app.shared.write_or_recover().cfg.ui_theme = theme;
             app.tab = tab;
             let mut last_prims = Vec::new();
             // Run 6 warmup frames so springs settle onto the active tab cleanly

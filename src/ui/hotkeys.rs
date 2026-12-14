@@ -2,29 +2,29 @@ use super::*;
 
 pub(in crate::ui) fn handle_hotkey(
     hk: &str,
-    shared: &Arc<Mutex<SharedRuntime>>,
+    shared: &Arc<RwLock<SharedRuntime>>,
     bw_catalog: &Arc<IconCatalog>,
     bw_detector: &Arc<BloodwebDetector>,
     bw_ctrl: &Arc<Mutex<BloodwebController>>,
 ) {
     match hk {
         "bw_start_pause" => {
-            let mut ctrl = bw_ctrl.lock().unwrap();
+            let mut ctrl = bw_ctrl.lock_or_recover();
             if ctrl.is_running() {
                 ctrl.stop("Пауза / Остановлено (F8)");
             } else {
                 let sh = shared.clone();
                 let provider: Arc<dyn Fn() -> Config + Send + Sync> =
-                    Arc::new(move || sh.lock().unwrap().cfg.clone());
+                    Arc::new(move || sh.read_or_recover().cfg.clone());
                 ctrl.start(provider, bw_catalog.clone(), bw_detector.clone());
             }
         }
         "bw_stop" => {
-            let mut ctrl = bw_ctrl.lock().unwrap();
+            let mut ctrl = bw_ctrl.lock_or_recover();
             ctrl.stop("Экстренная остановка");
         }
         _ => {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             let auto_sc = s.cfg.auto_score_enabled;
             let min_sc = s.cfg.auto_score_threshold_sec;
             let auto_m = s.cfg.timer_auto_mode;

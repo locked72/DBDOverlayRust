@@ -10,6 +10,7 @@
 //! - Prismatic RGB chromatic dispersion along the curved glass lip
 //! - Dual-diagonal crisp iOS 26 specular rim & soft lifted drop shadow
 
+use crate::sync_util::MutexExt;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex, OnceLock,
@@ -571,7 +572,7 @@ pub fn init(gl: Option<&Arc<glow::Context>>) {
     let Some(gl) = gl else {
         return;
     };
-    let mut guard = store().lock().unwrap();
+    let mut guard = store().lock_or_recover();
     if guard.is_some() {
         GL_LENS_AVAILABLE.store(true, Ordering::Release);
         return;

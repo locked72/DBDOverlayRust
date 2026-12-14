@@ -838,6 +838,7 @@ pub fn render_crosshair_in_bounds(cfg: &Config, bounds: (i32, i32, i32, i32)) ->
 }
 
 /// Renders crisp centered Crosshair Overlay inside DBD's active game bounds (or primary monitor when game is None).
+#[cfg(test)]
 pub fn render_crosshair_overlay(cfg: &Config, game: Option<crate::capture::WindowRect>) -> (Pixmap, i32, i32) {
     render_crosshair_in_bounds(cfg, crate::capture::game_bounds(game))
 }

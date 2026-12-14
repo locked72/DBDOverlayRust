@@ -89,9 +89,10 @@ impl DbdSuiteApp {
 
         let dismissed = self
             .shared
-            .lock()
-            .map(|s| s.cfg.dismissed_update_version.clone())
-            .unwrap_or_default();
+            .read_or_recover()
+            .cfg
+            .dismissed_update_version
+            .clone();
         if !self.should_show_update_modal(&dismissed) {
             return;
         }
@@ -449,9 +450,7 @@ impl DbdSuiteApp {
             self.update_modal_downloading = true;
             self.updater.download(ctx.clone());
         } else if let Some(ver) = action_dismiss {
-            if let Ok(mut s) = self.shared.lock() {
-                s.cfg.dismissed_update_version = ver;
-            }
+            self.shared.write_or_recover().cfg.dismissed_update_version = ver;
             self.mark_dirty();
             self.update_prompt_deferred = true;
             self.update_modal_downloading = false;

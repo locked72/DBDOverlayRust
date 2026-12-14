@@ -16,7 +16,7 @@ impl DbdSuiteApp {
         let mut reload_portrait = false;
 
         {
-            let mut s = self.shared.lock().unwrap();
+            let mut s = self.shared.write_or_recover();
             glass_section(ui, "streak");
             section_label(ui, lang.t("ВИНСТРИК", "WINSTREAK"));
             surface_card(ui, |ui| {

@@ -292,17 +292,11 @@ pub struct SharedRuntime {
     pub(in crate::ui) latest_tp_hud: Option<(TabRevision, Frame, i32, Vec<(i32, i32, i32, i32)>)>,
     pub(in crate::ui) tp_overlay_rects: Vec<(i32, i32, i32, i32)>,
     pub(in crate::ui) ds_overlay_rects: Vec<(i32, i32, i32, i32)>,
-    pub(in crate::ui) ds_rects_cache_key: Option<(u8, i32, i32, u32, u32, i32, bool)>,
     pub chase_detector: ChaseDetector,
     pub diag_log: DiagLog,
     pub map_catalog: MapCatalog,
     pub(in crate::ui) map_index_refreshing: bool,
     pub(in crate::ui) map_index_status: Option<String>,
-    pub(in crate::ui) map_render_cache: Option<(MapRenderKey, Arc<tiny_skia::Pixmap>, i32, i32, Vec<crate::glass_scene::Surface>)>,
-    pub(in crate::ui) streak_render_cache: Option<(StreakRenderKey, Arc<tiny_skia::Pixmap>, i32, i32, Vec<crate::glass_scene::Surface>)>,
-    pub(in crate::ui) crosshair_render_cache: Option<(CrosshairRenderKey, Arc<tiny_skia::Pixmap>, i32, i32)>,
-    pub(in crate::ui) hex_render_cache: Option<(HexRenderKey, Option<Arc<tiny_skia::Pixmap>>, i32, i32, Vec<crate::glass_scene::Surface>)>,
-    pub(in crate::ui) tp_render_cache: Option<(TpRenderKey, Option<(Arc<tiny_skia::Pixmap>, i32, i32, Vec<crate::glass_scene::Surface>, Vec<(i32, i32, i32, i32)>)>)>,
     pub(in crate::ui) config_save_error: Option<String>,
     pub(in crate::ui) overlay_error: Option<String>,
     pub(in crate::ui) optical_status: String,
@@ -354,17 +348,11 @@ impl SharedRuntime {
             latest_tp_hud: None,
             tp_overlay_rects: Vec::new(),
             ds_overlay_rects: Vec::new(),
-            ds_rects_cache_key: None,
             chase_detector: ChaseDetector::load(root),
             diag_log: DiagLog::new(),
             map_catalog,
             map_index_refreshing: false,
             map_index_status: None,
-            map_render_cache: None,
-            streak_render_cache: None,
-            crosshair_render_cache: None,
-            hex_render_cache: None,
-            tp_render_cache: None,
             config_save_error: None,
             overlay_error: None,
             optical_status: String::new(),
@@ -771,9 +759,9 @@ impl SharedRuntime {
     }
 }
 
-pub(in crate::ui) fn refresh_map_index(shared: &Arc<Mutex<SharedRuntime>>, show_status: bool) {
+pub(in crate::ui) fn refresh_map_index(shared: &Arc<RwLock<SharedRuntime>>, show_status: bool) {
     let base_catalog = {
-        let mut s = shared.lock().unwrap();
+        let mut s = shared.write_or_recover();
         if s.map_index_refreshing { return; }
         s.map_index_refreshing = true;
         s.map_catalog.clone()
@@ -782,7 +770,7 @@ pub(in crate::ui) fn refresh_map_index(shared: &Arc<Mutex<SharedRuntime>>, show_
     std::thread::spawn(move || {
         let result = MapCatalog::fetch_remote_sources();
         // Build the updated MapCatalog (JSON parse + Levenshtein matching + disk cache scan)
-        // OUTSIDE `shared.lock()` so the UI and engine loop never stall on network refresh!
+        // OUTSIDE `shared` write lock so the UI and engine loop never stall on network refresh!
         let prepared = result.map(|sources| {
             let mut next_catalog = base_catalog;
             next_catalog.apply_remote_sources(&sources);
@@ -793,7 +781,7 @@ pub(in crate::ui) fn refresh_map_index(shared: &Arc<Mutex<SharedRuntime>>, show_
             };
             (next_catalog, sync_note)
         });
-        let mut s = shared.lock().unwrap();
+        let mut s = shared.write_or_recover();
         s.map_index_refreshing = false;
         match prepared {
             Ok((next_catalog, sync_note)) => {
@@ -833,7 +821,7 @@ pub(in crate::ui) fn refresh_map_index(shared: &Arc<Mutex<SharedRuntime>>, show_
 }
 
 struct MapFetchJob {
-    shared: Arc<Mutex<SharedRuntime>>,
+    shared: Arc<RwLock<SharedRuntime>>,
     generation: u64,
     entry: MapEntry,
 }
@@ -847,19 +835,20 @@ fn map_fetch_queue() -> &'static (Mutex<Vec<MapFetchJob>>, Condvar) {
             let (lock, cvar) = map_fetch_queue();
             loop {
                 let job = {
-                    let mut q = lock.lock().unwrap();
+                    let mut q = lock.lock_or_recover();
                     while q.is_empty() {
-                        q = cvar.wait(q).unwrap();
+                        q = cvar.wait_or_recover(q);
                     }
                     q.remove(0)
                 };
                 // Skip superseded downloads before touching network/disk.
-                if job.shared.lock().is_ok_and(|s| s.map_requests.generation != job.generation) {
+                if job.shared.read_or_recover().map_requests.generation != job.generation {
                     continue;
                 }
                 let result = MapCatalog::download_or_cached_map(&job.entry);
                 let mut should_repaint = false;
-                if let Ok(mut s) = job.shared.lock() {
+                {
+                    let mut s = job.shared.write_or_recover();
                     if s.map_requests.finish(job.generation) {
                         match result {
                             Ok((picture, md5)) => {
@@ -896,7 +885,7 @@ fn map_fetch_queue() -> &'static (Mutex<Vec<MapFetchJob>>, Condvar) {
     })
 }
 
-pub(in crate::ui) fn request_map(shared: &Arc<Mutex<SharedRuntime>>, s: &mut SharedRuntime, entry: MapEntry) {
+pub(in crate::ui) fn request_map(shared: &Arc<RwLock<SharedRuntime>>, s: &mut SharedRuntime, entry: MapEntry) {
     if s.loaded_map.as_ref().is_some_and(|loaded| loaded.file_path != entry.file_path) {
         s.loaded_map = None;
     }
@@ -905,7 +894,7 @@ pub(in crate::ui) fn request_map(shared: &Arc<Mutex<SharedRuntime>>, s: &mut Sha
     s.ocr_status = format!("Загружаю схему: {} ({})...", entry.display_title(), entry.creator);
     s.overlays_dirty = true;
     let (lock, cvar) = map_fetch_queue();
-    let mut q = lock.lock().unwrap();
+    let mut q = lock.lock_or_recover();
     if let Some(existing) = q.iter_mut().find(|j| Arc::ptr_eq(&j.shared, shared)) {
         existing.generation = generation;
         existing.entry = entry;
@@ -919,20 +908,18 @@ pub(in crate::ui) fn request_map(shared: &Arc<Mutex<SharedRuntime>>, s: &mut Sha
     cvar.notify_one();
 }
 
-pub(in crate::ui) fn reload_portrait_async(shared: &Arc<Mutex<SharedRuntime>>, root: PathBuf) {
+pub(in crate::ui) fn reload_portrait_async(shared: &Arc<RwLock<SharedRuntime>>, root: PathBuf) {
     static PORTRAIT_REQ_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = PORTRAIT_REQ_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    let cfg = match shared.lock() {
-        Ok(s) => s.cfg.clone(),
-        Err(_) => return,
-    };
+    let cfg = shared.read_or_recover().cfg.clone();
     let shared = Arc::clone(shared);
     std::thread::spawn(move || {
         let loaded = crate::portrait_assets::load(&root, &cfg);
         if PORTRAIT_REQ_SEQ.load(Ordering::Acquire) != seq {
             return;
         }
-        if let Ok(mut s) = shared.lock() {
+        {
+            let mut s = shared.write_or_recover();
             if PORTRAIT_REQ_SEQ.load(Ordering::Acquire) != seq {
                 return;
             }
@@ -945,7 +932,7 @@ pub(in crate::ui) fn reload_portrait_async(shared: &Arc<Mutex<SharedRuntime>>, r
     });
 }
 
-pub(in crate::ui) fn select_map_creator(shared: &Arc<Mutex<SharedRuntime>>, s: &mut SharedRuntime, creator: String) {
+pub(in crate::ui) fn select_map_creator(shared: &Arc<RwLock<SharedRuntime>>, s: &mut SharedRuntime, creator: String) {
     if s.cfg.map_creator == creator { return; }
     let entry = s.map_catalog.find_same_map_for_creator(&s.cfg.map_last_key, &creator).cloned();
     s.cfg.map_creator = creator;

@@ -1,0 +1,442 @@
+use super::*;
+use super::shaders::*;
+use super::wgc::*;
+
+#[test]
+fn hlsl_shaders_compile_cleanly() {
+    let vs_cp = compile_hlsl(COMPOSITE_HLSL, s!("vs_composite"), s!("vs_5_0"))
+        .expect("vs_composite HLSL compiles");
+    let ps_cp = compile_hlsl(COMPOSITE_HLSL, s!("ps_composite"), s!("ps_5_0"))
+        .expect("ps_composite HLSL compiles");
+    let vs_fs = compile_hlsl(KAWASE_HLSL, s!("vs_fullscreen"), s!("vs_5_0"))
+        .expect("vs_fullscreen HLSL compiles");
+    let ps_kw = compile_hlsl(KAWASE_HLSL, s!("ps_kawase"), s!("ps_5_0"))
+        .expect("ps_kawase HLSL compiles");
+    let vs_sf = compile_hlsl(LIQUID_GLASS_HLSL, s!("vs_surface"), s!("vs_5_0"))
+        .expect("vs_surface HLSL compiles");
+    let ps_lg = compile_hlsl(LIQUID_GLASS_HLSL, s!("ps_liquid_glass"), s!("ps_5_0"))
+        .expect("ps_liquid_glass HLSL compiles");
+    assert!(
+        !vs_cp.is_empty()
+            && !ps_cp.is_empty()
+            && !vs_fs.is_empty()
+            && !ps_kw.is_empty()
+            && !vs_sf.is_empty()
+            && !ps_lg.is_empty()
+    );
+}
+
+#[test]
+fn capture_uv_top_down_matches_frame_and_client_bounds() {
+    let win = Source {
+        kind: SourceKind::Window,
+        id: "1".into(),
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1032,
+        client: [0, 32, 1920, 1000],
+        win_rect: [0, 0, 1920, 1032],
+        wallpaper: None,
+    };
+    let uv = capture_uv_top_down([710, 15, 480, 100], &win, 1920, 1032).expect("frame match");
+    assert!((uv[0] - 710.0 / 1920.0).abs() < 1e-5);
+    assert!((uv[1] - 15.0 / 1032.0).abs() < 1e-5);
+    assert!((uv[2] - 480.0 / 1920.0).abs() < 1e-5);
+    assert!((uv[3] - 100.0 / 1032.0).abs() < 1e-5);
+
+    // Client-only texture aspect should select client rect.
+    let uv_c = capture_uv_top_down([710, 32, 480, 100], &win, 1920, 1000).expect("client match");
+    assert!((uv_c[1] - 0.0).abs() < 1e-5);
+
+    // Narrow non-maximized Win32 window (e.g. Explorer 450x550) captured with 7 px invisible
+    // resize shadow border (464x557) must align 1:1 to DWM frame bounds and crop the shadow.
+    let explorer = Source {
+        kind: SourceKind::Window,
+        id: "2".into(),
+        x: 420,
+        y: 55,
+        w: 450,
+        h: 550,
+        client: [421, 87, 448, 517],
+        win_rect: [413, 55, 464, 557],
+        wallpaper: None,
+    };
+    let (dst, src_uv) = resolve_layer_mapping(&explorer, 464, 557).expect("win_rect match");
+    assert_eq!(dst, [420, 55, 450, 550]);
+    assert!((src_uv[0] - 7.0 / 464.0).abs() < 1e-5);
+    assert!((src_uv[1] - 0.0).abs() < 1e-5);
+    assert!((src_uv[2] - 450.0 / 464.0).abs() < 1e-5);
+    assert!((src_uv[3] - 550.0 / 557.0).abs() < 1e-5);
+
+    // Wildly mismatched texture aspect should reject cleanly.
+    assert!(capture_uv_top_down([710, 15, 480, 100], &win, 400, 1000).is_none());
+}
+
+#[test]
+fn wallpaper_renderer_handles_solid_color_fallback() {
+    let wp = Wallpaper {
+        path: String::new(),
+        position: 4,
+        color: 0x00_33_22_11, // COLORREF 0x00BBGGRR => R=0x11, G=0x22, B=0x33
+        monitor: [0, 0, 1920, 1080],
+        layout: [0, 0, 1920, 1080],
+    };
+    let (w, h, bgra) = render_wallpaper_bgra(&wp);
+    assert_eq!((w, h), (1920, 1080));
+    assert_eq!(bgra.len(), 1920 * 1080 * 4);
+    assert_eq!(&bgra[0..4], &[0x33, 0x22, 0x11, 0xFF]);
+}
+
+#[test]
+fn native_d3d11_dcomp_pipeline_initializes_and_renders_wallpaper() {
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_USAGE_STAGING,
+    };
+    let _com = ComGuard::init_mta();
+    let mut renderer = NativeOpticalRenderer::create()
+        .expect("D3D11 + DirectComposition + HLSL pipeline initializes cleanly");
+    // Verify SetLayeredWindowAttributes succeeds with WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED.
+    let sla = unsafe { SetLayeredWindowAttributes(renderer.hwnd(), COLORREF(0), 255, LWA_ALPHA) };
+    assert!(sla.is_ok(), "SetLayeredWindowAttributes failed: {sla:?}");
+
+    // Upload a split two-tone backdrop (left: deep blue, right: bright amber) to verify
+    // real GPU Kawase blur + bevel refraction + premultiplied alpha output.
+    let (bw, bh) = (512u32, 256u32);
+    let mut bgra = vec![0u8; (bw * bh * 4) as usize];
+    for y in 0..bh {
+        for x in 0..bw {
+            let idx = ((y * bw + x) * 4) as usize;
+            if x < bw / 2 {
+                bgra[idx] = 210; // B
+                bgra[idx + 1] = 80; // G
+                bgra[idx + 2] = 30; // R
+            } else {
+                bgra[idx] = 40; // B
+                bgra[idx + 1] = 190; // G
+                bgra[idx + 2] = 245; // R
+            }
+            bgra[idx + 3] = 255;
+        }
+    }
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: bw,
+        Height: bh,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let init = D3D11_SUBRESOURCE_DATA {
+        pSysMem: bgra.as_ptr().cast(),
+        SysMemPitch: bw * 4,
+        SysMemSlicePitch: 0,
+    };
+    let mut tex = None;
+    unsafe { renderer.device.CreateTexture2D(&desc, Some(&init), Some(&mut tex)) }
+        .expect("create split backdrop");
+    let tex = tex.unwrap();
+    let mut srv = None;
+    unsafe { renderer.device.CreateShaderResourceView(&tex, None, Some(&mut srv)) }
+        .expect("create split srv");
+    let base_srv = srv.unwrap();
+
+    // Test multi-layer GPU compositing with a translucent DBD Overlay Suite menu layer:
+    // - Top-left outer rounded corner (0,0,0,0) must stay transparent (revealing bright base).
+    // - Low-alpha canvas (alpha=30/255 like GLASS palette) must render as rich dark smoked
+    //   acrylic (~88% occlusion) instead of washing out to 12% over the bright base.
+    // - Solid white button (232,240,250,255) must stay 100% pure bright white.
+    let (fw, fh) = (256u32, 128u32);
+    let mut fg_bgra = vec![0u8; (fw * fh * 4) as usize];
+    for y in 0..fh {
+        for x in 0..fw {
+            let idx = ((y * fw + x) * 4) as usize;
+            if x < 16 && y < 16 {
+                // Transparent DWM rounded corner outside menu window
+                fg_bgra[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);
+            } else if (80..180).contains(&x) && (40..90).contains(&y) {
+                // Bright white button ("Запустить (F8)")
+                fg_bgra[idx..idx + 4].copy_from_slice(&[250, 240, 232, 255]);
+            } else {
+                // Low-alpha Liquid Glass canvas (premultiplied B=6, G=4, R=3, A=30)
+                fg_bgra[idx..idx + 4].copy_from_slice(&[6, 4, 3, 30]);
+            }
+        }
+    }
+    let fg_desc = D3D11_TEXTURE2D_DESC {
+        Width: fw,
+        Height: fh,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let fg_init = D3D11_SUBRESOURCE_DATA {
+        pSysMem: fg_bgra.as_ptr().cast(),
+        SysMemPitch: fw * 4,
+        SysMemSlicePitch: 0,
+    };
+    let mut fg_tex = None;
+    unsafe { renderer.device.CreateTexture2D(&fg_desc, Some(&fg_init), Some(&mut fg_tex)) }
+        .expect("create fg layer");
+    let fg_tex = fg_tex.unwrap();
+    let mut fg_srv = None;
+    unsafe { renderer.device.CreateShaderResourceView(&fg_tex, None, Some(&mut fg_srv)) }
+        .expect("create fg srv");
+    let fg_srv = fg_srv.unwrap();
+
+    let (comp_srv, comp_w, comp_h) = renderer
+        .composite_layers(
+            [64, 32, 384, 192],
+            &[
+                (base_srv, [0, 0, bw as i32, bh as i32], [0.0, 0.0, 1.0, 1.0], true),
+                (fg_srv, [120, 120, fw as i32, fh as i32], [0.0, 0.0, 1.0, 1.0], false),
+            ],
+        )
+        .expect("multi-layer GPU composite succeeds");
+
+    // Verify composite_target pixels directly on GPU before Kawase + lens passes:
+    {
+        let comp_tex = &renderer.composite_target.as_ref().unwrap()._tex;
+        let ct_desc = D3D11_TEXTURE2D_DESC {
+            Width: comp_w,
+            Height: comp_h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut ct_stage = None;
+        unsafe { renderer.device.CreateTexture2D(&ct_desc, None, Some(&mut ct_stage)) }
+            .expect("comp staging");
+        let ct_stage = ct_stage.unwrap();
+        unsafe {
+            renderer.ctx.CopyResource(&ct_stage, comp_tex);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            renderer.ctx.Map(&ct_stage, 0, D3D11_MAP_READ, 0, Some(&mut m)).expect("map comp");
+            let pitch = m.RowPitch as usize;
+            let base_ptr = m.pData.cast::<u8>();
+            let cpx = |sx: i32, sy: i32| -> [u8; 4] {
+                let x = (sx - 64) as usize;
+                let y = (sy - 32) as usize;
+                let p = base_ptr.add(y * pitch + x * 4);
+                [*p, *p.add(1), *p.add(2), *p.add(3)]
+            };
+            // Corner (124, 124) is inside fg's transparent corner -> shows deep blue base (B=210)
+            let corner_bg = cpx(124, 124);
+            assert!(corner_bg[0] > 180, "transparent corner must reveal blue base: {corner_bg:?}");
+            // Smoked canvas over bright amber right half (x=300, y=140): amber R=245 must be
+            // occluded by ~88% smoked acrylic (R < 65), NOT washed out (R > 180)!
+            let smoked = cpx(300, 140);
+            assert!(smoked[2] < 70, "smoked menu canvas washed out over bright base: {smoked:?}");
+            // Crisp white button inside menu (x=250, y=180): R,G,B all > 220!
+            let btn = cpx(250, 180);
+            assert!(
+                btn[0] > 220 && btn[1] > 220 && btn[2] > 220,
+                "white button lost brightness in composite: {btn:?}"
+            );
+            renderer.ctx.Unmap(&ct_stage, 0);
+        }
+    }
+
+    renderer.win_x = 96;
+    renderer.win_y = 58;
+    renderer.win_w = 320;
+    renderer.win_h = 140;
+    renderer
+        .ensure_swapchain_size(320, 140)
+        .expect("resize DComp swapchain");
+    let surface = Surface {
+        x: 106,
+        y: 68,
+        w: 300,
+        h: 120,
+        r: 15,
+    };
+    let uv = [
+        (96 - 64) as f32 / comp_w as f32,
+        (58 - 32) as f32 / comp_h as f32,
+        320.0 / comp_w as f32,
+        140.0 / comp_h as f32,
+    ];
+    // Render enough frames to populate all buffers of the flip swapchain before readback.
+    for _ in 0..renderer.buffer_count {
+        renderer
+            .render_frame(comp_srv.clone(), comp_w, comp_h, &[surface], uv, OpticalMaterial::default())
+            .expect("multi-layer composite + 3-pass Kawase + Liquid Glass GPU render");
+    }
+    assert!(!renderer.visible, "smoke test keeps window hidden");
+
+    // Read back the rendered backbuffer on GPU and verify pixel correctness.
+    let back: ID3D11Texture2D = unsafe { renderer.swap_chain.GetBuffer(0) }.expect("backbuf");
+    let st_desc = D3D11_TEXTURE2D_DESC {
+        Width: 320,
+        Height: 140,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+    };
+    let mut staging = None;
+    unsafe { renderer.device.CreateTexture2D(&st_desc, None, Some(&mut staging)) }
+        .expect("staging tex");
+    let staging = staging.unwrap();
+    unsafe {
+        renderer.ctx.CopyResource(&staging, &back);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        renderer
+            .ctx
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .expect("map staging");
+        let pitch = mapped.RowPitch as usize;
+        let base_ptr = mapped.pData.cast::<u8>();
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let p = base_ptr.add(y * pitch + x * 4);
+            [*p, *p.add(1), *p.add(2), *p.add(3)]
+        };
+        let corner = px(2, 2);
+        let center_seam = px(160, 70);
+        let bevel_top = px(160, 14);
+        // 1. Outside surface must be completely transparent.
+        assert_eq!(corner, [0, 0, 0, 0], "outside rounded card must be transparent");
+        // 2. Interior seam pixel must have real frosted alpha & valid premultiplied RGB <= A.
+        assert!(center_seam[3] > 120, "interior blur alpha too low: {center_seam:?}");
+        assert!(
+            center_seam[0] <= center_seam[3]
+                && center_seam[1] <= center_seam[3]
+                && center_seam[2] <= center_seam[3],
+            "interior pixel violates premultiplied alpha: {center_seam:?}"
+        );
+        // 3. Bevel pixel must have valid premultiplied alpha and non-zero luminance.
+        assert!(bevel_top[3] > 40, "bevel rim alpha too low: {bevel_top:?}");
+        assert!(
+            bevel_top[0] <= bevel_top[3]
+                && bevel_top[1] <= bevel_top[3]
+                && bevel_top[2] <= bevel_top[3],
+            "bevel pixel violates premultiplied alpha: {bevel_top:?}"
+        );
+        renderer.ctx.Unmap(&staging, 0);
+    }
+
+    // Verify uncapped 2-buffer zero-wait FLIP_DISCARD swapchain is active on Win10/11.
+    let desc = unsafe { renderer.swap_chain.GetDesc1() }.expect("GetDesc1");
+    assert_eq!(desc.BufferCount, 2, "expected strictly 2-buffer swapchain");
+    assert_eq!(
+        desc.SwapEffect, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        "expected FLIP_DISCARD immediate mailbox swapchain"
+    );
+    assert_eq!(desc.Flags, 0, "expected zero-wait swapchain flags");
+}
+
+#[test]
+fn external_object_36px_below_card_does_not_ghost_clone_into_bevel() {
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_USAGE_STAGING,
+    };
+    let _com = ComGuard::init_mta();
+    let mut renderer = NativeOpticalRenderer::create().expect("init D3D11");
+    let (bw, bh) = (512u32, 256u32);
+    let mut bgra = vec![0u8; (bw * bh * 4) as usize];
+    for y in 0..bh {
+        for x in 0..bw {
+            let idx = ((y * bw + x) * 4) as usize;
+            // Pitch-black scene everywhere EXCEPT a vivid bright-cyan icon bar 30..44 px below
+            // the glass card (card ends at y=188 -> icon sits at y=218..232, just like Steam's
+            // megaphone or cursor 36 px below the bottom border).
+            if (218..232).contains(&y) && (180..320).contains(&x) {
+                bgra[idx] = 255; // B
+                bgra[idx + 1] = 230; // G
+                bgra[idx + 2] = 0; // R
+                bgra[idx + 3] = 255;
+            } else {
+                bgra[idx..idx + 4].copy_from_slice(&[8, 8, 10, 255]);
+            }
+        }
+    }
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: bw,
+        Height: bh,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let init = D3D11_SUBRESOURCE_DATA {
+        pSysMem: bgra.as_ptr().cast(),
+        SysMemPitch: bw * 4,
+        SysMemSlicePitch: 0,
+    };
+    let mut tex = None;
+    unsafe { renderer.device.CreateTexture2D(&desc, Some(&init), Some(&mut tex)) }.unwrap();
+    let tex = tex.unwrap();
+    let mut srv = None;
+    unsafe { renderer.device.CreateShaderResourceView(&tex, None, Some(&mut srv)) }.unwrap();
+    let srv = srv.unwrap();
+
+    renderer.win_x = 96;
+    renderer.win_y = 58;
+    renderer.win_w = 320;
+    renderer.win_h = 140;
+    renderer.ensure_swapchain_size(320, 140).unwrap();
+    let surface = Surface { x: 106, y: 68, w: 300, h: 120, r: 15 };
+    let uv = [96.0 / bw as f32, 58.0 / bh as f32, 320.0 / bw as f32, 140.0 / bh as f32];
+    for _ in 0..renderer.buffer_count {
+        renderer.render_frame(srv.clone(), bw, bh, &[surface], uv, OpticalMaterial::default()).unwrap();
+    }
+
+    let back: ID3D11Texture2D = unsafe { renderer.swap_chain.GetBuffer(0) }.unwrap();
+    let st_desc = D3D11_TEXTURE2D_DESC {
+        Width: 320,
+        Height: 140,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+    };
+    let mut staging = None;
+    unsafe { renderer.device.CreateTexture2D(&st_desc, None, Some(&mut staging)) }.unwrap();
+    let staging = staging.unwrap();
+    unsafe {
+        renderer.ctx.CopyResource(&staging, &back);
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        renderer.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+        let pitch = m.RowPitch as usize;
+        let ptr = m.pData.cast::<u8>();
+        // Inspect bottom bevel (screen y=178..186 => local y=120..128) right above the cyan bar:
+        // Must remain neutral dark glass (zero cyan ghost-clone where B >> R!).
+        for ly in 118..128 {
+            let p = ptr.add(ly * pitch + 160 * 4);
+            let [b, g, r, _a] = [*p, *p.add(1), *p.add(2), *p.add(3)];
+            let cyan_excess = (b as i32) - (r as i32);
+            assert!(
+                cyan_excess < 35 && g < 110,
+                "36px-below cyan object ghost-cloned into bottom bevel at ly={ly}: BGRA=[{b},{g},{r}]"
+            );
+        }
+        renderer.ctx.Unmap(&staging, 0);
+    }
+}

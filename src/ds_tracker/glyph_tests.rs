@@ -1,0 +1,213 @@
+use super::*;
+
+use std::hint::black_box;
+use std::time::Duration;
+
+fn reference_match(detector: &HudGlyphDetector, patch: &Frame) -> (SurvivorHudStatus, f32) {
+    let mut best = (SurvivorHudStatus::Other, 0.0);
+    for level in GLYPH_WHITE_LEVELS {
+        let mut gray = GrayImage::new(PATCH_SIZE, PATCH_SIZE);
+        for (i, pixel) in gray.data.iter_mut().enumerate() {
+            let (b, g, r) = patch.pixel_bgr((i % PATCH_SIDE) as u32, (i / PATCH_SIDE) as u32);
+            *pixel = if detector.inside_circle[i] && b.min(g).min(r) > level { 255 } else { 0 };
+        }
+        if gray.data.iter().all(|&v| v == 0) {
+            continue;
+        }
+        for (status, template) in &detector.templates {
+            let Some(template) = template else { continue };
+            let score = match_template_ncc(&gray, &template.ncc, 1).0;
+            if score > best.1 {
+                best.1 = score;
+                if score >= GLYPH_THRESHOLD {
+                    best.0 = *status;
+                }
+            }
+        }
+    }
+    best
+}
+
+#[test]
+fn binary_hud_glyphs_match_the_reference_on_real_portraits_and_each_status() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let assets = root.join("assets");
+    let detector = HudGlyphDetector::load(&assets);
+    assert!(detector.templates.iter().all(|(_, t)| t.as_ref().is_some_and(|t| t.binary.is_some())));
+
+    let mut patches = Vec::new();
+    for name in ["10_3_duplicate_portraits_hud.png", "live-hudslice-injured.png"] {
+        let image = image::open(root.join("tests/fixtures/teammate-perks").join(name)).unwrap().to_rgba8();
+        let (width, height) = image.dimensions();
+        let mut bgra = image.into_raw();
+        for px in bgra.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        let frame = Frame::from_bgra(width, height, bgra);
+        for y in REF_PORTRAIT_Y {
+            patches.push((frame.crop(REF_PORTRAIT_X as i32 - PATCH_HALF, y as i32 - PATCH_HALF,
+                PATCH_SIZE as i32, PATCH_SIZE as i32), None));
+        }
+    }
+    for ((status, _), name) in detector.templates.iter().zip(["hooked", "dead", "dying", "carried"]) {
+        let glyph = image::open(assets.join(format!("ui/killer_hud/{name}.png"))).unwrap().to_luma8();
+        let mut patch = Frame::from_bgra(PATCH_SIZE, PATCH_SIZE, vec![95; PATCH_SIDE * PATCH_SIDE * 4]);
+        let left = (PATCH_SIZE - glyph.width()) / 2 + 4;
+        let top = (PATCH_SIZE - glyph.height()) / 2 - 5;
+        for (x, y, pixel) in glyph.enumerate_pixels() {
+            if pixel[0] != 0 {
+                let offset = ((top + y) * PATCH_SIZE + left + x) as usize * 4;
+                patch.bgra_mut()[offset..offset + 4].fill(255);
+            }
+        }
+        patches.push((patch, Some(*status)));
+    }
+
+    let mut reference_time = Duration::ZERO;
+    let mut binary_time = Duration::ZERO;
+    for (patch, expected) in &patches {
+        assert_eq!((patch.width, patch.height), (PATCH_SIZE, PATCH_SIZE));
+        let start = Instant::now();
+        let reference = black_box(reference_match(&detector, black_box(patch)));
+        reference_time += start.elapsed();
+        let start = Instant::now();
+        let fast = black_box(detector.classify_patch(black_box(patch)));
+        binary_time += start.elapsed();
+        assert_eq!(fast.0, reference.0);
+        assert!((fast.1 - reference.1).abs() < 0.001, "{fast:?} vs {reference:?}");
+        if let Some(status) = expected {
+            assert_eq!(fast.0, *status);
+        }
+    }
+    println!("{} HUD patches: reference {reference_time:?}, packed masks {binary_time:?}", patches.len());
+}
+
+#[test]
+fn grayscale_custom_glyphs_use_the_reference_matcher() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut detector = HudGlyphDetector::load(&root.join("assets"));
+    let template = GlyphTemplate::from_gray(&GrayImage {
+        width: 3,
+        height: 3,
+        data: vec![0, 102, 230, 15, 210, 235, 30, 80, 215],
+    }).unwrap();
+    assert!(template.binary.is_none());
+    detector.templates = [
+        (SurvivorHudStatus::Dying, Some(template)),
+        (SurvivorHudStatus::Other, None),
+        (SurvivorHudStatus::Other, None),
+        (SurvivorHudStatus::Other, None),
+    ];
+    let mut patch = Frame::from_bgra(PATCH_SIZE, PATCH_SIZE, vec![0; PATCH_SIDE * PATCH_SIDE * 4]);
+    for (i, value) in [0, 100, 180, 0, 180, 180, 0, 0, 180].into_iter().enumerate() {
+        let offset = ((43 + i / 3) * PATCH_SIDE + 43 + i % 3) * 4;
+        patch.bgra_mut()[offset..offset + 4].fill(value);
+    }
+    let matched = detector.classify_patch(&patch);
+    assert_eq!(matched.0, SurvivorHudStatus::Dying);
+    assert_eq!(matched, reference_match(&detector, &patch));
+}
+
+#[test]
+fn bright_dead_sands_never_falsely_latches_alternate_hud_scale() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let detector = HudGlyphDetector::load(&root.join("assets"));
+
+    // 1. Flat sunlit Dead Sands backdrop (BGR = 175, 210, 232) must NOT report strong HUD or latch 75%!
+    let mut sand = vec![0u8; 460 * 1080 * 4];
+    for px in sand.chunks_exact_mut(4) {
+        px[0] = 175;
+        px[1] = 210;
+        px[2] = 232;
+        px[3] = 255;
+    }
+    let flat_sand = Frame::from_bgra(460, 1080, sand.clone());
+    let (_, _, flat_vis, flat_strong) = detector.scan_frame_with_strength(&flat_sand, 75);
+    assert!(!flat_vis && !flat_strong, "flat sunlit sand must not trigger HUD visibility or strong HUD");
+    assert!(
+        detector.probe_alternate_hud_scale(&flat_sand, 100).is_none(),
+        "flat sunlit sand must never latch an alternate HUD scale"
+    );
+
+    // 2. Real 100% HUD nicknames (white text with dark drop shadow) + portrait contrast on bright sand:
+    //    100% MUST be detected AND `probe_alternate_hud_scale(&frame, 100)` MUST return `None`!
+    let mut hud_sand = Frame::from_bgra(460, 1080, sand);
+    let raw = hud_sand.bgra_mut();
+    for &py in &REF_PORTRAIT_Y {
+        let py = py as i32;
+        // Survivor portrait circle contrast
+        for dy in -28..=28 {
+            for dx in -28..=28 {
+                let r2 = dx * dx + dy * dy;
+                if r2 <= 28 * 28 {
+                    let x = (REF_PORTRAIT_X as i32 + dx) as usize;
+                    let y = (py + dy) as usize;
+                    let off = (y * 460 + x) * 4;
+                    let v = if r2 >= 24 * 24 { 38 } else if dx > 0 { 165 } else { 78 };
+                    raw[off..off + 3].fill(v);
+                }
+            }
+        }
+        // Crisp white nickname with 1px dark drop shadow at 100% scale
+        let ny = py + 13;
+        for x in (188..258).step_by(3) {
+            for dy in -2i32..=2 {
+                let off = ((ny + dy) as usize * 460 + x as usize) * 4;
+                let v = if dy == 0 { 248 } else { 65 };
+                raw[off..off + 3].fill(v);
+            }
+        }
+    }
+    let (_, _, vis_100, strong_100) = detector.scan_frame_with_strength(&hud_sand, 100);
+    assert!(vis_100 && strong_100, "100% HUD over sunlit Dead Sands must stay detected");
+    assert!(
+        detector.probe_alternate_hud_scale(&hud_sand, 100).is_none(),
+        "working 100% HUD over bright sand must NEVER switch to 75%!"
+    );
+    // If user mistakenly configured 75% while game is at 100%, auto-calibration recovers 100%!
+    let recovered = detector.probe_alternate_hud_scale(&hud_sand, 75);
+    assert_eq!(recovered.map(|r| r.0), Some(100), "must recover true 100% scale when configured at 75%");
+
+    // 2b. Real DBD lobby & Bloodweb screenshots must NEVER trigger hud_visible or strong_in_match_hud!
+    for lobby_name in ["native_ready.png", "10_3_0_level14.png", "10_3_0_level45.png"] {
+        let p = root.join("tests/fixtures/bloodweb").join(lobby_name);
+        if p.exists() {
+            let mut rgba = image::open(&p).unwrap().into_rgba8();
+            let (rw, rh) = rgba.dimensions();
+            for px in rgba.pixels_mut() { px.0.swap(0, 2); }
+            let lf = Frame::from_bgra(rw, rh, rgba.into_raw());
+            let (_, _, lvis, lstrong) = detector.scan_frame_with_strength(&lf, 100);
+            assert!(
+                !lvis && !lstrong,
+                "Lobby/Bloodweb screen '{lobby_name}' must NOT spoof match HUD (vis={lvis}, strong={lstrong})"
+            );
+        }
+    }
+
+    // 3. Self-occlusion regression ("Справа от аватара" with OBS capture enabled):
+    //    Our own purple/white Teammate Perks overlay drawn in lobby over x=240..320 must NOT
+    //    trick `scan_frame_with_strength_masked` into reporting a live match HUD!
+    let mut lobby_with_own_perks = Frame::from_bgra(460, 1080, vec![22u8; 460 * 1080 * 4]);
+    let lraw = lobby_with_own_perks.bgra_mut();
+    for y in 510..760usize {
+        for x in 240..315usize {
+            let off = (y * 460 + x) * 4;
+            let bright = (x + y) % 5 == 0;
+            if bright {
+                lraw[off..off + 3].fill(245);
+            } else {
+                lraw[off] = 175;
+                lraw[off + 1] = 68;
+                lraw[off + 2] = 135;
+            }
+            lraw[off + 3] = 255;
+        }
+    }
+    let own_rect = [(236, 506, 83, 258)];
+    let (_, _, masked_vis, masked_strong) =
+        detector.scan_frame_with_strength_masked(&lobby_with_own_perks, 100, &own_rect);
+    assert!(
+        !masked_vis && !masked_strong,
+        "own right-of-avatar teammate perks overlay must never spoof live HUD in lobby"
+    );
+}

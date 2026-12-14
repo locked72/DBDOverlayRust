@@ -14,7 +14,7 @@ impl DbdSuiteApp {
         );
         let mut changed = false;
         {
-            let mut s = self.shared.lock().unwrap();
+            let mut s = self.shared.write_or_recover();
             let dur = s.cfg.ds_duration_sec;
             let disp = s.ds.display_readonly(dur);
 
@@ -153,7 +153,7 @@ impl DbdSuiteApp {
         );
         let mut changed = false;
         {
-            let mut s = self.shared.lock().unwrap();
+            let mut s = self.shared.write_or_recover();
             section_label(ui, lang.t("ПАРАМЕТРЫ", "SETTINGS"));
             surface_card(ui, |ui| {
                 if setting_toggle_row(

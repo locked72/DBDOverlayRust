@@ -3,6 +3,7 @@
 mod bloodweb;
 mod capture;
 mod config;
+mod cv_util;
 mod desktop_wallpaper;
 mod diag_log;
 mod ds_tracker;
@@ -21,12 +22,14 @@ mod perk_artwork;
 mod portrait_assets;
 mod portrait_framing;
 mod small_overlays;
+mod sync_util;
 mod teammate_perks;
 mod ui;
 mod ui_kit;
 mod ui_lens_gl;
 mod updater;
 mod vision;
+mod win_gdi;
 
 use std::io::Write;
 use std::path::PathBuf;

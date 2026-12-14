@@ -560,6 +560,7 @@ impl OneVOneLogic {
 
     /// Starts the chase timer cleanly from Meme Chase detection (from `Idle` or `Armed`).
     /// Does nothing if already `Running` or `Paused` so it never conflicts with an active round!
+    #[cfg(test)]
     pub fn start_from_chase(&mut self) -> bool {
         if matches!(self.state, OneVOneState::Idle | OneVOneState::Armed) {
             self.state = OneVOneState::Running;

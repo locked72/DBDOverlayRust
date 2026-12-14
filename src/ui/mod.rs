@@ -1,3 +1,4 @@
+use crate::sync_util::{CondvarExt, MutexExt, RwLockExt};
 mod engine;
 mod hotkeys;
 mod overlays;
@@ -11,7 +12,7 @@ mod tests;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -72,7 +73,7 @@ pub(in crate::ui) use engine::run_engine_loop;
 pub(in crate::ui) use hotkeys::handle_hotkey;
 pub(in crate::ui) use overlays::{
     push_all_overlays, push_chase_timer_only, push_ds, push_map_overlay, push_teammate_perks,
-    push_timer_only,
+    push_timer_only, OverlayRenderCaches,
 };
 #[cfg(test)]
 pub(in crate::ui) use overlays::timer_position;
@@ -178,7 +179,7 @@ static ICON_FRAME_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 pub struct DbdSuiteApp {
     root: PathBuf,
     tab: Tab,
-    shared: Arc<Mutex<SharedRuntime>>,
+    shared: Arc<RwLock<SharedRuntime>>,
     bw_catalog: Arc<IconCatalog>,
     bw_detector: Arc<BloodwebDetector>,
     bw_ctrl: Arc<Mutex<BloodwebController>>,
@@ -267,7 +268,7 @@ impl DbdSuiteApp {
         let mut runtime = SharedRuntime::new(cfg, &root, map_catalog, None);
         runtime.config_saver.seed_error(migration_error.clone());
         runtime.config_save_error = migration_error;
-        let shared = Arc::new(Mutex::new(runtime));
+        let shared = Arc::new(RwLock::new(runtime));
 
         register_ui_ctx(&cc.egui_ctx);
 
@@ -275,7 +276,7 @@ impl DbdSuiteApp {
         {
             reload_portrait_async(&shared, root.clone());
             if let Some(entry) = initial_entry {
-                let mut s = shared.lock().unwrap();
+                let mut s = shared.write_or_recover();
                 request_map(&shared, &mut s, entry);
             }
             refresh_map_index(&shared, false);
@@ -389,13 +390,11 @@ impl DbdSuiteApp {
     pub(in crate::ui) fn mark_dirty(&mut self) {
         self.dirty_cfg = true;
         self.save_err_retries = 0;
-        if let Ok(mut s) = self.shared.lock() {
-            s.overlays_dirty = true;
-        }
+        self.shared.write_or_recover().overlays_dirty = true;
     }
 
     pub(in crate::ui) fn select_map_async(&self, file_path: String) {
-        let mut s = self.shared.lock().unwrap();
+        let mut s = self.shared.write_or_recover();
         if let Some(entry) = s.map_catalog.by_file_path(&file_path).cloned() {
             s.cfg.map.enabled = true;
             s.cfg.map_hidden = false;
@@ -415,9 +414,9 @@ impl eframe::App for DbdSuiteApp {
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         crate::ui_lens_gl::shutdown(gl);
-        self.bw_ctrl.lock().unwrap().shutdown();
+        self.bw_ctrl.lock_or_recover().shutdown();
         let (saver, cfg, needs_flush) = {
-            let s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            let s = self.shared.read_or_recover();
             let pending = s.config_saver.has_pending_or_inflight();
             let (saver, cfg) = s.clone_saver_and_cfg();
             let needs_flush = self.dirty_cfg
@@ -437,15 +436,17 @@ impl eframe::App for DbdSuiteApp {
         if let Some(startup) = self.update_startup.take() {
             startup.ready();
         }
-        if let Ok(mut s) = self.shared.lock() {
+        let bg_err_update = {
+            let s = self.shared.read_or_recover();
             let bg_err = s.config_saver.last_error();
-            if bg_err != s.config_save_error {
-                s.config_save_error = bg_err;
-            }
+            (bg_err != s.config_save_error).then_some(bg_err)
+        };
+        if let Some(bg_err) = bg_err_update {
+            self.shared.write_or_recover().config_save_error = bg_err;
         }
         if self.updater.poll(|| {
             let (saver, cfg, needs_flush) = {
-                let s = self.shared.lock().map_err(|_| "Не удалось сохранить настройки перед обновлением.")?;
+                let s = self.shared.read_or_recover();
                 let pending = s.config_saver.has_pending_or_inflight();
                 let (saver, cfg) = s.clone_saver_and_cfg();
                 let needs_flush = self.dirty_cfg
@@ -456,14 +457,10 @@ impl eframe::App for DbdSuiteApp {
             };
             if needs_flush {
                 if let Err(error) = saver.flush_sync(cfg, false) {
-                    if let Ok(mut s) = self.shared.lock() {
-                        s.config_save_error = Some(error.clone());
-                    }
+                    self.shared.write_or_recover().config_save_error = Some(error.clone());
                     return Err(format!("Обновление отложено до сохранения настроек ({error})."));
                 }
-                if let Ok(mut s) = self.shared.lock() {
-                    s.config_save_error = None;
-                }
+                self.shared.write_or_recover().config_save_error = None;
                 self.dirty_cfg = false;
                 self.save_err_retries = 0;
             } else {
@@ -484,7 +481,7 @@ impl eframe::App for DbdSuiteApp {
         let bw_on = self.bw_ctrl.lock().map(|c| c.is_running()).unwrap_or(false);
         let dl_update = matches!(self.updater.status, crate::updater::Status::Downloading(..));
         let (fast_ui, dbd_fg_now, theme, lang, has_save_err) = {
-            let s = self.shared.lock().unwrap();
+            let s = self.shared.read_or_recover();
             let live_1v1 = s.cfg.timer.enabled && s.timer.state == OneVOneState::Running && self.tab == Tab::Timer1v1;
             let live_pablo = s.cfg.chase_timer.enabled && s.chase_timer.running && self.tab == Tab::Pablo;
             let live_ds = s.cfg.ds.enabled && s.ds.any_active_for(s.cfg.ds_duration_sec) && self.tab == Tab::Ds;
@@ -524,7 +521,8 @@ impl eframe::App for DbdSuiteApp {
         };
         if (self.dirty_cfg || can_retry_err) && self.last_save.elapsed() > retry_after {
             let was_err_retry = !self.dirty_cfg && can_retry_err;
-            if let Ok(mut s) = self.shared.lock() {
+            {
+                let mut s = self.shared.write_or_recover();
                 s.save_config();
                 self.dirty_cfg = false;
                 if was_err_retry {
@@ -553,16 +551,12 @@ impl eframe::App for DbdSuiteApp {
         if (minimized || unfocused) && self.editing_hotkey.is_some() {
             self.editing_hotkey = None;
             self.hotkey_just_opened = false;
-            if let Ok(mut s) = self.shared.lock() {
-                s.hotkey_editing = false;
-            }
+            self.shared.write_or_recover().hotkey_editing = false;
         }
         if minimized {
             if self.dirty_cfg {
-                if let Ok(mut s) = self.shared.lock() {
-                    s.save_config();
-                    self.dirty_cfg = false;
-                }
+                self.shared.write_or_recover().save_config();
+                self.dirty_cfg = false;
                 self.last_save = Instant::now();
             }
             return;
@@ -616,7 +610,7 @@ impl eframe::App for DbdSuiteApp {
 
                         // Center: 1-click Mode Profile Switcher pill (Public Surv / Public Killer / 1v1 / Stream)
                         let (active_prof, prof_hk, summaries) = {
-                            let s = self.shared.lock().unwrap();
+                            let s = self.shared.read_or_recover();
                             let summaries: [String; 4] = ModeProfileId::ALL.map(|id| {
                                 let snap = if s.cfg.active_profile == Some(id) {
                                     ModeProfileSnapshot::from_config(&s.cfg)
@@ -713,22 +707,38 @@ impl eframe::App for DbdSuiteApp {
                                 });
                             });
                         if let Some(id) = switch_to {
-                            self.shared.lock().unwrap().apply_mode_profile(id);
+                            self.shared.write_or_recover().apply_mode_profile(id);
                             topbar_changed = true;
                             ctx.request_repaint();
                         } else if let Some(id) = reset_id {
-                            self.shared.lock().unwrap().reset_mode_profile(id);
+                            self.shared.write_or_recover().reset_mode_profile(id);
                             topbar_changed = true;
                             ctx.request_repaint();
                         }
 
                         // Right: Quick utility pills (RU/EN, OBS, DBD Only, Move Overlays, Layout HUD)
+                        // Snapshot under a short shared read lock; only take a write lock if a pill is clicked.
+                        let (cur_lang_en, cur_excl, cur_dbd_only, cur_edit, cur_studio, edit_hk) = {
+                            let s = self.shared.read_or_recover();
+                            (
+                                s.cfg.ui_lang.is_en(),
+                                s.cfg.exclude_from_capture,
+                                s.cfg.only_when_dbd_active,
+                                s.cfg.edit_mode,
+                                s.layout_studio_mode,
+                                s.cfg.hotkey("edit").map(str::to_owned),
+                            )
+                        };
+                        let mut toggle_lang = false;
+                        let mut toggle_obs = false;
+                        let mut toggle_dbd_only = false;
+                        let mut toggle_edit = false;
+                        let mut toggle_studio = false;
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            let mut s = self.shared.lock().unwrap();
 
                             // 1. Language toggle pill (RU / EN)
-                            let lang_code = if s.cfg.ui_lang.is_en() { "EN" } else { "RU" };
+                            let lang_code = if cur_lang_en { "EN" } else { "RU" };
                             if topbar_pill_button(ui, lang_code, SidebarBtnTone::Neutral, 26.0, true)
                                 .on_hover_text(lang.t(
                                     "Переключить язык интерфейса (RU / EN)",
@@ -736,6 +746,101 @@ impl eframe::App for DbdSuiteApp {
                                 ))
                                 .clicked()
                             {
+                                toggle_lang = true;
+                            }
+
+                            // 2. Hide from OBS toggle pill
+                            let obs_tone = if cur_excl {
+                                SidebarBtnTone::ActiveOk
+                            } else {
+                                SidebarBtnTone::Neutral
+                            };
+                            if topbar_pill_button(ui, "OBS", obs_tone, 26.0, false)
+                                .on_hover_text(if cur_excl {
+                                    lang.t("Скрытие от OBS / Discord: ВКЛ (нажмите, чтобы показать)", "Hide from OBS / Discord: ON (click to disable)")
+                                } else {
+                                    lang.t("Скрыть оверлеи от OBS / Discord (сейчас видны)", "Hide overlays from OBS / Discord (currently visible)")
+                                })
+                                .clicked()
+                            {
+                                toggle_obs = true;
+                            }
+
+                            // 3. Only when DBD is active toggle pill
+                            let dbd_only_lbl = if compact {
+                                "DBD"
+                            } else {
+                                lang.t("Только DBD", "DBD Only")
+                            };
+                            let dbd_only_tone = if cur_dbd_only {
+                                SidebarBtnTone::ActiveAccent
+                            } else {
+                                SidebarBtnTone::Neutral
+                            };
+                            if topbar_pill_button(ui, dbd_only_lbl, dbd_only_tone, 26.0, false)
+                                .on_hover_text(if cur_dbd_only {
+                                    lang.t("Показывать оверлеи только в DBD: ВКЛ", "Show overlays only while DBD is focused: ON")
+                                } else {
+                                    lang.t("Показывать оверлеи только в DBD: ВЫКЛ (видны поверх рабочего стола)", "Show overlays only while DBD is focused: OFF")
+                                })
+                                .clicked()
+                            {
+                                toggle_dbd_only = true;
+                            }
+
+                            // 4. Move Overlays toggle pill
+                            let edit_lbl = if compact {
+                                lang.t("Двигать", "Move")
+                            } else {
+                                lang.t("Перемещение", "Move")
+                            };
+                            let edit_tone = if cur_edit {
+                                SidebarBtnTone::ActiveWarn
+                            } else {
+                                SidebarBtnTone::Neutral
+                            };
+                            let edit_tip = format!(
+                                "{}{}",
+                                lang.t(
+                                    "Разрешить перетаскивание включённых оверлеев прямо поверх игры",
+                                    "Allow dragging currently active overlays directly over the game",
+                                ),
+                                edit_hk
+                                    .as_deref()
+                                    .map(|k| format!(" ({k})"))
+                                    .unwrap_or_default(),
+                            );
+                            if topbar_pill_button(ui, edit_lbl, edit_tone, 26.0, false)
+                                .on_hover_text(edit_tip)
+                                .clicked()
+                            {
+                                toggle_edit = true;
+                            }
+
+                            // 5. Layout Studio (Макет HUD) toggle pill
+                            let studio_lbl = if compact {
+                                lang.t("Макет", "Layout")
+                            } else {
+                                lang.t("Макет HUD", "HUD Layout")
+                            };
+                            let studio_tone = if cur_studio {
+                                SidebarBtnTone::ActiveOk
+                            } else {
+                                SidebarBtnTone::Neutral
+                            };
+                            if topbar_pill_button(ui, studio_lbl, studio_tone, 26.0, false)
+                                .on_hover_text(lang.t(
+                                    "Показать все оверлеи на экране сразу — двигайте ЛКМ и включайте/выключайте ПКМ",
+                                    "Preview all overlays on screen at once — LMB to drag, RMB to toggle ON/OFF",
+                                ))
+                                .clicked()
+                            {
+                                toggle_studio = true;
+                            }
+                        });
+                        if toggle_lang || toggle_obs || toggle_dbd_only || toggle_edit || toggle_studio {
+                            let mut s = self.shared.write_or_recover();
+                            if toggle_lang {
                                 s.cfg.ui_lang = if s.cfg.ui_lang.is_en() { UiLang::Ru } else { UiLang::En };
                                 let new_lang = s.cfg.ui_lang;
                                 let refreshed_title = s.loaded_map.as_ref().and_then(|map| {
@@ -750,106 +855,30 @@ impl eframe::App for DbdSuiteApp {
                                 topbar_changed = true;
                                 ctx.request_repaint();
                             }
-
-                            // 2. Hide from OBS toggle pill
-                            let obs_tone = if s.cfg.exclude_from_capture {
-                                SidebarBtnTone::ActiveOk
-                            } else {
-                                SidebarBtnTone::Neutral
-                            };
-                            if topbar_pill_button(ui, "OBS", obs_tone, 26.0, false)
-                                .on_hover_text(if s.cfg.exclude_from_capture {
-                                    lang.t("Скрытие от OBS / Discord: ВКЛ (нажмите, чтобы показать)", "Hide from OBS / Discord: ON (click to disable)")
-                                } else {
-                                    lang.t("Скрыть оверлеи от OBS / Discord (сейчас видны)", "Hide overlays from OBS / Discord (currently visible)")
-                                })
-                                .clicked()
-                            {
+                            if toggle_obs {
                                 s.cfg.exclude_from_capture = !s.cfg.exclude_from_capture;
                                 s.overlay_error = None;
                                 topbar_changed = true;
                             }
-
-                            // 3. Only when DBD is active toggle pill
-                            let dbd_only_lbl = if compact {
-                                "DBD"
-                            } else {
-                                lang.t("Только DBD", "DBD Only")
-                            };
-                            let dbd_only_tone = if s.cfg.only_when_dbd_active {
-                                SidebarBtnTone::ActiveAccent
-                            } else {
-                                SidebarBtnTone::Neutral
-                            };
-                            if topbar_pill_button(ui, dbd_only_lbl, dbd_only_tone, 26.0, false)
-                                .on_hover_text(if s.cfg.only_when_dbd_active {
-                                    lang.t("Показывать оверлеи только в DBD: ВКЛ", "Show overlays only while DBD is focused: ON")
-                                } else {
-                                    lang.t("Показывать оверлеи только в DBD: ВЫКЛ (видны поверх рабочего стола)", "Show overlays only while DBD is focused: OFF")
-                                })
-                                .clicked()
-                            {
+                            if toggle_dbd_only {
                                 s.cfg.only_when_dbd_active = !s.cfg.only_when_dbd_active;
                                 topbar_changed = true;
                             }
-
-                            // 4. Move Overlays toggle pill
-                            let edit_lbl = if compact {
-                                lang.t("Двигать", "Move")
-                            } else {
-                                lang.t("Перемещение", "Move")
-                            };
-                            let edit_tone = if s.cfg.edit_mode {
-                                SidebarBtnTone::ActiveWarn
-                            } else {
-                                SidebarBtnTone::Neutral
-                            };
-                            let edit_tip = format!(
-                                "{}{}",
-                                lang.t(
-                                    "Разрешить перетаскивание включённых оверлеев прямо поверх игры",
-                                    "Allow dragging currently active overlays directly over the game",
-                                ),
-                                s.cfg.hotkey("edit")
-                                    .map(|k| format!(" ({k})"))
-                                    .unwrap_or_default(),
-                            );
-                            if topbar_pill_button(ui, edit_lbl, edit_tone, 26.0, false)
-                                .on_hover_text(edit_tip)
-                                .clicked()
-                            {
+                            if toggle_edit {
                                 s.cfg.edit_mode = !s.cfg.edit_mode;
                                 if s.cfg.edit_mode {
                                     s.layout_studio_mode = false;
                                 }
                                 topbar_changed = true;
                             }
-
-                            // 5. Layout Studio (Макет HUD) toggle pill
-                            let studio_lbl = if compact {
-                                lang.t("Макет", "Layout")
-                            } else {
-                                lang.t("Макет HUD", "HUD Layout")
-                            };
-                            let studio_tone = if s.layout_studio_mode {
-                                SidebarBtnTone::ActiveOk
-                            } else {
-                                SidebarBtnTone::Neutral
-                            };
-                            if topbar_pill_button(ui, studio_lbl, studio_tone, 26.0, false)
-                                .on_hover_text(lang.t(
-                                    "Показать все оверлеи на экране сразу — двигайте ЛКМ и включайте/выключайте ПКМ",
-                                    "Preview all overlays on screen at once — LMB to drag, RMB to toggle ON/OFF",
-                                ))
-                                .clicked()
-                            {
+                            if toggle_studio {
                                 s.layout_studio_mode = !s.layout_studio_mode;
                                 if s.layout_studio_mode {
                                     s.cfg.edit_mode = false;
                                 }
                                 s.overlays_dirty = true;
                             }
-                        });
+                        }
                     },
                 );
             });
@@ -866,7 +895,7 @@ impl eframe::App for DbdSuiteApp {
         }
 
         // Contextual Layout Studio bar (only shown while Layout Studio is active)
-        let layout_studio_active = self.shared.lock().unwrap().layout_studio_mode;
+        let layout_studio_active = self.shared.read_or_recover().layout_studio_mode;
         if layout_studio_active {
             egui::TopBottomPanel::top("layout_studio_banner")
                 .resizable(false)
@@ -892,12 +921,12 @@ impl eframe::App for DbdSuiteApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             if topbar_pill_button(ui, lang.t("Готово", "Done"), SidebarBtnTone::ActiveOk, 22.0, false).clicked() {
-                                let mut s = self.shared.lock().unwrap();
+                                let mut s = self.shared.write_or_recover();
                                 s.layout_studio_mode = false;
                                 s.overlays_dirty = true;
                             }
                             if topbar_pill_button(ui, lang.t("По умолчанию", "Reset Positions"), SidebarBtnTone::Neutral, 22.0, false).clicked() {
-                                let mut s = self.shared.lock().unwrap();
+                                let mut s = self.shared.write_or_recover();
                                 s.cfg.reset_overlay_positions();
                                 s.overlays_dirty = true;
                                 topbar_changed = true;
@@ -928,7 +957,7 @@ impl eframe::App for DbdSuiteApp {
                     .show_separator_line(false)
                     .show_inside(ui, |ui| {
                         let (dbd_on, dbd_fg, dxgi, overlay_err, save_err) = {
-                            let s = self.shared.lock().unwrap();
+                            let s = self.shared.read_or_recover();
                             (
                                 s.dbd_running,
                                 s.dbd_foreground,
@@ -992,7 +1021,7 @@ impl eframe::App for DbdSuiteApp {
                 // Live status dots per module so users immediately see which overlays/tools are ON
                 let bw_running = self.bw_ctrl.lock().is_ok_and(|c| c.is_running());
                 let (timer_on, map_on, ds_on, tp_on, streak_on, pablo_on) = {
-                    let s = self.shared.lock().unwrap();
+                    let s = self.shared.read_or_recover();
                     (
                         s.cfg.timer.enabled,
                         s.cfg.map.enabled,
@@ -1094,7 +1123,7 @@ impl DbdSuiteApp {
         }
         if self.editing_hotkey.take().is_some() {
             self.hotkey_just_opened = false;
-            self.shared.lock().unwrap().hotkey_editing = false;
+            self.shared.write_or_recover().hotkey_editing = false;
         }
         self.tab = tab;
         if glass {

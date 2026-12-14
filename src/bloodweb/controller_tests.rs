@@ -1,0 +1,990 @@
+use super::*;
+use std::sync::mpsc::channel;
+
+#[test]
+fn cursor_rests_at_the_right_edge_of_the_game_client() {
+    for (x, y, width, height) in [(0, 0, 1920, 1080), (-2560, 120, 2560, 1440), (100, 50, 800, 600)] {
+        let window = WindowRect { hwnd: 0, pid: 0, x, y, width, height };
+        let (rest_x, rest_y) = bloodweb_cursor_rest(window);
+        assert!((3..=12).contains(&(x + width - rest_x)));
+        assert_eq!(rest_y, y + height / 2);
+    }
+}
+
+#[test]
+fn center_confirmation_rejects_a_changed_priority_even_if_node_count_is_unchanged() {
+    let mut cfg = Config::default();
+    cfg.bw_role = "survivor".into();
+    cfg.bw_priorities_by_char.insert(cfg.char_key(), vec!["marked".into()]);
+    let target = BwNode {
+        id: 1, x: 180, y: 160, radius: 28, ring: 1, state: BwNodeState::Available,
+        icon_id: None, icon_name: String::new(), icon_score: 0.0, rarity: "blue".into(),
+        is_perk: false, is_event: false, gold_score: 1.0, red_score: 0.0,
+    };
+    let first = BwScanSummary {
+        center: Some((100, 120, 40)), nodes: vec![target], edges: vec![],
+        chosen_id: None, route: vec![], reason: String::new(),
+    };
+    let mut second = first.clone();
+    second.nodes[0].x += 3;
+    assert!(same_bloodweb_nodes(&first, &second));
+    assert!(!is_preferred_target(&second.nodes[0], &cfg));
+    second.nodes[0].icon_id = Some("marked".into());
+    assert!(is_preferred_target(&second.nodes[0], &cfg));
+    assert!(!same_bloodweb_nodes(&first, &second));
+}
+
+#[test]
+fn restart_waits_for_stopping_worker_and_keeps_its_cancel_flag_set() {
+    let mut controller = BloodwebController::new();
+    let old_stop = Arc::clone(&controller.stop_flag);
+    let old_status = Arc::clone(&controller.status);
+    let (finish, wait) = channel();
+    controller.worker = Some(std::thread::spawn(move || {
+        wait.recv().unwrap();
+        assert!(old_stop.load(Ordering::Acquire));
+        old_status.lock_or_recover().status_text = "old worker finished".into();
+    }));
+    controller.stop("first stop");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    controller.start(Arc::new(Config::default), Arc::new(IconCatalog::load(root)), Arc::new(BloodwebDetector::load(root)));
+    assert!(controller.is_running());
+    controller.stop("second stop");
+    finish.send(()).unwrap();
+    controller.worker.take().unwrap().join().unwrap();
+    assert_eq!(controller.status.lock_or_recover().status_text, "second stop");
+}
+
+#[test]
+fn purchase_requires_a_visible_purchased_ring() {
+    let target = BwNode {
+        id: 1, x: 32, y: 32, radius: 10, ring: 1, state: BwNodeState::Available,
+        icon_id: None, icon_name: String::new(), icon_score: 0.0, rarity: String::new(),
+        is_perk: false, is_event: false, gold_score: 1.0, red_score: 0.0,
+    };
+    assert!(!BloodwebDetector::purchase_confirmed(&Frame::empty(), &target));
+    let mut frame = Frame::from_bgra(64, 64, vec![0; 64 * 64 * 4]);
+    assert!(!BloodwebDetector::purchase_confirmed(&frame, &target));
+    let raw = frame.bgra_mut();
+    for y in 0..64_i32 {
+        for x in 0..64_i32 {
+            let d = ((x - target.x).pow(2) + (y - target.y).pow(2)) as f32;
+            if (81.0..=121.0).contains(&d) {
+                raw[((y * 64 + x) * 4 + 2) as usize] = 220;
+            }
+        }
+    }
+    assert!(BloodwebDetector::purchase_confirmed(&frame, &target));
+}
+
+#[test]
+fn reshade_vibrant_gold_ring_and_4k_ridge_support() {
+    // Test BOTH small 720p/70%-scale radius (r=22) and large 4K radius (r=76) with high-saturation ReShade gold!
+    for r in [22i32, 36, 76] {
+        let side = (r * 4) as u32;
+        let cx = (side / 2) as i32;
+        let cy = (side / 2) as i32;
+        let mut bgra = vec![24u8; (side * side * 4) as usize];
+        for y in 0..side as i32 {
+            for x in 0..side as i32 {
+                let dist = (((x - cx).pow(2) + (y - cy).pow(2)) as f32).sqrt();
+                let band = (r as f32 * 0.045).max(1.5);
+                if (dist - r as f32).abs() <= band {
+                    // Vibrant ReShade gold: BGR=(20, 185, 228) -> HSV S≈233 (> old 180 cap!), H≈23, V=228
+                    let idx = ((y as u32 * side + x as u32) * 4) as usize;
+                    bgra[idx] = 20;
+                    bgra[idx + 1] = 185;
+                    bgra[idx + 2] = 228;
+                    bgra[idx + 3] = 255;
+                }
+            }
+        }
+        let frame = Frame::from_bgra(side, side, bgra);
+        let (red, gold) = BloodwebDetector::ring_fractions(&frame, cx, cy, r);
+        assert_eq!(
+            node_ring_state(red, gold),
+            BwNodeState::Available,
+            "ReShade vibrant gold ring must confirm as Available at r={r} (red={red:.2}, gold={gold:.2})"
+        );
+    }
+}
+
+#[test]
+fn yellow_rarity_is_compatible_with_green_and_brown_catalog_and_near_cursor_tolerates_dpi() {
+    assert!(rarities_compatible("yellow", "green"));
+    assert!(rarities_compatible("yellow", "brown"));
+    assert!(rarities_compatible("purple", "purple"));
+    assert!(!rarities_compatible("purple", "green"));
+
+    assert!(near_cursor(Some((102, 198)), (100, 200), 6));
+    assert!(!near_cursor(Some((112, 200)), (100, 200), 6));
+    assert!(!near_cursor(None, (100, 200), 6));
+}
+
+#[test]
+fn purchase_ring_complete_rejects_partial_hold_arc_and_accepts_full_ring() {
+    let side = 160u32;
+    let cx = 80i32;
+    let cy = 80i32;
+    let r = 34i32;
+
+    // 1. Simulate DBD's 62.5% clockwise hold-progress arc (225 deg crimson + 135 deg remaining gold).
+    let mut bgra = vec![22u8; (side * side * 4) as usize];
+    for y in 0..side as i32 {
+        for x in 0..side as i32 {
+            let dx = (x - cx) as f32;
+            let dy = (y - cy) as f32;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if (dist - r as f32).abs() <= 2.2 {
+                let ang = dy.atan2(dx).rem_euclid(std::f32::consts::TAU);
+                let idx = ((y as u32 * side + x as u32) * 4) as usize;
+                if ang <= std::f32::consts::TAU * 0.625 {
+                    // Crimson progress arc
+                    bgra[idx] = 16;
+                    bgra[idx + 1] = 20;
+                    bgra[idx + 2] = 220;
+                } else {
+                    // Remaining unpurchased gold arc
+                    bgra[idx] = 25;
+                    bgra[idx + 1] = 185;
+                    bgra[idx + 2] = 228;
+                }
+                bgra[idx + 3] = 255;
+            }
+        }
+    }
+    let partial = Frame::from_bgra(side, side, bgra);
+    assert!(
+        !BloodwebDetector::purchase_ring_complete_roi(&partial, cx, cy, r),
+        "62.5% red hold-progress arc must NEVER trigger mid-hold early LMB release"
+    );
+
+    // 2. Complete 360-degree crimson ring -> MUST confirm immediately!
+    let mut full_bgra = vec![22u8; (side * side * 4) as usize];
+    for y in 0..side as i32 {
+        for x in 0..side as i32 {
+            let dist = (((x - cx).pow(2) + (y - cy).pow(2)) as f32).sqrt();
+            if (dist - r as f32).abs() <= 2.2 {
+                let idx = ((y as u32 * side + x as u32) * 4) as usize;
+                full_bgra[idx] = 16;
+                full_bgra[idx + 1] = 20;
+                full_bgra[idx + 2] = 220;
+                full_bgra[idx + 3] = 255;
+            }
+        }
+    }
+    let complete = Frame::from_bgra(side, side, full_bgra);
+    assert!(
+        BloodwebDetector::purchase_ring_complete_roi(&complete, cx, cy, r),
+        "complete 360-degree crimson ring must confirm"
+    );
+}
+
+#[test]
+fn outlined_badge_detects_tier1_perk_addon_and_rejects_bright_background() {
+    let side = 180u32;
+    let cx = 90i32;
+    let cy = 90i32;
+    let base_r = 40i32;
+    let paint_px = |buf: &mut [u8], col: i32, row: i32, bgr: (u8, u8, u8)| {
+        let px = (cx + col + 6) as u32;
+        let py = (cy + row - 35) as u32;
+        let idx = ((py * side + px) * 4) as usize;
+        buf[idx] = bgr.0;
+        buf[idx + 1] = bgr.1;
+        buf[idx + 2] = bgr.2;
+        buf[idx + 3] = 255;
+    };
+
+    // Case A: Tier-I single vertical tick on dark backing -> NodeBadge::PerkTier
+    let mut tier1 = vec![16u8; (side * side * 4) as usize];
+    for r in 9..=18 {
+        for c in 11..=13 {
+            paint_px(&mut tier1, c, r, (240, 240, 240));
+        }
+    }
+    assert_eq!(
+        outlined_node_badge(&Frame::from_bgra(side, side, tier1), cx, cy, base_r),
+        NodeBadge::PerkTier,
+        "Tier-I single vertical tick must be detected as PerkTier"
+    );
+
+    // Case B: Tier-II two vertical ticks -> NodeBadge::PerkTier
+    let mut tier2 = vec![16u8; (side * side * 4) as usize];
+    for r in 9..=18 {
+        for c in [8, 9, 10, 14, 15, 16] {
+            paint_px(&mut tier2, c, r, (240, 240, 240));
+        }
+    }
+    assert_eq!(
+        outlined_node_badge(&Frame::from_bgra(side, side, tier2), cx, cy, base_r),
+        NodeBadge::PerkTier
+    );
+
+    // Case C: Bright lobby background behind an Offering -> MUST be NodeBadge::None
+    let bright = vec![215u8; (side * side * 4) as usize];
+    assert_eq!(
+        outlined_node_badge(&Frame::from_bgra(side, side, bright), cx, cy, base_r),
+        NodeBadge::None,
+        "bright lobby background must never falsely trigger AddOn badge"
+    );
+
+    // Case D: Valid Add-on '+' badge on dark backing -> NodeBadge::AddOn
+    let mut addon = vec![16u8; (side * side * 4) as usize];
+    for r in 9..=20 {
+        for c in 11..=14 {
+            paint_px(&mut addon, c, r, (240, 240, 240));
+        }
+    }
+    for r in 13..=16 {
+        for c in 7..=18 {
+            paint_px(&mut addon, c, r, (240, 240, 240));
+        }
+    }
+    assert_eq!(
+        outlined_node_badge(&Frame::from_bgra(side, side, addon), cx, cy, base_r),
+        NodeBadge::AddOn
+    );
+}
+
+#[test]
+fn reshade_dark_brown_tile_is_not_classified_as_event() {
+    let make_node = |bg_bgr: (u8, u8, u8)| -> Frame {
+        let side = 120u32;
+        let cx = 60i32;
+        let cy = 60i32;
+        let mut bgra = vec![0u8; (side * side * 4) as usize];
+        for y in 0..side as i32 {
+            for x in 0..side as i32 {
+                let idx = ((y as u32 * side + x as u32) * 4) as usize;
+                let on_cross = ((x - cx).abs() <= 3 && (y - cy).abs() <= 14)
+                    || ((y - cy).abs() <= 3 && (x - cx).abs() <= 14);
+                let (b, g, r) = if on_cross { (245, 245, 245) } else { bg_bgr };
+                bgra[idx] = b;
+                bgra[idx + 1] = g;
+                bgra[idx + 2] = r;
+                bgra[idx + 3] = 255;
+            }
+        }
+        Frame::from_bgra(side, side, bgra)
+    };
+
+    // ReShade-saturated dark brown common tile (H≈16, S≈201, V=85 < 105 floor)
+    let dark_brown = make_node((18, 52, 85));
+    let (_, _, rar_b, ev_b) = extract_node_glyph(&dark_brown, 60, 60, 34, 0.74)
+        .expect("extracts brown glyph");
+    assert!(!ev_b, "dark brown tile under ReShade must NOT classify as is_event");
+    assert_eq!(rar_b, "brown");
+
+    // Bright orange-gold Event tile (H≈17, S≈229, V=195 >= 105)
+    let bright_event = make_node((20, 118, 195));
+    let (_, _, rar_e, ev_e) = extract_node_glyph(&bright_event, 60, 60, 34, 0.74)
+        .expect("extracts event glyph");
+    assert!(ev_e, "bright orange event tile must classify as is_event");
+    assert_eq!(rar_e, "event");
+}
+
+#[test]
+fn weighted_dijkstra_prefers_cheap_equal_hop_path_unlinked_and_perk_rarity_order() {
+    let mk_node = |id, x, y, state, rarity: &str, icon: Option<&str>, is_perk, is_event| BwNode {
+        id, x, y, radius: 34, ring: 1, state,
+        icon_id: icon.map(str::to_string),
+        icon_name: icon.unwrap_or("").to_string(),
+        icon_score: if icon.is_some() { 0.95 } else { 0.0 },
+        rarity: rarity.to_string(),
+        is_perk, is_event,
+        gold_score: if state == BwNodeState::Available { 1.0 } else { 0.0 },
+        red_score: if matches!(state, BwNodeState::Center | BwNodeState::Purchased) { 1.0 } else { 0.0 },
+    };
+
+    // 1. Equal 2-hop diamond: Center(0) -> Pink(1) -> Priority(3) vs Center(0) -> Brown(2) -> Priority(3)
+    let scan_diamond = BwScanSummary {
+        center: Some((500, 500, 40)),
+        nodes: vec![
+            mk_node(0, 500, 500, BwNodeState::Center, "center", None, false, false),
+            mk_node(1, 400, 400, BwNodeState::Available, "pink", None, false, false),
+            mk_node(2, 600, 400, BwNodeState::Available, "brown", None, false, false),
+            mk_node(3, 500, 280, BwNodeState::Locked, "purple", Some("target_item"), false, false),
+        ],
+        edges: vec![(0, 1), (0, 2), (1, 3), (2, 3)],
+        chosen_id: None, route: vec![], reason: String::new(),
+    };
+    let mut cfg = Config::default();
+    cfg.bw_role = "survivor".into();
+    cfg.bw_priority_mode = 0;
+    cfg.bw_use_center_node = false;
+    cfg.bw_priorities_by_char.insert(cfg.char_key(), vec!["target_item".into()]);
+    let (step, route, _) = choose_next_node(&scan_diamond, &cfg, &HashSet::new()).unwrap();
+    assert_eq!(step, 2, "weighted Dijkstra must prefer cheaper Brown intermediate over Pink on equal hops");
+    assert_eq!(route, vec![0, 2, 3]);
+
+    // 2. Unlinked Available event node (no edge to 0) must beat a 2-hop Locked event node!
+    let scan_unlinked = BwScanSummary {
+        center: Some((500, 500, 40)),
+        nodes: vec![
+            mk_node(0, 500, 500, BwNodeState::Center, "center", None, false, false),
+            mk_node(1, 400, 400, BwNodeState::Available, "brown", None, false, false),
+            mk_node(2, 320, 300, BwNodeState::Locked, "event", None, false, true),
+            mk_node(3, 620, 400, BwNodeState::Available, "event", None, false, true),
+        ],
+        edges: vec![(0, 1), (1, 2)], // node 3 is directly Available but its edge to 0 was occluded
+        chosen_id: None, route: vec![], reason: String::new(),
+    };
+    let mut cfg_ev = Config::default();
+    cfg_ev.bw_role = "survivor".into();
+    cfg_ev.bw_prefer_events = true;
+    cfg_ev.bw_prefer_any_perk = false;
+    cfg_ev.bw_use_center_node = false;
+    let (ev_step, _, _) = choose_next_node(&scan_unlinked, &cfg_ev, &HashSet::new()).unwrap();
+    assert_eq!(ev_step, 3, "directly Available unlinked event node must beat a 2-hop Locked event node");
+
+    // 3. Fallback `bw_rarity_order` with "perk" first must select an Available perk node!
+    let scan_perk_fb = BwScanSummary {
+        center: Some((500, 500, 40)),
+        nodes: vec![
+            mk_node(0, 500, 500, BwNodeState::Center, "center", None, false, false),
+            mk_node(1, 400, 400, BwNodeState::Available, "brown", None, false, false),
+            mk_node(2, 600, 400, BwNodeState::Available, "purple", None, true, false),
+        ],
+        edges: vec![(0, 1), (0, 2)],
+        chosen_id: None, route: vec![], reason: String::new(),
+    };
+    let mut cfg_fb = Config::default();
+    cfg_fb.bw_role = "survivor".into();
+    cfg_fb.bw_priority_mode = 0;
+    cfg_fb.bw_use_center_node = false;
+    cfg_fb.bw_prefer_any_perk = false;
+    cfg_fb.bw_prefer_events = false;
+    cfg_fb.bw_rarity_order = vec!["perk".into(), "brown".into(), "purple".into()];
+    let (fb_step, _, _) = choose_next_node(&scan_perk_fb, &cfg_fb, &HashSet::new()).unwrap();
+    assert_eq!(fb_step, 2, "bw_rarity_order containing 'perk' must select the Available perk node");
+}
+
+#[test]
+fn center_autobuy_safe_match_ignores_filler_flicker_and_rejects_priority_change() {
+    let mut cfg = Config::default();
+    cfg.bw_role = "survivor".into();
+    cfg.bw_prefer_events = true;
+    cfg.bw_prefer_any_perk = false;
+    cfg.bw_priorities_by_char.insert(cfg.char_key(), vec!["marked".into()]);
+
+    let filler = BwNode {
+        id: 1, x: 180, y: 160, radius: 28, ring: 1, state: BwNodeState::Available,
+        icon_id: None, icon_name: String::new(), icon_score: 0.0, rarity: "brown".into(),
+        is_perk: false, is_event: false, gold_score: 1.0, red_score: 0.0,
+    };
+    let first = BwScanSummary {
+        center: Some((100, 120, 40)), nodes: vec![filler], edges: vec![],
+        chosen_id: None, route: vec![], reason: String::new(),
+    };
+
+    // Irrelevant filler icon_id flickering across 0.72 must NOT block Center Auto-Buy
+    let mut flicker = first.clone();
+    flicker.nodes[0].icon_id = Some("bandages".into());
+    assert!(center_autobuy_safe_match(&first, &flicker, &cfg));
+
+    // Priority item appearing on second scan MUST block Center Auto-Buy
+    let mut prio = first.clone();
+    prio.nodes[0].icon_id = Some("marked".into());
+    assert!(!center_autobuy_safe_match(&first, &prio, &cfg));
+
+    // Event flag appearing when bw_prefer_events=true MUST block Center Auto-Buy
+    let mut ev = first.clone();
+    ev.nodes[0].is_event = true;
+    assert!(!center_autobuy_safe_match(&first, &ev, &cfg));
+
+    // Node state change MUST block Center Auto-Buy
+    let mut st = first.clone();
+    st.nodes[0].state = BwNodeState::Locked;
+    assert!(!center_autobuy_safe_match(&first, &st, &cfg));
+}
+
+#[test]
+fn refresh_cached_web_states_updates_purchases_and_prunes_entity_nodes() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let path = root.join("tests/fixtures/bloodweb/10_3_0_level14.png");
+    let mut img = image::open(path).unwrap().into_rgba8();
+    let (w, h) = img.dimensions();
+    for p in img.pixels_mut() {
+        p.0.swap(0, 2);
+    }
+    let mut frame = Frame::from_bgra(w, h, img.into_raw());
+    let detector = BloodwebDetector::load(root);
+    let catalog = IconCatalog::load(root);
+
+    let (initial, layout) = detector.scan_with_layout_hint(&frame, &catalog, "survivor", "", None, None, 100);
+    assert!(initial.center.is_some());
+    let avail_node = initial.nodes.iter().find(|n| n.state == BwNodeState::Available).unwrap().clone();
+    let locked_node = initial.nodes.iter().find(|n| n.state == BwNodeState::Locked).unwrap().clone();
+
+    // 1. Paint one Available node as Purchased (crimson ring) and one Locked node as Entity-consumed (thick pitch-black rim)
+    {
+        let raw = frame.bgra_mut();
+        for y in (avail_node.y - 46).max(0)..=(avail_node.y + 46).min(h as i32 - 1) {
+            for x in (avail_node.x - 46).max(0)..=(avail_node.x + 46).min(w as i32 - 1) {
+                let d = (((x - avail_node.x).pow(2) + (y - avail_node.y).pow(2)) as f32).sqrt();
+                let idx = ((y as u32 * w + x as u32) * 4) as usize;
+                if (d - avail_node.radius as f32).abs() <= 4.0 {
+                    raw[idx] = 16;
+                    raw[idx + 1] = 18;
+                    raw[idx + 2] = 220;
+                }
+            }
+        }
+        for y in (locked_node.y - 48).max(0)..=(locked_node.y + 48).min(h as i32 - 1) {
+            for x in (locked_node.x - 48).max(0)..=(locked_node.x + 48).min(w as i32 - 1) {
+                let d = (((x - locked_node.x).pow(2) + (y - locked_node.y).pow(2)) as f32).sqrt();
+                if d >= locked_node.radius as f32 * 0.78 && d <= locked_node.radius as f32 * 1.15 {
+                    let idx = ((y as u32 * w + x as u32) * 4) as usize;
+                    raw[idx] = 6;
+                    raw[idx + 1] = 6;
+                    raw[idx + 2] = 6;
+                }
+            }
+        }
+    }
+
+    let refreshed = detector
+        .refresh_cached_web_states(&frame, &initial, layout, 100)
+        .expect("cached level refresh succeeds while center & available nodes remain");
+    let after_avail = refreshed.nodes.iter().find(|n| (n.x - avail_node.x).abs() <= 4 && (n.y - avail_node.y).abs() <= 4)
+        .expect("purchased node stays in graph");
+    assert_eq!(after_avail.state, BwNodeState::Purchased, "newly purchased node must transition to Purchased");
+    assert!(
+        !refreshed.nodes.iter().any(|n| (n.x - locked_node.x).abs() <= 4 && (n.y - locked_node.y).abs() <= 4),
+        "Entity-consumed thick-black-rim node must be pruned from cached web"
+    );
+    assert_eq!(refreshed.nodes.len(), initial.nodes.len() - 1);
+
+    // 2. Wiping center emblem forces full rescan (returns None)
+    let (cx, cy, cr) = initial.center.unwrap();
+    {
+        let raw = frame.bgra_mut();
+        for y in (cy - cr).max(0)..=(cy + cr).min(h as i32 - 1) {
+            for x in (cx - cr).max(0)..=(cx + cr).min(w as i32 - 1) {
+                let idx = ((y as u32 * w + x as u32) * 4) as usize;
+                raw[idx] = 10;
+                raw[idx + 1] = 10;
+                raw[idx + 2] = 10;
+            }
+        }
+    }
+    assert!(
+        detector.refresh_cached_web_states(&frame, &initial, layout, 100).is_none(),
+        "missing center must invalidate level cache and trigger full rescan"
+    );
+}
+
+#[test]
+fn non_100_ui_scale_killer_catalog_and_4k_prestige_confirm() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let detector = BloodwebDetector::load(root);
+    let catalog = IconCatalog::load(root);
+
+    // 1. 80% UI scale Bloodweb inside a 1920x1080 frame
+    let path14 = root.join("tests/fixtures/bloodweb/10_3_0_level14.png");
+    let mut img14 = image::open(path14).unwrap().into_rgba8();
+    let (w14, h14) = img14.dimensions();
+    for p in img14.pixels_mut() {
+        p.0.swap(0, 2);
+    }
+    let f1080 = Frame::from_bgra(w14, h14, img14.into_raw());
+    let sw = (w14 as f32 * 0.80).round() as u32;
+    let sh = (h14 as f32 * 0.80).round() as u32;
+    let shrunk = resize_bgra(&f1080, sw, sh);
+    let mut canvas = vec![14u8; (w14 * h14 * 4) as usize];
+    // Anchor scaled Bloodweb around the normal 1080p pane center (680, 530)
+    let ox = 680 - (680.0 * 0.80f32).round() as i32;
+    let oy = 530 - (530.0 * 0.80f32).round() as i32;
+    for y in 0..sh {
+        let dy = y as i32 + oy;
+        if dy < 0 || dy >= h14 as i32 { continue; }
+        for x in 0..sw {
+            let dx = x as i32 + ox;
+            if dx < 0 || dx >= w14 as i32 { continue; }
+            let (b, g, r) = shrunk.pixel_bgr(x, y);
+            let idx = ((dy as u32 * w14 + dx as u32) * 4) as usize;
+            canvas[idx] = b;
+            canvas[idx + 1] = g;
+            canvas[idx + 2] = r;
+            canvas[idx + 3] = 255;
+        }
+    }
+    let frame_80 = Frame::from_bgra(w14, h14, canvas);
+    let scan_80 = detector.scan_with_ui_scale(&frame_80, &catalog, "survivor", "", None, 80);
+    let (cx80, cy80, r80) = scan_80.center.expect("must detect Bloodweb center at 80% UI scale");
+    assert!((cx80 - 680).abs() <= 10 && (cy80 - 530).abs() <= 10, "80% center ({cx80},{cy80})");
+    assert!((28..=36).contains(&r80), "80% center radius should be ~32, got {r80}");
+    assert!(scan_80.nodes.len() >= 9, "80% UI scale scan should detect nodes, got {}", scan_80.nodes.len());
+    assert!(scan_80.nodes.iter().any(|n| n.state == BwNodeState::Available), "80% UI scale must detect Available nodes");
+
+    // 2. Killer Bloodweb catalog + scan path (verifies Killer add-ons & offerings pipeline)
+    assert!(!catalog.killers.is_empty());
+    let killer = catalog.killers.iter()
+        .find(|k| k.to_lowercase().contains("blight"))
+        .cloned()
+        .unwrap_or_else(|| catalog.killers[0].clone());
+    let killer_feats = catalog.prepare_features("killer", &killer);
+    assert!(killer_feats.len() >= 25, "killer catalog for {killer} should have add-ons + offerings, got {}", killer_feats.len());
+    let killer_scan = detector.scan(&f1080, &catalog, "killer", &killer, None);
+    assert!(killer_scan.center.is_some() && killer_scan.nodes.len() >= 10);
+
+    // 3. 4K (3840x2160) Prestige confirmation via confirm_prestige_normalized
+    let path_p = root.join("tests/fixtures/bloodweb/native_ready.png");
+    let mut img_p = image::open(path_p).unwrap().into_rgba8();
+    let (wp, hp) = img_p.dimensions();
+    for p in img_p.pixels_mut() {
+        p.0.swap(0, 2);
+    }
+    let frame_p_1080 = Frame::from_bgra(wp, hp, img_p.into_raw());
+    let frame_p_4k = resize_bgra(&frame_p_1080, 3840, 2160);
+    let scan_4k = detector.scan(&frame_p_4k, &catalog, "survivor", "", None);
+    let c4k = scan_4k.center.expect("must detect 4K Prestige center");
+    assert_eq!(scan_4k.nodes.first().map(|n| n.state), Some(BwNodeState::Prestige));
+    assert!(
+        detector.confirm_prestige_normalized(&frame_p_4k, c4k),
+        "confirm_prestige_normalized must confirm 4K Prestige center"
+    );
+    let blank_4k = Frame::from_bgra(3840, 2160, vec![12u8; 3840 * 2160 * 4]);
+    assert!(!detector.confirm_prestige_normalized(&blank_4k, c4k));
+}
+
+#[test]
+fn pyramid_missing_center_scan_is_fast_and_settle_ignores_filler_flicker() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let detector = BloodwebDetector::load(root);
+    let catalog = IconCatalog::load(root);
+
+    // 1. Missing-center 1080p frame (level-up animation / non-Bloodweb lobby):
+    //    With 2x coarse-to-fine pyramid + integral image + 8-lane NCC, scanning ALL 34 templates
+    //    must take milliseconds instead of 8-10 seconds!
+    let mut raw = vec![0u8; 1920 * 1080 * 4];
+    for (i, px) in raw.chunks_exact_mut(4).enumerate() {
+        let v = ((i * 37) % 180) as u8;
+        px[0] = v;
+        px[1] = v.wrapping_add(11);
+        px[2] = v.wrapping_add(23);
+        px[3] = 255;
+    }
+    let noisy_1080 = Frame::from_bgra(1920, 1080, raw);
+    let t0 = Instant::now();
+    let miss = detector.scan(&noisy_1080, &catalog, "survivor", "", None);
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert!(miss.center.is_none());
+    let max_ms = if cfg!(debug_assertions) { 3000 } else { 1200 };
+    assert!(
+        elapsed_ms <= max_ms,
+        "missing-center 1080p scan took {elapsed_ms}ms (limit {max_ms}ms)"
+    );
+
+    // 2. `new_level_settled_match` ignores irrelevant filler flicker while rejecting priority changes!
+    let mut cfg = Config::default();
+    cfg.bw_priorities_by_char.insert(cfg.char_key(), vec!["prio_cake".into()]);
+    let mk_node = |id, x, y, icon_id: Option<&str>| BwNode {
+        id,
+        x,
+        y,
+        radius: 34,
+        ring: 1,
+        state: BwNodeState::Available,
+        icon_id: icon_id.map(str::to_string),
+        icon_name: String::new(),
+        icon_score: 0.8,
+        rarity: "brown".into(),
+        is_event: false,
+        is_perk: false,
+        gold_score: 1.0,
+        red_score: 0.0,
+    };
+    let a = BwScanSummary {
+        center: Some((680, 530, 40)),
+        nodes: vec![mk_node(0, 680, 530, None), mk_node(1, 780, 530, Some("filler_a"))],
+        edges: vec![(0, 1)],
+        chosen_id: None,
+        route: Vec::new(),
+        reason: String::new(),
+    };
+    let mut b_filler_flicker = a.clone();
+    b_filler_flicker.nodes[1].icon_id = None;
+    assert!(
+        new_level_settled_match(&a, &b_filler_flicker, &cfg),
+        "irrelevant filler icon flicker must not stall new-level settlement"
+    );
+    let mut b_prio_changed = a.clone();
+    b_prio_changed.nodes[1].icon_id = Some("prio_cake".into());
+    assert!(
+        !new_level_settled_match(&a, &b_prio_changed, &cfg),
+        "priority item appearing must require another settle frame"
+    );
+}
+
+#[test]
+fn catalog_glyph_extraction_covers_all_items_and_level45_chroma_suppressed_nodes() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let catalog = IconCatalog::load(root);
+    let detector = BloodwebDetector::load(root);
+
+    // 1. Every single catalog icon (including low-contrast transparent icons like Cracked Turtle Egg,
+    //    Bloody Party Streamers, Gel Dressings) MUST extract a valid glyph feature!
+    let mut missing = Vec::new();
+    for item in &catalog.items {
+        let p = root.join(&item.image);
+        if let Ok(img) = image::open(&p) {
+            if extract_glyph_from_rgba(&img.to_rgba8()).is_none() {
+                missing.push(item.name.clone());
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "All catalog icons must extract valid glyph features; missing: {:?}",
+        missing
+    );
+
+    // 2. Real 10.3.0 Level 45 screenshot: previously missed green/blue/pink gradient nodes
+    //    Focus Lens (841, 386) and Braided Bauble (846, 685) MUST now be recognized!
+    let path45 = root.join("tests/fixtures/bloodweb/10_3_0_level45.png");
+    let mut img45 = image::open(path45).unwrap().into_rgba8();
+    let (w45, h45) = img45.dimensions();
+    for p in img45.pixels_mut() {
+        p.0.swap(0, 2);
+    }
+    let f45 = Frame::from_bgra(w45, h45, img45.into_raw());
+    let scan45 = detector.scan(&f45, &catalog, "survivor", "", None);
+    let focus = scan45
+        .nodes
+        .iter()
+        .find(|n| (n.x - 841).abs() <= 10 && (n.y - 386).abs() <= 10)
+        .expect("Focus Lens node at (841, 386)");
+    assert!(
+        focus.icon_id.is_some() && focus.icon_name.to_lowercase().contains("focus lens"),
+        "Focus Lens at (841, 386) must be recognized after chroma suppression, got {:?} ({})",
+        focus.icon_id,
+        focus.icon_name
+    );
+    let bauble = scan45
+        .nodes
+        .iter()
+        .find(|n| (n.x - 846).abs() <= 10 && (n.y - 685).abs() <= 10)
+        .expect("Braided Bauble node at (846, 685)");
+    assert!(
+        bauble.icon_id.is_some() && bauble.icon_name.to_lowercase().contains("braided bauble"),
+        "Braided Bauble at (846, 685) must be recognized after chroma suppression, got {:?} ({})",
+        bauble.icon_id,
+        bauble.icon_name
+    );
+}
+
+#[test]
+fn outlined_badge_never_falsely_marks_offerings_or_medkits_as_addon() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let catalog = IconCatalog::load(root);
+    let side = 140u32;
+    let cx = 70i32;
+    let cy = 70i32;
+    let base_r = 40i32;
+
+    // Composite real catalog offerings/items onto a dark Bloodweb tile + bright gold Available ring
+    // and confirm outlined_node_badge NEVER falsely returns AddOn!
+    let targets = [
+        "Survivor Pudding",
+        "Memento Mori",
+        "Bloody Party Streamers",
+        "Ranger Med-Kit",
+        "Escape! Cake",
+        "Jigsaw Piece",
+    ];
+    let mut tested = 0usize;
+    for item in &catalog.items {
+        if !targets.iter().any(|t| item.name.contains(t)) {
+            continue;
+        }
+        let p = root.join(&item.image);
+        let Ok(img) = image::open(&p) else { continue };
+        let resized = image::imageops::resize(&img.to_rgba8(), 68, 68, image::imageops::FilterType::Triangle);
+        let mut buf = vec![18u8; (side * side * 4) as usize];
+        // Draw gold Available ring around r = 34..39
+        for y in 0..side as i32 {
+            for x in 0..side as i32 {
+                let dx = (x - cx) as f32;
+                let dy = (y - cy) as f32;
+                let r = (dx * dx + dy * dy).sqrt();
+                let off = ((y as u32 * side + x as u32) * 4) as usize;
+                if (34.0..=39.0).contains(&r) {
+                    buf[off] = 65;
+                    buf[off + 1] = 195;
+                    buf[off + 2] = 242;
+                    buf[off + 3] = 255;
+                }
+            }
+        }
+        // Alpha-composite the offering/item icon centered at (cx, cy)
+        for (ix, iy, px) in resized.enumerate_pixels() {
+            let a = px[3] as f32 / 255.0;
+            if a <= 0.05 { continue; }
+            let x = (cx - 34 + ix as i32) as u32;
+            let y = (cy - 34 + iy as i32) as u32;
+            let off = ((y * side + x) * 4) as usize;
+            buf[off] = (buf[off] as f32 * (1.0 - a) + px[2] as f32 * a) as u8;
+            buf[off + 1] = (buf[off + 1] as f32 * (1.0 - a) + px[1] as f32 * a) as u8;
+            buf[off + 2] = (buf[off + 2] as f32 * (1.0 - a) + px[0] as f32 * a) as u8;
+            buf[off + 3] = 255;
+        }
+        let badge = outlined_node_badge(&Frame::from_bgra(side, side, buf), cx, cy, base_r);
+        assert_ne!(
+            badge,
+            NodeBadge::AddOn,
+            "Offering/item '{}' must NEVER falsely trigger NodeBadge::AddOn!",
+            item.name
+        );
+        tested += 1;
+    }
+    assert!(tested >= 5, "expected to test at least 5 offerings/medkits, tested {tested}");
+}
+
+#[test]
+fn prestige_watchdog_and_russian_reward_modal_tokens_never_stop_prematurely() {
+    // 1. Russian + English reward modal title & noisy "OK |" OCR tokens
+    for title in [
+        "РАЗБЛОКИРОВАНО",
+        "ОБЩИЕ НАВЫКИ РАЗБЛОКИРОВАНЫ",
+        "АМУЛЕТ РАЗБЛОКИРОВАН",
+        "НАГРАДА РАЗБЛОКИРОВАНА",
+        "ОТКРЫТО: ОКРОВАВЛЕННАЯ ОДЕЖДА",
+        "ПРЕСТИЖ 1",
+        "PERKS UNLOCKED",
+        "CHARM UNLOCKED",
+        "BLOOD-SOAKED OUTFIT",
+    ] {
+        assert!(is_reward_modal_title(title), "title '{title}' must be recognized as Prestige reward modal");
+    }
+    for tok in ["OK", "ОК", "OK |", "OK I", "OK 1", "OK l", "0K", "ПРОДОЛЖИТЬ", "ПРИНЯТЬ", "CONTINUE"] {
+        assert!(is_reward_ok_token(tok), "button token '{tok}' must be recognized as reward OK button");
+    }
+    assert!(!is_reward_ok_token("BLOODWEB"));
+    assert!(!is_reward_modal_title("МАГАЗИН"));
+
+    // 2. Post-Prestige watchdog sequence:
+    //    Level 50 -> 20 missing frames -> Prestige click -> 40 missing frames (12s) ->
+    //    Reward modal OK click -> 30 missing frames (8s) -> Level 1 fade-in with 3 avail=0 frames ->
+    //    Level 1 ready: MUST NEVER trip any stall limit!
+    let mut wd = BwLoopWatchdog::default();
+    let t0 = Instant::now();
+    for _ in 0..20 {
+        wd.missing_center_stalls += 1;
+        assert!(!wd.missing_center_exceeded(t0 + Duration::from_secs(2)));
+    }
+    wd.on_prestige_clicked(t0 + Duration::from_secs(3));
+    assert_eq!(wd.missing_center_stalls, 0);
+    for i in 0..60 {
+        wd.missing_center_stalls += 1;
+        // Even past 55 missing frames, within 24s post-Prestige window it must keep waiting!
+        assert!(
+            !wd.missing_center_exceeded(t0 + Duration::from_secs(3) + Duration::from_millis(i * 200)),
+            "post-Prestige animation wait must not stop at frame {i}"
+        );
+    }
+    // First reward modal OK clicked -> resets counters and refreshes wait budget for possible 2nd modal!
+    wd.on_reward_ok_clicked(t0 + Duration::from_secs(16));
+    assert_eq!(wd.missing_center_stalls, 0);
+    // Level 1 center fades in with 3 frames of avail_cnt == 0 before gold rings brighten:
+    for _ in 0..3 {
+        wd.on_center_seen(false, 0);
+        wd.no_avail_stalls += 1;
+        assert!(wd.no_avail_stalls < 40, "fresh Level 1 fade-in must not inherit prior missing-center count!");
+    }
+    // Level 1 ready!
+    wd.on_center_seen(false, 5);
+    wd.on_level_ready();
+    assert_eq!(wd.no_avail_stalls, 0);
+    assert!(wd.prestige_wait_since.is_none());
+}
+
+#[test]
+fn refresh_cached_web_rematches_locked_node_when_it_becomes_available() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let detector = BloodwebDetector::load(root);
+    let catalog = IconCatalog::load(root);
+    let path = root.join("tests/fixtures/bloodweb/10_3_0_level14.png");
+    let mut img = image::open(path).unwrap().into_rgba8();
+    let (w, h) = img.dimensions();
+    for p in img.pixels_mut() {
+        p.0.swap(0, 2);
+    }
+    let frame = Frame::from_bgra(w, h, img.into_raw());
+    let (mut cached, layout) = detector.scan_with_layout_hint(&frame, &catalog, "survivor", "", None, None, 100);
+    // Simulate the purple Flashlight at (680, 643) starting as dimmed Locked with icon_id = None,
+    // then transitioning to Available on the live frame!
+    let fl_idx = cached
+        .nodes
+        .iter()
+        .position(|n| (n.x - 680).abs() <= 8 && (n.y - 643).abs() <= 8)
+        .expect("flashlight node");
+    let expected_id = cached.nodes[fl_idx].icon_id.clone().expect("flashlight id");
+    cached.nodes[fl_idx].state = BwNodeState::Locked;
+    cached.nodes[fl_idx].icon_id = None;
+    cached.nodes[fl_idx].icon_name.clear();
+    cached.nodes[fl_idx].icon_score = 0.0;
+
+    let refreshed = detector
+        .refresh_cached_web_states_with_rematch(&frame, &cached, layout, 100, Some((&catalog, "survivor", "")))
+        .expect("cached refresh should succeed");
+    let updated = refreshed
+        .nodes
+        .iter()
+        .find(|n| (n.x - 680).abs() <= 8 && (n.y - 643).abs() <= 8)
+        .expect("updated flashlight node");
+    assert_eq!(updated.state, BwNodeState::Available);
+    assert_eq!(
+        updated.icon_id.as_deref(),
+        Some(expected_id.as_str()),
+        "Locked -> Available transition must re-match previously unrecognized node!"
+    );
+}
+
+#[test]
+fn prestige_hover_zoom_and_centered_medallion_stay_detected_without_early_release() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let detector = BloodwebDetector::load(root);
+    let path_p = root.join("tests/fixtures/bloodweb/native_ready.png");
+    let mut img_p = image::open(path_p).unwrap().into_rgba8();
+    let (wp, hp) = img_p.dimensions();
+    for p in img_p.pixels_mut() {
+        p.0.swap(0, 2);
+    }
+    let frame = Frame::from_bgra(wp, hp, img_p.into_raw());
+    let (cx, cy, r) = detector
+        .find_prestige_center_with_hint(&frame, None)
+        .expect("must detect 1080p prestige center");
+    let half = ((r as f32 * 3.0).round() as i32).max(110);
+    let roi_1x = frame.crop(cx - half, cy - half, half * 2, half * 2);
+    assert!(
+        detector.prestige_present_in_roi(&roi_1x, half, half, r),
+        "1.0x unhovered prestige medallion must be detected in hold ROI"
+    );
+
+    // Simulate DBD's 1.60x Prestige hover-zoom animation around center (cx, cy)
+    let zoomed_src = frame.crop(cx - 72, cy - 72, 144, 144);
+    let zoomed = resize_bgra(&zoomed_src, 230, 230);
+    let mut roi_zoom = vec![14u8; ((half * 2) * (half * 2) * 4) as usize];
+    let side = half * 2;
+    let ox = (side - 230) / 2;
+    let oy = (side - 230) / 2;
+    for y in 0..230i32 {
+        let dy = y + oy;
+        if dy < 0 || dy >= side { continue; }
+        for x in 0..230i32 {
+            let dx = x + ox;
+            if dx < 0 || dx >= side { continue; }
+            let (b, g, r_c) = zoomed.pixel_bgr(x as u32, y as u32);
+            let idx = ((dy * side + dx) * 4) as usize;
+            roi_zoom[idx] = b;
+            roi_zoom[idx + 1] = g;
+            roi_zoom[idx + 2] = r_c;
+            roi_zoom[idx + 3] = 255;
+        }
+    }
+    let roi_16x = Frame::from_bgra(side as u32, side as u32, roi_zoom);
+    assert!(
+        detector.prestige_present_in_roi(&roi_16x, half, half, r),
+        "1.60x hovered prestige medallion MUST stay detected so reactive hold never releases early!"
+    );
+
+    let blank_roi = Frame::from_bgra(side as u32, side as u32, vec![16u8; (side * side * 4) as usize]);
+    assert!(
+        !detector.prestige_present_in_roi(&blank_roi, half, half, r),
+        "blank post-prestige backdrop must NOT falsely report prestige medallion present"
+    );
+
+    // Verify mathematically exact dilated-block Cauchy-Schwarz prefilter never rejects a
+    // 1-px stroke shifted by ±1 px across a 4-px block boundary (x=15 -> x=16, y=15 -> y=16)!
+    let mut a = [0.0f32; 1024];
+    let mut b_x = [0.0f32; 1024];
+    let mut b_y = [0.0f32; 1024];
+    for i in 6..26 {
+        a[i * 32 + 15] = 1.0;
+        b_x[i * 32 + 16] = 1.0;
+        a[15 * 32 + i] = 1.0;
+        b_y[16 * 32 + i] = 1.0;
+    }
+    let na: f32 = a.iter().map(|v| v * v).sum();
+    let nbx: f32 = b_x.iter().map(|v| v * v).sum();
+    let nby: f32 = b_y.iter().map(|v| v * v).sum();
+    let abn = compute_block_norms_8x8(&a);
+    let bdx = compute_dilated_block_norms_8x8(&b_x);
+    let bdy = compute_dilated_block_norms_8x8(&b_y);
+    let mut bx_only = [0.0f32; 1024];
+    let mut ax_only = [0.0f32; 1024];
+    for i in 6..26 {
+        ax_only[i * 32 + 15] = 1.0;
+        bx_only[i * 32 + 16] = 1.0;
+    }
+    let nax: f32 = ax_only.iter().map(|v| v * v).sum();
+    let s_exact = best_dice_score(
+        &ax_only,
+        &compute_block_norms_8x8(&ax_only),
+        nax,
+        &bx_only,
+        &compute_dilated_block_norms_8x8(&bx_only),
+        nax,
+        0.95,
+    );
+    assert!(
+        s_exact >= 0.999,
+        "dilated-block Cauchy-Schwarz prefilter must NEVER reject shifted 1px cross-boundary stroke (got {s_exact})"
+    );
+    // Also verify upper bound >= true best_dice_score on mixed cross strokes
+    let sx = best_dice_score(&a, &abn, na, &b_x, &bdx, nbx, 0.0);
+    let sy = best_dice_score(&a, &abn, na, &b_y, &bdy, nby, 0.0);
+    assert!(sx > 0.5 && sy > 0.5);
+}
+
+#[test]
+fn winter_lobby_pale_cream_available_ring_and_locked_node_distinction() {
+    let side = 160u32;
+    let cx = 80i32;
+    let cy = 80i32;
+    let r = 28i32;
+    // Bright icy-blue winter snow lobby backdrop (BGR ~(140, 128, 118))
+    let mut avail_bgra = vec![0u8; (side * side * 4) as usize];
+    let mut locked_bgra = vec![0u8; (side * side * 4) as usize];
+    for y in 0..side as i32 {
+        for x in 0..side as i32 {
+            let d = (((x - cx) * (x - cx) + (y - cy) * (y - cy)) as f32).sqrt();
+            let idx = ((y as u32 * side + x as u32) * 4) as usize;
+            // Available node: dark icon interior + pale parchment-cream ring (S~24, V~168) + cool snow outside
+            let av = if d < r as f32 - 3.0 {
+                (52u8, 66u8, 48u8)
+            } else if (d - r as f32).abs() <= 2.2 {
+                (144u8, 165u8, 168u8) // pale cream gold over cool winter fog: S~26, H~28, V~168
+            } else {
+                (136u8, 126u8, 118u8) // bright icy snow fog
+            };
+            avail_bgra[idx..idx + 4].copy_from_slice(&[av.0, av.1, av.2, 255]);
+
+            // Locked node: dark interior + dark rim + same bright icy snow fog outside
+            let lk = if d < r as f32 - 2.5 {
+                (58u8, 70u8, 56u8)
+            } else if (d - r as f32).abs() <= 2.5 {
+                (28u8, 28u8, 30u8)
+            } else {
+                (136u8, 126u8, 118u8)
+            };
+            locked_bgra[idx..idx + 4].copy_from_slice(&[lk.0, lk.1, lk.2, 255]);
+        }
+    }
+    let f_avail = Frame::from_bgra(side, side, avail_bgra);
+    let f_locked = Frame::from_bgra(side, side, locked_bgra);
+    let (r_av, g_av) = BloodwebDetector::ring_fractions(&f_avail, cx, cy, r);
+    let (r_lk, g_lk) = BloodwebDetector::ring_fractions(&f_locked, cx, cy, r);
+    assert_eq!(
+        node_ring_state(r_av, g_av),
+        BwNodeState::Available,
+        "pale cream Available ring over bright winter snow fog must classify as Available (r={r_av}, g={g_av})"
+    );
+    assert_eq!(
+        node_ring_state(r_lk, g_lk),
+        BwNodeState::Locked,
+        "dark-rimmed Locked node over bright winter snow fog must stay Locked (r={r_lk}, g={g_lk})"
+    );
+}

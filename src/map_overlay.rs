@@ -807,6 +807,7 @@ impl MapCatalog {
         best.map(|(_, e)| e)
     }
 
+    #[cfg(test)]
     pub fn match_ocr(&self, lines: &[String], preferred_creator: &str) -> Option<&MapEntry> {
         self.match_ocr_filtered(lines, preferred_creator, &[])
     }

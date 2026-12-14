@@ -10,11 +10,7 @@ use tiny_skia::{
 };
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
-    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
-    HBITMAP, HDC, HGDIOBJ,
-};
+use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
@@ -673,40 +669,13 @@ struct WinSlot {
     h: i32,
     last_opacity: u8,
     last_pixmap: Option<Arc<Pixmap>>,
-    // Cached GDI DIB section per overlay window (zero per-frame CreateDIBSection / SelectObject churn!)
-    cached_dc: HDC,
-    cached_hbm: HBITMAP,
-    cached_old_hbm: HGDIOBJ,
-    cached_bits: *mut core::ffi::c_void,
-    cached_w: i32,
-    cached_h: i32,
+    // RAII cached GDI DIB section per overlay window (zero per-frame CreateDIBSection / SelectObject churn!)
+    cached_dib: Option<crate::win_gdi::CachedDib>,
 }
 
 impl WinSlot {
-    unsafe fn free_dib(&mut self) {
-        if !self.cached_dc.is_invalid() && !self.cached_old_hbm.is_invalid() {
-            SelectObject(self.cached_dc, self.cached_old_hbm);
-            self.cached_old_hbm = HGDIOBJ::default();
-        }
-        if !self.cached_hbm.is_invalid() {
-            let _ = DeleteObject(self.cached_hbm);
-            self.cached_hbm = HBITMAP::default();
-        }
-        if !self.cached_dc.is_invalid() {
-            let _ = DeleteDC(self.cached_dc);
-            self.cached_dc = HDC::default();
-        }
-        self.cached_bits = std::ptr::null_mut();
-        self.cached_w = 0;
-        self.cached_h = 0;
-    }
-}
-
-impl Drop for WinSlot {
-    fn drop(&mut self) {
-        unsafe {
-            self.free_dib();
-        }
+    fn free_dib(&mut self) {
+        self.cached_dib = None;
     }
 }
 
@@ -878,12 +847,7 @@ fn run_overlay_thread(
                         h: 64,
                         last_opacity: 0,
                         last_pixmap: None,
-                        cached_dc: HDC::default(),
-                        cached_hbm: HBITMAP::default(),
-                        cached_old_hbm: HGDIOBJ::default(),
-                        cached_bits: std::ptr::null_mut(),
-                        cached_w: 0,
-                        cached_h: 0,
+                        cached_dib: None,
                     },
                 );
             }
@@ -966,7 +930,11 @@ fn run_overlay_thread(
                             slot.visible = false;
                         }
                         // Reclaim large GDI DIB / RGBA buffers (e.g. 8-33 MB BloodwebPreview / Map) on hide.
-                        if (slot.cached_w as i64) * (slot.cached_h as i64) >= 256 * 256 {
+                        if slot
+                            .cached_dib
+                            .as_ref()
+                            .is_some_and(|d| (d.width() as i64) * (d.height() as i64) >= 256 * 256)
+                        {
                             slot.free_dib();
                             slot.last_pixmap = None;
                         }
@@ -987,9 +955,10 @@ fn run_overlay_thread(
                     if let Some(pm) = upd.pixmap {
                         let nw = pm.width() as i32;
                         let nh = pm.height() as i32;
-                        let pixels_same = slot.cached_w == nw
-                            && slot.cached_h == nh
-                            && !slot.cached_bits.is_null()
+                        let pixels_same = slot
+                            .cached_dib
+                            .as_ref()
+                            .is_some_and(|d| d.width() == nw && d.height() == nh)
                             && slot.last_pixmap.as_ref().is_some_and(|prev| {
                                 Arc::ptr_eq(prev, &pm) || prev.data() == pm.data()
                             });
@@ -1189,77 +1158,51 @@ unsafe fn push_pixmap_to_layered_window(
         return Ok(());
     }
 
-    let hdc_screen = GetDC(HWND(std::ptr::null_mut()));
-    if hdc_screen.is_invalid() {
+    let Some(screen) = crate::win_gdi::ScreenDc::acquire() else {
         return Err(windows::core::Error::from_win32());
-    }
+    };
 
-    if slot.cached_w != w || slot.cached_h != h || slot.cached_dc.is_invalid() || slot.cached_hbm.is_invalid() || slot.cached_bits.is_null() {
+    let needs_realloc = slot
+        .cached_dib
+        .as_ref()
+        .is_none_or(|d| d.width() != w || d.height() != h);
+    if needs_realloc {
         slot.free_dib();
         write_pixels = true;
-        let hdc_mem = CreateCompatibleDC(hdc_screen);
-        if !hdc_mem.is_invalid() {
-            let mut bi = BITMAPINFO::default();
-            bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            bi.bmiHeader.biWidth = w;
-            bi.bmiHeader.biHeight = -h; // top-down DIB
-            bi.bmiHeader.biPlanes = 1;
-            bi.bmiHeader.biBitCount = 32;
-            bi.bmiHeader.biCompression = BI_RGB.0;
-            let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
-            if let Ok(hbm) = CreateDIBSection(hdc_mem, &bi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) {
-                if !bits_ptr.is_null() {
-                    let old_hbm = SelectObject(hdc_mem, hbm);
-                    slot.cached_dc = hdc_mem;
-                    slot.cached_hbm = hbm;
-                    slot.cached_old_hbm = old_hbm;
-                    slot.cached_bits = bits_ptr;
-                    slot.cached_w = w;
-                    slot.cached_h = h;
-                } else {
-                    let _ = DeleteObject(hbm);
-                    let _ = DeleteDC(hdc_mem);
-                }
-            } else {
-                let _ = DeleteDC(hdc_mem);
-            }
-        }
+        slot.cached_dib = crate::win_gdi::CachedDib::create(&screen, w, h);
     }
 
-    let result = if !slot.cached_dc.is_invalid() && !slot.cached_hbm.is_invalid() && !slot.cached_bits.is_null() {
-        if write_pixels {
-            // tiny-skia stores premultiplied RGBA; Win32 UpdateLayeredWindow expects premultiplied BGRA.
-            // 32-bit word swizzle swaps R and B in-place so LLVM auto-vectorizes cleanly.
-            let src = pm.data();
-            let dst = std::slice::from_raw_parts_mut(slot.cached_bits as *mut u32, (w * h) as usize);
-            for (s, d) in src.chunks_exact(4).zip(dst.iter_mut()) {
-                let rgba = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
-                *d = (rgba & 0xFF00_FF00) | ((rgba & 0x00FF_0000) >> 16) | ((rgba & 0x0000_00FF) << 16);
-            }
-        }
-        let pt_dst = POINT { x, y };
-        let sz = SIZE { cx: w, cy: h };
-        let pt_src = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: opacity,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        UpdateLayeredWindow(
-            slot.hwnd,
-            hdc_screen,
-            Some(&pt_dst),
-            Some(&sz),
-            slot.cached_dc,
-            Some(&pt_src),
-            COLORREF(0),
-            Some(&blend),
-            ULW_ALPHA,
-        )
-    } else {
-        Err(windows::core::Error::from_win32())
+    let Some(dib) = slot.cached_dib.as_mut() else {
+        return Err(windows::core::Error::from_win32());
     };
-    ReleaseDC(HWND(std::ptr::null_mut()), hdc_screen);
-    result
+    if write_pixels {
+        // tiny-skia stores premultiplied RGBA; Win32 UpdateLayeredWindow expects premultiplied BGRA.
+        // 32-bit word swizzle swaps R and B in-place so LLVM auto-vectorizes cleanly.
+        let src = pm.data();
+        let dst = dib.pixels_u32_mut();
+        for (s, d) in src.chunks_exact(4).zip(dst.iter_mut()) {
+            let rgba = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+            *d = (rgba & 0xFF00_FF00) | ((rgba & 0x00FF_0000) >> 16) | ((rgba & 0x0000_00FF) << 16);
+        }
+    }
+    let pt_dst = POINT { x, y };
+    let sz = SIZE { cx: w, cy: h };
+    let pt_src = POINT { x: 0, y: 0 };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: opacity,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    UpdateLayeredWindow(
+        slot.hwnd,
+        screen.raw(),
+        Some(&pt_dst),
+        Some(&sz),
+        dib.dc(),
+        Some(&pt_src),
+        COLORREF(0),
+        Some(&blend),
+        ULW_ALPHA,
+    )
 }

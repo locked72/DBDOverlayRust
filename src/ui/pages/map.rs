@@ -18,7 +18,7 @@ impl DbdSuiteApp {
         let mut start_bulk_creator: Option<String> = None;
 
         {
-            let mut s = self.shared.lock().unwrap();
+            let mut s = self.shared.write_or_recover();
 
             // Status & quick actions bar
             surface_card(ui, |ui| {
@@ -426,14 +426,14 @@ impl DbdSuiteApp {
             refresh_map_index(&self.shared, true);
         }
         if let Some(creator) = start_bulk_creator {
-            let entries = self.shared.lock().unwrap().map_catalog.entries_for_creator(&creator);
+            let entries = self.shared.read_or_recover().map_catalog.entries_for_creator(&creator);
             let total = entries.len();
             if total > 0 {
                 let done = Arc::new(AtomicUsize::new(0));
                 let errors = Arc::new(AtomicUsize::new(0));
                 let cancel = Arc::new(AtomicBool::new(false));
                 let my_run_id = {
-                    let mut s = self.shared.lock().unwrap();
+                    let mut s = self.shared.write_or_recover();
                     s.bulk_dl.cancel.store(true, Ordering::Relaxed);
                     let next_id = s.bulk_dl.run_id.wrapping_add(1).max(1);
                     s.bulk_dl = BulkDownloadState {
@@ -462,7 +462,7 @@ impl DbdSuiteApp {
                                 if c.load(Ordering::Relaxed) {
                                     break;
                                 }
-                                let next = { q.lock().unwrap().pop() };
+                                let next = { q.lock_or_recover().pop() };
                                 let Some(entry) = next else { break };
                                 if MapCatalog::download_or_cached_map(&entry).is_err() {
                                     e.fetch_add(1, Ordering::Relaxed);
@@ -478,7 +478,7 @@ impl DbdSuiteApp {
                     let d_final = done.load(Ordering::Relaxed);
                     let e_final = errors.load(Ordering::Relaxed);
                     let cancelled = cancel.load(Ordering::Relaxed);
-                    let mut s = sh.lock().unwrap();
+                    let mut s = sh.write_or_recover();
                     s.map_catalog.refresh_cached_counts();
                     if s.bulk_dl.run_id == my_run_id {
                         s.bulk_dl.active = false;

@@ -3,6 +3,7 @@
 //! The main settings window uses native DWM blur (`glass_scene::caption`), so dragging or focusing
 //! the settings menu never interferes with overlay optics or Z-order.
 
+use crate::sync_util::MutexExt;
 use crate::glass_scene::{
     collect_backing_layers, covers_surfaces, find_backing_window, Source, SourceKind, Surface,
 };
@@ -163,7 +164,7 @@ impl OpticalHost {
     /// Initializes the native D3D11 + DirectComposition render thread immediately at app boot
     /// in parallel with catalog loading (~20 ms startup, zero external processes).
     pub fn prewarm(self: &Arc<Self>) {
-        let mut r = self.request.lock().unwrap();
+        let mut r = self.request.lock_or_recover();
         if !r.started {
             r.enabled = true;
             r.started = true;
@@ -183,7 +184,7 @@ impl OpticalHost {
     }
 
     pub fn record(&self, id: OverlayId, shapes: &[Surface], x: i32, y: i32, visible: bool) -> bool {
-        let mut map = self.shapes.lock().unwrap();
+        let mut map = self.shapes.lock_or_recover();
         let changed = if visible && !shapes.is_empty() {
             let next = (shapes.to_vec(), x, y);
             if map.get(&id) == Some(&next) {
@@ -204,7 +205,7 @@ impl OpticalHost {
 
     fn active_skip_hwnds(&self) -> Vec<isize> {
         let now = Instant::now();
-        let mut map = self.uncapturable.lock().unwrap();
+        let mut map = self.uncapturable.lock_or_recover();
         map.retain(|_, until| *until > now);
         map.keys().copied().collect()
     }
@@ -251,11 +252,11 @@ impl OpticalHost {
     /// NEVER slip above TeammatePerks or Map and cause flickering!
     fn active_overlay_surfaces(&self) -> (Vec<Surface>, Option<HWND>) {
         let (out, visible_hwnds) = {
-            let shapes = self.shapes.lock().unwrap();
+            let shapes = self.shapes.lock_or_recover();
             if shapes.is_empty() {
                 return (Vec::new(), None);
             }
-            let hwnds = self.overlay_hwnds.lock().unwrap();
+            let hwnds = self.overlay_hwnds.lock_or_recover();
             let mut out = Vec::new();
             let mut visible_hwnds = Vec::new();
             for &raw in hwnds.values() {
@@ -396,7 +397,7 @@ impl OpticalHost {
         // Bridge transient 1-frame `GetForegroundWindow() == NULL` during DWM/ReShade focus switches
         // (400ms grace matching `capture::is_dbd_foreground`) so Liquid Glass never flashes to wallpaper!
         let dbd_is_fg = {
-            let mut last = self.last_dbd_fg.lock().unwrap();
+            let mut last = self.last_dbd_fg.lock_or_recover();
             if let Some(g) = game {
                 if !fg.0.is_null() && g.hwnd == fg.0 as isize {
                     *last = Some((g.hwnd, Instant::now()));
@@ -473,7 +474,7 @@ impl OpticalHost {
             };
             let top_raw = unsafe { GetTopWindow(None) }.map_or(0, |h| h.0 as isize);
             let cached_hit = if !force_fresh_desktop && skip.is_empty() {
-                let cache = self.desktop_cache.lock().unwrap();
+                let cache = self.desktop_cache.lock_or_recover();
                 let valid = cache.at.is_some_and(|t| t.elapsed() < Duration::from_millis(250))
                     && cache.fg == fg_raw
                     && cache.fg_rect == fg_rect
@@ -496,7 +497,7 @@ impl OpticalHost {
                 layers
             } else {
                 let collected = collect_backing_layers(plane, &surfaces, &skip);
-                let mut cache = self.desktop_cache.lock().unwrap();
+                let mut cache = self.desktop_cache.lock_or_recover();
                 cache.fg = fg_raw;
                 cache.fg_rect = fg_rect;
                 cache.top_hwnd = top_raw;
@@ -534,7 +535,7 @@ impl OpticalHost {
     ) {
         // Fast path when optical glass is disabled (e.g. Graphite theme): zero Win32 calls at 60 Hz!
         if !enabled {
-            let mut r = self.request.lock().unwrap();
+            let mut r = self.request.lock_or_recover();
             if !r.enabled && r.scene.is_none() {
                 return;
             }
@@ -558,7 +559,7 @@ impl OpticalHost {
             0
         };
         {
-            let r = self.request.lock().unwrap();
+            let r = self.request.lock_or_recover();
             let params_same = r.enabled == enabled && r.excluded == excluded && r.game == game;
             if params_same && r.material == material && r.started && !r.failed && r.last_shapes_gen == cur_gen {
                 if !has_shapes && r.scene.is_none() {
@@ -584,7 +585,7 @@ impl OpticalHost {
             None
         };
 
-        let mut r = self.request.lock().unwrap();
+        let mut r = self.request.lock_or_recover();
         r.last_shapes_gen = cur_gen;
         r.last_fg = fg_raw;
         r.last_build_at = Some(Instant::now());
@@ -618,7 +619,7 @@ impl OpticalHost {
         impl Drop for RunGuard {
             fn drop(&mut self) {
                 let respawn = {
-                    let mut r = self.0.request.lock().unwrap();
+                    let mut r = self.0.request.lock_or_recover();
                     if r.enabled && !r.failed {
                         // Re-enabled while tearing down: keep `started = true` and spawn cleanly now.
                         true
@@ -640,7 +641,7 @@ impl OpticalHost {
             &self.wake,
             |win_event_dirty| {
                 let (enabled, excluded, game, material, changed, epoch, existing_scene) = {
-                    let mut r = self.request.lock().unwrap();
+                    let mut r = self.request.lock_or_recover();
                     if !r.enabled {
                         return (false, None, r.material, false);
                     }
@@ -671,11 +672,11 @@ impl OpticalHost {
                 (enabled, existing_scene, material, changed)
             },
             |status| {
-                *self.status.lock().unwrap() = status.clone();
+                *self.status.lock_or_recover() = status.clone();
                 crate::log_step(&format!("Liquid Glass: {status}"));
             },
             |err| {
-                *self.error.lock().unwrap() = Some(err);
+                *self.error.lock_or_recover() = Some(err);
                 if let Ok(mut r) = self.request.lock() {
                     r.failed = true;
                 }

@@ -14,7 +14,7 @@ impl DbdSuiteApp {
             ),
         );
         {
-            let mut s = self.shared.lock().unwrap();
+            let mut s = self.shared.write_or_recover();
 
             section_label(ui, lang.t("ТАЙМЕР ПОГОНИ", "CHASE TIMER"));
             surface_card(ui, |ui| {

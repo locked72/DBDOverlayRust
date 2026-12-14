@@ -62,6 +62,7 @@ pub enum HexFontStyle {
 }
 
 impl HexFontStyle {
+    #[cfg(test)]
     pub const ALL: [Self; 4] = [Self::Gothic, Self::Tactical, Self::Modern, Self::Mono];
 
     pub fn label(self, lang: UiLang) -> &'static str {

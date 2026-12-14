@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-build-and-lint:
+    name: Windows Release Lint & Build
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check zero rustc warnings & Clippy (correctness, suspicious, perf)
+        run: cargo clippy --release --locked -- --no-deps -D warnings -A clippy::all -D clippy::correctness -D clippy::suspicious -D clippy::perf
+
+      # Note: Full unit/regression tests (`build.ps1 -Test`) embed local gameplay screenshot
+      # fixtures under gitignored `tests/fixtures/` via `include_bytes!` and are executed
+      # locally before release builds.
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Verify built executable exists
+        shell: pwsh
+        run: |
+          $exe = "target/release/DBDOverlaySuite.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Expected binary missing: $exe"
+          }
+          $item = Get-Item $exe
+          Write-Host ("Built {0} ({1:N2} MB)" -f $item.Name, ($item.Length / 1MB))

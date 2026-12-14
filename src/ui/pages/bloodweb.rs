@@ -83,13 +83,13 @@ impl DbdSuiteApp {
         let palette = ui_palette(ui);
         let lang = current_lang(ctx);
         let (start_label, stop_label) = {
-            let s = self.shared.lock().unwrap();
+            let s = self.shared.read_or_recover();
             (
                 s.cfg.action_label("bw_start_pause", lang.t("Запустить", "Start")),
                 s.cfg.action_label("bw_stop", lang.t("Остановить", "Stop")),
             )
         };
-        let bw_status = self.bw_ctrl.lock().unwrap().status.lock().unwrap().clone();
+        let bw_status = self.bw_ctrl.lock_or_recover().status.lock_or_recover().clone();
 
         // Compact header + live Run/Stop bar
         surface_card(ui, |ui| {
@@ -100,13 +100,13 @@ impl DbdSuiteApp {
                     primary_button(ui, &start_label, Vec2::new(140.0, 32.0)).clicked()
                 };
                 if clicked {
-                    let mut ctrl = self.bw_ctrl.lock().unwrap();
+                    let mut ctrl = self.bw_ctrl.lock_or_recover();
                     if ctrl.is_running() {
                         ctrl.stop("Остановлено пользователем");
                     } else {
                         let sh = self.shared.clone();
                         let provider: Arc<dyn Fn() -> Config + Send + Sync> =
-                            Arc::new(move || sh.lock().unwrap().cfg.clone());
+                            Arc::new(move || sh.read_or_recover().cfg.clone());
                         ctrl.start(provider, self.bw_catalog.clone(), self.bw_detector.clone());
                     }
                 }
@@ -145,7 +145,7 @@ impl DbdSuiteApp {
         // Compact 3-row parameters card (~125px total height so Priority Queue & Icon Library get 70%+ of the screen!)
         let mut changed = false;
         let (role, character, current_prios) = {
-            let mut s = self.shared.lock().unwrap();
+            let mut s = self.shared.write_or_recover();
             surface_card(ui, |ui| {
                 // Row 1: Role (+ Killer picker) on left, Strategy on right
                 let split_strategy = ui.available_width() < 840.0;
@@ -374,7 +374,7 @@ impl DbdSuiteApp {
                                     if !current_prios.is_empty()
                                         && secondary_button(ui, lang.t("Очистить", "Clear"), Vec2::new(0.0, 22.0)).clicked()
                                     {
-                                        let mut s = self.shared.lock().unwrap();
+                                        let mut s = self.shared.write_or_recover();
                                         let ck = s.cfg.char_key();
                                         s.cfg.bw_priorities_by_char.remove(&ck);
                                         self.bw_drag_idx = None;
@@ -803,7 +803,7 @@ impl DbdSuiteApp {
 
                             if let Some((from_idx, insert_before)) = commit_reorder {
                                 self.bw_drag_idx = None;
-                                let mut s = self.shared.lock().unwrap();
+                                let mut s = self.shared.write_or_recover();
                                 let ck = s.cfg.char_key();
                                 let list = s.cfg.bw_priorities_by_char.entry(ck).or_default();
                                 if reorder_priority_item(list, from_idx, insert_before) {
@@ -811,7 +811,7 @@ impl DbdSuiteApp {
                                 }
                             } else if let Some(idx) = remove_idx {
                                 self.bw_drag_idx = None;
-                                let mut s = self.shared.lock().unwrap();
+                                let mut s = self.shared.write_or_recover();
                                 let ck = s.cfg.char_key();
                                 let list = s.cfg.bw_priorities_by_char.entry(ck).or_default();
                                 if idx < list.len() {
@@ -1028,7 +1028,7 @@ impl DbdSuiteApp {
                             });
 
                             if let Some(id) = toggle_id {
-                                let mut s = self.shared.lock().unwrap();
+                                let mut s = self.shared.write_or_recover();
                                 let ck = s.cfg.char_key();
                                 let list = s.cfg.bw_priorities_by_char.entry(ck).or_default();
                                 if let Some(pos) = list.iter().position(|x| x == &id) {

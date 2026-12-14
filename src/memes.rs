@@ -175,6 +175,7 @@ impl ChaseTimerState {
             || !self.history.is_empty()
     }
 
+    #[cfg(test)]
     pub fn last_breakdown_label(&self, show_ms: bool) -> Option<String> {
         self.last_breakdown_label_lang(show_ms, crate::config::UiLang::Ru)
     }
@@ -296,12 +297,7 @@ pub fn render_chase_timer_overlay(cfg: &Config, ct: &ChaseTimerState) -> Pixmap 
     pm
 }
 
-/// Exact DBD bottom-anchored HUD Y formula (matches `ds_tracker.rs` and `teammate_perks.rs` at 70%..100% HUD scale!)
-fn hud_y_px(ref_y: f32, frame_h: f32, hud_scale_pct: i32) -> f32 {
-    let hud_s = (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15);
-    let res_k = frame_h / REF_HEIGHT;
-    (1075.0 - hud_s * (1075.0 - ref_y)) * res_k
-}
+use crate::cv_util::hud_y_px;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum LocalHealth {

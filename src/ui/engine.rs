@@ -49,7 +49,7 @@ fn roi_diff_signature(frame: &Frame) -> u64 {
 
 pub(in crate::ui) fn run_engine_loop(
     host: OverlayHost,
-    shared: Arc<Mutex<SharedRuntime>>,
+    shared: Arc<RwLock<SharedRuntime>>,
     root: PathBuf,
     bw_catalog: Arc<IconCatalog>,
     bw_detector: Arc<BloodwebDetector>,
@@ -61,7 +61,7 @@ pub(in crate::ui) fn run_engine_loop(
     // Pre-warm Bloodweb icon catalog features on startup so the first Bloodweb scan starts instantly!
     {
         let (role, ch) = {
-            let s = shared.lock().unwrap();
+            let s = shared.read_or_recover();
             (s.cfg.bw_role.clone(), s.cfg.bw_character.clone())
         };
         bw_catalog.prewarm_features(role, ch);
@@ -119,7 +119,7 @@ pub(in crate::ui) fn run_engine_loop(
             // 1. Commit fast icon presence IMMEDIATELY before running slow multi-language WinRT OCR
             //    so >850ms OCR latency on `rising_edge` can NEVER break `present_streak`!
             {
-                let mut s = hex_shared.lock().unwrap();
+                let mut s = hex_shared.write_or_recover();
                 if current(&s) && frame.captured_at.elapsed() <= Duration::from_millis(1200)
                     && s.hex.observe_positioned(frame.captured_at, signal, None)
                 {
@@ -165,7 +165,7 @@ pub(in crate::ui) fn run_engine_loop(
                     last_notice_sig = notice_sig;
                     // `ru_en = false` enables ALL installed Windows OCR languages (DE/FR/ES/IT/PT/PL/TR/UK/JA/KO/ZH/TH + RU/EN)!
                     let lines = ocr.get_or_insert_with(WinOcr::new).recognize_positioned(roi, false);
-                    let mut s = hex_shared.lock().unwrap();
+                    let mut s = hex_shared.write_or_recover();
                     if current(&s) && frame.captured_at.elapsed() <= Duration::from_millis(2400)
                         && s.hex.apply_ocr_lines(signal, &lines)
                     {
@@ -273,6 +273,7 @@ pub(in crate::ui) fn run_engine_loop(
     let mut fast_retry_used = false;
     let mut last_endgame_sig: Option<(u64, u64, u64, Instant)> = None;
     let mut last_intro_sig: Option<(u64, u64, u64, Instant)> = None;
+    let mut overlay_caches = OverlayRenderCaches::default();
 
     loop {
         let mut hud_overlays_dirty = false;
@@ -283,28 +284,28 @@ pub(in crate::ui) fn run_engine_loop(
         // 1. Apply any user overlay drags from Edit Mode
         let moved = host.take_moved();
         if !moved.is_empty() {
-            if let Ok(mut s) = shared.lock() {
-                let safe_coord = |v: i32| if v == -1 { -2 } else { v };
-                for (id, x, y) in moved {
-                    let (sx, sy) = (safe_coord(x), safe_coord(y));
-                    match id {
-                        OverlayId::Timer => { s.cfg.timer.x = sx; s.cfg.timer.y = sy; }
-                        OverlayId::ChaseTimer => { s.cfg.chase_timer.x = sx; s.cfg.chase_timer.y = sy; }
-                        OverlayId::Map => { s.cfg.map.x = sx; s.cfg.map.y = sy; s.cfg.map_corner_preset = 0; }
-                        OverlayId::Ds => { s.cfg.ds.x = sx; s.cfg.ds.y = sy; s.cfg.ds_position_mode = 2; }
-                        OverlayId::TeammatePerks => { s.cfg.teammate_perks.x = sx; s.cfg.teammate_perks.y = sy; }
-                        OverlayId::Streak => { s.cfg.streak.x = sx; s.cfg.streak.y = sy; s.cfg.streak_anchor_right = false; }
-                        OverlayId::HexTracker => { s.cfg.hex_x = sx; s.cfg.hex_y = sy; }
-                        OverlayId::Crosshair | OverlayId::BloodwebPreview => {}
-                    }
+            let mut s = shared.write_or_recover();
+            let safe_coord = |v: i32| if v == -1 { -2 } else { v };
+            for (id, x, y) in moved {
+                let (sx, sy) = (safe_coord(x), safe_coord(y));
+                match id {
+                    OverlayId::Timer => { s.cfg.timer.x = sx; s.cfg.timer.y = sy; }
+                    OverlayId::ChaseTimer => { s.cfg.chase_timer.x = sx; s.cfg.chase_timer.y = sy; }
+                    OverlayId::Map => { s.cfg.map.x = sx; s.cfg.map.y = sy; s.cfg.map_corner_preset = 0; }
+                    OverlayId::Ds => { s.cfg.ds.x = sx; s.cfg.ds.y = sy; s.cfg.ds_position_mode = 2; }
+                    OverlayId::TeammatePerks => { s.cfg.teammate_perks.x = sx; s.cfg.teammate_perks.y = sy; }
+                    OverlayId::Streak => { s.cfg.streak.x = sx; s.cfg.streak.y = sy; s.cfg.streak_anchor_right = false; }
+                    OverlayId::HexTracker => { s.cfg.hex_x = sx; s.cfg.hex_y = sy; }
+                    OverlayId::Crosshair | OverlayId::BloodwebPreview => {}
                 }
-                s.overlays_dirty = true;
-                s.save_config();
             }
+            s.overlays_dirty = true;
+            s.save_config();
         }
         let toggled = host.take_toggled();
         if !toggled.is_empty() {
-            if let Ok(mut s) = shared.lock() {
+            {
+                let mut s = shared.write_or_recover();
                 if s.layout_studio_mode {
                     let mut changed_any = false;
                     for id in toggled {
@@ -404,10 +405,10 @@ pub(in crate::ui) fn run_engine_loop(
         let tab_tapped = tab_tapped_raw && !alt_recent;
         let tab_down = tab_held || tab_tapped;
 
-        // 2. Poll global hotkeys OUTSIDE `shared.lock()` so 20+ Win32 `GetAsyncKeyState` syscalls
+        // 2. Poll global hotkeys OUTSIDE `shared` lock so 20+ Win32 `GetAsyncKeyState` syscalls
         //    never stall the UI thread or background workers.
         let (hk_editing, only_when_dbd) = {
-            let s = shared.lock().unwrap();
+            let s = shared.read_or_recover();
             if cached_hotkeys != s.cfg.hotkeys {
                 cached_hotkeys.clone_from(&s.cfg.hotkeys);
             }
@@ -438,7 +439,7 @@ pub(in crate::ui) fn run_engine_loop(
         }
 
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             let dbd_running_now = dbd_win.is_some();
             if s.dbd_running != dbd_running_now
                 || s.dbd_foreground != dbd_fg
@@ -466,14 +467,14 @@ pub(in crate::ui) fn run_engine_loop(
                 }
             }
             {
-                let status=host.optical.status.lock().unwrap();
+                let status=host.optical.status.lock_or_recover();
                 if *status != s.optical_status {
                     s.optical_status.clone_from(&status);
                     request_ui_repaint_if_visible(&egui_ctx);
                 }
             }
             
-            if let Some(error) = host.take_error().or_else(|| host.optical.error.lock().unwrap().take()) {
+            if let Some(error) = host.take_error().or_else(|| host.optical.error.lock_or_recover().take()) {
                 if s.overlay_error.as_ref() != Some(&error) {
                     s.overlay_error = Some(error);
                     request_ui_repaint_if_visible(&egui_ctx);
@@ -602,7 +603,7 @@ pub(in crate::ui) fn run_engine_loop(
         let ctrl_now = is_ctrl_down();
         let lmb_trigger = lmb_now && !prev_lmb;
         let (auto_start_on, current_epoch) = {
-            let s = shared.lock().unwrap();
+            let s = shared.read_or_recover();
             (s.cfg.timer.enabled && s.cfg.timer_auto_mode && !hk_editing && dbd_fg && !tab_down, s.match_state.epoch)
         };
         if !auto_start_on {
@@ -642,7 +643,7 @@ pub(in crate::ui) fn run_engine_loop(
         prev_ctrl = ctrl_now;
 
         if auto_start_on && !any_hotkey_fired && (lmb_trigger || ctrl_trigger)
-            && shared.lock().is_ok_and(|s| s.timer.state == OneVOneState::Armed)
+            && shared.read_or_recover().timer.state == OneVOneState::Armed
         {
             auto_start_gate.queue(current_epoch, Instant::now());
         }
@@ -654,13 +655,21 @@ pub(in crate::ui) fn run_engine_loop(
         } else if tab_down {
             if !perks_were_hidden {
                 last_verified_hex_hud = None;
-                let mut s = shared.lock().unwrap();
+                let mut s = shared.write_or_recover();
                 s.hex.interrupt_observation();
                 // Hide Teammate Perks & DS IMMEDIATELY on Tab press (BEFORE TabCapture runs!)
                 // so right-of-avatar horizontal perks (`x = 330..644`) never overlap the Tab scoreboard!
                 if !s.layout_studio_mode {
-                    push_teammate_perks(&mut s, &host, false, dbd_win);
-                    push_ds(&mut s, &host, false, dbd_win, false);
+                    if let Some(rects) = push_teammate_perks(&s, &mut overlay_caches, &host, false, dbd_win) {
+                        s.tp_overlay_rects = rects;
+                    }
+                    let (ds_rects, ds_expired) = push_ds(&s, &mut overlay_caches, &host, false, dbd_win, false);
+                    if let Some(rects) = ds_rects {
+                        s.ds_overlay_rects = rects;
+                    }
+                    if ds_expired != 0 {
+                        s.ds.clear_expired_slots(ds_expired);
+                    }
                 }
             }
             last_tab_held = Some(Instant::now());
@@ -672,14 +681,14 @@ pub(in crate::ui) fn run_engine_loop(
             tab_hides_perks = false;
         }
         let tab_covering_hud = last_tab_held.is_some_and(|held| held.elapsed() < Duration::from_millis(60));
-        let bw_running = bw_ctrl.lock().unwrap().is_running();
+        let bw_running = bw_ctrl.lock_or_recover().is_running();
         if let Some(wr) = dbd_win.filter(|w| {
             dbd_fg && !tab_covering_hud && !bw_running && Instant::now() >= next_view_probe
                 && (i64::from(w.width) * 9 - i64::from(w.height) * 16).abs() > 72
         }) {
             let sample = capturer.capture_rect(wr.x, wr.y, wr.width, wr.height);
             if sample.is_valid() && sample.captured_at.elapsed() <= Duration::from_millis(250) {
-                let mut s = shared.lock().unwrap();
+                let mut s = shared.write_or_recover();
                 let viewport = wr.with_frame(&sample.into_game_view());
                 if viewport != s.hud_window(Some(wr)).unwrap_or(wr) {
                     s.hud_view = (viewport != wr).then_some(viewport);
@@ -697,7 +706,7 @@ pub(in crate::ui) fn run_engine_loop(
         }
         if let Some(wr) = dbd_win.filter(|_| dbd_fg && !bw_running) {
             let (enabled, ui_scale_pct, revision, map_generation, map_ocr_lang_mode) = {
-                let s = shared.lock().unwrap();
+                let s = shared.read_or_recover();
                 let map_generation = (s.cfg.map.enabled && s.cfg.map_detect_on_tab).then_some(s.map_requests.generation);
                 let need_tab_perks = s.cfg.tp_enabled && !(s.tp.has_all_twelve_perks() && s.tp.scoreboard_read_complete());
                 (
@@ -751,7 +760,7 @@ pub(in crate::ui) fn run_engine_loop(
         }
 
         let (bw_preview_on, fast_chase_scan, in_lobby_idle) = {
-            let s = shared.lock().unwrap();
+            let s = shared.read_or_recover();
             (
                 s.cfg.bw_preview_enabled,
                 dbd_fg && s.cfg.chase_timer.enabled && s.cfg.pablo_auto_timer,
@@ -759,20 +768,20 @@ pub(in crate::ui) fn run_engine_loop(
             )
         };
         let client = dbd_win.filter(|_| dbd_fg && bw_preview_on && !bw_running)
-            .map(|w| (w, shared.lock().unwrap().vision_revision));
+            .map(|w| (w, shared.read_or_recover().vision_revision));
         if preview_client != client {
             preview_generation = preview_generation.wrapping_add(1);
             preview_client = client;
             bw_preview_had_center = false;
             last_bw_preview_scan = Instant::now() - Duration::from_secs(5);
-            let mut s = shared.lock().unwrap();
+            let mut s = shared.write_or_recover();
             if s.bw_preview.take().is_some() { s.overlays_dirty = true; }
         }
         if let Ok((generation, preview)) = preview_rx.try_recv() {
             preview_pending = false;
             if generation == preview_generation {
                 bw_preview_had_center = preview.is_some();
-                let mut s = shared.lock().unwrap();
+                let mut s = shared.write_or_recover();
                 s.overlays_dirty |= s.bw_preview.is_some() || preview.is_some();
                 s.bw_preview = preview;
             }
@@ -786,7 +795,7 @@ pub(in crate::ui) fn run_engine_loop(
         // and teammate perks if Auto Bloodweb starts or Bloodweb preview detects a live Bloodweb center!
         if (bw_running && !prev_bw_running) || (bw_preview_had_center && !prev_bw_preview_had_center) {
             let cleaned = {
-                let mut s = shared.lock().unwrap();
+                let mut s = shared.write_or_recover();
                 s.cleanup_for_lobby_or_endgame(Instant::now(), "Обнаружено лобби (Кровавая паутина)")
             };
             if cleaned {
@@ -798,13 +807,13 @@ pub(in crate::ui) fn run_engine_loop(
 
         // 5. Periodic HUD and OCR capture.
         if let Some(wr) = dbd_win {
-            let viewport = shared.lock().unwrap().hud_window(Some(wr)).unwrap_or(wr);
+            let viewport = shared.read_or_recover().hud_window(Some(wr)).unwrap_or(wr);
             // Sync live preview from BloodwebController while bot is actively running
             if bw_running && bw_preview_on {
-                let prev = bw_ctrl.lock().unwrap().status.lock().unwrap().last_preview.clone()
+                let prev = bw_ctrl.lock_or_recover().status.lock_or_recover().last_preview.clone()
                     .filter(|preview| (preview.0, preview.1, preview.2, preview.3)
                         == (wr.x, wr.y, wr.width, wr.height));
-                let mut s = shared.lock().unwrap();
+                let mut s = shared.write_or_recover();
                 let changed = match (&prev, &s.bw_preview) {
                     (Some(next), Some(old)) => !Arc::ptr_eq(next, old),
                     (None, None) => false,
@@ -814,10 +823,9 @@ pub(in crate::ui) fn run_engine_loop(
                     s.bw_preview = prev;
                     s.overlays_dirty = true;
                 }
-            } else if !bw_preview_on {
-                let mut s = shared.lock().unwrap();
-                if s.bw_preview.is_some() {
-                    s.bw_preview = None;
+            } else if !bw_preview_on && shared.read_or_recover().bw_preview.is_some() {
+                let mut s = shared.write_or_recover();
+                if s.bw_preview.take().is_some() {
                     s.overlays_dirty = true;
                 }
             }
@@ -845,7 +853,7 @@ pub(in crate::ui) fn run_engine_loop(
                     need_endgame_hud,
                     hex_enabled,
                 ) = {
-                    let s = shared.lock().unwrap();
+                    let s = shared.read_or_recover();
                     let chase_det = dbd_fg && s.cfg.chase_timer.enabled && s.cfg.pablo_auto_timer;
                     let n1v1 = dbd_fg && s.cfg.timer.enabled && s.cfg.timer_auto_mode;
                     let intro_cleanup = s.needs_intro_cleanup_probe();
@@ -906,7 +914,7 @@ pub(in crate::ui) fn run_engine_loop(
                     last_bw_preview_scan = Instant::now();
                     let frame = capturer.capture_rect(wr.x, wr.y, wr.width, wr.height);
                     if frame.is_valid() {
-                        let cfg = shared.lock().unwrap().cfg.clone();
+                        let cfg = shared.read_or_recover().cfg.clone();
                         preview_pending = preview_tx.try_send((preview_generation, frame, cfg)).is_ok();
                     }
                 }
@@ -953,7 +961,7 @@ pub(in crate::ui) fn run_engine_loop(
                         let fresh_pablo_frame =
                             frame.is_valid() && frame.captured_at.elapsed() <= Duration::from_millis(300);
                         let (own_occluders, prev_hooked0) = if fresh_pablo_frame {
-                            let s = shared.lock().unwrap();
+                            let s = shared.read_or_recover();
                             (s.own_hud_occluders_for(&frame), s.ds.hooked_slots()[0])
                         } else {
                             (Vec::new(), false)
@@ -963,7 +971,7 @@ pub(in crate::ui) fn run_engine_loop(
                         } else {
                             SurvivorHudStatus::Other
                         };
-                        let mut s = shared.lock().unwrap();
+                        let mut s = shared.write_or_recover();
                         if s.cfg.chase_timer.enabled
                             && s.cfg.pablo_auto_timer
                             && (!fresh_pablo_frame || last_pablo_frame_at.is_none_or(|at| frame.captured_at > at))
@@ -1018,7 +1026,7 @@ pub(in crate::ui) fn run_engine_loop(
                         last_status_frame_at = Some(frame.captured_at);
                     }
                     let (cfg_hud_scale, has_scale_override, own_occluders, prev_hooked, timer_not_running) = {
-                        let s = shared.lock().unwrap();
+                        let s = shared.read_or_recover();
                         (
                             s.cfg.hud_scale_pct,
                             s.detected_hud_scale_pct.is_some(),
@@ -1115,7 +1123,7 @@ pub(in crate::ui) fn run_engine_loop(
                     let one_surv_hud_for_1v1 = new_hud_sample && need_1v1 && !strong_hud && !killer_hud_for_1v1
                         && hud_det.has_single_survivor_hud(&frame, hud_scale, &own_occluders);
                     let match_hud = hud_vis || killer_hud_for_1v1 || one_surv_hud_for_1v1;
-                    let tp_needs_obs = need_tp && shared.lock().unwrap().tp.has_unresolved_ambiguous_rows();
+                    let tp_needs_obs = need_tp && shared.read_or_recover().tp.has_unresolved_ambiguous_rows();
                     // Full HUD scan is already decoupled to 220-240ms (~4 Hz), so run live Obsession
                     // detection directly on each full HUD sample (never replay stale cached reads into `STABLE_READS = 2`!).
                     let obsession_slot = if new_hud_sample && match_hud && (need_ds || tp_needs_obs) {
@@ -1123,7 +1131,7 @@ pub(in crate::ui) fn run_engine_loop(
                     } else {
                         None
                     };
-                    let mut s = shared.lock().unwrap();
+                    let mut s = shared.write_or_recover();
                     if let Some(alt_scale) = auto_detected_scale {
                         let next_det = (alt_scale != s.cfg.hud_scale_pct).then_some(alt_scale);
                         if s.detected_hud_scale_pct != next_det {
@@ -1366,7 +1374,7 @@ pub(in crate::ui) fn run_engine_loop(
                 // proactively verify bottom-right is NOT a Lobby screen whenever 1v1 auto-start is Idle/Armed!
                 let mut endgame_queued = false;
                 let (want_1v1_lobby_check, want_endgame_cleanup, lobby_clear_fresh, has_strong_match_hud) = {
-                    let s = shared.lock().unwrap();
+                    let s = shared.read_or_recover();
                     let pablo_needs_post_match_clear = s.cfg.chase_timer.enabled
                         && s.chase_timer.has_recorded_data()
                         && s.match_state.pablo_clear_due_at.is_none();
@@ -1405,7 +1413,7 @@ pub(in crate::ui) fn run_engine_loop(
                     && (want_1v1_lobby_check || (!has_strong_match_hud && want_endgame_cleanup));
                 if check_endgame {
                     let epoch = {
-                        let s = shared.lock().unwrap();
+                        let s = shared.read_or_recover();
                         (s.match_state.epoch, s.vision_revision)
                     };
                     let end_roi = match cached_end_roi.take() {
@@ -1457,7 +1465,7 @@ pub(in crate::ui) fn run_engine_loop(
                             } else if !is_lobby_play_button_bar(&end_roi) {
                                 // Do NOT stamp `last_endgame_sig` on a blank/black transition frame so a
                                 // fading `"CONTINUE"` button is caught immediately on the next tick!
-                                let mut s = shared.lock().unwrap();
+                                let mut s = shared.write_or_recover();
                                 s.match_state.note_lobby_ocr_clear(epoch.0, end_roi.captured_at);
                             }
                         }
@@ -1467,7 +1475,7 @@ pub(in crate::ui) fn run_engine_loop(
                 let mut map_queued = false;
                 if !endgame_queued {
                     if let Some((frame, mode, selection, epoch)) = deferred_title.take() {
-                        let mut s = shared.lock().unwrap();
+                        let mut s = shared.write_or_recover();
                         if auto_ocr && !force_ocr && ((s.cfg.map.enabled && s.cfg.map_auto_detect) || s.needs_intro_cleanup_probe())
                             && s.map_requests.generation == selection && s.vision_revision == epoch.1
                             && s.cfg.map_ocr_lang_mode == mode
@@ -1490,7 +1498,7 @@ pub(in crate::ui) fn run_engine_loop(
                 if do_ocr && (force_ocr || !endgame_queued) && !map_queued && deferred_title.is_none() {
                     last_title_probe = Instant::now();
                     let (generation_before, epoch) = {
-                        let s = shared.lock().unwrap();
+                        let s = shared.read_or_recover();
                         (s.map_requests.generation, (s.match_state.epoch, s.vision_revision))
                     };
                     let (x, y, w, h) = crate::map_overlay::map_intro_region(viewport.width, viewport.height);
@@ -1513,7 +1521,7 @@ pub(in crate::ui) fn run_engine_loop(
                     let has_title = fresh && !intro_unchanged && crate::map_overlay::may_contain_intro_title(&roi);
                     let allow_regular_fallback = !in_confirmed_lobby && !intro_unchanged && (!map_recognized || new_match_window) && regular_ocr;
                     if fresh && (force_ocr || allow_regular_fallback || has_title) {
-                        let mut s = shared.lock().unwrap();
+                        let mut s = shared.write_or_recover();
                         let captured_at = roi.captured_at;
                         if force_ocr == s.force_ocr_now && s.cfg.map_ocr_lang_mode == ocr_lang_mode
                             && (force_ocr || (s.cfg.map.enabled && s.cfg.map_auto_detect) || s.needs_intro_cleanup_probe())
@@ -1545,7 +1553,7 @@ pub(in crate::ui) fn run_engine_loop(
             let now = Instant::now();
             if dbd_fg && !tab_covering_hud && !bw_running && now >= next_hex_scan && !hex_busy.load(Ordering::Acquire) {
                 let hex_job = {
-                    let s = shared.lock().unwrap();
+                    let s = shared.read_or_recover();
                     s.cfg.pablo_hex_tracker.then(|| {
                         let recent = s.match_state.hex_match_hud_recent(now);
                         (
@@ -1591,7 +1599,7 @@ pub(in crate::ui) fn run_engine_loop(
         // 6. HUD changes refresh only the overlays positioned or populated by that HUD.
         let perks_visibility_changed = perks_were_hidden != tab_hides_perks;
         let (full_dirty, tick_timer, cur_1v1_sec, tick_chase_timer, cur_pablo_sec, tick_ds, tick_map) = {
-            let s = shared.lock().unwrap();
+            let s = shared.read_or_recover();
             let now_tick = Instant::now();
             let timer_running = s.cfg.timer.enabled && s.timer.state == OneVOneState::Running;
             let cur_1v1 = timer_running.then(|| s.timer.elapsed().max(0.0).floor() as u64);
@@ -1636,7 +1644,7 @@ pub(in crate::ui) fn run_engine_loop(
                 ds_active_now && last_ds_push.elapsed() >= Duration::from_millis(125),
                 (!s.cfg.only_when_dbd_active || dbd_fg_for_overlays || s.any_edit_mode())
                     && (s.layout_studio_mode || (s.cfg.map.enabled && (!s.cfg.map_hidden || s.cfg.edit_mode)))
-                    && s.loaded_map.as_ref().zip(s.map_render_cache.as_ref()).is_some_and(|(map, (key, ..))| {
+                    && s.loaded_map.as_ref().zip(overlay_caches.map_render_cache.as_ref()).is_some_and(|(map, (key, ..))| {
                         key.loaded.as_ref().is_some_and(|(_, _, frame)| *frame != map.picture.playback(now_tick).0)
                     }),
             )
@@ -1648,7 +1656,7 @@ pub(in crate::ui) fn run_engine_loop(
             last_ds_push = Instant::now();
             last_1v1_sec = cur_1v1_sec;
             last_pablo_sec = cur_pablo_sec;
-            push_all_overlays(&shared, &host, dbd_fg_for_overlays, dbd_win, tab_hides_perks);
+            push_all_overlays(&shared, &mut overlay_caches, &host, dbd_fg_for_overlays, dbd_win, tab_hides_perks);
             request_ui_repaint_if_visible(&egui_ctx);
         } else {
             if cur_1v1_sec.is_none() {
@@ -1658,10 +1666,10 @@ pub(in crate::ui) fn run_engine_loop(
                 last_pablo_sec = None;
             }
             if tick_map {
-                let mut s = shared.lock().unwrap();
+                let s = shared.read_or_recover();
                 let game = s.hud_window(dbd_win);
                 let allow_vis = !s.cfg.only_when_dbd_active || dbd_fg_for_overlays || s.any_edit_mode();
-                push_map_overlay(&mut s, &host, allow_vis, game);
+                push_map_overlay(&s, &mut overlay_caches, &host, allow_vis, game);
             }
             if tick_timer {
                 last_timer_push = Instant::now();
@@ -1675,21 +1683,42 @@ pub(in crate::ui) fn run_engine_loop(
             }
             if hud_overlays_dirty || tick_ds || perks_visibility_changed {
                 last_ds_push = Instant::now();
-                let mut s = shared.lock().unwrap();
-                let allow_vis = !s.cfg.only_when_dbd_active || dbd_fg_for_overlays || s.any_edit_mode();
-                let perks_vis = !tab_hides_perks || s.layout_studio_mode;
-                if hud_overlays_dirty || perks_visibility_changed || (allow_vis && (s.cfg.ds.enabled || s.layout_studio_mode)) {
-                    push_ds(&mut s, &host, allow_vis && perks_vis, dbd_win, perks_vis);
+                let (ds_rects_upd, ds_expired_mask, tp_rects_upd) = {
+                    let s = shared.read_or_recover();
+                    let allow_vis = !s.cfg.only_when_dbd_active || dbd_fg_for_overlays || s.any_edit_mode();
+                    let perks_vis = !tab_hides_perks || s.layout_studio_mode;
+                    let (ds_upd, ds_exp) = if hud_overlays_dirty || perks_visibility_changed || (allow_vis && (s.cfg.ds.enabled || s.layout_studio_mode)) {
+                        push_ds(&s, &mut overlay_caches, &host, allow_vis && perks_vis, dbd_win, perks_vis)
+                    } else {
+                        (None, 0)
+                    };
+                    let tp_upd = if hud_overlays_dirty || perks_visibility_changed {
+                        push_teammate_perks(&s, &mut overlay_caches, &host, allow_vis && perks_vis, dbd_win)
+                    } else {
+                        None
+                    };
+                    (ds_upd, ds_exp, tp_upd)
+                };
+                if ds_rects_upd.is_some() || ds_expired_mask != 0 || tp_rects_upd.is_some() {
+                    let mut s = shared.write_or_recover();
+                    if let Some(rects) = ds_rects_upd {
+                        s.ds_overlay_rects = rects;
+                    }
+                    if ds_expired_mask != 0 {
+                        s.ds.clear_expired_slots(ds_expired_mask);
+                    }
+                    if let Some(rects) = tp_rects_upd {
+                        s.tp_overlay_rects = rects;
+                    }
                 }
                 if hud_overlays_dirty || perks_visibility_changed {
-                    push_teammate_perks(&mut s, &host, allow_vis && perks_vis, dbd_win);
                     request_ui_repaint_if_visible(&egui_ctx);
                 }
             }
         }
 
         let (enabled, excluded, material, idle_sleep) = {
-            let s = shared.lock().unwrap();
+            let s = shared.read_or_recover();
             let active_tick = (s.cfg.timer.enabled && s.timer.state == OneVOneState::Running)
                 || (s.cfg.chase_timer.enabled && s.chase_timer.running)
                 || (s.cfg.ds.enabled && s.ds.any_active_for(s.cfg.ds_duration_sec))

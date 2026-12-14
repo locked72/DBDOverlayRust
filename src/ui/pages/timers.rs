@@ -14,7 +14,7 @@ impl DbdSuiteApp {
         );
         let mut changed = false;
         {
-            let mut s = self.shared.lock().unwrap();
+            let mut s = self.shared.write_or_recover();
 
             // Live scoreboard & quick actions card
             surface_card(ui, |ui| {
