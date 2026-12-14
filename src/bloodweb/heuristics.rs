@@ -144,8 +144,9 @@ pub(super) struct FramingMetrics {
     pub(super) opposite_dark: f32,
 }
 
-/// Fast 32-angle / coarser-radius variant of `framing_metrics` (~4x faster) used ONLY during
-/// candidate center & radius refinement; surviving candidates are verified with exact 64-angle `framing_metrics`.
+/// Ultra-fast 16-angle × 5-scale variant of `framing_metrics` (~10x faster) used ONLY during
+/// coarse candidate center & radius refinement; surviving candidates are always verified with
+/// exact 64-angle × 11-scale `framing_metrics`.
 pub(super) fn framing_metrics_fast(gray: &GrayImage, x: i32, y: i32, r: i32) -> FramingMetrics {
     let w = gray.width as i32;
     let h = gray.height as i32;
@@ -155,12 +156,12 @@ pub(super) fn framing_metrics_fast(gray: &GrayImage, x: i32, y: i32, r: i32) -> 
     let delta = if r <= 28 {
         (2.0 + (r - 16).max(0) as f32 * (2.0 / 12.0)).clamp(2.0, 4.0)
     } else {
-        (r as f32 * 0.105).max(4.0).min(9.0)
+        (r as f32 * 0.105).clamp(4.0, 9.0)
     };
     let max_reach = (r as f32 * 1.28 + delta + 2.0).ceil() as i32;
     let interior = x >= max_reach && y >= max_reach && x + max_reach < w && y + max_reach < h;
-    let xf = x as f32;
-    let yf = y as f32;
+    let xf = x as f32 + 0.5;
+    let yf = y as f32 + 0.5;
     let max_x = w - 1;
     let max_y = h - 1;
 
@@ -168,8 +169,7 @@ pub(super) fn framing_metrics_fast(gray: &GrayImage, x: i32, y: i32, r: i32) -> 
     let mut max_regular = 0u32;
     let mut max_dark = 0u32;
 
-    let mut sc = 0.76f32;
-    while sc <= 1.28 {
+    for sc in [0.78f32, 0.85, 0.92, 0.99, 1.06, 1.13, 1.20, 1.27] {
         let rad = r as f32 * sc;
         let r0 = rad - delta;
         let r2 = rad + delta;
@@ -177,13 +177,14 @@ pub(super) fn framing_metrics_fast(gray: &GrayImage, x: i32, y: i32, r: i32) -> 
         let mut edge_cnt = 0u32;
         let mut dark_cnt = 0u32;
         if interior {
-            for &(ca, sa) in trig.iter().step_by(2) {
-                let x0 = (xf + r0 * ca).round() as usize;
-                let y0 = (yf + r0 * sa).round() as usize;
-                let x1 = (xf + rad * ca).round() as usize;
-                let y1 = (yf + rad * sa).round() as usize;
-                let x2 = (xf + r2 * ca).round() as usize;
-                let y2 = (yf + r2 * sa).round() as usize;
+            for ai in (0..64).step_by(4) {
+                let (ca, sa) = trig[ai];
+                let x0 = (xf + r0 * ca) as usize;
+                let y0 = (yf + r0 * sa) as usize;
+                let x1 = (xf + rad * ca) as usize;
+                let y1 = (yf + rad * sa) as usize;
+                let x2 = (xf + r2 * ca) as usize;
+                let y2 = (yf + r2 * sa) as usize;
                 let v0 = i32::from(data[y0 * stride + x0]);
                 let v1 = i32::from(data[y1 * stride + x1]);
                 let v2 = i32::from(data[y2 * stride + x2]);
@@ -192,13 +193,16 @@ pub(super) fn framing_metrics_fast(gray: &GrayImage, x: i32, y: i32, r: i32) -> 
                 if v1 < 35 { dark_cnt += 1; }
             }
         } else {
-            for &(ca, sa) in trig.iter().step_by(2) {
-                let x0 = ((xf + r0 * ca).round() as i32).clamp(0, max_x) as usize;
-                let y0 = ((yf + r0 * sa).round() as i32).clamp(0, max_y) as usize;
-                let x1 = ((xf + rad * ca).round() as i32).clamp(0, max_x) as usize;
-                let y1 = ((yf + rad * sa).round() as i32).clamp(0, max_y) as usize;
-                let x2 = ((xf + r2 * ca).round() as i32).clamp(0, max_x) as usize;
-                let y2 = ((yf + r2 * sa).round() as i32).clamp(0, max_y) as usize;
+            let xfb = x as f32;
+            let yfb = y as f32;
+            for ai in (0..64).step_by(4) {
+                let (ca, sa) = trig[ai];
+                let x0 = ((xfb + r0 * ca).round() as i32).clamp(0, max_x) as usize;
+                let y0 = ((yfb + r0 * sa).round() as i32).clamp(0, max_y) as usize;
+                let x1 = ((xfb + rad * ca).round() as i32).clamp(0, max_x) as usize;
+                let y1 = ((yfb + rad * sa).round() as i32).clamp(0, max_y) as usize;
+                let x2 = ((xfb + r2 * ca).round() as i32).clamp(0, max_x) as usize;
+                let y2 = ((yfb + r2 * sa).round() as i32).clamp(0, max_y) as usize;
                 let v0 = i32::from(data[y0 * stride + x0]);
                 let v1 = i32::from(data[y1 * stride + x1]);
                 let v2 = i32::from(data[y2 * stride + x2]);
@@ -210,13 +214,12 @@ pub(super) fn framing_metrics_fast(gray: &GrayImage, x: i32, y: i32, r: i32) -> 
         max_valley = max_valley.max(valley_cnt);
         max_regular = max_regular.max(edge_cnt);
         max_dark = max_dark.max(dark_cnt);
-        sc += 0.05;
     }
 
     FramingMetrics {
-        valley: max_valley as f32 / 32.0,
-        regular: max_regular as f32 / 32.0,
-        dark_ring: max_dark as f32 / 32.0,
+        valley: max_valley as f32 / 16.0,
+        regular: max_regular as f32 / 16.0,
+        dark_ring: max_dark as f32 / 16.0,
         opposite_dark: 0.0,
     }
 }

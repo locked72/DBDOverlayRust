@@ -126,7 +126,7 @@ pub struct BwNode {
     pub red_score: f32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct BwScanSummary {
     pub center: Option<(i32, i32, i32)>,
     pub nodes: Vec<BwNode>,
@@ -138,7 +138,7 @@ pub struct BwScanSummary {
 
 pub type BloodwebPreview = Arc<(i32, i32, i32, i32, BwScanSummary)>;
 
-/// 32x32 normalized blurred binary glyph feature (exact spirit of AutoBloodWeb node_classifier.py)
+/// 32x32 normalized blurred binary glyph feature + 16x16 zero-mean unit-norm shading descriptor.
 #[derive(Clone)]
 pub(super) struct GlyphFeature {
     pub(super) id: String,
@@ -150,6 +150,10 @@ pub(super) struct GlyphFeature {
     /// prefiltering across ALL 5 ±1px shifts (provably 0 false negatives even on 1px strokes!).
     pub(super) dilated_block_norms: [f32; 64],
     pub(super) norm_sq: f32,
+    /// Zero-mean unit-norm 16x16 continuous intensity descriptor inside the glyph bounding box,
+    /// separating near-tied siblings & rejecting false Perk matches via internal shading/linework.
+    pub(super) shade16: [f32; 256],
+    pub(super) has_shade: bool,
 }
 
 pub(super) fn compute_block_norms_8x8(v: &[f32; 1024]) -> [f32; 64] {

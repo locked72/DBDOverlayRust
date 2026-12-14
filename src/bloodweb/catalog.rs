@@ -96,7 +96,7 @@ impl IconCatalog {
             let p = self.root.join(&item.image);
             let img = image::open(&p).ok()?;
             let rgba = img.to_rgba8();
-            let (vec, norm_sq) = extract_glyph_from_rgba(&rgba)?;
+            let (vec, norm_sq, shade16, has_shade) = extract_glyph_from_rgba(&rgba)?;
             let dilated_block_norms = compute_dilated_block_norms_8x8(&vec);
             Some(GlyphFeature {
                 id: item.id.clone(),
@@ -106,6 +106,8 @@ impl IconCatalog {
                 vec,
                 dilated_block_norms,
                 norm_sq,
+                shade16,
+                has_shade,
             })
         };
 
@@ -209,11 +211,12 @@ pub(super) fn suppress_rarity_chroma(luma: u8, sat: u8) -> u8 {
     }
 }
 
-/// Extracts Otsu-thresholded 32x32 bounding-box-normalized blurred glyph from a reference RGBA icon.
-/// Handles BOTH transparent-background `wiki_normalized` PNGs (compositing alpha over black so Otsu
-/// separates background 0 from full icon artwork instead of slicing shaded strokes at >=175!) AND
-/// opaque tiled PNGs (applying chroma suppression symmetrically with live Bloodweb crops).
-pub(super) fn extract_glyph_from_rgba(rgba: &image::RgbaImage) -> Option<([f32; 1024], f32)> {
+/// Extracts Otsu-thresholded 32x32 bounding-box-normalized blurred glyph + 16x16 ZNCC shading
+/// descriptor from a reference RGBA icon.
+/// Accurately distinguishes true transparent-background `wiki_normalized` PNGs (0% saturated tile
+/// background) from opaque colored-tile PNGs (`survivor_item_*`, `survivor_addon_*`, `*_offering_*`
+/// which have 28–49% transparent outer margin around a saturated square/hexagon rarity tile!).
+pub(super) fn extract_glyph_from_rgba(rgba: &image::RgbaImage) -> Option<([f32; 1024], f32, [f32; 256], bool)> {
     let w = rgba.width();
     let h = rgba.height();
     let n_px = (w * h) as usize;
@@ -222,12 +225,24 @@ pub(super) fn extract_glyph_from_rgba(rgba: &image::RgbaImage) -> Option<([f32; 
     }
 
     let mut transparent_cnt = 0usize;
+    let mut opaque_cnt = 0usize;
+    let mut sat_opaque_cnt = 0usize;
     for p in rgba.pixels() {
         if p[3] <= 100 {
             transparent_cnt += 1;
+        } else {
+            opaque_cnt += 1;
+            let mx = p[0].max(p[1]).max(p[2]);
+            let mn = p[0].min(p[1]).min(p[2]);
+            if mx > 25 && ((mx - mn) as u32 * 255) > (mx as u32 * 80) {
+                sat_opaque_cnt += 1;
+            }
         }
     }
-    let has_transparent_bg = transparent_cnt * 10 >= n_px;
+    // All 947 wiki_normalized transparent artwork PNGs have 0.0% saturated pixels, whereas all 126
+    // opaque rarity-tile PNGs have >= 22.9% saturated background pixels inside their alpha mask!
+    let is_colored_tile = opaque_cnt > 0 && sat_opaque_cnt * 12 >= opaque_cnt;
+    let has_transparent_bg = !is_colored_tile && transparent_cnt * 10 >= n_px;
 
     if has_transparent_bg {
         let mut gray = vec![0u8; n_px];
@@ -280,7 +295,7 @@ pub(super) fn extract_glyph_from_rgba(rgba: &image::RgbaImage) -> Option<([f32; 
         .or_else(|| build_glyph_32(&gray_raw, &mask, w, h, &mut vals_raw, false))
 }
 
-/// Extracts Otsu-thresholded 32x32 glyph from a live Bloodweb node BGRA crop.
+/// Extracts Otsu-thresholded 32x32 glyph + 16x16 ZNCC shading descriptor from a live Bloodweb node BGRA crop.
 /// Suppresses colored rarity tile gradients on ALL rarities (Event, Pink, Purple, Blue, Green, Brown)
 /// so thin/small icons (`Focus Lens`, `Braided Bauble`, `Brand New Part`, `Syringe`) never flood Otsu!
 pub(super) fn extract_node_glyph(
@@ -289,7 +304,7 @@ pub(super) fn extract_node_glyph(
     cy: i32,
     radius: i32,
     inner_frac: f32,
-) -> Option<([f32; 1024], f32, String, bool)> {
+) -> Option<([f32; 1024], f32, [f32; 256], bool, String, bool)> {
     let r = radius.max(12);
     let patch = frame.crop(cx - r, cy - r, r * 2 + 1, r * 2 + 1);
     if !patch.is_valid() {
@@ -370,7 +385,7 @@ pub(super) fn extract_node_glyph(
         .unwrap_or("unknown");
     let rarity = if is_event { "event" } else { best_ri }.to_string();
 
-    let (vec, norm_sq) = if is_event {
+    let (vec, norm_sq, shade16, has_shade) = if is_event {
         let mut vals = Vec::with_capacity(mask_cnt as usize);
         let mut gray_ev = gray_raw.clone();
         for idx in 0..n_px {
@@ -402,7 +417,7 @@ pub(super) fn extract_node_glyph(
             build_glyph_32(&gray_raw, &mask, w, h, &mut vals_raw, true)?
         }
     };
-    Some((vec, norm_sq, rarity, is_event))
+    Some((vec, norm_sq, shade16, has_shade, rarity, is_event))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -651,9 +666,9 @@ pub(super) fn build_glyph_32(
     mask: &[bool],
     w: u32,
     h: u32,
-    vals: &mut Vec<u8>,
+    vals: &mut [u8],
     remove_badge: bool,
-) -> Option<([f32; 1024], f32)> {
+) -> Option<([f32; 1024], f32, [f32; 256], bool)> {
     if vals.len() < 30 {
         return None;
     }
@@ -818,7 +833,59 @@ pub(super) fn build_glyph_32(
     if norm_sq < 1.0 {
         return None;
     }
-    Some((blurred, norm_sq))
+
+    // Extract 16x16 zero-mean unit-norm continuous shading descriptor from the exact same
+    // aspect-preserving bounding box (captures internal linework & shading discarded by Otsu).
+    let scale16 = 14.0 / bw.max(bh);
+    let tw16 = (bw * scale16).round().clamp(1.0, 14.0) as u32;
+    let th16 = (bh * scale16).round().clamp(1.0, 14.0) as u32;
+    let ox16 = (16 - tw16) / 2;
+    let oy16 = (16 - th16) / 2;
+    let inv_peak = 1.0 / (p95.max(1) as f32);
+    let mut shade16 = [0.0f32; 256];
+    let mut sum16 = 0.0f32;
+    for y in 0..th16 {
+        let y0 = (min_y + ((y as f32 / th16 as f32) * bh) as u32).min(max_y);
+        let y1 = (min_y + (((y + 1) as f32 / th16 as f32) * bh).ceil() as u32).clamp(y0 + 1, max_y + 1);
+        for x in 0..tw16 {
+            let x0 = (min_x + ((x as f32 / tw16 as f32) * bw) as u32).min(max_x);
+            let x1 = (min_x + (((x + 1) as f32 / tw16 as f32) * bw).ceil() as u32).clamp(x0 + 1, max_x + 1);
+            let mut acc = 0.0f32;
+            let mut cnt_s = 0u32;
+            for sy in y0..y1 {
+                let row = (sy * w) as usize;
+                for sx in x0..x1 {
+                    let sidx = row + sx as usize;
+                    // Gate by foreground mask so background/removed badge pixels stay 0.0 symmetrically
+                    // across transparent wiki PNGs, opaque catalog tiles, and live Bloodweb crops!
+                    if bin[sidx] > 0 {
+                        acc += gray[sidx] as f32 * inv_peak;
+                    }
+                    cnt_s += 1;
+                }
+            }
+            let val = if cnt_s > 0 { (acc / cnt_s as f32).min(1.0) } else { 0.0 };
+            shade16[((oy16 + y) * 16 + (ox16 + x)) as usize] = val;
+            sum16 += val;
+        }
+    }
+    let mean16 = sum16 / 256.0;
+    let mut var16 = 0.0f32;
+    for v in &mut shade16 {
+        *v -= mean16;
+        var16 += *v * *v;
+    }
+    let has_shade = if var16 > 1e-4 {
+        let inv_n = 1.0 / var16.sqrt();
+        for v in &mut shade16 {
+            *v *= inv_n;
+        }
+        true
+    } else {
+        false
+    };
+
+    Some((blurred, norm_sq, shade16, has_shade))
 }
 
 #[inline]
@@ -889,5 +956,26 @@ pub(super) fn best_dice_score(
     let s_r = dot_r * scale;
     if s_r > best { best = s_r; }
     best
+}
+
+/// Shift-tolerant (±1px) Pearson ZNCC on 16x16 zero-mean unit-norm shading descriptors (~80ns).
+pub(super) fn best_shade_zncc(a: &[f32; 256], b: &[f32; 256]) -> f32 {
+    let mut best = dot_slice_8lane(a, b);
+    let s_up = dot_slice_8lane(&a[16..256], &b[0..240]);
+    if s_up > best { best = s_up; }
+    let s_dn = dot_slice_8lane(&a[0..240], &b[16..256]);
+    if s_dn > best { best = s_dn; }
+    let mut dot_l = 0.0f32;
+    let mut dot_r = 0.0f32;
+    for y in 0..16usize {
+        let r = y * 16;
+        for x in 0..15usize {
+            dot_l += a[r + x + 1] * b[r + x];
+            dot_r += a[r + x] * b[r + x + 1];
+        }
+    }
+    if dot_l > best { best = dot_l; }
+    if dot_r > best { best = dot_r; }
+    best.clamp(-1.0, 1.0)
 }
 

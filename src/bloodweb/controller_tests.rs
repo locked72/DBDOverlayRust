@@ -1,4 +1,5 @@
 use super::*;
+use super::controller::{BloodwebPhase, ClickErrorAction, ControllerSession, LevelTransition};
 use std::sync::mpsc::channel;
 
 #[test]
@@ -271,14 +272,14 @@ fn reshade_dark_brown_tile_is_not_classified_as_event() {
 
     // ReShade-saturated dark brown common tile (H≈16, S≈201, V=85 < 105 floor)
     let dark_brown = make_node((18, 52, 85));
-    let (_, _, rar_b, ev_b) = extract_node_glyph(&dark_brown, 60, 60, 34, 0.74)
+    let (_, _, _, _, rar_b, ev_b) = extract_node_glyph(&dark_brown, 60, 60, 34, 0.74)
         .expect("extracts brown glyph");
     assert!(!ev_b, "dark brown tile under ReShade must NOT classify as is_event");
     assert_eq!(rar_b, "brown");
 
     // Bright orange-gold Event tile (H≈17, S≈229, V=195 >= 105)
     let bright_event = make_node((20, 118, 195));
-    let (_, _, rar_e, ev_e) = extract_node_glyph(&bright_event, 60, 60, 34, 0.74)
+    let (_, _, _, _, rar_e, ev_e) = extract_node_glyph(&bright_event, 60, 60, 34, 0.74)
         .expect("extracts event glyph");
     assert!(ev_e, "bright orange event tile must classify as is_event");
     assert_eq!(rar_e, "event");
@@ -987,4 +988,245 @@ fn winter_lobby_pale_cream_available_ring_and_locked_node_distinction() {
         BwNodeState::Locked,
         "dark-rimmed Locked node over bright winter snow fog must stay Locked (r={r_lk}, g={g_lk})"
     );
+}
+
+#[test]
+#[ignore = "profiling helper: run with --release --ignored --nocapture"]
+fn profile_bloodweb_pipeline_stages() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let detector = BloodwebDetector::load(root);
+    let catalog = IconCatalog::load(root);
+    let t_prep = Instant::now();
+    let feats = catalog.prepare_features("survivor", "");
+    println!("prepare_features(survivor, {} items): {:.2}ms", feats.len(), t_prep.elapsed().as_secs_f64() * 1000.0);
+
+    for fname in [
+        "10_3_0_level14.png",
+        "10_3_0_level45.png",
+        "bloodweb_level43_start.png",
+        "bloodweb_level44_start.png",
+        "bloodweb_level50_start.png",
+        "bottom-ring.jpg",
+    ] {
+        let path = root.join("tests/fixtures/bloodweb").join(fname);
+        let mut rgba = image::open(&path).unwrap().into_rgba8();
+        let (w, h) = rgba.dimensions();
+        for p in rgba.pixels_mut() {
+            p.0.swap(0, 2);
+        }
+        let frame = Frame::from_bgra(w, h, rgba.into_raw());
+
+        let t0 = Instant::now();
+        let gray = GrayImage::from_bgra(&frame);
+        let ms_gray = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let hit_cold = detector.detect_center(&frame, &gray, None, None, 100);
+        let ms_center_cold = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let (hint_c, hint_l) = hit_cold.map(|(c, l)| (Some(c), Some(l))).unwrap_or((None, None));
+        let t2 = Instant::now();
+        let _ = detector.detect_center(&frame, &gray, hint_c, hint_l, 100);
+        let ms_center_warm = t2.elapsed().as_secs_f64() * 1000.0;
+
+        let t3 = Instant::now();
+        let (mut scan_geom, lay) = detector.scan_with_layout_hint_ex(&frame, &catalog, "survivor", "", hint_c, hint_l, 100, false);
+        let ms_geom_warm = t3.elapsed().as_secs_f64() * 1000.0;
+
+        let t4 = Instant::now();
+        BloodwebDetector::match_icons_on_scan(&frame, &mut scan_geom, lay, &catalog, "survivor", "");
+        let ms_icons = t4.elapsed().as_secs_f64() * 1000.0;
+
+        let t5 = Instant::now();
+        let (scan_cold, _) = detector.scan_with_layout_hint_ex(&frame, &catalog, "survivor", "", None, None, 100, true);
+        let ms_total_cold = t5.elapsed().as_secs_f64() * 1000.0;
+
+        let t6 = Instant::now();
+        let _ = detector.refresh_cached_web_states_with_rematch(&frame, &scan_cold, lay, 100, Some((&catalog, "survivor", "")));
+        let ms_refresh = t6.elapsed().as_secs_f64() * 1000.0;
+
+        let matched = scan_geom.nodes.iter().filter(|n| n.icon_id.is_some()).count();
+        let perks = scan_geom.nodes.iter().filter(|n| n.is_perk).count();
+        let unmatched = scan_geom.nodes.iter().skip(1).filter(|n| n.state != BwNodeState::Purchased && n.icon_id.is_none() && !n.is_perk).count();
+        println!(
+            "{fname:<28} {w}x{h} nodes={:2} matched={:2} perks={:2} unm={:2} | gray={:5.2}ms center_cold={:5.2}ms center_warm={:5.2}ms geom_warm={:5.2}ms icons={:5.2}ms total_cold={:6.2}ms refresh={:4.2}ms",
+            scan_geom.nodes.len(), matched, perks, unmatched, ms_gray, ms_center_cold, ms_center_warm, ms_geom_warm, ms_icons, ms_total_cold, ms_refresh
+        );
+    }
+}
+
+#[test]
+fn opaque_colored_tile_catalog_icons_extract_artwork_and_match_real_screenshots() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let catalog = IconCatalog::load(root);
+    let detector = BloodwebDetector::load(root);
+
+    // 1. Every opaque colored-tile catalog PNG (non-wiki_normalized) must extract real icon artwork,
+    //    NEVER a solid filled square/hexagon rarity tile blob!
+    let mut opaque_tiled_checked = 0usize;
+    for item in &catalog.items {
+        if item.image.contains("wiki_normalized") {
+            continue;
+        }
+        let rgba = image::open(root.join(&item.image))
+            .unwrap_or_else(|e| panic!("open {}: {e}", item.image))
+            .into_rgba8();
+        let (vec, norm_sq, _shade, _has_shade) = extract_glyph_from_rgba(&rgba)
+            .unwrap_or_else(|| panic!("extract_glyph_from_rgba returned None for {}", item.id));
+        let lit_cells = vec.iter().filter(|&&v| v > 0.35).count();
+        assert!(
+            norm_sq > 12.0 && lit_cells >= 30 && lit_cells < 780,
+            "opaque tiled icon {} ({}) collapsed or flooded into solid tile blob: lit_cells={lit_cells}, norm_sq={norm_sq:.1}",
+            item.id,
+            item.name
+        );
+        opaque_tiled_checked += 1;
+    }
+    assert!(
+        opaque_tiled_checked >= 100,
+        "expected >= 100 opaque colored-tile catalog icons, checked {opaque_tiled_checked}"
+    );
+
+    let load_bgra = |name: &str| -> Frame {
+        let mut img = image::open(root.join("tests/fixtures/bloodweb").join(name))
+            .unwrap()
+            .into_rgba8();
+        let (w, h) = img.dimensions();
+        for p in img.pixels_mut() {
+            p.0.swap(0, 2);
+        }
+        Frame::from_bgra(w, h, img.into_raw())
+    };
+
+    // 2. bottom-ring.jpg: blue Sport Flashlight must NOT misclassify as pink Crimson Stamp
+    let bottom_scan = detector.scan(&load_bgra("bottom-ring.jpg"), &catalog, "survivor", "", None);
+    let sport_fl = bottom_scan
+        .nodes
+        .iter()
+        .find(|n| (n.x - 544).abs() <= 10 && (n.y - 248).abs() <= 10)
+        .expect("Sport Flashlight node on bottom-ring.jpg");
+    assert_eq!(sport_fl.icon_id.as_deref(), Some("survivor_item_010"));
+    assert_eq!(sport_fl.rarity, "blue");
+
+    // 3. bloodweb_level44_start.png: zero phantom center-spoke nodes (22 nodes, not 24) + Hacksaw matched
+    let l44 = detector.scan(&load_bgra("bloodweb_level44_start.png"), &catalog, "survivor", "", None);
+    assert_eq!(l44.nodes.len(), 22, "level44 must have 0 phantom center-spoke nodes");
+    assert!(
+        l44.nodes.iter().any(|n| n.icon_name == "Hacksaw"),
+        "level44 must recognize opaque-tiled Hacksaw"
+    );
+
+    // 4. bloodweb_level43_start.png: opaque-tiled Cutting Wire matched
+    let l43 = detector.scan(&load_bgra("bloodweb_level43_start.png"), &catalog, "survivor", "", None);
+    assert!(
+        l43.nodes.iter().any(|n| n.icon_name == "Cutting Wire"),
+        "level43 must recognize opaque-tiled Cutting Wire"
+    );
+
+    // 5. bloodweb_level50_start.png: all 26/26 non-center nodes matched including Spring Clamp, Socket Swivels, Ichorous Loam
+    let l50 = detector.scan(&load_bgra("bloodweb_level50_start.png"), &catalog, "survivor", "", None);
+    assert_eq!(l50.nodes.len(), 27);
+    for expected in ["Spring Clamp", "Socket Swivels", "Ichorous Loam", "Braided Bauble"] {
+        assert!(
+            l50.nodes.iter().any(|n| n.icon_name == expected),
+            "level50 must recognize {expected}"
+        );
+    }
+}
+
+#[test]
+fn controller_session_fsm_transitions_level_prestige_p0_and_input_errors() {
+    let t0 = Instant::now();
+    let mut sess = ControllerSession::new(t0);
+    let mut cfg = Config::default();
+    cfg.bw_use_center_node = true;
+    cfg.bw_priority_mode = 0;
+
+    // 1. Character switch atomically resets all stale session & level counters
+    sess.level.center_confirm_misses = 19;
+    sess.level.blacklisted.insert((100, 200));
+    sess.level.preferred_retry_node = Some((300, 400));
+    sess.center_autobuy_permanently_unavailable = true;
+    assert!(sess.on_character_changed("survivor:all"));
+    assert!(!sess.on_character_changed("survivor:all"));
+    assert_eq!(sess.phase, BloodwebPhase::WaitingForWeb);
+    assert_eq!(sess.level.center_confirm_misses, 0);
+    assert!(sess.level.blacklisted.is_empty());
+    assert!(sess.level.preferred_retry_node.is_none());
+    assert!(!sess.center_autobuy_permanently_unavailable);
+
+    // 2. P0 Center Auto-Buy fails twice -> permanently disabled until Prestige or character switch
+    assert!(sess.can_use_center_autobuy(&cfg, 4));
+    sess.record_center_autobuy_outcome(false, false);
+    assert!(sess.level.center_autobuy_unavailable);
+    assert!(!sess.center_autobuy_permanently_unavailable);
+    assert!(!sess.can_use_center_autobuy(&cfg, 4));
+
+    // Simulate normal fast level-up (1st level done, `pending_final_purchase` counted)
+    sess.level.had_purchases = true;
+    sess.level.pending_final_purchase = true;
+    sess.level.center_confirm_misses = 7;
+    assert_eq!(
+        sess.on_normal_center_ready((680, 530, 40), 0, 0),
+        LevelTransition::Continue
+    );
+    assert_eq!(sess.webs_completed, 1);
+    assert_eq!(sess.nodes_bought, 1);
+    assert_eq!(sess.level.center_confirm_misses, 0);
+    assert!(!sess.level.center_autobuy_unavailable);
+    assert_eq!(sess.phase, BloodwebPhase::SettlingNewLevel);
+
+    // Second level Center Auto-Buy failure locks P0 permanent flag across subsequent levels
+    sess.record_center_autobuy_outcome(false, false);
+    assert!(sess.center_autobuy_permanently_unavailable);
+    sess.level.had_purchases = true;
+    assert_eq!(
+        sess.on_normal_center_ready((680, 530, 40), 0, 0),
+        LevelTransition::Continue
+    );
+    assert_eq!(sess.webs_completed, 2);
+    assert!(!sess.can_use_center_autobuy(&cfg, 4));
+
+    // 3. Prestige commit unlocks P0 Center Auto-Buy & keeps PostPrestigeWait across multi-modal OKs
+    sess.on_prestige_committed(t0 + Duration::from_secs(1));
+    assert_eq!(sess.phase, BloodwebPhase::PostPrestigeWait);
+    assert!(!sess.center_autobuy_permanently_unavailable);
+    assert!(sess.should_probe_reward_modal(true, t0 + Duration::from_secs(2)));
+    assert!(sess.allow_titleless_reward_ok(t0 + Duration::from_secs(5)));
+    assert!(!sess.on_missing_center(t0 + Duration::from_secs(6)));
+    assert_eq!(sess.phase, BloodwebPhase::PostPrestigeWait);
+    sess.on_reward_ok_clicked(t0 + Duration::from_secs(7));
+    assert_eq!(sess.phase, BloodwebPhase::PostPrestigeWait);
+    assert_eq!(sess.prestige_retries, 0);
+
+    // Level 1 center appears -> increments webs_completed and honors bw_stop_after_levels
+    assert_eq!(
+        sess.on_normal_center_ready((680, 530, 40), 0, 3),
+        LevelTransition::StopGoalReached(3)
+    );
+    assert_eq!(sess.webs_completed, 3);
+    assert!(sess.can_use_center_autobuy(&cfg, 5));
+
+    // 4. Unified click-error classification (user mouse move -> immediate stop; cancelled -> retry; 4x error -> stop)
+    assert_eq!(
+        sess.record_click_error("cancelled"),
+        ClickErrorAction::Retry
+    );
+    assert_eq!(sess.consecutive_input_errors, 0);
+    assert!(matches!(
+        sess.record_click_error("user moved mouse"),
+        ClickErrorAction::Stop(_)
+    ));
+    for i in 1..=3 {
+        assert!(
+            matches!(sess.record_click_error("SendInput failed"), ClickErrorAction::StatusAndRetry(_)),
+            "error #{i} should retry"
+        );
+    }
+    assert!(matches!(
+        sess.record_click_error("SendInput failed"),
+        ClickErrorAction::Stop(_)
+    ));
+    sess.reset_input_errors();
+    assert_eq!(sess.consecutive_input_errors, 0);
 }

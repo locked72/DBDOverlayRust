@@ -108,7 +108,7 @@ pub struct BloodwebDetector {
     pub(super) prestige_wreath: Option<PrestigeWreathTemplate>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WebLayout {
     Classic,
     Outlined,
@@ -628,7 +628,7 @@ impl BloodwebDetector {
                     // 4x -> 2x -> 1x coarse-to-fine pyramid (40x-100x faster on large pane / full-frame scans!)
                     let max_x2 = s2.width.saturating_sub(c2.width);
                     let max_y2 = s2.height.saturating_sub(c2.height);
-                    let peaks4 = match_template_ncc_top_k(s4, i4, c4, 1, 0.45, 6);
+                    let peaks4 = match_template_ncc_top_k(s4, i4, c4, 1, 0.48, 6);
                     let mut p_best = (-1.0f32, 0u32, 0u32);
                     for (_, cx4, cy4) in peaks4 {
                         let r2x0 = (cx4 * 2).saturating_sub(3);
@@ -636,7 +636,7 @@ impl BloodwebDetector {
                         let r2x1 = (cx4 * 2 + 3).min(max_x2);
                         let r2y1 = (cy4 * 2 + 3).min(max_y2);
                         let (s2_sc, cx2, cy2) = match_template_ncc_roi(s2, i2, c2, r2x0, r2y0, r2x1, r2y1, 1);
-                        if s2_sc < 0.50 {
+                        if s2_sc < 0.52 {
                             continue;
                         }
                         let rx0 = (cx2 * 2).saturating_sub(4);
@@ -646,6 +646,9 @@ impl BloodwebDetector {
                         let cand = match_template_ncc_roi(search, &pyr.int_1x, tpl, rx0, ry0, rx1, ry1, 1);
                         if cand.0 > p_best.0 {
                             p_best = cand;
+                            if p_best.0 >= 0.95 {
+                                break;
+                            }
                         }
                     }
                     p_best
@@ -761,8 +764,14 @@ impl BloodwebDetector {
         let sw = (right - left_bound).max(1);
         let sh = (bot - top).max(1);
         let full_pyr = build_pyramid(left_bound, top, sw, sh);
-        // Outlined >= 0.78 wins over weaker Classic hits (matching Classic's 0.78 floor).
+        // Outlined >= 0.78 wins over weaker Classic hits; if Outlined already hit >= 0.96,
+        // Classic can never satisfy `cs > os + 0.04` so skip the redundant Classic full-frame scan!
         let outlined = match_pyramid(&full_pyr, Some(WebLayout::Outlined), 0.78, 2);
+        if let Some((os, oc, oskin)) = outlined {
+            if os >= 0.96 {
+                return Some((oc, oskin));
+            }
+        }
         let classic = match_pyramid(&full_pyr, Some(WebLayout::Classic), 0.78, 2);
         match (outlined, classic) {
             (Some((os, oc, oskin)), Some((cs, cc, cskin))) => {
@@ -806,6 +815,87 @@ impl BloodwebDetector {
             return self.find_center_with_shrink(gray, w, h, up_shrink, hint, hint_layout, ui_scale_pct);
         }
         None
+    }
+
+    /// Ultra-fast 16-angle × 3-scale coarse ring screener for candidate radius/center refinement;
+    /// surviving refined candidates are always validated by exact 64-angle [`Self::ring_fractions`].
+    /// Detects crimson Purchased rings (opposite-arc), vivid warm-gold Available rings (opposite-arc),
+    /// AND ridge-verified pale-parchment Available rings (DBD 10.3.0 Lery's / Winter lobbies) while
+    /// rejecting flat bright walls/fog completely so Locked nodes never drift off-center!
+    pub(super) fn ring_fractions_fast(frame: &Frame, x: i32, y: i32, r: i32) -> (f32, f32) {
+        let w = frame.width as i32;
+        let h = frame.height as i32;
+        let scales = [0.90f32, 1.02, 1.14];
+        let mut red_bits = 0u16;
+        let mut gold_bits = 0u16;
+        let mut pale_bits = 0u16;
+        let trig = trig_table_64();
+        let rf = r as f32;
+        let delta = if r <= 28 {
+            (2.0 + (r - 16).max(0) as f32 * (2.0 / 12.0)).clamp(2.0, 4.0)
+        } else {
+            (rf * 0.105).clamp(4.0, 9.0)
+        };
+        let margin = delta.ceil() as i32;
+        let lum = |px: i32, py: i32| -> i32 {
+            let (b, g, rr) = frame.pixel_bgr(px.clamp(0, w - 1) as u32, py.clamp(0, h - 1) as u32);
+            (b as i32 * 29 + g as i32 * 150 + rr as i32 * 77) >> 8
+        };
+        for step in 0..16u16 {
+            let (ca, sa) = trig[(step as usize) * 4];
+            let mut any_red = false;
+            let mut any_gold = false;
+            let mut any_pale = false;
+            for &sc in &scales {
+                let rad = rf * sc;
+                let px = (x as f32 + ca * rad).round() as i32;
+                let py = (y as f32 + sa * rad).round() as i32;
+                if px < 0 || py < 0 || px >= w || py >= h {
+                    continue;
+                }
+                let (b, g, rr) = frame.pixel_bgr(px as u32, py as u32);
+                if !any_red && is_red_ring_bgr(b, g, rr) {
+                    any_red = true;
+                }
+                if !any_gold && is_vivid_gold_ring_bgr(b, g, rr) {
+                    any_gold = true;
+                    any_pale = true;
+                } else if !any_pale
+                    && px >= margin
+                    && py >= margin
+                    && px < w - margin
+                    && py < h - margin
+                    && is_pale_gold_ring_bgr(b, g, rr)
+                {
+                    let lm = (b as i32 * 29 + g as i32 * 150 + rr as i32 * 77) >> 8;
+                    let ix = (x as f32 + ca * (rad - delta)).round() as i32;
+                    let iy = (y as f32 + sa * (rad - delta)).round() as i32;
+                    let ox = (x as f32 + ca * (rad + delta)).round() as i32;
+                    let oy = (y as f32 + sa * (rad + delta)).round() as i32;
+                    if lm - lum(ix, iy) > 11 && lm - lum(ox, oy) > 11 {
+                        any_pale = true;
+                    }
+                }
+                if any_red && any_gold {
+                    break;
+                }
+            }
+            if any_red { red_bits |= 1u16 << step; }
+            if any_gold { gold_bits |= 1u16 << step; }
+            if any_pale { pale_bits |= 1u16 << step; }
+        }
+        let red_opp = ((red_bits >> 8) & red_bits).count_ones();
+        let gold_opp = ((gold_bits >> 8) & gold_bits).count_ones();
+        let pale_opp = ((pale_bits >> 8) & pale_bits).count_ones();
+        let red = if red_opp >= 2 { red_bits.count_ones() as f32 / 16.0 } else { 0.0 };
+        let gold = if gold_opp >= 2 {
+            gold_bits.count_ones() as f32 / 16.0
+        } else if pale_opp >= 4 && pale_bits.count_ones() >= 9 {
+            pale_bits.count_ones() as f32 / 16.0
+        } else {
+            0.0
+        };
+        (red, gold)
     }
 
     /// Scale-invariant + ReShade-resilient port of AutoBloodWeb's `ring_fractions` + `gold_ring_support`!
@@ -1144,36 +1234,42 @@ impl BloodwebDetector {
         let integral = GrayIntegral::from_gray(&gray);
         let expected_r = 40.0 * (ui_scale_pct.clamp(70, 110) as f32 / 100.0);
         let hint_r_norm = (hr as f32 * scale_to_1080).clamp(24.0, 48.0);
+        // Evaluate closest-scale matching templates first so cached levels verify on template #1 (<0.6ms)!
+        let mut ordered: Vec<&CenterTemplateEntry> = self
+            .outlined_inner_templates
+            .iter()
+            .chain(self.center_templates.iter())
+            .filter(|e| {
+                hint_layout.is_none_or(|l| l == e.skin)
+                    && (hint_layout.is_none()
+                        || (e.base_r as f32 - hint_r_norm).abs() <= 5.0
+                        || (e.base_r as f32 - expected_r).abs() <= 4.0)
+            })
+            .collect();
+        ordered.sort_by(|a, b| {
+            let da = (a.base_r as f32 - hint_r_norm).abs();
+            let db = (b.base_r as f32 - hint_r_norm).abs();
+            da.total_cmp(&db)
+        });
         let mut best_score = 0.0f32;
-        for templates in [&self.outlined_inner_templates, &self.center_templates] {
-            for entry in templates {
-                if hint_layout.is_some_and(|l| l != entry.skin) {
-                    continue;
-                }
-                if hint_layout.is_some()
-                    && (entry.base_r as f32 - hint_r_norm).abs() > 6.0
-                    && (entry.base_r as f32 - expected_r).abs() > 14.0
-                {
-                    continue;
-                }
-                if gray.width < entry.tpl.width || gray.height < entry.tpl.height {
-                    continue;
-                }
-                let (score, _, _) = match_template_ncc_roi(
-                    &gray,
-                    &integral,
-                    &entry.tpl,
-                    0,
-                    0,
-                    gray.width - entry.tpl.width,
-                    gray.height - entry.tpl.height,
-                    2,
-                );
-                if score > best_score {
-                    best_score = score;
-                    if best_score >= 0.85 {
-                        return true;
-                    }
+        for entry in ordered {
+            if gray.width < entry.tpl.width || gray.height < entry.tpl.height {
+                continue;
+            }
+            let (score, _, _) = match_template_ncc_roi(
+                &gray,
+                &integral,
+                &entry.tpl,
+                0,
+                0,
+                gray.width - entry.tpl.width,
+                gray.height - entry.tpl.height,
+                2,
+            );
+            if score > best_score {
+                best_score = score;
+                if best_score >= 0.85 {
+                    return true;
                 }
             }
         }
@@ -1214,36 +1310,42 @@ impl BloodwebDetector {
         let integral = GrayIntegral::from_gray(&gray);
         let expected_r = 40.0 * (ui_scale_pct.clamp(70, 110) as f32 / 100.0);
         let hint_r_norm = (hr as f32 * scale_to_1080).clamp(24.0, 48.0);
+        // Evaluate closest-scale matching templates first so cached levels verify on template #1 (<0.6ms)!
+        let mut ordered: Vec<&CenterTemplateEntry> = self
+            .outlined_inner_templates
+            .iter()
+            .chain(self.center_templates.iter())
+            .filter(|e| {
+                hint_layout.is_none_or(|l| l == e.skin)
+                    && (hint_layout.is_none()
+                        || (e.base_r as f32 - hint_r_norm).abs() <= 5.0
+                        || (e.base_r as f32 - expected_r).abs() <= 4.0)
+            })
+            .collect();
+        ordered.sort_by(|a, b| {
+            let da = (a.base_r as f32 - hint_r_norm).abs();
+            let db = (b.base_r as f32 - hint_r_norm).abs();
+            da.total_cmp(&db)
+        });
         let mut best_score = 0.0f32;
-        for templates in [&self.outlined_inner_templates, &self.center_templates] {
-            for entry in templates {
-                if hint_layout.is_some_and(|l| l != entry.skin) {
-                    continue;
-                }
-                if hint_layout.is_some()
-                    && (entry.base_r as f32 - hint_r_norm).abs() > 6.0
-                    && (entry.base_r as f32 - expected_r).abs() > 14.0
-                {
-                    continue;
-                }
-                if gray.width < entry.tpl.width || gray.height < entry.tpl.height {
-                    continue;
-                }
-                let (score, _, _) = match_template_ncc_roi(
-                    &gray,
-                    &integral,
-                    &entry.tpl,
-                    0,
-                    0,
-                    gray.width - entry.tpl.width,
-                    gray.height - entry.tpl.height,
-                    2,
-                );
-                if score > best_score {
-                    best_score = score;
-                    if best_score >= 0.85 {
-                        return true;
-                    }
+        for entry in ordered {
+            if gray.width < entry.tpl.width || gray.height < entry.tpl.height {
+                continue;
+            }
+            let (score, _, _) = match_template_ncc_roi(
+                &gray,
+                &integral,
+                &entry.tpl,
+                0,
+                0,
+                gray.width - entry.tpl.width,
+                gray.height - entry.tpl.height,
+                2,
+            );
+            if score > best_score {
+                best_score = score;
+                if best_score >= 0.85 {
+                    return true;
                 }
             }
         }
@@ -1522,7 +1624,10 @@ impl BloodwebDetector {
         let h = frame.height as i32;
         let r_min = ((base_r as f32 * 0.68).round() as i32).max(10);
         let r_max = ((base_r as f32 * 1.10).round() as i32).max(r_min + 4);
-        let min_dist = (base_r as f32 * 1.55).round() as i32;
+        // Real Ring-1 nodes sit at ~3.05*base_r (Classic) and >=2.17*base_r (10.3.0 Outlined);
+        // rejecting peaks inside 2.30*base_r (Classic) / 1.88*base_r (Outlined) kills phantom nodes
+        // hallucinated on the center's gold branch spokes without risking any real Ring-1 node!
+        let min_dist = (base_r as f32 * if layout == WebLayout::Classic { 2.30 } else { 1.88 }).round() as i32;
         // Keep Hough ROI at 10.5 * base_r so far-edge HUD/character gradients don't crowd out the top 160 peaks;
         // outer 10.3.0 Ring-3 slots up to 11.05 * base_r across all 12 angles are added explicitly as canonical seeds below!
         let max_dist = (base_r as f32 * 10.5).round() as i32;
@@ -1544,14 +1649,26 @@ impl BloodwebDetector {
             rv += 2;
         }
 
+        let outer_lim2 = ((max_dist + r_max) as i64).pow(2);
         let gw = gray.width as i32;
         let mut y = roi_y0;
         while y < roi_y1 {
+            let dy_c = (y - cy) as i64;
+            let dy_c2 = dy_c * dy_c;
+            if dy_c2 > outer_lim2 {
+                y += 2;
+                continue;
+            }
             let row_m1 = ((y - 1) * gw) as usize;
             let row_0 = (y * gw) as usize;
             let row_p1 = ((y + 1) * gw) as usize;
             let mut x = roi_x0;
             while x < roi_x1 {
+                let dx_c = (x - cx) as i64;
+                if dx_c * dx_c + dy_c2 > outer_lim2 {
+                    x += 2;
+                    continue;
+                }
                 let xu = x as usize;
                 let gx = (gray.data[row_m1 + xu + 1] as i32
                     + 2 * gray.data[row_0 + xu + 1] as i32
@@ -1565,9 +1682,9 @@ impl BloodwebDetector {
                     - (gray.data[row_m1 + xu - 1] as i32
                         + 2 * gray.data[row_m1 + xu] as i32
                         + gray.data[row_m1 + xu + 1] as i32);
-                let mag2 = (gx * gx + gy * gy) as f32;
-                if mag2 >= 68.0 * 68.0 {
-                    let inv = 1.0 / mag2.sqrt();
+                let mag2_i = gx * gx + gy * gy;
+                if mag2_i >= 4624 {
+                    let inv = 1.0 / (mag2_i as f32).sqrt();
                     let nx = gx as f32 * inv;
                     let ny = gy as f32 * inv;
 
@@ -1577,13 +1694,17 @@ impl BloodwebDetector {
                     let is_ring_color = is_red_ring_bgr(b, g, rr) || is_vivid_gold_ring_bgr(b, g, rr);
                     let wt = if is_ring_color { 3u32 } else { 1u32 };
 
+                    let xf = x as f32;
+                    let yf = y as f32;
                     for &rad in &radii_hough {
-                        for dir in [-1.0f32, 1.0f32] {
-                            let vx = (x as f32 + nx * rad * dir).round() as i32 - roi_x0;
-                            let vy = (y as f32 + ny * rad * dir).round() as i32 - roi_y0;
+                        let rx_step = nx * rad;
+                        let ry_step = ny * rad;
+                        for (vx_f, vy_f) in [(xf - rx_step, yf - ry_step), (xf + rx_step, yf + ry_step)] {
+                            let vx = vx_f.round() as i32 - roi_x0;
+                            let vy = vy_f.round() as i32 - roi_y0;
                             if vx >= 0 && vy >= 0 {
-                                let ax = (vx / 2) as usize;
-                                let ay = (vy / 2) as usize;
+                                let ax = (vx >> 1) as usize;
+                                let ay = (vy >> 1) as usize;
                                 if ax < acc_w && ay < acc_h {
                                     acc[ay * acc_w + ax] += wt;
                                 }
@@ -1734,7 +1855,7 @@ impl BloodwebDetector {
             .collect();
 
         for (is_seed, px, py) in candidates {
-            // Coarse radius selection at (px, py) while caching (red, gold, fr) to avoid redundant recomputation.
+            // Coarse radius selection at (px, py) using ultra-fast 16-angle ring probe + 32-angle framing.
             let mut best_r = typical_r;
             let mut best_sc = -1.0f32;
             let mut best_red = 0.0f32;
@@ -1746,7 +1867,7 @@ impl BloodwebDetector {
                 opposite_dark: 0.0,
             };
             for &tr in &test_radii {
-                let (tr_red, tr_gold) = Self::ring_fractions(frame, px, py, tr);
+                let (tr_red, tr_gold) = Self::ring_fractions_fast(frame, px, py, tr);
                 let fr = framing_metrics_fast(&gray, px, py, tr);
                 let sc = tr_red.max(tr_gold) * 1.8
                     + fr.valley * 0.9
@@ -1769,7 +1890,7 @@ impl BloodwebDetector {
                 continue;
             }
 
-            // Fine center refinement (±3px, 3x3 grid) at best_r (fast 32-angle framing during search)
+            // Fine center refinement (±3px, 3x3 grid) at best_r (fast 16-angle ring + 32-angle framing)
             let mut rx = px;
             let mut ry = py;
             let mut best_ref_sc = best_sc;
@@ -1786,7 +1907,7 @@ impl BloodwebDetector {
                     if tx < best_r + 4 || ty < best_r + 4 || tx + best_r + 4 >= w || ty + best_r + 4 >= h {
                         continue;
                     }
-                    let (tr_red, tr_gold) = Self::ring_fractions(frame, tx, ty, best_r);
+                    let (tr_red, tr_gold) = Self::ring_fractions_fast(frame, tx, ty, best_r);
                     let tfr = framing_metrics_fast(&gray, tx, ty, best_r);
                     let sc = tr_red.max(tr_gold) * 1.8
                         + tfr.valley * 0.9
@@ -1803,11 +1924,12 @@ impl BloodwebDetector {
                 }
             }
 
-            // Final radius tweak ±2px (fast 32-angle search), then EXACT 64-angle framing on the winning (rx, ry, rr)!
+            // Final radius tweak ±2px (fast 16-angle ring + 32-angle framing), then EXACT 64-angle
+            // ring_fractions + 64-angle framing ONCE on the winning (rx, ry, rr)!
             let mut rr = best_r;
             for dr in [-2, 2] {
                 let nr = (best_r + dr).clamp(r_min, r_max);
-                let (tr_red, tr_gold) = Self::ring_fractions(frame, rx, ry, nr);
+                let (tr_red, tr_gold) = Self::ring_fractions_fast(frame, rx, ry, nr);
                 let tfr = framing_metrics_fast(&gray, rx, ry, nr);
                 if tr_red.max(tr_gold) > br.max(bg) + 0.04
                     || (br.max(bg) < 0.42 && (tfr.valley + tfr.dark_ring) > (fr.valley + fr.dark_ring) + 0.05)
@@ -1818,7 +1940,11 @@ impl BloodwebDetector {
                     fr = tfr;
                 }
             }
-            // Exact 64-angle validation on surviving candidates (rejects clearly flat non-ring peaks cheaply)
+            // Reject clearly flat refined peaks cheaply before exact 64-angle validation
+            if !is_seed && br.max(bg) < 0.30 && fr.regular < 0.28 && fr.valley < 0.16 && fr.dark_ring < 0.16 {
+                continue;
+            }
+            let (br, bg) = Self::ring_fractions(frame, rx, ry, rr);
             let has_ring = br > 0.42 || bg > 0.42;
             if !is_seed && !has_ring && fr.regular < 0.28 && fr.valley < 0.16 && fr.dark_ring < 0.16 {
                 continue;
@@ -2107,11 +2233,7 @@ pub(super) fn match_single_node_icon(
     let mut best_idx = None;
     let mut best_rar = "unknown".to_string();
     let mut best_ev = false;
-    let badge = if layout == WebLayout::Outlined {
-        outlined_node_badge(frame, node.x, node.y, base_r)
-    } else {
-        NodeBadge::None
-    };
+    let badge = outlined_node_badge(frame, node.x, node.y, base_r);
 
     let pad_r = (base_r / 12).max(3);
     for (pass_i, &(crop_r, inner_frac)) in [
@@ -2121,7 +2243,9 @@ pub(super) fn match_single_node_icon(
     .iter()
     .enumerate()
     {
-        if let Some((gvec, gnorm, rar, ev)) = extract_node_glyph(frame, node.x, node.y, crop_r, inner_frac) {
+        if let Some((gvec, gnorm, gshade, ghas_shade, rar, ev)) =
+            extract_node_glyph(frame, node.x, node.y, crop_r, inner_frac)
+        {
             let gbn = compute_block_norms_8x8(&gvec);
             if best_rar == "unknown" && rar != "unknown" {
                 best_rar = rar.clone();
@@ -2141,12 +2265,21 @@ pub(super) fn match_single_node_icon(
                     if (phase == 0) != is_same_rar {
                         continue;
                     }
-                    let min_needed = (best_sc - 0.04).max(0.66);
-                    let mut sc = best_dice_score(&gvec, &gbn, gnorm, &f.vec, &f.dilated_block_norms, f.norm_sq, min_needed);
-                    if sc == 0.0 {
+                    // Allow slight headroom for the 16x16 ZNCC shading adjustment (+0.035 max) + rarity bonus
+                    let min_needed = (best_sc - 0.065).max(0.66);
+                    let dice = best_dice_score(&gvec, &gbn, gnorm, &f.vec, &f.dilated_block_norms, f.norm_sq, min_needed);
+                    if dice == 0.0 {
                         continue;
                     }
-                    if layout == WebLayout::Outlined && badge == NodeBadge::AddOn && f.category == "offerings" {
+                    // Shift-tolerant 16x16 ZNCC tie-breaker: separates near-tied siblings & boosts
+                    // true internal shading matches without penalizing thin 1px-shifted strokes!
+                    let mut sc = if ghas_shade && f.has_shade {
+                        let zncc = best_shade_zncc(&gshade, &f.shade16);
+                        dice + ((zncc - 0.55) * 0.06).clamp(-0.020, 0.035)
+                    } else {
+                        dice
+                    };
+                    if badge == NodeBadge::AddOn && f.category == "offerings" {
                         sc -= 0.085;
                     }
                     if rar != "unknown" && f.rarity != "unknown" {
@@ -2216,8 +2349,8 @@ pub(super) fn match_single_node_icon(
     node.is_perk = if layout == WebLayout::Outlined {
         badge == NodeBadge::PerkTier && node.icon_id.is_none()
     } else {
-        node.ring >= 2
-            && matches!(node.rarity.as_str(), "purple" | "blue" | "green")
+        (badge == NodeBadge::PerkTier
+            || (node.ring >= 2 && matches!(node.rarity.as_str(), "purple" | "blue" | "green")))
             && node.icon_id.is_none()
     };
 }
