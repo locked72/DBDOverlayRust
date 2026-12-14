@@ -1,0 +1,262 @@
+{
+  "schema_version": 1,
+  "upper_body_framing": true,
+  "portraits": {
+    "acevisconti": {
+      "file": "acevisconti-lobby-full-arms.png",
+      "title": "Ace Visconti | S04",
+      "source": "User-supplied Dead by Daylight screenshot, frame 2, 2026-12-03",
+      "usage": "Transparent screenshot crop including both arms, with a fade below the hands.",
+      "frame_height_pct": 57
+    },
+    "adamfrancis": {
+      "file": "adamfrancis-lobby-full-arms.png",
+      "title": "Beard and long coat",
+      "source": "User-supplied DBD screenshot, second batch, frame 14",
+      "usage": "Transparent screenshot crop including both arms, with a fade below the hands.",
+      "frame_height_pct": 60
+    },
+    "adawong": {
+      "file": "adawong-comp.png",
+      "title": "Undercover Espionage",
+      "source": "https://deadbydaylight.wiki.gg/wiki/File:S32_outfit_006.png",
+      "usage": "Full-resolution transparent wiki outfit render (512x512). Verified in DBDLeague tournament play."
+    },
+    "alanwake": {
+      "file": "saga-anderson-hud.png",
+      "title": "Saga Anderson",
+      "source": "https://deadbydaylight.wiki.gg/wiki/Alan_Wake/Saga_Anderson",
+      "usage": "Private local preview. Game character selection portrait, with preserved original alpha. Dead by Daylight / Remedy.",
+      "frame_height_pct": 98
+    },
+    "billoverbeck": {
+      "file": "billoverbeck-comp.png",
+      "title": "Heart of Valor",
+      "source": "https://deadbydaylight.wiki.gg/wiki/File:BO_outfit007.png",
+      "usage": "Full-resolution transparent wiki outfit render (512x512). Dark tactical stealth comp Bill."
+    },
+    "cherylmason": {
+      "file": "cherylmason-comp.png",
+      "title": "James Sunderland",
+      "source": "https://deadbydaylight.wiki.gg/wiki/File:CC011_charSelect_portrait.png",
+      "usage": "Full-resolution transparent Legendary character selection portrait (512x512).",
+      "frame_height_pct": 98
+    },
+    "claudettemorel": {
+      "file": "claudettemorel-lobby-full-arms.png",
+      "title": "Brown shirt / blue glasses",
+      "source": "User-supplied Dead by Daylight screenshot, frame 14, 2026-12-03",
+      "usage": "Transparent screenshot crop including both arms, with a fade below the hands.",
+      "frame_height_pct": 62
+    },
+    "davidking": {
+      "file": "davidking-comp.png",
+      "title": "Debt Collector (Royal David)",
+      "source": "https://deadbydaylight.wiki.gg/wiki/File:DK_outfit_011.png",
+      "usage": "Full-resolution transparent wiki outfit render (512x512). Matches Comp DBD Royal David look."
+    },
+    "detectivetapp": {
+      "file": "detectivetapp-comp.png",
+      "title": "Undercover Cop",
+      "source": "https://deadbydaylight.wiki.gg/wiki/File:FS_outfit_007.png",
+      "usage": "Full-resolution transparent wiki outfit render (512x512). Verified Comp DBD Tapp look."
+    },
+    "dwightfairfield": {
+      "file": "dwightfairfield-lobby-full-arms.png",
+      "title": "Prestige outfit",
+      "source": "User-supplied DBD screenshot, second batch, frame 13",
+      "usage": "Transparent screenshot crop including both arms, with a fade below the hands.",
+      "frame_height_pct": 59
+    },
+    "ellenripley": {
+      "file": "ellenripley-comp.png",
+      "title": "Rain Carradine",
+      "source": "https://deadbydaylight.wiki.gg/wiki/File:CC052_charSelect_portrait.png",
+      "usage": "Transparent Legendary character selection portrait (300x300).",
+      "frame_height_pct": 98
+    },
+    "elodierakoto": {
+      "file": "elodie-reindeer-onesie-showcase.png",
+      "title": "Reindeer Onesie",
+      "source": "https://www.youtube.com/watch?v=xyPJ9MR3hMs",
+      "usage": "Private local preview. Reindeer Onesie close-up from the video cover. Source pixels retained; costume by Behaviour Interactive.",
+      "frame_height_pct": 96,
+      "outline": [
+        [[80,17],[95,16],[111,20],[130,18],[139,17],[144,13],[148,11],[139,4],[138,0],[149,0],[161,9],[159,3],[160,0],[169,0],[176,12],[184,18],[196,16],[212,14],[229,16],[241,22],[250,19],[261,12],[267,5],[266,0],[278,0],[280,10],[290,2],[292,0],[303,0],[300,9],[292,19],[307,18],[317,25],[317,31],[308,37],[300,44],[291,48],[290,54],[295,52],[302,55],[309,50],[324,50],[335,47],[346,48],[358,53],[370,57],[381,59],[389,66],[389,74],[382,85],[370,93],[355,99],[339,105],[326,105],[316,102],[312,100],[315,114],[321,136],[326,158],[327,177],[331,190],[333,207],[331,218],[337,229],[337,247],[337,266],[333,285],[331,298],[328,309],[337,311],[350,317],[362,324],[376,340],[389,357],[395,375],[398,396],[400,421],[399,442],[397,466],[396,489],[385,498],[74,498],[72,495],[15,495],[12,486],[16,474],[14,467],[15,449],[22,431],[24,410],[29,395],[32,376],[39,360],[46,346],[56,335],[51,321],[45,306],[43,292],[41,279],[38,261],[40,244],[47,228],[54,214],[63,202],[73,193],[86,180],[96,165],[104,151],[112,138],[118,126],[125,101],[133,87],[140,74],[140,70],[129,71],[115,68],[103,64],[91,54],[85,44],[81,37],[76,26]]
+      ]
+    },
+    "fengmin": {
+      "file": "fengmin-comp.png",
+      "title": "The Main Event (Laser Bears)",
+      "source": "https://deadbydaylight.wiki.gg/wiki/File:FM_outfit_009.png",
+      "usage": "Full-resolution transparent wiki outfit render (512x512). Verified in DBDLeague tournament play."
+    },
+    "gabrielsoma": {
+      "file": "gabrielsoma-comp.png",
+      "title": "Fire Moon Engineer",
+      "source": "https://deadbydaylight.wiki.gg/wiki/File:S37_outfit_010.png",
+      "usage": "Full-resolution transparent wiki outfit render (512x512). Verified Comp DBD Gabriel outfit."
+    },
+    "jakepark": {
+      "file": "jakepark-lobby-full-arms.png",
+      "title": "Dark winter jacket and beanie",
+      "source": "User-supplied DBD screenshot, second batch, frame 18",
+      "usage": "Transparent screenshot crop including both arms, with a fade below the hands.",
+      "frame_height_pct": 56
+    },
+    "jeffjohansen": {
+      "file": "jeffjohansen-comp.png",
+      "title": "Black Metal (Corpse Paint)",
+      "source": "https://deadbydaylight.wiki.gg/wiki/File:Jeff_Outfit_007.png",
+      "usage": "Full-resolution transparent wiki outfit render (512x512). Verified Comp DBD Jeff look."
+    },
+    "jillvalentine": {
+      "file": "jillvalentine-revelations-gear.jpg",
+      "title": "Revelations Gear",
+      "source": "https://x.com/xZombieAlix/status/1617932677923098626",
+      "usage": "Private local preview. Outfit render posted by Alister (@xZombieAlix), matching S32. Original character and outfit by Behaviour Interactive and Capcom. Redistribution permission has not been established.",
+      "frame_height_pct": 75,
+      "outline": [
+        [[557,112],[557,87],[562,63],[573,44],[587,28],[604,18],[624,12],[639,12],[652,16],[665,26],[674,43],[679,62],[678,92],[684,103],[681,118],[675,129],[657,134],[650,148],[646,167],[645,177],[657,185],[670,201],[675,210],[694,218],[704,239],[713,258],[714,288],[722,291],[725,305],[720,325],[727,340],[734,364],[732,371],[711,374],[718,404],[735,444],[749,478],[767,531],[418,531],[414,521],[416,487],[419,445],[427,407],[433,378],[440,347],[447,315],[450,279],[457,250],[465,225],[476,212],[499,202],[523,193],[552,187],[571,187],[579,180],[577,163],[571,144],[563,124]]
+      ]
+    },
+    "jonahvasquez": {
+      "file": "jonahvasquez-comp.png",
+      "title": "Cyber Investigator (Obby Jonah)",
+      "source": "https://deadbydaylight.wiki.gg/wiki/File:S29_outfit_012.png",
+      "usage": "Full-resolution transparent wiki outfit render (512x512). Verified Comp DBD Jonah outfit."
+    },
+    "katedenson": {
+      "file": "katedenson-lobby-full-arms.png",
+      "title": "Dark horse-pattern sweater",
+      "source": "User-supplied DBD screenshot, second batch, frame 9",
+      "usage": "Transparent screenshot crop including both arms, with a fade below the hands.",
+      "frame_height_pct": 58
+    },
+    "laracroft": {
+      "file": "laracroft-comp.png",
+      "title": "Shadow Runner",
+      "source": "https://deadbydaylight.wiki.gg/wiki/File:S43_outfit_011.png",
+      "usage": "Full-resolution transparent wiki outfit render (512x512). Dark tactical stealth Comp Lara."
+    },
+    "lauriestrode": {
+      "file": "lauriestrode-lobby-full-arms.png",
+      "title": "Purple shirt",
+      "source": "User-supplied DBD screenshot, second batch, frame 6",
+      "usage": "Transparent screenshot crop including both arms, with a fade below the hands.",
+      "frame_height_pct": 57
+    },
+    "leonskennedy": {
+      "file": "leonskennedy-comp.png",
+      "title": "Detective Noir",
+      "source": "https://deadbydaylight.wiki.gg/wiki/File:S27_Outfit_009.png",
+      "usage": "Full-resolution transparent wiki outfit render (512x512). Clean Detective Noir Leon."
+    },
+    "megthomas": {
+      "file": "megthomas-comp.png",
+      "title": "Furious Vandal (Comp Meg)",
+      "source": "https://deadbydaylight.wiki.gg/wiki/File:MT_outfit_012.png",
+      "usage": "Full-resolution transparent wiki outfit render (512x512). Matches Comp DBD cropped jacket silhouette."
+    },
+    "mikaelareid": {
+      "file": "mikaelareid-comp.png",
+      "title": "Crescent Moons (Laser Mikaela)",
+      "source": "https://deadbydaylight.wiki.gg/wiki/File:S28_outfit_018.png",
+      "usage": "Full-resolution transparent wiki outfit render (512x512). Verified Comp DBD Laser Mikaela outfit."
+    },
+    "nancywheeler": {
+      "file": "nancywheeler-lobby-full-arms.png",
+      "title": "Sad Cupcake",
+      "source": "User-supplied Dead by Daylight screenshot, frame 8, 2026-12-03",
+      "usage": "Transparent screenshot crop including both arms, with a fade below the hands.",
+      "frame_height_pct": 55
+    },
+    "neakarlsson": {
+      "file": "neakarlsson-lobby-full-arms.png",
+      "title": "Plaid shirt | S02",
+      "source": "User-supplied Dead by Daylight screenshot, frame 3, 2026-12-03",
+      "usage": "Transparent screenshot crop including both arms, with a fade below the hands.",
+      "frame_height_pct": 58
+    },
+    "quentinsmith": {
+      "file": "quentinsmith-lobby-full-arms.png",
+      "title": "Dark beanie and quilted shirt",
+      "source": "User-supplied DBD screenshot, second batch, frame 2",
+      "usage": "Transparent screenshot crop including both arms, with a fade below the hands.",
+      "frame_height_pct": 59
+    },
+    "rebeccachambers": {
+      "file": "rebecca-fuzzy-medic-showcase.png",
+      "title": "Fuzzy Medic",
+      "source": "https://www.youtube.com/watch?v=reu0ZuKM-IQ",
+      "usage": "Private local preview. In-game Rebecca in the Fuzzy Medic sweater, isolated from the video cover. Source pixels preserved.",
+      "frame_height_pct": 96,
+      "outline": [
+        [[290,237],[290,231],[291,221],[295,218],[296,210],[293,202],[289,194],[286,187],[284,181],[279,179],[275,173],[272,166],[272,159],[274,157],[273,149],[271,142],[269,133],[270,122],[273,110],[275,98],[276,88],[279,74],[282,64],[285,54],[291,44],[297,36],[305,28],[315,23],[326,18],[339,16],[353,15],[365,15],[378,18],[390,23],[400,28],[410,34],[421,45],[429,57],[434,70],[437,83],[437,98],[435,113],[433,126],[429,139],[425,152],[420,164],[417,174],[412,180],[405,186],[402,192],[398,202],[391,213],[392,222],[390,228],[393,235],[396,246],[397,256],[410,263],[429,274],[448,285],[463,295],[472,306],[479,320],[483,334],[483,350],[479,367],[480,382],[478,395],[478,415],[477,439],[477,467],[478,492],[477,510],[211,510],[206,493],[205,472],[202,452],[201,438],[196,421],[195,403],[194,393],[190,392],[185,398],[174,403],[160,413],[143,425],[125,438],[105,450],[90,457],[75,463],[63,469],[52,475],[49,481],[56,490],[62,499],[68,510],[13,510],[7,500],[2,488],[1,476],[4,460],[9,444],[18,430],[27,417],[38,405],[50,392],[59,381],[69,369],[79,354],[90,341],[103,330],[117,319],[130,308],[143,296],[152,286],[161,277],[172,269],[187,263],[203,257],[218,253],[234,249],[248,245],[263,243],[276,240]]
+      ]
+    },
+    "renatolyra": {
+      "file": "renatolyra-lobby-full-arms.png",
+      "title": "Blue cap / black graphic tee",
+      "source": "User-supplied Dead by Daylight screenshot, frame 10, 2026-12-03",
+      "usage": "Transparent screenshot crop including both arms, with a fade below the hands.",
+      "frame_height_pct": 59
+    },
+    "sableward": {
+      "file": "sableward-comp.png",
+      "title": "Reflections In Red (Blood Moon)",
+      "source": "https://deadbydaylight.wiki.gg/wiki/File:S41_outfit_021.png",
+      "usage": "Full-resolution transparent wiki outfit render (512x512). Dark gothic Blood Moon Sable."
+    },
+    "steveharrington": {
+      "file": "steveharrington-comp.png",
+      "title": "Scoops Ahoy",
+      "source": "https://deadbydaylight.wiki.gg/wiki/File:QM_outfit_02.png",
+      "usage": "Full-resolution transparent wiki outfit render (512x512). Iconic Scoops Ahoy Steve."
+    },
+    "theblight": {
+      "file": "theblight-comp.png",
+      "title": "Seething Ice",
+      "source": "https://deadbydaylight.wiki.gg/wiki/File:K21_outfit_009.png",
+      "usage": "Full-resolution transparent wiki outfit render (512x512). Verified in DBDLeague Season XI Grand Final."
+    },
+    "thecannibal": {
+      "file": "thecannibal-comp.png",
+      "title": "Pretty Woman",
+      "source": "https://deadbydaylight.wiki.gg/wiki/File:CA_outfit_007.png",
+      "usage": "Full-resolution transparent wiki outfit render (512x512). Iconic Leatherface outfit."
+    },
+    "thenurse": {
+      "file": "thenurse-until-death-parts.png",
+      "title": "Until Death Parts | архив",
+      "source": "https://www.reddit.com/r/deadbydaylight/comments/eeobyg/made_transparent_images_of_the_new_wintertime/",
+      "usage": "Private local preview. Cutout by TeddyBearKilla69, matching the Until Death Parts look in gallery K04. Original character and costume by Behaviour Interactive. The cutout author permits reuse; this pack is kept local."
+    },
+    "theoni": {
+      "file": "theoni-comp.png",
+      "title": "Armored Titan",
+      "source": "https://deadbydaylight.wiki.gg/wiki/File:CC018_charSelect_portrait.png",
+      "usage": "Full-resolution transparent Legendary character selection portrait (512x512). Verified in DBDLeague Grand Finals.",
+      "frame_height_pct": 98
+    },
+    "yoichiasakawa": {
+      "file": "yoichiasakawa-comp.png",
+      "title": "Yellow Raincoat",
+      "source": "https://deadbydaylight.wiki.gg/wiki/File:New_Store_Yoichi.png",
+      "usage": "High-resolution transparent store bust render (1176x1164) of Yoichi's iconic yellow raincoat.",
+      "frame_height_pct": 98
+    },
+    "yuikimura": {
+      "file": "yuikimura-comp.png",
+      "title": "Nagoya's First Timer (K Solara)",
+      "source": "https://deadbydaylight.wiki.gg/wiki/File:SwedenSurvivor_outfit_01_04.png",
+      "usage": "Full-resolution transparent wiki outfit render (512x512). Matches Comp DBD K Solara Yui look."
+    },
+    "zarinakassir": {
+      "file": "zarinakassir-comp.png",
+      "title": "Award Nominee (Green Zarina)",
+      "source": "https://deadbydaylight.wiki.gg/wiki/File:US_outfit_02.png",
+      "usage": "Full-resolution transparent wiki outfit render (512x512). Verified Comp DBD Green Zarina look."
+    }
+  }
+}

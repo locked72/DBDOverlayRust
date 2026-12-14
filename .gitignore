@@ -1,0 +1,22 @@
+# Build outputs & packaged archives
+/target/
+/dist/
+/DBDOverlaySuite.exe
+/*.pdb
+
+# Local MinGW toolchain helper DLLs (keep portable .cargo/config.toml)
+/.cargo/bin/
+
+# Local private/scratch folders & raw QA screenshot fixtures
+/design-research/
+/portrait-packs/
+/tests/
+/AGENTS.md
+/DESIGN.md
+
+# OS / editor / runtime logs
+Thumbs.db
+desktop.ini
+.DS_Store
+*.log
+launch_debug.log

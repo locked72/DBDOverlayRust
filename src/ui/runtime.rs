@@ -1,0 +1,962 @@
+use super::*;
+
+#[derive(Clone)]
+pub struct BulkDownloadState {
+    pub run_id: u64,
+    pub active: bool,
+    pub creator: String,
+    pub done: Arc<AtomicUsize>,
+    pub errors: Arc<AtomicUsize>,
+    pub total: usize,
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl Default for BulkDownloadState {
+    fn default() -> Self {
+        Self {
+            run_id: 0,
+            active: false,
+            creator: String::new(),
+            done: Arc::new(AtomicUsize::new(0)),
+            errors: Arc::new(AtomicUsize::new(0)),
+            total: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(in crate::ui) struct MapRequests {
+    pub(in crate::ui) generation: u64,
+    pub(in crate::ui) pending: bool,
+}
+
+#[derive(PartialEq, Eq)]
+pub(in crate::ui) struct MapRenderKey {
+    pub(in crate::ui) theme: UiTheme,
+    pub(in crate::ui) lang: UiLang,
+    pub(in crate::ui) optical: bool,
+    pub(in crate::ui) studio: bool,
+    pub(in crate::ui) enabled: bool,
+    pub(in crate::ui) game: Option<WindowRect>,
+    pub(in crate::ui) desktop: (i32, i32, i32, i32),
+    pub(in crate::ui) selection: u64,
+    pub(in crate::ui) loaded: Option<(String, Option<String>, usize)>,
+    pub(in crate::ui) position: (i32, i32, i32),
+    pub(in crate::ui) scale: i32,
+    pub(in crate::ui) rotation: i32,
+    pub(in crate::ui) title: bool,
+    pub(in crate::ui) editing: bool,
+}
+
+#[derive(PartialEq, Eq)]
+pub(in crate::ui) struct StreakRenderKey {
+    pub(in crate::ui) theme: UiTheme,
+    pub(in crate::ui) lang: UiLang,
+    pub(in crate::ui) optical: bool,
+    pub(in crate::ui) studio: bool,
+    pub(in crate::ui) edit_mode: bool,
+    pub(in crate::ui) enabled: bool,
+    pub(in crate::ui) streak_theme: i32,
+    pub(in crate::ui) character: String,
+    pub(in crate::ui) title: String,
+    pub(in crate::ui) current: i32,
+    pub(in crate::ui) best: i32,
+    pub(in crate::ui) world_record: i32,
+    pub(in crate::ui) wins: i32,
+    pub(in crate::ui) losses: i32,
+    pub(in crate::ui) accent_index: usize,
+    pub(in crate::ui) use_square_font: bool,
+    pub(in crate::ui) pos: (i32, i32, i32, bool, i32),
+    pub(in crate::ui) game: Option<WindowRect>,
+    pub(in crate::ui) desktop: (i32, i32, i32, i32),
+    pub(in crate::ui) portrait_gen: u64,
+}
+
+#[derive(PartialEq, Eq)]
+pub(in crate::ui) struct CrosshairRenderKey {
+    pub(in crate::ui) style: i32,
+    pub(in crate::ui) size: i32,
+    pub(in crate::ui) thickness: i32,
+    pub(in crate::ui) gap: i32,
+    pub(in crate::ui) center_dot: bool,
+    pub(in crate::ui) outline: bool,
+    pub(in crate::ui) color: [u8; 4],
+    pub(in crate::ui) bounds: (i32, i32, i32, i32),
+}
+
+#[derive(PartialEq, Eq)]
+pub(in crate::ui) struct HexRenderKey {
+    pub(in crate::ui) theme: UiTheme,
+    pub(in crate::ui) lang: UiLang,
+    pub(in crate::ui) optical: bool,
+    pub(in crate::ui) studio: bool,
+    pub(in crate::ui) preview: bool,
+    pub(in crate::ui) enabled: bool,
+    pub(in crate::ui) font_style: crate::config::HexFontStyle,
+    pub(in crate::ui) pos: (i32, i32),
+    pub(in crate::ui) bounds: (i32, i32, i32, i32),
+    pub(in crate::ui) desktop: (i32, i32, i32, i32),
+    pub(in crate::ui) hud_scale: i32,
+    pub(in crate::ui) hex_sig: u64,
+}
+
+#[derive(PartialEq, Eq)]
+pub(in crate::ui) struct TpRenderKey {
+    pub(in crate::ui) theme: UiTheme,
+    pub(in crate::ui) lang: UiLang,
+    pub(in crate::ui) optical: bool,
+    pub(in crate::ui) studio: bool,
+    pub(in crate::ui) enabled: bool,
+    pub(in crate::ui) edit_override: bool,
+    pub(in crate::ui) layout_mode: i32,
+    pub(in crate::ui) size_mode: i32,
+    pub(in crate::ui) position_mode: i32,
+    pub(in crate::ui) pos: (i32, i32, i32),
+    pub(in crate::ui) game: Option<WindowRect>,
+    pub(in crate::ui) desktop: (i32, i32, i32, i32),
+    pub(in crate::ui) hud_scale: i32,
+    pub(in crate::ui) excl: bool,
+    pub(in crate::ui) tp_sig: u64,
+}
+
+impl MapRequests {
+    pub(in crate::ui) fn begin(&mut self) -> u64 {
+        self.generation += 1;
+        self.pending = true;
+        self.generation
+    }
+
+    pub(in crate::ui) fn finish(&mut self, generation: u64) -> bool {
+        if self.generation != generation || !self.pending {
+            return false;
+        }
+        self.pending = false;
+        true
+    }
+
+    pub(in crate::ui) fn invalidate(&mut self) {
+        self.generation += 1;
+        self.pending = false;
+    }
+}
+
+/// Non-blocking coalescing background config writer so `SharedRuntime::save_config()` NEVER holds
+/// the global `shared` mutex across double-`fsync` or Windows Defender retry sleeps (~50-450ms),
+/// while `io_lock` strictly serializes disk writes between the background thread and `flush_sync`!
+pub(in crate::ui) struct ConfigSaverInner {
+    pub(in crate::ui) pending: Option<Config>,
+    pub(in crate::ui) last_err: Option<String>,
+    pub(in crate::ui) shutdown: bool,
+    pub(in crate::ui) in_flight: bool,
+}
+
+pub(in crate::ui) struct ConfigSaver {
+    pub(in crate::ui) state: Arc<(Mutex<ConfigSaverInner>, Condvar)>,
+    pub(in crate::ui) io_lock: Arc<Mutex<()>>,
+}
+
+impl ConfigSaver {
+    pub(in crate::ui) fn new() -> Self {
+        let state = Arc::new((
+            Mutex::new(ConfigSaverInner {
+                pending: None,
+                last_err: None,
+                shutdown: false,
+                in_flight: false,
+            }),
+            Condvar::new(),
+        ));
+        let io_lock = Arc::new(Mutex::new(()));
+        #[cfg(not(test))]
+        {
+            let bg = Arc::clone(&state);
+            let bg_io = Arc::clone(&io_lock);
+            std::thread::spawn(move || {
+                let (lock, cvar) = &*bg;
+                loop {
+                    let cfg = {
+                        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while g.pending.is_none() && !g.shutdown {
+                            g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if let Some(c) = g.pending.take() {
+                            g.in_flight = true;
+                            c
+                        } else if g.shutdown {
+                            break;
+                        } else {
+                            continue;
+                        }
+                    };
+                    let err = {
+                        let _io = bg_io.lock().unwrap_or_else(|e| e.into_inner());
+                        cfg.save().err()
+                    };
+                    let mut err_changed = false;
+                    if let Ok(mut g) = lock.lock() {
+                        err_changed = g.last_err != err;
+                        g.last_err = err;
+                        g.in_flight = false;
+                        cvar.notify_all();
+                    }
+                    if err_changed {
+                        crate::ui::notify_ui_repaint_if_visible();
+                    }
+                }
+            });
+        }
+        Self { state, io_lock }
+    }
+
+    pub(in crate::ui) fn seed_error(&self, err: Option<String>) {
+        if let Ok(mut g) = self.state.0.lock() {
+            g.last_err = err;
+        }
+    }
+
+    pub(in crate::ui) fn has_pending_or_inflight(&self) -> bool {
+        self.state
+            .0
+            .lock()
+            .ok()
+            .is_some_and(|g| g.pending.is_some() || g.in_flight)
+    }
+
+    pub(in crate::ui) fn enqueue(&self, mut cfg: Config) -> Option<String> {
+        cfg.sync_active_profile_snapshot();
+        #[cfg(test)]
+        {
+            let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let err = cfg.save().err();
+            if let Ok(mut g) = self.state.0.lock() {
+                g.last_err = err.clone();
+            }
+            return err;
+        }
+        #[cfg(not(test))]
+        {
+            let (lock, cvar) = &*self.state;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.pending = Some(cfg);
+            let prev_err = g.last_err.clone();
+            cvar.notify_one();
+            prev_err
+        }
+    }
+
+    pub(in crate::ui) fn last_error(&self) -> Option<String> {
+        self.state.0.lock().ok().and_then(|g| g.last_err.clone())
+    }
+
+    pub(in crate::ui) fn wait_idle(&self, shutdown: bool) {
+        // Always synchronize against any in-flight `cfg.save()` on `io_lock` so ExitProcess
+        // or the self-updater can NEVER terminate the writer thread mid-save/rename!
+        let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if shutdown {
+            if let Ok(mut g) = self.state.0.lock() {
+                g.shutdown = true;
+                self.state.1.notify_all();
+            }
+        }
+    }
+
+    pub(in crate::ui) fn flush_sync(&self, mut cfg: Config, shutdown: bool) -> Result<(), String> {
+        cfg.sync_active_profile_snapshot();
+        // Serialize against any in-flight background `cfg.save()` via `io_lock` so an older
+        // snapshot can NEVER race with or overwrite this final write!
+        let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut g) = self.state.0.lock() {
+            g.pending = None;
+            if shutdown {
+                g.shutdown = true;
+                self.state.1.notify_all();
+            }
+        }
+        let res = cfg.save();
+        if let Ok(mut g) = self.state.0.lock() {
+            g.last_err = res.as_ref().err().cloned();
+        }
+        res
+    }
+}
+
+pub struct SharedRuntime {
+    pub cfg: Config,
+    pub(in crate::ui) config_saver: ConfigSaver,
+    pub timer: OneVOneLogic,
+    pub chase_timer: ChaseTimerState,
+    pub(in crate::ui) hex: HexTracker,
+    pub ds: DsTracker,
+    pub tp: TeammatePerksState,
+    pub(in crate::ui) latest_tp_hud: Option<(TabRevision, Frame, i32, Vec<(i32, i32, i32, i32)>)>,
+    pub(in crate::ui) tp_overlay_rects: Vec<(i32, i32, i32, i32)>,
+    pub(in crate::ui) ds_overlay_rects: Vec<(i32, i32, i32, i32)>,
+    pub(in crate::ui) ds_rects_cache_key: Option<(u8, i32, i32, u32, u32, i32, bool)>,
+    pub chase_detector: ChaseDetector,
+    pub diag_log: DiagLog,
+    pub map_catalog: MapCatalog,
+    pub(in crate::ui) map_index_refreshing: bool,
+    pub(in crate::ui) map_index_status: Option<String>,
+    pub(in crate::ui) map_render_cache: Option<(MapRenderKey, Arc<tiny_skia::Pixmap>, i32, i32, Vec<crate::glass_scene::Surface>)>,
+    pub(in crate::ui) streak_render_cache: Option<(StreakRenderKey, Arc<tiny_skia::Pixmap>, i32, i32, Vec<crate::glass_scene::Surface>)>,
+    pub(in crate::ui) crosshair_render_cache: Option<(CrosshairRenderKey, Arc<tiny_skia::Pixmap>, i32, i32)>,
+    pub(in crate::ui) hex_render_cache: Option<(HexRenderKey, Option<Arc<tiny_skia::Pixmap>>, i32, i32, Vec<crate::glass_scene::Surface>)>,
+    pub(in crate::ui) tp_render_cache: Option<(TpRenderKey, Option<(Arc<tiny_skia::Pixmap>, i32, i32, Vec<crate::glass_scene::Surface>, Vec<(i32, i32, i32, i32)>)>)>,
+    pub(in crate::ui) config_save_error: Option<String>,
+    pub(in crate::ui) overlay_error: Option<String>,
+    pub(in crate::ui) optical_status: String,
+    pub loaded_map: Option<LoadedMapImage>,
+    pub(in crate::ui) map_requests: MapRequests,
+    pub(in crate::ui) loaded_portrait: Option<StreakPortrait>,
+    pub(in crate::ui) portrait_gen: u64,
+    pub(in crate::ui) portrait_status: String,
+    pub bw_preview: Option<BloodwebPreview>,
+    pub bulk_dl: BulkDownloadState,
+    pub(in crate::ui) hud_view: Option<WindowRect>,
+    pub(in crate::ui) detected_hud_scale_pct: Option<i32>,
+    pub(in crate::ui) vision_revision: u64,
+    pub(in crate::ui) hex_revision: u64,
+    pub using_dxgi: bool,
+    pub dbd_running: bool,
+    pub dbd_foreground: bool,
+    pub ocr_languages: Vec<String>,
+    pub ocr_status: String,
+    pub force_ocr_now: bool,
+    pub(in crate::ui) manual_ocr_at: Option<Instant>,
+    pub match_state: MatchState,
+    pub hotkey_editing: bool,
+    pub layout_studio_mode: bool,
+    pub crosshair_bounds: (i32, i32, i32, i32),
+    pub overlays_dirty: bool,
+}
+
+impl SharedRuntime {
+    pub const PABLO_POST_MATCH_CLEAR_DELAY: Duration = MatchState::PABLO_POST_MATCH_CLEAR_DELAY;
+
+    pub(in crate::ui) fn new(
+        cfg: Config,
+        root: &std::path::Path,
+        map_catalog: MapCatalog,
+        loaded_portrait: Option<StreakPortrait>,
+    ) -> Self {
+        let hidden_by_endgame_at = (cfg.map_hidden && cfg.map_auto_hidden).then(Instant::now);
+        let mut ds = DsTracker::new();
+        ds.set_duration_sec(cfg.ds_duration_sec);
+        Self {
+            cfg,
+            config_saver: ConfigSaver::new(),
+            timer: OneVOneLogic::new(),
+            chase_timer: ChaseTimerState::new(),
+            hex: HexTracker::default(),
+            ds,
+            tp: TeammatePerksState::new(),
+            latest_tp_hud: None,
+            tp_overlay_rects: Vec::new(),
+            ds_overlay_rects: Vec::new(),
+            ds_rects_cache_key: None,
+            chase_detector: ChaseDetector::load(root),
+            diag_log: DiagLog::new(),
+            map_catalog,
+            map_index_refreshing: false,
+            map_index_status: None,
+            map_render_cache: None,
+            streak_render_cache: None,
+            crosshair_render_cache: None,
+            hex_render_cache: None,
+            tp_render_cache: None,
+            config_save_error: None,
+            overlay_error: None,
+            optical_status: String::new(),
+            loaded_map: None,
+            map_requests: MapRequests::default(),
+            loaded_portrait,
+            portrait_gen: 0,
+            portrait_status: String::new(),
+            bw_preview: None,
+            bulk_dl: BulkDownloadState::default(),
+            hud_view: None,
+            detected_hud_scale_pct: None,
+            vision_revision: 0,
+            hex_revision: 0,
+            using_dxgi: false,
+            dbd_running: false,
+            dbd_foreground: false,
+            ocr_languages: Vec::new(),
+            ocr_status: "Готов (Windows WinRT OCR)".into(),
+            force_ocr_now: false,
+            manual_ocr_at: None,
+            match_state: MatchState::new(hidden_by_endgame_at),
+            hotkey_editing: false,
+            layout_studio_mode: false,
+            crosshair_bounds: crosshair_target_bounds(None, 0),
+            overlays_dirty: true,
+        }
+    }
+
+    pub(in crate::ui) fn optical_active(&self) -> bool {
+        self.cfg.ui_theme.is_glass() && self.cfg.optical_streak
+    }
+
+    pub(in crate::ui) fn any_edit_mode(&self) -> bool {
+        self.cfg.edit_mode || self.layout_studio_mode
+    }
+
+    pub(in crate::ui) fn schedule_pablo_post_match_clear(&mut self, now: Instant) {
+        if self.chase_timer.has_recorded_data() {
+            self.match_state
+                .pablo_clear_due_at
+                .get_or_insert(now + Self::PABLO_POST_MATCH_CLEAR_DELAY);
+        }
+    }
+
+    pub(in crate::ui) fn flush_pending_pablo_clear_for_new_match(&mut self) -> bool {
+        if self.match_state.pablo_clear_due_at.take().is_some() && !self.chase_timer.running {
+            self.chase_timer.clear_history();
+            self.overlays_dirty = true;
+            return true;
+        }
+        false
+    }
+
+    pub(in crate::ui) fn poll_pablo_post_match_clear(&mut self, now: Instant) -> bool {
+        if self.match_state.pablo_clear_due_at.is_some_and(|due| now >= due) {
+            self.match_state.pablo_clear_due_at = None;
+            if !self.chase_timer.running && self.chase_timer.has_recorded_data() {
+                self.chase_timer.clear_history();
+                self.overlays_dirty = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(in crate::ui) fn toggle_pablo_manual(&mut self) {
+        let was_running = self.chase_timer.running;
+        if !was_running {
+            self.flush_pending_pablo_clear_for_new_match();
+        }
+        self.chase_timer.toggle_manual();
+        if was_running && !self.chase_timer.running {
+            let _ = self.chase_detector.reset();
+        }
+        self.overlays_dirty = true;
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn advance_match(&mut self) {
+        self.overlays_dirty |= self.hex.clear();
+        self.hex_revision = self.hex_revision.wrapping_add(1);
+        self.match_state.advance_match();
+        self.latest_tp_hud = None;
+        self.detected_hud_scale_pct = None;
+    }
+
+    pub(in crate::ui) fn show_map_unavailable(&mut self, name: &str) {
+        self.ocr_status = format!("Карта {name} · схема среди выбранных авторов пока недоступна");
+        let had_map = self.loaded_map.take().is_some();
+        if self.map_requests.pending || had_map {
+            self.map_requests.invalidate();
+        }
+        self.overlays_dirty |= had_map;
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn note_hud_visibility(&mut self, hud_vis: bool, now: Instant) {
+        let obs = hud_vis.then(HudObservation::strong_4v1);
+        let tr = self.match_state.observe_hud(obs, false, now);
+        if tr.flush_pablo {
+            self.flush_pending_pablo_clear_for_new_match();
+        }
+    }
+
+    pub(in crate::ui) fn has_stale_match_state_for_intro(&self) -> bool {
+        self.tp.has_any_match_state()
+            || self.ds.has_any_match_state()
+            || self.timer.auto_round_in_progress()
+            || self.chase_detector.in_chase
+            || (self.cfg.chase_timer.enabled && self.chase_timer.has_recorded_data())
+            || self.hex.is_active()
+    }
+
+    pub(in crate::ui) fn needs_intro_cleanup_probe(&self) -> bool {
+        self.match_state.needs_intro_cleanup_probe(
+            self.cfg.map.enabled,
+            self.has_stale_match_state_for_intro(),
+            Instant::now(),
+        )
+    }
+
+    pub(in crate::ui) fn has_recent_new_match_gap(&self, now: Instant) -> bool {
+        self.match_state.has_recent_new_match_gap(now)
+    }
+
+    pub(in crate::ui) fn is_new_match_intro(&self, at: Instant) -> bool {
+        self.match_state.is_new_match_intro(at)
+    }
+
+    pub(in crate::ui) fn confirm_new_map_intro(&mut self, at: Instant) {
+        let tr = self.match_state.confirm_new_map_intro(at);
+        self.overlays_dirty |= self.hex.clear();
+        self.hex_revision = self.hex_revision.wrapping_add(1);
+        // Never wipe perks that were read AFTER this new match's intro frame (e.g. player tapped Tab
+        // immediately on spawn while map intro OCR was still running)!
+        if !tr.preserve_tp {
+            self.tp.clear_perks_for_new_match_intro(tr.preserved_live_hud);
+        }
+        self.ds.clear();
+        self.timer.cancel_auto_round_on_match_end();
+        self.stop_pablo_detection();
+        self.schedule_pablo_post_match_clear(at);
+        self.flush_pending_pablo_clear_for_new_match();
+        self.latest_tp_hud = None;
+        self.detected_hud_scale_pct = None;
+    }
+
+    pub(in crate::ui) fn cleanup_for_lobby_or_endgame(&mut self, at: Instant, status_msg: &str) -> bool {
+        self.enter_lobby_and_cleanup(at, LobbyReason::Bloodweb, status_msg)
+    }
+
+    pub(in crate::ui) fn is_lobby_ocr_clear_for_1v1(&self) -> bool {
+        self.match_state.is_lobby_ocr_clear_for_1v1(Instant::now())
+    }
+
+    pub(in crate::ui) fn enter_lobby_and_cleanup(
+        &mut self,
+        at: Instant,
+        reason: LobbyReason,
+        status_msg: &str,
+    ) -> bool {
+        let hide_map = should_hide_map_at_end(
+            &self.cfg,
+            self.loaded_map.is_some() || self.map_requests.pending,
+        );
+        let pablo_pending = self.cfg.chase_timer.enabled
+            && self.chase_timer.has_recorded_data()
+            && self.match_state.pablo_clear_due_at.is_none();
+        let has_artifacts = hide_map
+            || self.tp.has_any_match_state()
+            || self.ds.has_any_match_state()
+            || self.timer.auto_round_in_progress()
+            || self.timer.state == OneVOneState::Armed
+            || self.chase_detector.in_chase
+            || pablo_pending
+            || self.hex.is_active();
+        match self.match_state.enter_lobby(at, reason, has_artifacts) {
+            LobbyTransition::AlreadyInLobby | LobbyTransition::EnteredQuietly => false,
+            LobbyTransition::CleanedUp { persist_map_hide } => {
+                let ended_at = Instant::now();
+                if hide_map {
+                    self.match_state.hidden_by_endgame_at = Some(at);
+                    self.cfg.map_hidden = true;
+                    self.cfg.map_auto_hidden = true;
+                    if persist_map_hide {
+                        self.save_config();
+                    }
+                }
+                self.overlays_dirty |= self.hex.clear();
+                self.hex_revision = self.hex_revision.wrapping_add(1);
+                self.tp.clear_if_match_ended();
+                self.ds.clear();
+                self.timer.cancel_auto_round_on_match_end();
+                self.stop_pablo_detection();
+                self.schedule_pablo_post_match_clear(ended_at);
+                self.latest_tp_hud = None;
+                self.detected_hud_scale_pct = None;
+                if !status_msg.is_empty() {
+                    self.ocr_status = status_msg.into();
+                }
+                self.overlays_dirty = true;
+                true
+            }
+        }
+    }
+
+    pub(in crate::ui) fn accepts_map_capture(&self, epoch: u64, frame: &Frame, manual: bool) -> bool {
+        self.match_state
+            .accepts_map_capture(epoch, frame.captured_at, manual, Instant::now())
+    }
+
+    pub(in crate::ui) fn tab_revision(&self) -> TabRevision {
+        TabRevision {
+            match_epoch: self.match_state.epoch,
+            perk_generation: self.tp.generation(),
+            vision_revision: self.vision_revision,
+        }
+    }
+
+    pub(in crate::ui) fn accepts_tab_revision(&self, rev: TabRevision, captured_at: Instant) -> bool {
+        self.match_state.accepts_tab_epoch(rev.match_epoch, captured_at)
+            && self.tp.generation() == rev.perk_generation
+            && self.vision_revision == rev.vision_revision
+    }
+
+    pub(in crate::ui) fn hud_window(&self, game: Option<WindowRect>) -> Option<WindowRect> {
+        game.map(|w| {
+            self.hud_view.filter(|view| {
+                view.hwnd == w.hwnd && view.pid == w.pid
+                    && view.x >= w.x && view.y >= w.y
+                    && view.x + view.width <= w.x + w.width
+                    && view.y + view.height <= w.y + w.height
+            }).unwrap_or(w)
+        })
+    }
+
+    /// Returns frame-local padded rects of our own currently visible capture-included HUD overlays
+    /// (Teammate Perks & DS) so HUD scanning, portrait sampling, and nickname OCR never read our own UI!
+    pub(in crate::ui) fn own_hud_occluders_for(&self, frame: &Frame) -> Vec<(i32, i32, i32, i32)> {
+        if self.cfg.exclude_from_capture || !frame.is_valid() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(self.tp_overlay_rects.len() + self.ds_overlay_rects.len());
+        let fw = frame.width as i32;
+        let fh = frame.height as i32;
+        for &rect in self.tp_overlay_rects.iter().chain(self.ds_overlay_rects.iter()) {
+            let x0 = (rect.0 - frame.origin_x - 2).clamp(0, fw);
+            let y0 = (rect.1 - frame.origin_y - 2).clamp(0, fh);
+            let x1 = (rect.0 + rect.2 - frame.origin_x + 2).clamp(0, fw);
+            let y1 = (rect.1 + rect.3 - frame.origin_y + 2).clamp(0, fh);
+            if x1 > x0 && y1 > y0 {
+                out.push((x0, y0, x1 - x0, y1 - y0));
+            }
+        }
+        out
+    }
+
+    pub(in crate::ui) fn log_capture_geometry(&mut self, client: WindowRect, dpi: u32) {
+        if self.cfg.diag_log_enabled {
+            let viewport = self.hud_window(Some(client)).unwrap_or(client);
+            self.diag_log.record_geometry(crate::diag_log::CaptureGeometry {
+                client,
+                viewport,
+                dpi,
+                hud_pct: self.cfg.hud_scale_pct,
+                ui_pct: self.cfg.ui_scale_pct,
+                left_hud_width: hud_capture_width(viewport.width, viewport.height),
+                right_hud_width: hex_strip_width(viewport.width, viewport.height),
+                map_region: crate::map_overlay::map_intro_region(viewport.width, viewport.height),
+            });
+        }
+    }
+
+    pub(in crate::ui) fn effective_hud_scale(&self) -> i32 {
+        self.detected_hud_scale_pct.unwrap_or(self.cfg.hud_scale_pct)
+    }
+
+    pub(in crate::ui) fn invalidate_vision(&mut self) {
+        self.vision_revision = self.vision_revision.wrapping_add(1);
+        self.latest_tp_hud = None;
+        self.detected_hud_scale_pct = None;
+        self.bw_preview = None;
+        self.overlays_dirty = true;
+    }
+
+    pub(in crate::ui) fn save_config(&mut self) {
+        self.config_save_error = self.config_saver.enqueue(self.cfg.clone());
+    }
+
+    pub(in crate::ui) fn clone_saver_and_cfg(&self) -> (ConfigSaver, Config) {
+        (
+            ConfigSaver {
+                state: Arc::clone(&self.config_saver.state),
+                io_lock: Arc::clone(&self.config_saver.io_lock),
+            },
+            self.cfg.clone(),
+        )
+    }
+
+    pub(in crate::ui) fn request_manual_ocr(&mut self, now: Instant) {
+        if !self.dbd_running {
+            self.ocr_status = "Окно DBD не найдено. Запустите игру.".into();
+            return;
+        }
+        self.force_ocr_now = true;
+        self.manual_ocr_at = Some(now);
+        self.ocr_status = if self.dbd_foreground {
+            "Ожидаю кадр для распознавания карты…".into()
+        } else {
+            "Переключитесь в DBD в течение 15 секунд для распознавания карты.".into()
+        };
+    }
+
+    pub(in crate::ui) fn expire_manual_ocr(&mut self, now: Instant) {
+        if self.force_ocr_now && self.manual_ocr_at.is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(15)) {
+            self.force_ocr_now = false;
+            self.manual_ocr_at = None;
+            self.ocr_status = "Запрос распознавания истёк. Нажмите «Считать сейчас» ещё раз.".into();
+        }
+    }
+
+    pub(in crate::ui) fn set_1v1_enabled(&mut self, enabled: bool) {
+        if enabled && self.cfg.chase_timer.enabled {
+            self.set_pablo_enabled(false);
+        }
+        self.cfg.timer.enabled = enabled;
+        self.overlays_dirty = true;
+    }
+
+    pub(in crate::ui) fn stop_pablo_detection(&mut self) -> bool {
+        if let Some(result) = self.chase_detector.reset() {
+            self.chase_timer.on_chase_ended_after(result)
+        } else {
+            self.chase_timer.on_chase_ended()
+        }
+    }
+
+    pub(in crate::ui) fn set_pablo_enabled(&mut self, enabled: bool) {
+        self.stop_pablo_detection();
+        if enabled {
+            self.cfg.timer.enabled = false;
+            if self.timer.state == OneVOneState::Running {
+                self.timer.pause();
+            }
+        } else {
+            self.chase_timer.finish();
+        }
+        self.cfg.chase_timer.enabled = enabled;
+        self.overlays_dirty = true;
+    }
+
+    pub(in crate::ui) fn apply_mode_profile(&mut self, target: ModeProfileId) {
+        let was_pablo = self.cfg.chase_timer.enabled;
+        let was_1v1 = self.cfg.timer.enabled;
+        let was_tp = self.cfg.tp_enabled;
+        let was_hex = self.cfg.pablo_hex_tracker;
+
+        self.cfg.switch_mode_profile(target);
+        self.sync_runtime_after_profile_change(was_pablo, was_1v1, was_tp, was_hex);
+    }
+
+    pub(in crate::ui) fn reset_mode_profile(&mut self, target: ModeProfileId) {
+        let was_pablo = self.cfg.chase_timer.enabled;
+        let was_1v1 = self.cfg.timer.enabled;
+        let was_tp = self.cfg.tp_enabled;
+        let was_hex = self.cfg.pablo_hex_tracker;
+
+        self.cfg.reset_mode_profile(target);
+        if self.cfg.active_profile == Some(target) {
+            self.sync_runtime_after_profile_change(was_pablo, was_1v1, was_tp, was_hex);
+        }
+    }
+
+    pub(in crate::ui) fn sync_runtime_after_profile_change(
+        &mut self,
+        was_pablo: bool,
+        was_1v1: bool,
+        was_tp: bool,
+        was_hex: bool,
+    ) {
+        if was_pablo && !self.cfg.chase_timer.enabled {
+            self.stop_pablo_detection();
+            self.chase_timer.finish();
+        }
+        if was_1v1 && !self.cfg.timer.enabled || self.cfg.chase_timer.enabled {
+            if self.timer.state == OneVOneState::Running {
+                self.timer.pause();
+            } else if self.timer.state == OneVOneState::Armed {
+                self.timer.cancel_auto_round_on_match_end();
+            }
+        }
+        if was_tp && !self.cfg.tp_enabled {
+            self.tp.bump_generation();
+        }
+        if was_hex && !self.cfg.pablo_hex_tracker {
+            self.hex.clear();
+            self.hex_revision = self.hex_revision.wrapping_add(1);
+        }
+        self.match_state.hidden_by_endgame_at =
+            (self.cfg.map.enabled && self.cfg.map_hidden && self.cfg.map_auto_hidden).then(Instant::now);
+        self.overlay_error = None;
+        self.overlays_dirty = true;
+    }
+}
+
+pub(in crate::ui) fn refresh_map_index(shared: &Arc<Mutex<SharedRuntime>>, show_status: bool) {
+    let base_catalog = {
+        let mut s = shared.lock().unwrap();
+        if s.map_index_refreshing { return; }
+        s.map_index_refreshing = true;
+        s.map_catalog.clone()
+    };
+    let shared = Arc::clone(shared);
+    std::thread::spawn(move || {
+        let result = MapCatalog::fetch_remote_sources();
+        // Build the updated MapCatalog (JSON parse + Levenshtein matching + disk cache scan)
+        // OUTSIDE `shared.lock()` so the UI and engine loop never stall on network refresh!
+        let prepared = result.map(|sources| {
+            let mut next_catalog = base_catalog;
+            next_catalog.apply_remote_sources(&sources);
+            let sync_note = match (sources.luca_json.is_some(), sources.hens_items.is_some()) {
+                (true, true) => "Индекс схем обновлён (Luca + hens333.com)",
+                (false, true) => "Индекс схем обновлён (hens333.com)",
+                _ => "Индекс схем обновлён (LucaFontanot)",
+            };
+            (next_catalog, sync_note)
+        });
+        let mut s = shared.lock().unwrap();
+        s.map_index_refreshing = false;
+        match prepared {
+            Ok((next_catalog, sync_note)) => {
+                let pending_revision = s.map_requests.pending.then(|| {
+                    s.map_catalog.by_file_path(&s.cfg.map_last_key).and_then(|e| e.revision_tag())
+                });
+                s.map_catalog = next_catalog;
+                s.map_index_status = Some(sync_note.into());
+                if show_status {
+                    s.ocr_status = format!("Обновлено: {}", s.map_catalog.status);
+                }
+                if let Some(entry) = s.map_catalog.by_file_path(&s.cfg.map_last_key).cloned() {
+                    let rev = entry.revision_tag();
+                    let outdated = if let Some(old) = pending_revision {
+                        old != rev
+                    } else {
+                        s.loaded_map.as_ref().is_some_and(|map| {
+                            map.file_path == entry.file_path && map.md5 != rev
+                        })
+                    };
+                    if outdated {
+                        request_map(&shared, &mut s, entry);
+                    }
+                }
+            }
+            Err(e) => {
+                let message = format!("Индекс схем не обновился: {e}");
+                if show_status {
+                    s.ocr_status = message.clone();
+                }
+                s.map_index_status = Some(message);
+            }
+        }
+        drop(s);
+        crate::ui::notify_ui_repaint_if_visible();
+    });
+}
+
+struct MapFetchJob {
+    shared: Arc<Mutex<SharedRuntime>>,
+    generation: u64,
+    entry: MapEntry,
+}
+
+fn map_fetch_queue() -> &'static (Mutex<Vec<MapFetchJob>>, Condvar) {
+    static QUEUE: std::sync::OnceLock<(Mutex<Vec<MapFetchJob>>, Condvar)> = std::sync::OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let pair = (Mutex::new(Vec::<MapFetchJob>::new()), Condvar::new());
+        // Spawn one persistent coalescing worker thread instead of an unbounded OS thread per click.
+        std::thread::spawn(|| {
+            let (lock, cvar) = map_fetch_queue();
+            loop {
+                let job = {
+                    let mut q = lock.lock().unwrap();
+                    while q.is_empty() {
+                        q = cvar.wait(q).unwrap();
+                    }
+                    q.remove(0)
+                };
+                // Skip superseded downloads before touching network/disk.
+                if job.shared.lock().is_ok_and(|s| s.map_requests.generation != job.generation) {
+                    continue;
+                }
+                let result = MapCatalog::download_or_cached_map(&job.entry);
+                let mut should_repaint = false;
+                if let Ok(mut s) = job.shared.lock() {
+                    if s.map_requests.finish(job.generation) {
+                        match result {
+                            Ok((picture, md5)) => {
+                                let title = job.entry.overlay_title_for(s.cfg.ui_lang);
+                                s.ocr_status = if md5 != job.entry.revision_tag() {
+                                    format!("Карта из кэша: {title} ({}) · свежая схема пока недоступна", job.entry.creator)
+                                } else {
+                                    format!("Загружена карта: {title} ({})", job.entry.creator)
+                                };
+                                s.loaded_map = Some(LoadedMapImage {
+                                    file_path: job.entry.file_path,
+                                    md5,
+                                    creator: job.entry.creator,
+                                    title,
+                                    picture,
+                                });
+                                s.map_catalog.refresh_cached_counts();
+                                s.overlays_dirty = true;
+                            }
+                            Err(err) => {
+                                s.match_state.map_read_for_match = false;
+                                s.ocr_status = format!("Ошибка загрузки карты: {err}");
+                            }
+                        }
+                        should_repaint = true;
+                    }
+                }
+                if should_repaint {
+                    crate::ui::notify_ui_repaint_if_visible();
+                }
+            }
+        });
+        pair
+    })
+}
+
+pub(in crate::ui) fn request_map(shared: &Arc<Mutex<SharedRuntime>>, s: &mut SharedRuntime, entry: MapEntry) {
+    if s.loaded_map.as_ref().is_some_and(|loaded| loaded.file_path != entry.file_path) {
+        s.loaded_map = None;
+    }
+    let generation = s.map_requests.begin();
+    s.cfg.map_last_key = entry.file_path.clone();
+    s.ocr_status = format!("Загружаю схему: {} ({})...", entry.display_title(), entry.creator);
+    s.overlays_dirty = true;
+    let (lock, cvar) = map_fetch_queue();
+    let mut q = lock.lock().unwrap();
+    if let Some(existing) = q.iter_mut().find(|j| Arc::ptr_eq(&j.shared, shared)) {
+        existing.generation = generation;
+        existing.entry = entry;
+    } else {
+        q.push(MapFetchJob {
+            shared: Arc::clone(shared),
+            generation,
+            entry,
+        });
+    }
+    cvar.notify_one();
+}
+
+pub(in crate::ui) fn reload_portrait_async(shared: &Arc<Mutex<SharedRuntime>>, root: PathBuf) {
+    static PORTRAIT_REQ_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = PORTRAIT_REQ_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    let cfg = match shared.lock() {
+        Ok(s) => s.cfg.clone(),
+        Err(_) => return,
+    };
+    let shared = Arc::clone(shared);
+    std::thread::spawn(move || {
+        let loaded = crate::portrait_assets::load(&root, &cfg);
+        if PORTRAIT_REQ_SEQ.load(Ordering::Acquire) != seq {
+            return;
+        }
+        if let Ok(mut s) = shared.lock() {
+            if PORTRAIT_REQ_SEQ.load(Ordering::Acquire) != seq {
+                return;
+            }
+            s.loaded_portrait = loaded.image;
+            s.portrait_gen = s.portrait_gen.wrapping_add(1);
+            s.portrait_status = loaded.status;
+            s.overlays_dirty = true;
+        }
+        crate::ui::notify_ui_repaint_if_visible();
+    });
+}
+
+pub(in crate::ui) fn select_map_creator(shared: &Arc<Mutex<SharedRuntime>>, s: &mut SharedRuntime, creator: String) {
+    if s.cfg.map_creator == creator { return; }
+    let entry = s.map_catalog.find_same_map_for_creator(&s.cfg.map_last_key, &creator).cloned();
+    s.cfg.map_creator = creator;
+    if let Some(entry) = entry {
+        request_map(shared, s, entry);
+    } else {
+        s.map_requests.invalidate();
+        s.loaded_map = None;
+        s.overlays_dirty = true;
+        if !s.cfg.map_last_key.is_empty() {
+            s.ocr_status = format!("У автора {} нет схемы этой карты", s.cfg.map_creator);
+        }
+    }
+}

@@ -1,0 +1,499 @@
+use crate::ui::*;
+
+impl DbdSuiteApp {
+    pub(in crate::ui) fn ui_updates(&mut self, ui: &mut egui::Ui) {
+        use crate::updater::{Status, VERSION};
+        let lang = current_lang(ui.ctx());
+
+        let mut check = false;
+        let mut download = false;
+        glass_section(ui, "updates");
+        section_label(ui, lang.t("ОБНОВЛЕНИЯ", "UPDATES"));
+        surface_card(ui, |ui| {
+            let busy = matches!(self.updater.status, Status::Checking | Status::Downloading(..) | Status::Restarting);
+            setting_row(ui, lang.t("Версия приложения", "App Version"), Some(&format!("v{VERSION}")), None, |ui| {
+                if !busy {
+                    check = secondary_button(ui, lang.t("Проверить обновления", "Check for Updates"), Vec2::new(0.0, 26.0)).clicked();
+                }
+            });
+            match &self.updater.status {
+                Status::Idle => {}
+                Status::Checking => { ui.label(lang.t("Проверяю релизы на GitHub…", "Checking GitHub releases…")); }
+                Status::Current => { ui.label(lang.t("Установлена актуальная версия.", "You are on the latest version.")); }
+                Status::NoRelease => { ui.label(lang.t("На GitHub пока нет опубликованных релизов.", "No published releases found on GitHub yet.")); }
+                Status::Available(release) => {
+                    row_divider(ui);
+                    let info = format!("{:.1} {}", release.size as f64 / (1024.0 * 1024.0), lang.t("МБ", "MB"));
+                    let avail_title = if lang.is_en() {
+                        format!("Version v{} available", release.version)
+                    } else {
+                        format!("Доступна версия v{}", release.version)
+                    };
+                    setting_row(ui, &avail_title, Some(&info), None, |ui| {
+                        download = primary_button(ui, lang.t("Скачать и перезапустить", "Download & Restart"), Vec2::new(0.0, 26.0)).clicked();
+                    });
+                    if !release.notes.trim().is_empty() {
+                        ui.collapsing(lang.t("Что изменилось", "Release Notes"), |ui| { ui.label(&release.notes); });
+                    }
+                }
+                Status::Downloading(progress, size) => {
+                    let received = progress.load(Ordering::Relaxed);
+                    let fraction = (received as f32 / (*size).max(1) as f32).min(1.0);
+                    let message = if received >= *size {
+                        lang.t("Проверяю и распаковываю архив", "Verifying and unpacking archive")
+                    } else {
+                        lang.t("Скачиваю обновление", "Downloading update")
+                    };
+                    ui.add(egui::ProgressBar::new(fraction).text(message));
+                }
+                Status::Restarting => { ui.label(lang.t("Перезапускаю оверлей…", "Restarting overlay…")); }
+                Status::Installed => { ui.label(lang.t("Обновление установлено.", "Update installed.")); }
+                Status::Error(message) => {
+                    let msg = crate::i18n::localize_status(message, lang);
+                    ui.label(RichText::new(msg).color(DANGER_TEXT));
+                }
+            }
+        });
+        ui.add_space(12.0);
+        if check {
+            self.update_prompt_deferred = true;
+            self.update_modal_downloading = false;
+            self.updater.check(ui.ctx().clone());
+        } else if download {
+            self.update_prompt_deferred = true;
+            self.update_modal_downloading = false;
+            self.updater.download(ui.ctx().clone());
+        }
+    }
+
+    pub(in crate::ui) fn should_show_update_modal(&self, dismissed_version: &str) -> bool {
+        if self.update_prompt_deferred {
+            return false;
+        }
+        match &self.updater.status {
+            crate::updater::Status::Available(release) => {
+                let dismissed = dismissed_version.trim().trim_start_matches(['v', 'V']);
+                dismissed.is_empty() || release.version.to_string() != dismissed
+            }
+            crate::updater::Status::Downloading(..)
+            | crate::updater::Status::Restarting
+            | crate::updater::Status::Error(_) => self.update_modal_downloading,
+            _ => false,
+        }
+    }
+
+    pub(in crate::ui) fn ui_update_prompt_modal(&mut self, ctx: &egui::Context, palette: UiPalette, lang: UiLang) {
+        use crate::ui_kit::{DANGER_BG, DANGER_BORDER};
+        use crate::updater::{Status, VERSION};
+        use egui::{Pos2, Rect, Sense, StrokeKind};
+
+        let dismissed = self
+            .shared
+            .lock()
+            .map(|s| s.cfg.dismissed_update_version.clone())
+            .unwrap_or_default();
+        if !self.should_show_update_modal(&dismissed) {
+            return;
+        }
+
+        let busy = matches!(
+            self.updater.status,
+            Status::Downloading(..) | Status::Restarting
+        );
+        if !busy && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.update_prompt_deferred = true;
+            self.update_modal_downloading = false;
+            return;
+        }
+
+        let screen = ctx.screen_rect();
+        let mut scrim_clicked = false;
+        // Full-window dimmed scrim placed in Order::Middle (strictly BELOW the Order::Foreground dialog
+        // so clicking outside the modal can NEVER raise the scrim above the dialog and lock the UI!).
+        egui::Area::new(egui::Id::new("update_modal_scrim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                if resp.clicked() {
+                    scrim_clicked = true;
+                }
+                let scrim_col = if palette.glass {
+                    Color32::from_rgba_unmultiplied(6, 9, 15, 148)
+                } else {
+                    Color32::from_rgba_unmultiplied(6, 8, 12, 178)
+                };
+                ui.painter().rect_filled(rect, CornerRadius::ZERO, scrim_col);
+            });
+
+        let mut action_download = false;
+        let mut action_later = scrim_clicked && !busy;
+        let mut action_dismiss: Option<String> = None;
+
+        let modal_w = (screen.width() - 48.0).clamp(320.0, 468.0);
+        let radius = 12.0;
+        let card_fill = if palette.glass {
+            Color32::from_rgba_unmultiplied(16, 20, 28, 232)
+        } else {
+            Color32::from_rgb(24, 28, 36)
+        };
+        let card_stroke = if palette.glass {
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(204, 222, 248, 52))
+        } else {
+            Stroke::new(1.0_f32, palette.strong_border)
+        };
+
+        let area_resp = egui::Area::new(egui::Id::new("update_modal_dialog"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .interactable(true)
+            .show(ctx, |ui| {
+                // Reserve glass_surface slot BEFORE painting card contents so text & buttons stay sharp!
+                let glass_slot = palette.glass.then(|| ui.painter().add(egui::Shape::Noop));
+                let card = egui::Frame::new()
+                    .fill(card_fill)
+                    .stroke(card_stroke)
+                    .corner_radius(CornerRadius::same(radius as u8))
+                    .shadow(egui::Shadow {
+                        offset: [0, 14],
+                        blur: 36,
+                        spread: 0,
+                        color: Color32::from_black_alpha(160),
+                    })
+                    .inner_margin(egui::Margin::same(20))
+                    .show(ui, |ui| {
+                        ui.set_width(modal_w - 40.0);
+                        ui.spacing_mut().item_spacing.y = 12.0;
+
+                        let current_ver = VERSION.split('-').next().unwrap_or(VERSION);
+
+                        // Header row: custom vector icon badge + title + version pill + close button
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            let is_err = matches!(self.updater.status, Status::Error(_));
+                            let (badge_rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+                            let (b_fill, b_stroke, b_fg) = if is_err {
+                                (DANGER_BG, DANGER_BORDER, DANGER_TEXT)
+                            } else {
+                                (
+                                    palette.active,
+                                    Color32::from_rgba_unmultiplied(palette.accent.r(), palette.accent.g(), palette.accent.b(), 72),
+                                    palette.accent,
+                                )
+                            };
+                            let bp = ui.painter();
+                            bp.rect(
+                                badge_rect,
+                                CornerRadius::same(R_CONTAINER),
+                                b_fill,
+                                Stroke::new(1.0_f32, b_stroke),
+                                StrokeKind::Inside,
+                            );
+                            let c = badge_rect.center();
+                            if is_err {
+                                bp.line_segment([Pos2::new(c.x, c.y - 6.0), Pos2::new(c.x, c.y + 1.5)], Stroke::new(2.0_f32, b_fg));
+                                bp.circle_filled(Pos2::new(c.x, c.y + 5.5), 1.3, b_fg);
+                            } else {
+                                // Crisp download arrow + tray base
+                                bp.line_segment([Pos2::new(c.x, c.y - 7.0), Pos2::new(c.x, c.y + 3.0)], Stroke::new(1.9_f32, b_fg));
+                                bp.line_segment([Pos2::new(c.x - 4.5, c.y - 1.2), Pos2::new(c.x, c.y + 3.3)], Stroke::new(1.9_f32, b_fg));
+                                bp.line_segment([Pos2::new(c.x + 4.5, c.y - 1.2), Pos2::new(c.x, c.y + 3.3)], Stroke::new(1.9_f32, b_fg));
+                                bp.line_segment([Pos2::new(c.x - 6.0, c.y + 6.8), Pos2::new(c.x + 6.0, c.y + 6.8)], Stroke::new(1.9_f32, b_fg));
+                            }
+
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                let heading = match &self.updater.status {
+                                    Status::Available(_) => lang.t("Доступно обновление", "Update Available"),
+                                    Status::Downloading(..) => lang.t("Загрузка обновления", "Downloading Update"),
+                                    Status::Restarting => lang.t("Установка обновления", "Installing Update"),
+                                    Status::Error(_) => lang.t("Ошибка обновления", "Update Failed"),
+                                    _ => lang.t("Обновление", "Update"),
+                                };
+                                ui.label(text_semibold(heading, 16.5, palette.text));
+                                if let Status::Available(release) = &self.updater.status {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.label(
+                                            RichText::new(format!("v{current_ver}"))
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(palette.muted),
+                                        );
+                                        ui.label(RichText::new("->").size(11.0).color(palette.muted));
+                                        egui::Frame::new()
+                                            .fill(SUCCESS_BG)
+                                            .stroke(Stroke::new(1.0_f32, SUCCESS_BORDER))
+                                            .corner_radius(CornerRadius::same(5))
+                                            .inner_margin(egui::Margin::symmetric(6, 1))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(format!("v{}", release.version))
+                                                        .monospace()
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(SUCCESS_TEXT),
+                                                );
+                                            });
+                                        let size_mb = release.size as f64 / (1024.0 * 1024.0);
+                                        ui.label(
+                                            RichText::new(format!("· {size_mb:.1} {}", lang.t("МБ", "MB")))
+                                                .size(11.5)
+                                                .color(palette.muted),
+                                        );
+                                    });
+                                } else {
+                                    ui.label(
+                                        RichText::new(format!("DBDOverlaySuite · v{current_ver}"))
+                                            .size(11.5)
+                                            .color(palette.muted),
+                                    );
+                                }
+                            });
+
+                            if !busy {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                                    let (close_rect, close_resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                                    if close_resp.hovered() {
+                                        ui.painter().rect_filled(close_rect, CornerRadius::same(R_CONTROL), palette.hover);
+                                    }
+                                    let cc = close_rect.center();
+                                    let col = if close_resp.hovered() { palette.text } else { palette.muted };
+                                    ui.painter().line_segment(
+                                        [Pos2::new(cc.x - 4.0, cc.y - 4.0), Pos2::new(cc.x + 4.0, cc.y + 4.0)],
+                                        Stroke::new(1.5_f32, col),
+                                    );
+                                    ui.painter().line_segment(
+                                        [Pos2::new(cc.x + 4.0, cc.y - 4.0), Pos2::new(cc.x - 4.0, cc.y + 4.0)],
+                                        Stroke::new(1.5_f32, col),
+                                    );
+                                    if close_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                        action_later = true;
+                                    }
+                                });
+                            }
+                        });
+
+                        // Body section by updater state
+                        match &self.updater.status {
+                            Status::Available(release) => {
+                                let notes_trimmed = release.notes.trim();
+                                let notes_fill = if palette.glass {
+                                    Color32::from_rgba_unmultiplied(10, 13, 19, 152)
+                                } else {
+                                    palette.track
+                                };
+                                egui::Frame::new()
+                                    .fill(notes_fill)
+                                    .stroke(Stroke::new(1.0_f32, palette.border))
+                                    .corner_radius(CornerRadius::same(R_CONTAINER))
+                                    .inner_margin(egui::Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        if notes_trimmed.is_empty() {
+                                            ui.label(
+                                                RichText::new(lang.t(
+                                                    "Новая версия DBDOverlaySuite готова к установке. Все ваши настройки, профили и очереди сохранятся.",
+                                                    "A new version of DBDOverlaySuite is ready to install. All your settings, profiles, and queues will be preserved.",
+                                                ))
+                                                .size(12.2)
+                                                .color(palette.secondary),
+                                            );
+                                        } else {
+                                            egui::ScrollArea::vertical()
+                                                .id_salt("update_modal_notes_scroll")
+                                                .max_height(168.0)
+                                                .auto_shrink([false, true])
+                                                .show(ui, |ui| {
+                                                    render_update_notes(ui, notes_trimmed, palette);
+                                                });
+                                        }
+                                    });
+
+                                ui.add_space(2.0);
+                                let ver_str = release.version.to_string();
+                                let dismiss_tip = if lang.is_en() {
+                                    format!("Skip startup prompts for v{ver_str}. You will still be notified when a newer version releases.")
+                                } else {
+                                    format!("Больше не напоминать о версии v{ver_str}. Для следующих версий окно снова появится.")
+                                };
+
+                                ui.horizontal(|ui| {
+                                    // Left: subtle "Don't show again" ghost button
+                                    let ghost_label = lang.t("Больше не показывать", "Don't show again");
+                                    let ghost_btn = egui::Button::new(
+                                        RichText::new(ghost_label).size(11.5).color(palette.muted),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(R_CONTROL))
+                                    .min_size(Vec2::new(0.0, 30.0));
+                                    if ui
+                                        .add(ghost_btn)
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(dismiss_tip)
+                                        .clicked()
+                                    {
+                                        action_dismiss = Some(ver_str);
+                                    }
+
+                                    // Right: Later (secondary) + Download (primary)
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        if primary_button(ui, lang.t("Скачать", "Download"), Vec2::new(112.0, 32.0))
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            action_download = true;
+                                        }
+                                        if secondary_button(ui, lang.t("Позже", "Later"), Vec2::new(82.0, 32.0))
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            action_later = true;
+                                        }
+                                    });
+                                });
+                            }
+                            Status::Downloading(progress, size) => {
+                                let received = progress.load(Ordering::Relaxed);
+                                let denom = (*size).max(1) as f32;
+                                let fraction = (received as f32 / denom).clamp(0.0, 1.0);
+                                let pct = (fraction * 100.0).round() as u32;
+                                let status_msg = if received >= *size && *size > 0 {
+                                    lang.t("Проверяю SHA-256 и распаковываю архив…", "Verifying SHA-256 and unpacking…")
+                                } else {
+                                    lang.t("Скачиваю обновление…", "Downloading update…")
+                                };
+                                let rec_mb = received as f64 / (1024.0 * 1024.0);
+                                let tot_mb = *size as f64 / (1024.0 * 1024.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(status_msg).size(12.2).color(palette.text));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{rec_mb:.1} / {tot_mb:.1} {} · {pct}%", lang.t("МБ", "MB")))
+                                                .monospace()
+                                                .size(11.2)
+                                                .color(palette.secondary),
+                                        );
+                                    });
+                                });
+                                let bar_w = ui.available_width();
+                                let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 8.0), Sense::hover());
+                                ui.painter().rect_filled(bar_rect, CornerRadius::same(4), palette.track);
+                                let fill_w = (bar_rect.width() * fraction).max(if fraction > 0.0 { 8.0 } else { 0.0 });
+                                if fill_w > 0.0 {
+                                    let fill_rect = Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height()));
+                                    ui.painter().rect_filled(fill_rect, CornerRadius::same(4), palette.accent);
+                                }
+                                ui.label(
+                                    RichText::new(lang.t(
+                                        "После проверки архива оверлей автоматически перезапустится.",
+                                        "The overlay will restart automatically once verification completes.",
+                                    ))
+                                    .size(11.5)
+                                    .color(palette.muted),
+                                );
+                            }
+                            Status::Restarting => {
+                                let bar_w = ui.available_width();
+                                let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 8.0), Sense::hover());
+                                ui.painter().rect_filled(bar_rect, CornerRadius::same(4), STATUS_OK);
+                                ui.label(
+                                    RichText::new(lang.t(
+                                        "Перезапускаю DBDOverlaySuite для применения обновления…",
+                                        "Restarting DBDOverlaySuite to apply the update…",
+                                    ))
+                                    .size(12.2)
+                                    .color(palette.secondary),
+                                );
+                            }
+                            Status::Error(message) => {
+                                let msg = crate::i18n::localize_status(message, lang);
+                                egui::Frame::new()
+                                    .fill(DANGER_BG)
+                                    .stroke(Stroke::new(1.0_f32, DANGER_BORDER))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(egui::Margin::symmetric(12, 10))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.label(RichText::new(msg).size(12.2).color(DANGER_TEXT));
+                                    });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if secondary_button(ui, lang.t("Закрыть", "Close"), Vec2::new(92.0, 30.0))
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        action_later = true;
+                                    }
+                                });
+                            }
+                            _ => {}
+                        }
+                    });
+                if let Some(slot) = glass_slot {
+                    if ui.is_rect_visible(card.response.rect) {
+                        ui.painter().set(slot, crate::ui_kit::glass_surface(ui, card.response.rect, radius));
+                    }
+                }
+            });
+
+        if palette.glass {
+            let r = area_resp.response.rect;
+            let p = ctx.pixels_per_point();
+            crate::glass_scene::plate(r.left() * p, r.top() * p, r.width() * p, r.height() * p, radius * p);
+        }
+
+        if action_download {
+            self.update_modal_downloading = true;
+            self.updater.download(ctx.clone());
+        } else if let Some(ver) = action_dismiss {
+            if let Ok(mut s) = self.shared.lock() {
+                s.cfg.dismissed_update_version = ver;
+            }
+            self.mark_dirty();
+            self.update_prompt_deferred = true;
+            self.update_modal_downloading = false;
+        } else if action_later {
+            self.update_prompt_deferred = true;
+            self.update_modal_downloading = false;
+        }
+    }
+}
+
+fn render_update_notes(ui: &mut egui::Ui, notes: &str, palette: UiPalette) {
+    ui.spacing_mut().item_spacing.y = 4.0;
+    for raw_line in notes.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            ui.add_space(3.0);
+            continue;
+        }
+        if let Some(heading) = line.strip_prefix("### ").or_else(|| line.strip_prefix("## ")).or_else(|| line.strip_prefix("# ")) {
+            let clean = strip_inline_md(heading);
+            if !clean.is_empty() {
+                ui.add_space(2.0);
+                ui.label(text_semibold(&clean, 12.4, palette.text));
+            }
+        } else if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            let clean = strip_inline_md(item);
+            if !clean.is_empty() {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new("•").size(12.0).color(STATUS_OK));
+                    ui.label(RichText::new(clean).size(11.8).color(palette.secondary));
+                });
+            }
+        } else {
+            let clean = strip_inline_md(line);
+            if !clean.is_empty() {
+                ui.label(RichText::new(clean).size(11.8).color(palette.secondary));
+            }
+        }
+    }
+}
+
+fn strip_inline_md(s: &str) -> String {
+    s.replace("**", "").replace('`', "").trim().to_owned()
+}

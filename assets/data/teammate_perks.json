@@ -1,0 +1,1086 @@
+{
+  "tile_size": 96,
+  "columns": 12,
+  "records": [
+    {
+      "id": "perk_survivor_a_place_for_us",
+      "name": "A Place For Us",
+      "source": "https://deadbydaylight.wiki.gg/images/IconsPerks_aPlaceForUs.png",
+      "source_sha256": "1cf88c1963c4084d1bcaf21fcffff6d716f2806b236a42764a102b8269ac4cd2"
+    },
+    {
+      "id": "perk_survivor_ace_in_the_hole",
+      "name": "Ace in the Hole",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_aceInTheHole.png",
+      "source_sha256": "999bebdb2f2d971753426498d2b1af8be18ae0cadadfa3f4d0da055541fbb9eb"
+    },
+    {
+      "id": "perk_survivor_adrenaline",
+      "name": "Adrenaline",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_adrenaline.png",
+      "source_sha256": "905d9fef82ea9053957394a32492c8e91ef6de6e1eb36a12ce1bd5e2ce317ed8"
+    },
+    {
+      "id": "perk_survivor_aftercare",
+      "name": "Aftercare",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_aftercare.png",
+      "source_sha256": "d47d99edb10ed8510c0ab3711acea44ab5fc333f75d6b88fa9820a79d28f2caf"
+    },
+    {
+      "id": "perk_survivor_alert",
+      "name": "Alert",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_alert.png",
+      "source_sha256": "f6fe4c195f5239bc441820da0eef3777a947f9b8d1f8a0c2220d9c72d9b6e6b7"
+    },
+    {
+      "id": "perk_survivor_any_means_necessary",
+      "name": "Any Means Necessary",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_anyMeansNecessary.png",
+      "source_sha256": "373af7f62643ad33c8331776685df91dddc4320c2d15ba45935640b8d835eda1"
+    },
+    {
+      "id": "perk_survivor_apocalyptic_ingenuity",
+      "name": "Apocalyptic Ingenuity",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_apocalypticIngenuity.png",
+      "source_sha256": "03261c8317ce6eed57abcb5d5e21ab32687d28dae667c4b17edfc13d5d7ecb74"
+    },
+    {
+      "id": "perk_survivor_appraisal",
+      "name": "Appraisal",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_appraisal.png",
+      "source_sha256": "faa74e5961484231d900f2b09aa56ce9bbb03659db84b0d4447aa540d01fa33c"
+    },
+    {
+      "id": "perk_survivor_autodidact",
+      "name": "Autodidact",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_autodidact.png",
+      "source_sha256": "6d5d7717abd8b3aca781f6536af3efd3bb44f5e3a5d895c0ca6b886f1677014f"
+    },
+    {
+      "id": "perk_survivor_babysitter",
+      "name": "Babysitter",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_babysitter.png",
+      "source_sha256": "d7e0d9ded749a3e5426010f50d984db7fd2547d8154739963f41a61a8659d6ba"
+    },
+    {
+      "id": "perk_survivor_background_player",
+      "name": "Background Player",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_backgroundPlayer.png",
+      "source_sha256": "2547fab51471b3f0dfacc6514ddf5378be1a0fbc438678ffdfa116296c9b9217"
+    },
+    {
+      "id": "perk_survivor_bada_bada_boom",
+      "name": "Bada Bada Boom",
+      "source": "https://deadbydaylight.wiki.gg/images/IconsPerks_BadaBadaBoom.png",
+      "source_sha256": "8f3d7612828dc6324932d608e886829518b8ace6f9aac00df0318c5e21858330"
+    },
+    {
+      "id": "perk_survivor_balanced_landing",
+      "name": "Balanced Landing",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_balancedLanding.png",
+      "source_sha256": "151e53bd065226cecaa1e3a7fcd769ba11a7124133019b202c499d309e29b534"
+    },
+    {
+      "id": "perk_survivor_bardic_inspiration",
+      "name": "Bardic Inspiration",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_bardicInspiration.png",
+      "source_sha256": "f13dc5b1309fca5719a658ea7749ee7194928542d4e11562ccc9627db04a8fb7"
+    },
+    {
+      "id": "perk_survivor_best_gift_ever",
+      "name": "Best Gift Ever",
+      "source": "https://deadbydaylight.wiki.gg/images/T_UI_iconsPerks_BestGiftEver.png",
+      "source_sha256": "cfcc12e40f44a5e130b213b832603682cd3c6beb98123ce7195dd8c608a3ae85"
+    },
+    {
+      "id": "perk_survivor_better_than_new",
+      "name": "Better than New",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_betterThanNew.png",
+      "source_sha256": "75ba7a356f294252a477585ebdd8d0951f1cc8809fa31446f690d0fb33392c4e"
+    },
+    {
+      "id": "perk_survivor_better_together",
+      "name": "Better Together",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_betterTogether.png",
+      "source_sha256": "ba4f9429776013d87432047f990d14b8499e3c5e8beb05c58d41d1d827838c5a"
+    },
+    {
+      "id": "perk_survivor_bite_the_bullet",
+      "name": "Bite the Bullet",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_biteTheBullet.png",
+      "source_sha256": "28ccb814dee0cb7e705b67d86d0458d910f9ef48b82670e981ce325f5c199a62"
+    },
+    {
+      "id": "perk_survivor_blast_mine",
+      "name": "Blast Mine",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_blastMine.png",
+      "source_sha256": "4e2ba6ff5c9151e41cfb1caba92968a8003aac17e93b5ee5787f0ef4aa3101ea"
+    },
+    {
+      "id": "perk_survivor_blood_pact",
+      "name": "Blood Pact",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_bloodPact.png",
+      "source_sha256": "31d29dec3dd6445b12cf73b250ba89350c6a1b20b86edaa5cbffb24b66804154"
+    },
+    {
+      "id": "perk_survivor_blood_rush",
+      "name": "Blood Rush",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_bloodRush.png",
+      "source_sha256": "5ed7164fcc2d84ee8a591980e1d2d15dd328f6bc2afce55185c9f3e54bd6b8f9"
+    },
+    {
+      "id": "perk_survivor_boil_over",
+      "name": "Boil Over",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_boilOver.png",
+      "source_sha256": "b6c310eba355d431ba4b9176cc34389b149e97abb142161937887423e2a2e913"
+    },
+    {
+      "id": "perk_survivor_bond",
+      "name": "Bond",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_bond.png",
+      "source_sha256": "bea2bdf13e3ed18bfa9d9374f78eb5dab834a64f0f1ed63064736a4ccbd9a189"
+    },
+    {
+      "id": "perk_survivor_boon_circle_of_healing",
+      "name": "Boon: Circle of Healing",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_boonCircleOfHealing.png",
+      "source_sha256": "2f9d93c15ddd0756bb22781cad56af2829a82b49a3fca77a3749ff468ded1483"
+    },
+    {
+      "id": "perk_survivor_boon_dark_theory",
+      "name": "Boon: Dark Theory",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_boonDarkTheory.png",
+      "source_sha256": "10b6722763a8b53669020b4d92a276f83d201e3f87ad4940f3a2914540f02a4c"
+    },
+    {
+      "id": "perk_survivor_boon_exponential",
+      "name": "Boon: Exponential",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_boonExponential.png",
+      "source_sha256": "2fe22d057ecacd162ed723bd8fcfbf30171f752767c41540a46b683a7e6e0a13"
+    },
+    {
+      "id": "perk_survivor_boon_illumination",
+      "name": "Boon: Illumination",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_boonIllumination.png",
+      "source_sha256": "9d227c76b911ac60f9912c461ea0bddab993f94837307883b6f5577ffc1ee595"
+    },
+    {
+      "id": "perk_survivor_boon_shadow_step",
+      "name": "Boon: Shadow Step",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_boonShadowStep.png",
+      "source_sha256": "1b63994b11f0bf4d569e33c40d9e3cf1ccd4c5d658088f7ba4738245f9026498"
+    },
+    {
+      "id": "perk_survivor_boon_steadfast",
+      "name": "Boon: Steadfast",
+      "source": "https://deadbydaylight.wiki.gg/images/T_UI_iconsPerks_BoonSteadfast.png",
+      "source_sha256": "b3c0e4e2be00b7a01168269112ed3a4c771755a40df3bcb7d3459065801bd859"
+    },
+    {
+      "id": "perk_survivor_borrowed_time",
+      "name": "Borrowed Time",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_borrowedTime.png",
+      "source_sha256": "5a54d7fe9c3dab8250cee78563d8ab3bff8fa5f5554da9ca3ca09e0a1a84d0e9"
+    },
+    {
+      "id": "perk_survivor_botany_knowledge",
+      "name": "Botany Knowledge",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_botanyKnowledge.png",
+      "source_sha256": "5c282d8e089e33453283b28656ec777f8fba95e145161c006e8faaef71fddaa1"
+    },
+    {
+      "id": "perk_survivor_bound_by_obsession",
+      "name": "Bound by Obsession",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_objectOfObsession.png",
+      "source_sha256": "f49ed69d5b0a0140bfd3f20fabec1f7fb0182136530663690ec43a1989484afb"
+    },
+    {
+      "id": "perk_survivor_breakdown",
+      "name": "Breakdown",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_breakdown.png",
+      "source_sha256": "1dca9408ec59fd04ae966bfb0b3ac57de6bf855d892932b4e3323102d4934c51"
+    },
+    {
+      "id": "perk_survivor_breakout",
+      "name": "Breakout",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_breakout.png",
+      "source_sha256": "c6a2ea3eb04e0826db5fd5bc6dd6d3679cf537cf02557479e9843f6fe3704783"
+    },
+    {
+      "id": "perk_survivor_buckle_up",
+      "name": "Buckle Up",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_buckleUp.png",
+      "source_sha256": "a84f73121b988ea6409a7d120a98d125d07e18b6ed4f1928af328c6492fe510b"
+    },
+    {
+      "id": "perk_survivor_built_to_last",
+      "name": "Built to Last",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_builtToLast.png",
+      "source_sha256": "7780bd16d9695a2ef2e8d29e6ee14e8463417abd82363dd177b89f67e542caf1"
+    },
+    {
+      "id": "perk_survivor_calm_spirit",
+      "name": "Calm Spirit",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_calmSpirit.png",
+      "source_sha256": "57c0a681b9c63da34a4b044717a9929f7a872f03bd6ba15724da1a15895dccf2"
+    },
+    {
+      "id": "perk_survivor_camaraderie",
+      "name": "Camaraderie",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_camaraderie.png",
+      "source_sha256": "ea892c1eb6ca118cc060e8c47739b38919d775a11d6be608de1f374d286b7cf6"
+    },
+    {
+      "id": "perk_survivor_champion_of_light",
+      "name": "Champion of Light",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_championOfLight.png",
+      "source_sha256": "7d6131ad0be2acbd798e917adb6e660ef83b57631fdaeb004538b848b70133ed"
+    },
+    {
+      "id": "perk_survivor_change_of_plan",
+      "name": "Change of Plan",
+      "source": "https://deadbydaylight.wiki.gg/images/IconsPerks_ChangeOfPlan.png",
+      "source_sha256": "aab92efedfae7c15c774d279a01aead5becef2d08e1c8a20d8a02cbe556121b2"
+    },
+    {
+      "id": "perk_survivor_chemical_trap",
+      "name": "Chemical Trap",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_chemicalTrap.png",
+      "source_sha256": "570aff23ccbce62c08f5804e234546b761621c0a181b95fc032bbce6f545ea89"
+    },
+    {
+      "id": "perk_survivor_clairvoyance",
+      "name": "Clairvoyance",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_clairvoyance.png",
+      "source_sha256": "c25ca3f921632e1964de636dbe00336b76a2bf18e1b8d4d58b4224d751ae5591"
+    },
+    {
+      "id": "perk_survivor_clean_break",
+      "name": "Clean Break",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_cleanBreak.png",
+      "source_sha256": "f89d6d793961c2206999d6cf0f12fec5e433275b452d1f833a2bc2c7ae14b424"
+    },
+    {
+      "id": "perk_survivor_come_and_get_me",
+      "name": "Come and Get Me!",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_comeAndGetMe.png",
+      "source_sha256": "864e186df9d3b10d8e4cc9261ae5d617a4bcf456ed19a6be54796af327da68c9"
+    },
+    {
+      "id": "perk_survivor_conviction",
+      "name": "Conviction",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_conviction.png",
+      "source_sha256": "01f22f9e513b3edf41816e2ac8c9e9461e5e10cd292c3ed4bc540516bcea0957"
+    },
+    {
+      "id": "perk_survivor_corrective_action",
+      "name": "Corrective Action",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_correctiveAction.png",
+      "source_sha256": "df5701a495d7b492f60405c43b755db9abd9d9bb7c8e022ea8d2713357e9ba52"
+    },
+    {
+      "id": "perk_survivor_counterforce",
+      "name": "Counterforce",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_counterforce.png",
+      "source_sha256": "ea3d888624df272d2dfe1475e0ab4e6b8d92a4f7a2ab6e44151a4e345ef42668"
+    },
+    {
+      "id": "perk_survivor_cross_examination",
+      "name": "Cross-Examination",
+      "source": "https://deadbydaylight.wiki.gg/images/T_UI_iconsPerks_CrossExamination.png",
+      "source_sha256": "b7693d1201eb0186d791bd4b5e8045f542fc6bcf3ff281bd748b8ccab9c8ac10"
+    },
+    {
+      "id": "perk_survivor_cut_loose",
+      "name": "Cut Loose",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_cutLoose.png",
+      "source_sha256": "23d20e65f3c998ff9c90b5ed7034d774bcc75621d30a76beb95c29c7295da94a"
+    },
+    {
+      "id": "perk_survivor_d_j_vu",
+      "name": "Déjà Vu",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_dejaVu.png",
+      "source_sha256": "3624bbb2116c25e6a4382380d0e620409b5fb738cb7df40b1f49ee72c476b8bb"
+    },
+    {
+      "id": "perk_survivor_dance_with_me",
+      "name": "Dance With Me",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_danceWithMe.png",
+      "source_sha256": "76a28d11b2586f114505ba3141612e07c6e24402fc45f1c9fa075c2a0e2d7be2"
+    },
+    {
+      "id": "perk_survivor_dark_sense",
+      "name": "Dark Sense",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_darkSense.png",
+      "source_sha256": "6997804e32f8a6c81a511b3aea3b0e9bc8a6a98d94c9ce8dc6e9cd1789e2ac32"
+    },
+    {
+      "id": "perk_survivor_dead_hard",
+      "name": "Dead Hard",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_deadHard.png",
+      "source_sha256": "fc44f95119801263837bb9ffe8532b2e249bb58c035580d5e37a517a3178626f"
+    },
+    {
+      "id": "perk_survivor_deadline",
+      "name": "Deadline",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_deadline.png",
+      "source_sha256": "52a9b53045333a68265a2cd9f0d4c3756ba1231209b39c58f7aaff67f670d3b9"
+    },
+    {
+      "id": "perk_survivor_deception",
+      "name": "Deception",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_deception.png",
+      "source_sha256": "54ec6fa10d359ea8ffbb08e8c7ff1550ac368314a842632b071c3120807f7d58"
+    },
+    {
+      "id": "perk_survivor_decisive_strike",
+      "name": "Decisive Strike",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_decisiveStrike.png",
+      "source_sha256": "ba5320863ebd85f6e40aae862c0cb77c823050419ed361451725ffe32660d406"
+    },
+    {
+      "id": "perk_survivor_deliverance",
+      "name": "Deliverance",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_deliverance.png",
+      "source_sha256": "d1e4ac53d4d20f81d584132744a1c20b3a2b780235d6ce3bc66d95965437c107"
+    },
+    {
+      "id": "perk_survivor_desperate_measures",
+      "name": "Desperate Measures",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_desperateMeasures.png",
+      "source_sha256": "cbc85dacfc878a9fdc961a55137a9968915f8ba640cfff966b153b9e259fc0a3"
+    },
+    {
+      "id": "perk_survivor_detective_s_hunch",
+      "name": "Detective's Hunch",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_detectivesHunch.png",
+      "source_sha256": "afebf4d3bf30c91430d2ef489ac511656bb064e5e5f48f7522915e92575a720d"
+    },
+    {
+      "id": "perk_survivor_distortion",
+      "name": "Distortion",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_distortion.png",
+      "source_sha256": "6673dbc4e268ead8dd4d0b7805f58d2216531cd8181a15f9b976006df88d8fa2"
+    },
+    {
+      "id": "perk_survivor_diversion",
+      "name": "Diversion",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_diversion.png",
+      "source_sha256": "f82eab38d3dd78f59896b309c1362396c4a1e0bd2744f17890528fca60f57ffb"
+    },
+    {
+      "id": "perk_survivor_do_no_harm",
+      "name": "Do No Harm",
+      "source": "https://deadbydaylight.wiki.gg/images/T_UI_iconsPerks_DoNoHarm.png",
+      "source_sha256": "54171c5dac9046b2c4e387d3b8b7c9b46c3dc53472183474feb9e77e6abc31c8"
+    },
+    {
+      "id": "perk_survivor_down_to_the_last",
+      "name": "Down to the Last",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_soleSurvivor_noLicense.png",
+      "source_sha256": "acd370df3875ad282da0791c35b81237f8db1f101e01aa7aadc9352317a04cb5"
+    },
+    {
+      "id": "perk_survivor_dramaturgy",
+      "name": "Dramaturgy",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_dramaturgy.png",
+      "source_sha256": "e6621bb8c27af362995771c3bd390dc007d95e6fba086f7b46ddb494b1fdd22c"
+    },
+    {
+      "id": "perk_survivor_duty_of_care",
+      "name": "Duty of Care",
+      "source": "https://deadbydaylight.wiki.gg/images/T_UI_iconsPerks_DutyOfCare.png",
+      "source_sha256": "a442295e202d17f5d2f70a668e2029ef624b2e9b83c6e3f0ebb911bb46a5e681"
+    },
+    {
+      "id": "perk_survivor_empathic_connection",
+      "name": "Empathic Connection",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_empathicConnection.png",
+      "source_sha256": "3ed54311e7e13a143662f52ee638b64f24a9df0a0ad74b189873d9eb72a37be4"
+    },
+    {
+      "id": "perk_survivor_empathy",
+      "name": "Empathy",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_empathy.png",
+      "source_sha256": "c36b54671b3b1cbcfca76ebea360466f2ddf519f9639b9d0e7e314af95d69d78"
+    },
+    {
+      "id": "perk_survivor_extrasensory_perception",
+      "name": "Extrasensory Perception",
+      "source": "https://deadbydaylight.wiki.gg/images/IconsPerks_ExtrasensoryPerception.png",
+      "source_sha256": "6f7422cc08db9c81707f6dc1b68d3ccb0dee81729cd6abcfa2ae6015d1c73ded"
+    },
+    {
+      "id": "perk_survivor_exultation",
+      "name": "Exultation",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_Exultation.png",
+      "source_sha256": "cbb65d7c355bdfe1b44823d1c62d9f7772cd6c77a124212a0c4cf1023823ab64"
+    },
+    {
+      "id": "perk_survivor_eyes_of_belmont",
+      "name": "Eyes of Belmont",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_EyesOfBelmont.png",
+      "source_sha256": "87e46d359b1c6002f8be14e656bedbcb87804a58c4cd44fa127b8eab5a5ecd52"
+    },
+    {
+      "id": "perk_survivor_fast_track",
+      "name": "Fast Track",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_fastTrack.png",
+      "source_sha256": "b6ebfcec0ab773a9603bfc96ceef74fe8a7ffdd0fb3d42fb134e0ac1e7894e47"
+    },
+    {
+      "id": "perk_survivor_finesse",
+      "name": "Finesse",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_finesse.png",
+      "source_sha256": "c3726effd480e759c7a2734a5253f44cca02bf1183c2fe57ffcc74239a2c9a8e"
+    },
+    {
+      "id": "perk_survivor_five_moves_ahead",
+      "name": "Five Moves Ahead",
+      "source": "https://deadbydaylight.wiki.gg/images/IconsPerks_FiveMovesAhead.png",
+      "source_sha256": "4a36c0bca56b3543d85b27add9cca4440d0bf053cc738768b1f41b48eaca04da"
+    },
+    {
+      "id": "perk_survivor_fixated",
+      "name": "Fixated",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_fixated.png",
+      "source_sha256": "e3aa8209c73f7496a72835e1f0fec57d4514e0378304d54d8102c642e266e271"
+    },
+    {
+      "id": "perk_survivor_flashbang",
+      "name": "Flashbang",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_flashbang.png",
+      "source_sha256": "3c162094623c267f0c7706b9e0b2f17a5be6842eb487faf18f4282cf12bb1c2d"
+    },
+    {
+      "id": "perk_survivor_flip_flop",
+      "name": "Flip-Flop",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_flip-Flop.png",
+      "source_sha256": "4ae495feacbc00d84f86e1b0be119bc4a25eae0af9da309d2b3d74ea3c4ab866"
+    },
+    {
+      "id": "perk_survivor_flow_state",
+      "name": "Flow State",
+      "source": "https://deadbydaylight.wiki.gg/images/IconsPerks_FlowState.png",
+      "source_sha256": "8146b0c695ff7ff0ac37cda0c52e34c7c98995650e42623fae7439de201dfbe9"
+    },
+    {
+      "id": "perk_survivor_fogwise",
+      "name": "Fogwise",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_fogwise.png",
+      "source_sha256": "78ad169a7aca66bcef1f9e43649d19cddfffc88d963f06255179f3bcc407a3e4"
+    },
+    {
+      "id": "perk_survivor_for_the_people",
+      "name": "For the People",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_forThePeople.png",
+      "source_sha256": "2674e0fbae442f4e1308bd777c7a0e506c5842e820efafa7a586175d2ffa7452"
+    },
+    {
+      "id": "perk_survivor_friendly_competition",
+      "name": "Friendly Competition",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_friendlyCompetition.png",
+      "source_sha256": "5dd1255a109d45c6f5a35d92ab95b3ecd6e20d9ee200e9b6cef97c52f2d625cd"
+    },
+    {
+      "id": "perk_survivor_fruits_of_your_labor",
+      "name": "Fruits of Your Labor",
+      "source": "https://deadbydaylight.wiki.gg/images/T_UI_iconsPerks_FruitsOfYourLabor.png",
+      "source_sha256": "d16ee132ba675db8cee4745cf0a35834469dc65a9d79e79c66c307807deed2b9"
+    },
+    {
+      "id": "perk_survivor_ghost_notes",
+      "name": "Ghost Notes",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_GhostNotes.png",
+      "source_sha256": "abf16f50aa94641613fa89f94f15907f5606b3b9e45523b9541f0570da6b8c7f"
+    },
+    {
+      "id": "perk_survivor_hardened",
+      "name": "Hardened",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_hardened.png",
+      "source_sha256": "ea5392370e3f7371ccea6c1984c22f3ac20ade0cbca5e06326d4eb86bd21d510"
+    },
+    {
+      "id": "perk_survivor_head_on",
+      "name": "Head On",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_headOn.png",
+      "source_sha256": "3ba4e3077db9191b8b8b3df098c6e0ecb5fcd09e02faa4ca3feadd496ceb1732"
+    },
+    {
+      "id": "perk_survivor_hope",
+      "name": "Hope",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_hope.png",
+      "source_sha256": "b7eb3785a50ee16def62bcd04ccfeb6a5b2d97e6d1f0d1957c72015991ffe29e"
+    },
+    {
+      "id": "perk_survivor_hyperfocus",
+      "name": "Hyperfocus",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_hyperfocus.png",
+      "source_sha256": "fa43ee6dc792a2064d0fa2d06f71a0bd6f53a6e9cbb3fa5123512aad869deadd"
+    },
+    {
+      "id": "perk_survivor_inner_focus",
+      "name": "Inner Focus",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_innerFocus.png",
+      "source_sha256": "7f7f710b7381c2b9ccf16c77228576027204e365e4821b6cc400197a9d717c7e"
+    },
+    {
+      "id": "perk_survivor_inner_strength",
+      "name": "Inner Strength",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_innerStrength.png",
+      "source_sha256": "f720e283d45ac1d4ae2a590142c283a846ab836ef45464f7f35648919d6b2e70"
+    },
+    {
+      "id": "perk_survivor_invocation_treacherous_crows",
+      "name": "Invocation: Treacherous Crows",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_invocationTreacherousCrows.png",
+      "source_sha256": "e0f7582ee51f241f813c7d7334b11e90b45297e6d9e66c2619f97c3d2bd7e245"
+    },
+    {
+      "id": "perk_survivor_invocation_weaving_spiders",
+      "name": "Invocation: Weaving Spiders",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_invocationWeavingSpiders.png",
+      "source_sha256": "a63c211abfaddc51b68a764177b6dd6a8343f54174442ef5346e9d3549ac86b1"
+    },
+    {
+      "id": "perk_survivor_iron_will",
+      "name": "Iron Will",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_ironWill.png",
+      "source_sha256": "78b12b1b77f251b93a1ae62752b9daf990f5b8f4bc5c2d50e296fffdcff08d29"
+    },
+    {
+      "id": "perk_survivor_kindred",
+      "name": "Kindred",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_kindred.png",
+      "source_sha256": "2793816323eefa9caa4624e3e175886e5038ee91902215e7930d7f4d5a5c0602"
+    },
+    {
+      "id": "perk_survivor_last_stand",
+      "name": "Last Stand",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_lastStand.png",
+      "source_sha256": "dfd95436612e830b63195f7b21984f24f97f2ea378114604d85c3ce5ed55a07a"
+    },
+    {
+      "id": "perk_survivor_leader",
+      "name": "Leader",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_leader.png",
+      "source_sha256": "98caa36aee417736e5da39199ac099484764729fe2157675e265272c4c17b3be"
+    },
+    {
+      "id": "perk_survivor_left_behind",
+      "name": "Left Behind",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_leftBehind.png",
+      "source_sha256": "030666284bbacf9ab07d60d2d18d74109a83feb55a01f8eb84e255a20d1d7e78"
+    },
+    {
+      "id": "perk_survivor_lend_a_hand",
+      "name": "Lend a Hand",
+      "source": "https://deadbydaylight.wiki.gg/images/T_UI_iconsPerks_LendaHand.png",
+      "source_sha256": "46943d2f3f553030c1b098f2e4beb7f274e001b84f6608a1fc3497ce252252ca"
+    },
+    {
+      "id": "perk_survivor_light_footed",
+      "name": "Light-Footed",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_light-Footed.png",
+      "source_sha256": "21fd85a5e8e1b527a6ac192ec169f3341dc31e568500d5e3c4810aa211e186cb"
+    },
+    {
+      "id": "perk_survivor_lightweight",
+      "name": "Lightweight",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_lightweight.png",
+      "source_sha256": "92eb14c7cfc916755b4b8587d6f633ed05fe519f7c6b204ec873aba279b93afd"
+    },
+    {
+      "id": "perk_survivor_lithe",
+      "name": "Lithe",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_lithe.png",
+      "source_sha256": "2b94308e756eec2b75a7dc40b0a77e4d9638b06b86bb3a9a7a1872937f43a0aa"
+    },
+    {
+      "id": "perk_survivor_low_profile",
+      "name": "Low Profile",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_lowProfile.png",
+      "source_sha256": "07ea8f373a67a89f1af4093869892c9f1a8c1af2abf206b5e463dc9d41eac96b"
+    },
+    {
+      "id": "perk_survivor_lucky_break",
+      "name": "Lucky Break",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_luckyBreak.png",
+      "source_sha256": "0d31fef3127bb9b2a1327fe99d3f7a31b63b9866b8dfb0cb6dbb9d86c0728fb9"
+    },
+    {
+      "id": "perk_survivor_lucky_star",
+      "name": "Lucky Star",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_luckyStar.png",
+      "source_sha256": "a2fc15ca6395c335e7e3571eb561f4109a84025a745b252e730a3529816c156f"
+    },
+    {
+      "id": "perk_survivor_made_for_this",
+      "name": "Made for This",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_madeForThis.png",
+      "source_sha256": "09359b0f8a9aa41fd08a1d609aa5af95bbc70b211729c00bf506a372d87cd064"
+    },
+    {
+      "id": "perk_survivor_mettle_of_man",
+      "name": "Mettle of Man",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_mettleOfMan.png",
+      "source_sha256": "cd579562c26535d6ec3b36e3a54b04971f23a6610bda1e85955c18c82ba7b2d7"
+    },
+    {
+      "id": "perk_survivor_mirrored_illusion",
+      "name": "Mirrored Illusion",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_mirroredIllusion.png",
+      "source_sha256": "3d4a06760d26bf2134eddea939eb71b6746f8da3f6454faefed959823e7f2975"
+    },
+    {
+      "id": "perk_survivor_moment_of_glory",
+      "name": "Moment of Glory",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_MomentOfGlory.png",
+      "source_sha256": "2c30b27c7820e3695158801aa80692179568a9ba9397ada97beff282bdbc282b"
+    },
+    {
+      "id": "perk_survivor_no_mither",
+      "name": "No Mither",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_noMither.png",
+      "source_sha256": "bd43148940bb0d50df8a3878cf042567d4e57446ead0de8d317f02e29d920198"
+    },
+    {
+      "id": "perk_survivor_no_one_left_behind",
+      "name": "No One Left Behind",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_noOneLeftBehind.png",
+      "source_sha256": "ca83d6a19e63cb3bd4aba13ec85622f21ae83e393b4fd8cf1547c0c37c89a89a"
+    },
+    {
+      "id": "perk_survivor_off_the_record",
+      "name": "Off the Record",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_offTheRecord.png",
+      "source_sha256": "a79e5b80756c80c6930c9236952f84ab2bac8e3ce1405574e82be24583e4f1be"
+    },
+    {
+      "id": "perk_survivor_one_two_three_four",
+      "name": "One-Two-Three-Four!",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_OneTwoThreeFour.png",
+      "source_sha256": "86564d6f1ea1dfa4c560a9897949117741a3a914c0eb625b795fcaa92d5b5a6d"
+    },
+    {
+      "id": "perk_survivor_open_handed",
+      "name": "Open-Handed",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_open-Handed.png",
+      "source_sha256": "248250137b9bf0af2d6e614eb68a17fa3e34f495060dcc74c91051f359e945e9"
+    },
+    {
+      "id": "perk_survivor_overcome",
+      "name": "Overcome",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_overcome.png",
+      "source_sha256": "c835114d7a0556caa5e2d9c0005d51899441382b8df1f8e8c4fba3f45d105b55"
+    },
+    {
+      "id": "perk_survivor_overzealous",
+      "name": "Overzealous",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_overzealous.png",
+      "source_sha256": "150152e573f1300fe9e5e0db46052ed31081f65e9708e959ba7d0c7e0dbb1a7e"
+    },
+    {
+      "id": "perk_survivor_parental_guidance",
+      "name": "Parental Guidance",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_parentalGuidance.png",
+      "source_sha256": "267576b512d627dbea3f78126daa78af9f5e6268f23044818a56ac1a309b41e0"
+    },
+    {
+      "id": "perk_survivor_pharmacy",
+      "name": "Pharmacy",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_pharmacy.png",
+      "source_sha256": "466727ebb681ae0bebcc700156ac09abce411a53c4707ee8f439f511addfc9f2"
+    },
+    {
+      "id": "perk_survivor_plot_twist",
+      "name": "Plot Twist",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_plotTwist.png",
+      "source_sha256": "f1731f789ad2e8f88345ef4493dbb373453766a305acbd65af48645f7d36fd5a"
+    },
+    {
+      "id": "perk_survivor_plunderer_s_instinct",
+      "name": "Plunderer's Instinct",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_plunderersInstinct.png",
+      "source_sha256": "4445892a6aa8e7a911cd70ded9139e33c3d976138ebb72ecd6ed4ba45d7ab9a3"
+    },
+    {
+      "id": "perk_survivor_poised",
+      "name": "Poised",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_poised.png",
+      "source_sha256": "9da176e8cb2ac6edcf865e673634ba6300fe26000c5d5fa302eec62ae865318c"
+    },
+    {
+      "id": "perk_survivor_potential_energy",
+      "name": "Potential Energy",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_potentialEnergy.png",
+      "source_sha256": "edb29302b76a7b3049a8744666f765d431f9490d9eba4727ccd55c3c68d367d3"
+    },
+    {
+      "id": "perk_survivor_power_struggle",
+      "name": "Power Struggle",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_powerStruggle.png",
+      "source_sha256": "7e9046c7ddef5cc6f6badc82bc9ac8b7001711bfbc75c8f6ba4f37e76c49bcda"
+    },
+    {
+      "id": "perk_survivor_premonition",
+      "name": "Premonition",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_premonition.png",
+      "source_sha256": "b667dbdc2fb7077c49c7cb10083bbbb3f503d6db3bdce0191b914588986c6df8"
+    },
+    {
+      "id": "perk_survivor_prove_thyself",
+      "name": "Prove Thyself",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_proveThyself.png",
+      "source_sha256": "686f087aa9b212016f0f4d4e108a6a0fd25e38659f48ac35bc59774a0887eb78"
+    },
+    {
+      "id": "perk_survivor_quick_gambit",
+      "name": "Quick Gambit",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_quickGambit.png",
+      "source_sha256": "6bb1369cef15e22f6d53153255a919d0a23aeb329a4b61c2cc189d1d455dc8fe"
+    },
+    {
+      "id": "perk_survivor_quick_quiet",
+      "name": "Quick & Quiet",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_quickAndQuiet.png",
+      "source_sha256": "c1c8fa90f3e6eb5c2701e14726662a3f37b5b46209a50179911b3691210c03d3"
+    },
+    {
+      "id": "perk_survivor_rapid_response",
+      "name": "Rapid Response",
+      "source": "https://deadbydaylight.wiki.gg/images/T_UI_iconsPerks_RapidResponse.png",
+      "source_sha256": "69e2104ef02d1475212fdaad62acb3aec0f510bc4612b69561a45e111d2f655f"
+    },
+    {
+      "id": "perk_survivor_reactive_healing",
+      "name": "Reactive Healing",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_reactiveHealing.png",
+      "source_sha256": "862c8ee670920433ff8e186a4d9ef2baa0ecf46e4b23e69e0dfebf30c1d19049"
+    },
+    {
+      "id": "perk_survivor_reassurance",
+      "name": "Reassurance",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_reassurance.png",
+      "source_sha256": "5f319e3c5ca141f8b8d824d4836e62453a0206db37e6997b20b5b38cd376f736"
+    },
+    {
+      "id": "perk_survivor_red_herring",
+      "name": "Red Herring",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_redHerring.png",
+      "source_sha256": "e11e6f508a80628eee05914abc181c51ca88e07dd851dfe51755700a91bb5d8f"
+    },
+    {
+      "id": "perk_survivor_repressed_alliance",
+      "name": "Repressed Alliance",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_repressedAlliance.png",
+      "source_sha256": "2910a17d0359ff6a9d31d95b572bbbee9d48a5715844d33e582564a6c555f5b9"
+    },
+    {
+      "id": "perk_survivor_residual_manifest",
+      "name": "Residual Manifest",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_residualManifest.png",
+      "source_sha256": "335583d2392e95e0836ed4a71d53f352cfb6c962240d50fb6af066bcef43d48d"
+    },
+    {
+      "id": "perk_survivor_resilience",
+      "name": "Resilience",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_resilience.png",
+      "source_sha256": "7fc9c138c905c90eef8f84fd9012899250a4fb841f81d7ea15e771d8ad33fd62"
+    },
+    {
+      "id": "perk_survivor_resurgence",
+      "name": "Resurgence",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_resurgence.png",
+      "source_sha256": "7dd653226f0ecbf063714191f5bcbd920ea9791c81619ec8af6eece182006217"
+    },
+    {
+      "id": "perk_survivor_road_life",
+      "name": "Road Life",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_RoadLife.png",
+      "source_sha256": "13cded3f156df9f30d710f8278559aecdec32ebc987f4883a20ab769974403e6"
+    },
+    {
+      "id": "perk_survivor_rookie_spirit",
+      "name": "Rookie Spirit",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_rookieSpirit.png",
+      "source_sha256": "7c1ed5ae2489f5467d7cc600e988a02662ca2117e5e98b15093b53630403a286"
+    },
+    {
+      "id": "perk_survivor_saboteur",
+      "name": "Saboteur",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_saboteur.png",
+      "source_sha256": "ee20621fe07253ee8e90b67cf81b447ba0993d6b283b213bd6981cda133bf934"
+    },
+    {
+      "id": "perk_survivor_salvation_s_cry",
+      "name": "Salvation's Cry",
+      "source": "https://deadbydaylight.wiki.gg/images/T_UI_iconsPerks_SalvationsCry.png",
+      "source_sha256": "1fa60aa36c78fa16a6f06a942332f5366cc5a773003eb36dac18fbba6a9f512e"
+    },
+    {
+      "id": "perk_survivor_scavenger",
+      "name": "Scavenger",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_scavenger.png",
+      "source_sha256": "975a861e1765017b41fbf1fa6832e54a9ba77ea250d2551e70cf300a86008cfa"
+    },
+    {
+      "id": "perk_survivor_scene_partner",
+      "name": "Scene Partner",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_scenePartner.png",
+      "source_sha256": "6dc1325a8e4c81cbbb2492ee5fe9a18367d642fa9dd4ceee7fac3cb6659a8c26"
+    },
+    {
+      "id": "perk_survivor_second_wind",
+      "name": "Second Wind",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_secondWind.png",
+      "source_sha256": "74dea24d74dd66c1a006f545820c942536f925eb292dd3b7115bfef86daae8ca"
+    },
+    {
+      "id": "perk_survivor_self_care",
+      "name": "Self-Care",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_self-Care.png",
+      "source_sha256": "0338cdabc8d40da78ee74682314787e1b3126b5104e16199c19d11f01fd0f4df"
+    },
+    {
+      "id": "perk_survivor_self_preservation",
+      "name": "Self-Preservation",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_self-Preservation.png",
+      "source_sha256": "5cd437cb6d5706bcd1d096add74c43d2299448a05d1bf00305abbd76a465e7c4"
+    },
+    {
+      "id": "perk_survivor_shared_trauma",
+      "name": "Shared Trauma",
+      "source": "https://deadbydaylight.wiki.gg/images/T_UI_iconsPerks_SharedTrauma.png",
+      "source_sha256": "8f944481d79dfc962fd61b7bbad92481eb8004600f6c638897f6a9c518a800df"
+    },
+    {
+      "id": "perk_survivor_shoulder_the_burden",
+      "name": "Shoulder the Burden",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_shoulderTheBurden.png",
+      "source_sha256": "cadcb48a3ae07695fef04cb60439e49e0394ca0838b0c38035d71ea07a1f0393"
+    },
+    {
+      "id": "perk_survivor_slippery_meat",
+      "name": "Slippery Meat",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_slipperyMeat.png",
+      "source_sha256": "85b97e9c54e37983de0b3a11fb845ee60213b0510311e4f500b882a84c83e252"
+    },
+    {
+      "id": "perk_survivor_small_game",
+      "name": "Small Game",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_smallGame.png",
+      "source_sha256": "2569611cccea66f589de163a2af6364ead0a83505771405f9c2581e4f883feb7"
+    },
+    {
+      "id": "perk_survivor_smash_hit",
+      "name": "Smash Hit",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_smashHit.png",
+      "source_sha256": "02cfdd873dad4d277cbaca1a4a7f47012830b344a51133be33427d6f66cdb3b6"
+    },
+    {
+      "id": "perk_survivor_sole_survivor",
+      "name": "Sole Survivor",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_soleSurvivor.png",
+      "source_sha256": "dda017ffa2b916143a4eb6f203dd909f8f905113cf182a1a8aa243dee4b422c5"
+    },
+    {
+      "id": "perk_survivor_solidarity",
+      "name": "Solidarity",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_solidarity.png",
+      "source_sha256": "949a3d9f486f5c7d3e50262b693c54e79f3ddfced73fe9d3755cd08be5472ba5"
+    },
+    {
+      "id": "perk_survivor_soul_guard",
+      "name": "Soul Guard",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_soulGuard.png",
+      "source_sha256": "a57e46b3dab485373f27969f1311f1ce43d7aa4a15747b00768857d0049126cf"
+    },
+    {
+      "id": "perk_survivor_specialist",
+      "name": "Specialist",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_specialist.png",
+      "source_sha256": "27561309228bf2fab948be58114878ffeb5f6de21a56e22c65ad29a1e2cf2457"
+    },
+    {
+      "id": "perk_survivor_spine_chill",
+      "name": "Spine Chill",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_spineChill.png",
+      "source_sha256": "84817a0c0acd61ff8c4de467a649b351427ca8ec5817bea0f73733d3df9ecd7b"
+    },
+    {
+      "id": "perk_survivor_sprint_burst",
+      "name": "Sprint Burst",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_sprintBurst.png",
+      "source_sha256": "65eac8ca43ee3915c29c349fef55009fead1ebcbbd1f3401585c123d6e8561b8"
+    },
+    {
+      "id": "perk_survivor_stake_out",
+      "name": "Stake Out",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_stakeOut.png",
+      "source_sha256": "33925379465e0982d71221bb99971fc47054313742edc681471ee4fc9b8b467f"
+    },
+    {
+      "id": "perk_survivor_still_sight",
+      "name": "Still Sight",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_stillSight.png",
+      "source_sha256": "a3a044c499a7c58a96fe9c72fcee09c90feec5bea8eaa2687bb5e642a0d66ae7"
+    },
+    {
+      "id": "perk_survivor_streetwise",
+      "name": "Streetwise",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_streetwise.png",
+      "source_sha256": "e461ebfc9b24e7cc9513b913453ca3126504d6aca4d233f5972e77901e18af36"
+    },
+    {
+      "id": "perk_survivor_strength_in_shadows",
+      "name": "Strength in Shadows",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_strengthInShadows.png",
+      "source_sha256": "828deb6f4ecd5b5234ddb66aa61639738efccdc6a68540b25d3671fa64f56c87"
+    },
+    {
+      "id": "perk_survivor_teamwork_collective_stealth",
+      "name": "Teamwork: Collective Stealth",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_teamworkCollectiveStealth.png",
+      "source_sha256": "1fe687e2d087b67ab354551f22c8ff64f2721bfaef34463dffc860b366fe7fea"
+    },
+    {
+      "id": "perk_survivor_teamwork_full_circuit",
+      "name": "Teamwork: Full Circuit",
+      "source": "https://deadbydaylight.wiki.gg/images/IconsPerks_TeamworkFullCircuit.png",
+      "source_sha256": "939fdc06146ee774bed679e501b7697c2543592d21b71d8b7f58faeb538f299d"
+    },
+    {
+      "id": "perk_survivor_teamwork_power_of_two",
+      "name": "Teamwork: Power of Two",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_teamworkPowerOfTwo.png",
+      "source_sha256": "5b32dae8f2cc0a6d8e078d63f4504f522c13e2aba3ccb5fb4b6eba2c8156f59f"
+    },
+    {
+      "id": "perk_survivor_teamwork_soft_spoken",
+      "name": "Teamwork: Soft-Spoken",
+      "source": "https://deadbydaylight.wiki.gg/images/IconsPerks_TeamworkSoftSpoken.png",
+      "source_sha256": "09baa3026603ac666679c1705665066a527efe285c1de3d1c985a6be83e8e470"
+    },
+    {
+      "id": "perk_survivor_teamwork_throw_down",
+      "name": "Teamwork: Throw Down",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_teamworkThrowDown.png",
+      "source_sha256": "2dc1964f024b64216b8adb1965bd27aa924d75dbc51394d981963e22e3587e67"
+    },
+    {
+      "id": "perk_survivor_teamwork_toughen_up",
+      "name": "Teamwork: Toughen Up",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_teamworkToughenUp.png",
+      "source_sha256": "4db6d7066c32bc27eb4ba933f9039270a7d08248d53cf0aba0f9ef269cf3af14"
+    },
+    {
+      "id": "perk_survivor_technician",
+      "name": "Technician",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_technician.png",
+      "source_sha256": "9c625eae2ab2f861b7f474748a9c6d1da819a0f3376de716fb4695efe6aa7ec9"
+    },
+    {
+      "id": "perk_survivor_tenacity",
+      "name": "Tenacity",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_tenacity.png",
+      "source_sha256": "0d69ae5300a3f60e34cfc05b7053527d32609afcec3fb789b18d668b57c57be6"
+    },
+    {
+      "id": "perk_survivor_this_is_not_happening",
+      "name": "This Is Not Happening",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_thisIsNotHappening.png",
+      "source_sha256": "489f77fe65a0ba1e0b8669eea160e3dc3267a388206d7bb1b456e9f5ba95f6ea"
+    },
+    {
+      "id": "perk_survivor_troubleshooter",
+      "name": "Troubleshooter",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_troubleshooter.png",
+      "source_sha256": "ea0c8dae7cf82a1f3d00a734dad31fe382a4757fb28f8817351618d5426c877d"
+    },
+    {
+      "id": "perk_survivor_unbreakable",
+      "name": "Unbreakable",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_unbreakable.png",
+      "source_sha256": "347c82a405210fee2b3b052b5445b7e8a79b0f7a1b17f696beb39a93e4573bde"
+    },
+    {
+      "id": "perk_survivor_up_the_ante",
+      "name": "Up the Ante",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_upTheAnte.png",
+      "source_sha256": "87fc5e91cb3b3d5c9b5c74c4adc6d00dd452e131f700b4d02600a9c2e24bc4b3"
+    },
+    {
+      "id": "perk_survivor_urban_evasion",
+      "name": "Urban Evasion",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_urbanEvasion.png",
+      "source_sha256": "34f1fa007952378e95c9fa51f147989b7e821a0573e8a449e2644c79b22d2863"
+    },
+    {
+      "id": "perk_survivor_valkyrie_s_rage",
+      "name": "Valkyrie's Rage",
+      "source": "https://deadbydaylight.wiki.gg/images/T_UI_iconsPerks_ValkyriesRage.png",
+      "source_sha256": "951c38e6cceed76c2bef27f10618bbadf5a28cc5ca60ade996561c67c74c154f"
+    },
+    {
+      "id": "perk_survivor_vigil",
+      "name": "Vigil",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_vigil.png",
+      "source_sha256": "64e58a30af143f02c2595a735584de3bc3b90bccd371903e7b0b1abcad7eedce"
+    },
+    {
+      "id": "perk_survivor_visionary",
+      "name": "Visionary",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_visionary.png",
+      "source_sha256": "13835ea2f65bbf8b0abf3fac5a41a04896b37b610b7bb560f7c4df3dc5e66afe"
+    },
+    {
+      "id": "perk_survivor_wake_up",
+      "name": "Wake Up!",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_wakeUp.png",
+      "source_sha256": "09a86ad97b486b2da59d6f39314316e7f4071c4088fe3a4c17560fd5ee7c817a"
+    },
+    {
+      "id": "perk_survivor_we_ll_make_it",
+      "name": "We'll Make It",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_wellMakeIt.png",
+      "source_sha256": "69b11e1ec2f27fc339cdaef75453250e175d2f3e67f48a9341b9f66366e78fc2"
+    },
+    {
+      "id": "perk_survivor_we_re_gonna_live_forever",
+      "name": "We're Gonna Live Forever",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_wereGonnaLiveForever.png",
+      "source_sha256": "76895494b44bd34edcaf512d04656e7da8d5ebc9b9bf3edad7aef4d1cf5df2df"
+    },
+    {
+      "id": "perk_survivor_we_see_you",
+      "name": "We See You",
+      "source": "https://deadbydaylight.wiki.gg/images/IconsPerks_WeSeeYou.png",
+      "source_sha256": "dbb86bb5160a954c8772b8f21a5a12729f5fd9e3f540558052067dd57b00e8f9"
+    },
+    {
+      "id": "perk_survivor_wicked",
+      "name": "Wicked",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_wicked.png",
+      "source_sha256": "213ac73c1205879acdfa80a9371b1b429e358d7dd40ce839752de69d014d0a20"
+    },
+    {
+      "id": "perk_survivor_wide_open_throttle",
+      "name": "Wide Open Throttle",
+      "source": "https://deadbydaylight.wiki.gg/images/T_UI_iconsPerks_WideOpenThrottle.png",
+      "source_sha256": "d9beb69afea628a820e49ab50ff79fdca8ebde69326a8a08cc47f193f7e6fffe"
+    },
+    {
+      "id": "perk_survivor_windows_of_opportunity",
+      "name": "Windows of Opportunity",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_windowsOfOpportunity.png",
+      "source_sha256": "50d9e8eae3fee329ed8440050d9ba56ea83e8d66f9783db73c1629d63aecd6ab"
+    },
+    {
+      "id": "perk_survivor_wiretap",
+      "name": "Wiretap",
+      "source": "https://deadbydaylight.wiki.gg/images/IconPerks_wiretap.png",
+      "source_sha256": "51938043347805bcf60173fd832e15b240df22fed6da574231ba8fc1a9577dbc"
+    }
+  ]
+}

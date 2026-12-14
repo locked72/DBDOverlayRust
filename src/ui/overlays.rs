@@ -1,0 +1,669 @@
+use super::*;
+use crate::ui::runtime::{CrosshairRenderKey, HexRenderKey, StreakRenderKey, TpRenderKey};
+
+pub(in crate::ui) fn push_chase_timer_only(
+    shared: &Arc<Mutex<SharedRuntime>>,
+    host: &OverlayHost,
+    dbd_fg: bool,
+    game: Option<crate::capture::WindowRect>,
+) {
+    let s = shared.lock().unwrap();
+    let allow_vis = !s.cfg.only_when_dbd_active || dbd_fg || s.any_edit_mode();
+    if allow_vis && (s.cfg.chase_timer.enabled || s.layout_studio_mode) {
+        host.push(pablo_overlay_update(&s, game));
+    }
+}
+
+pub(in crate::ui) fn timer_position(configured: (i32, i32), size: (i32, i32), game: (i32, i32, i32, i32),
+                  desktop: (i32, i32, i32, i32), top: i32) -> (i32, i32) {
+    let (gx, gy, gw, _) = game;
+    let (vx, vy, vw, vh) = desktop;
+    let x = if configured.0 == -1 { gx + (gw - size.0) / 2 } else { configured.0 };
+    let y = if configured.1 == -1 { gy + top } else { configured.1 };
+    (x.clamp(vx, (vx + vw - size.0).max(vx)), y.clamp(vy, (vy + vh - size.1).max(vy)))
+}
+
+pub(in crate::ui) fn pablo_overlay_update(s: &SharedRuntime, game: Option<WindowRect>) -> OverlayUpdate {
+    let optical = s.optical_active();
+    let studio = s.layout_studio_mode;
+    let (mut pm, surfaces) = crate::glass_scene::collect_optical(optical, || {
+        render_chase_timer_overlay(&s.cfg, &s.chase_timer)
+    });
+    if studio {
+        pm = crate::overlay::decorate_layout_studio(
+            pm,
+            s.cfg.ui_lang.t("Pablo таймер", "Pablo Timer"),
+            s.cfg.chase_timer.enabled,
+            s.cfg.ui_theme.is_glass(),
+            s.cfg.ui_lang,
+        );
+    }
+    let pos = &s.cfg.chase_timer;
+    let default_top = if studio && pos.x == -1 && pos.y == -1 && s.cfg.timer.x == -1 && s.cfg.timer.y == -1 {
+        142
+    } else {
+        32
+    };
+    let (x, y) = timer_position((pos.x, pos.y), (pm.width() as i32, pm.height() as i32),
+                                game_bounds(s.hud_window(game)), virtual_screen_bounds(), default_top);
+    OverlayUpdate {
+        id: OverlayId::ChaseTimer,
+        visible: true, x, y,
+        opacity: (pos.opacity.clamp(35, 100) * 255 / 100) as u8,
+        edit_mode: s.any_edit_mode(),
+        exclude_from_capture: s.cfg.exclude_from_capture,
+        surfaces, pixmap: Some(Arc::new(pm)),
+    }
+}
+
+pub(in crate::ui) fn timer_overlay_update(s: &SharedRuntime, game: Option<WindowRect>) -> OverlayUpdate {
+    let optical = s.optical_active();
+    let studio = s.layout_studio_mode;
+    let (mut pm, surfaces) = crate::glass_scene::collect_optical(optical, || {
+        render_timer_overlay(&s.cfg, &s.timer)
+    });
+    if studio {
+        pm = crate::overlay::decorate_layout_studio(
+            pm,
+            s.cfg.ui_lang.t("1v1 Таймер", "1v1 Timer"),
+            s.cfg.timer.enabled,
+            s.cfg.ui_theme.is_glass(),
+            s.cfg.ui_lang,
+        );
+    }
+    let pos = &s.cfg.timer;
+    let (x, y) = timer_position((pos.x, pos.y), (pm.width() as i32, pm.height() as i32),
+                                game_bounds(s.hud_window(game)), virtual_screen_bounds(), 14);
+    OverlayUpdate {
+        id: OverlayId::Timer,
+        visible: true, x, y,
+        opacity: (pos.opacity.clamp(25, 100) * 255 / 100) as u8,
+        edit_mode: s.any_edit_mode(),
+        exclude_from_capture: s.cfg.exclude_from_capture,
+        surfaces, pixmap: Some(Arc::new(pm)),
+    }
+}
+
+pub(in crate::ui) fn push_timer_only(shared: &Arc<Mutex<SharedRuntime>>, host: &OverlayHost, dbd_fg: bool, game: Option<WindowRect>) {
+    let s = shared.lock().unwrap();
+    if (s.cfg.timer.enabled || s.layout_studio_mode) && (!s.cfg.only_when_dbd_active || dbd_fg || s.any_edit_mode()) {
+        host.push(timer_overlay_update(&s, game));
+    }
+}
+
+pub(in crate::ui) fn push_ds(s: &mut SharedRuntime, host: &OverlayHost, allow_vis: bool, game: Option<WindowRect>, perks_visible: bool) {
+    let dur = s.cfg.ds_duration_sec;
+    let ds_disp = s.ds.display(dur);
+    let optical = s.optical_active();
+    let studio = s.layout_studio_mode;
+    let edit = s.any_edit_mode();
+    let eff_hud_scale = s.effective_hud_scale();
+    let now = Instant::now();
+    let hud_live = s.ds.hud_visible && !s.match_state.is_confirmed_lobby();
+    let edit_ds = s.cfg.edit_mode || studio;
+    let always_show_ds = if !edit && !studio && !hud_live {
+        false
+    } else {
+        s.cfg.ds_always_show_slots
+    };
+    let (rendered, surfaces) = crate::glass_scene::collect_optical(optical, || {
+        if !allow_vis || !(s.cfg.ds.enabled || studio) {
+            return None;
+        }
+        // Hide DS cleanly outside a match (including `ds_always_show_slots`!) while keeping
+        // a 1.5s grace window for active/hooked slots during brief mid-match Esc menus.
+        let active_grace = !s.match_state.is_confirmed_lobby()
+            && !s.match_state.hud_absent_for(MatchState::ESC_HUD_GRACE, now)
+            && !s.ds.hud_hidden_for(MatchState::ESC_HUD_GRACE)
+            && s.ds.has_visible_state();
+        if !edit && !studio && !hud_live && !active_grace {
+            return None;
+        }
+        crate::ds_tracker::render_ds_overlay_ex(
+            &s.cfg,
+            &ds_disp,
+            s.hud_window(game),
+            eff_hud_scale,
+            edit_ds,
+            always_show_ds,
+        )
+    });
+    if let Some((mut pm, mut x, y)) = rendered {
+        if studio {
+            pm = crate::overlay::decorate_layout_studio(
+                pm,
+                s.cfg.ui_lang.t("DS (60с)", "DS (60s)"),
+                s.cfg.ds.enabled,
+                s.cfg.ui_theme.is_glass(),
+                s.cfg.ui_lang,
+            );
+        }
+        if perks_visible && (s.cfg.tp_enabled || studio) && s.cfg.ds_position_mode != 2 {
+            let tp_enabled_eff = s.cfg.tp_enabled || s.cfg.teammate_perks.enabled || studio;
+            let tp_edit_eff = s.cfg.edit_mode || (studio && !s.cfg.tp_enabled);
+            let tp_bounds = crate::teammate_perks::teammate_perks_bounds_ex(
+                &s.cfg,
+                &s.tp,
+                s.hud_window(game),
+                eff_hud_scale,
+                tp_enabled_eff,
+                tp_edit_eff,
+            );
+            if let Some((px, py, pw, ph)) = tp_bounds {
+                let (gx, _, gw, sh) = game_bounds(s.hud_window(game));
+                let hud_k = (sh as f32 / 1080.0) * (eff_hud_scale as f32 / 100.0).clamp(0.65, 1.15);
+                let portrait_x0 = gx + (84.0 * hud_k).round() as i32;
+                let portrait_x1 = gx + (174.0 * hud_k).round() as i32;
+                let right_of_names = gx + (crate::ds_tracker::REF_RIGHT_X * hud_k).round() as i32;
+                let (dw, dh) = (pm.width() as i32, pm.height() as i32);
+                let mut right = px + pw as i32 + 8;
+                // Never shove DS onto the survivor portrait column (`x = 84..174`): jump past portraits+names instead!
+                if right < portrait_x1 && right + dw > portrait_x0 {
+                    right = right_of_names.max(right);
+                }
+                let left = px - dw - 8;
+                let left_clear = left >= gx && !(left < portrait_x1 && left + dw > portrait_x0);
+                if x < px + pw as i32 && x + dw > px && y < py + ph as i32 && y + dh > py {
+                    if right + dw <= gx + gw {
+                        x = right;
+                    } else if left_clear {
+                        x = left;
+                    }
+                }
+            }
+        }
+        if s.cfg.exclude_from_capture {
+            s.ds_overlay_rects.clear();
+            s.ds_rects_cache_key = None;
+        } else {
+            let mut vis_mask = 0u8;
+            for (i, slot) in ds_disp.iter().enumerate() {
+                let show = always_show_ds
+                    || edit_ds
+                    || slot.active
+                    || (slot.last_status == SurvivorHudStatus::Hooked && !slot.ds_used);
+                if show {
+                    vis_mask |= 1 << i;
+                }
+            }
+            let cache_key = (vis_mask, x, y, pm.width(), pm.height(), s.cfg.ds_style, studio);
+            if s.ds_rects_cache_key != Some(cache_key) {
+                s.ds_overlay_rects = extract_opaque_band_rects(&pm, x, y);
+                s.ds_rects_cache_key = Some(cache_key);
+            }
+        }
+        host.push(OverlayUpdate {
+            id: OverlayId::Ds,
+            visible: true,
+            x,
+            y,
+            opacity: (s.cfg.ds.opacity.clamp(25, 100) * 255 / 100) as u8,
+            edit_mode: edit,
+            exclude_from_capture: s.cfg.exclude_from_capture,
+            surfaces, pixmap: Some(Arc::new(pm)),
+        });
+    } else {
+        s.ds_overlay_rects.clear();
+        s.ds_rects_cache_key = None;
+        host.push(OverlayUpdate {
+            id: OverlayId::Ds,
+            visible: false,
+            x: 0,
+            y: 0,
+            opacity: 255,
+            edit_mode: edit,
+            exclude_from_capture: s.cfg.exclude_from_capture,
+            surfaces: Vec::new(), pixmap: None,
+        });
+    }
+}
+
+/// Extracts tight screen-space bounding boxes of contiguous opaque vertical bands in an overlay pixmap
+/// so transparent padding and undrawn slots NEVER occlude HUD glyph/nickname scanning!
+pub(in crate::ui) fn extract_opaque_band_rects(pm: &tiny_skia::Pixmap, ox: i32, oy: i32) -> Vec<(i32, i32, i32, i32)> {
+    let w = pm.width() as usize;
+    let h = pm.height() as usize;
+    let data = pm.data();
+    let mut out = Vec::with_capacity(4);
+    let mut band: Option<(usize, usize, usize, usize)> = None;
+    let mut empty_gap = 0usize;
+    for y in 0..h {
+        let row = &data[y * w * 4..(y + 1) * w * 4];
+        let row_min = (0..w).find(|&x| row[x * 4 + 3] > 18);
+        if let Some(rmin) = row_min {
+            let rmax = (rmin..w).rev().find(|&x| row[x * 4 + 3] > 18).unwrap_or(rmin);
+            match &mut band {
+                Some((bx0, _by0, bx1, by1)) if empty_gap <= 4 => {
+                    *bx0 = (*bx0).min(rmin);
+                    *bx1 = (*bx1).max(rmax);
+                    *by1 = y;
+                }
+                Some((bx0, by0, bx1, by1)) => {
+                    out.push((
+                        ox + *bx0 as i32,
+                        oy + *by0 as i32,
+                        (*bx1 - *bx0 + 1) as i32,
+                        (*by1 - *by0 + 1) as i32,
+                    ));
+                    band = Some((rmin, y, rmax, y));
+                }
+                None => {
+                    band = Some((rmin, y, rmax, y));
+                }
+            }
+            empty_gap = 0;
+        } else if band.is_some() {
+            empty_gap += 1;
+        }
+    }
+    if let Some((bx0, by0, bx1, by1)) = band {
+        out.push((
+            ox + bx0 as i32,
+            oy + by0 as i32,
+            (bx1 - bx0 + 1) as i32,
+            (by1 - by0 + 1) as i32,
+        ));
+    }
+    out
+}
+
+pub(in crate::ui) fn push_teammate_perks(s: &mut SharedRuntime, host: &OverlayHost, allow_vis: bool, game: Option<WindowRect>) {
+    let optical = s.optical_active();
+    let studio = s.layout_studio_mode;
+    let edit = s.any_edit_mode();
+    let eff_hud_scale = s.effective_hud_scale();
+    let now = Instant::now();
+    let hud_gone = !edit
+        && !studio
+        && (s.match_state.is_confirmed_lobby()
+            || s.match_state.hud_absent_for(MatchState::ESC_HUD_GRACE, now));
+    if !allow_vis || hud_gone || !(s.cfg.tp_enabled || studio) {
+        s.tp_render_cache = None;
+        s.tp_overlay_rects.clear();
+        host.push(OverlayUpdate {
+            id: OverlayId::TeammatePerks,
+            visible: false,
+            x: 0,
+            y: 0,
+            opacity: 255,
+            edit_mode: edit,
+            exclude_from_capture: s.cfg.exclude_from_capture,
+            surfaces: Vec::new(),
+            pixmap: None,
+        });
+        return;
+    }
+
+    let active_game = s.hud_window(game);
+    let tp_enabled_eff = s.cfg.tp_enabled || s.cfg.teammate_perks.enabled || studio;
+    let tp_edit_eff = s.cfg.edit_mode || studio;
+    let key = TpRenderKey {
+        theme: s.cfg.ui_theme,
+        lang: s.cfg.ui_lang,
+        optical,
+        studio,
+        enabled: s.cfg.tp_enabled,
+        edit_override: tp_edit_eff,
+        layout_mode: s.cfg.tp_layout_mode,
+        size_mode: s.cfg.tp_size_mode,
+        position_mode: s.cfg.tp_position_mode,
+        pos: (s.cfg.teammate_perks.x, s.cfg.teammate_perks.y, s.cfg.teammate_perks.scale),
+        game: active_game,
+        desktop: virtual_screen_bounds(),
+        hud_scale: eff_hud_scale,
+        excl: s.cfg.exclude_from_capture,
+        tp_sig: s.tp.render_signature(),
+    };
+    if s.tp_render_cache.as_ref().is_none_or(|(cached, _)| *cached != key) {
+        let (rendered, surfaces) = crate::glass_scene::collect_optical(optical, || {
+            crate::teammate_perks::render_teammate_perks_overlay_ex(
+                &s.cfg,
+                &s.tp,
+                active_game,
+                eff_hud_scale,
+                tp_enabled_eff,
+                tp_edit_eff,
+            )
+        });
+        let cached_entry = rendered.map(|(mut pm, x, y)| {
+            if studio {
+                pm = crate::overlay::decorate_layout_studio(
+                    pm,
+                    s.cfg.ui_lang.t("Перки", "Perks"),
+                    s.cfg.tp_enabled,
+                    s.cfg.ui_theme.is_glass(),
+                    s.cfg.ui_lang,
+                );
+            }
+            let rects = if s.cfg.exclude_from_capture {
+                Vec::new()
+            } else {
+                extract_opaque_band_rects(&pm, x, y)
+            };
+            (Arc::new(pm), x, y, surfaces, rects)
+        });
+        s.tp_render_cache = Some((key, cached_entry));
+    }
+    if let Some((_, Some((pm, x, y, surfaces, rects)))) = s.tp_render_cache.as_ref() {
+        s.tp_overlay_rects.clone_from(rects);
+        host.push(OverlayUpdate {
+            id: OverlayId::TeammatePerks,
+            visible: true,
+            x: *x,
+            y: *y,
+            opacity: (s.cfg.teammate_perks.opacity.clamp(25, 100) * 255 / 100) as u8,
+            edit_mode: edit,
+            exclude_from_capture: s.cfg.exclude_from_capture,
+            surfaces: surfaces.clone(),
+            pixmap: Some(Arc::clone(pm)),
+        });
+    } else {
+        s.tp_overlay_rects.clear();
+        host.push(OverlayUpdate {
+            id: OverlayId::TeammatePerks,
+            visible: false,
+            x: 0,
+            y: 0,
+            opacity: 255,
+            edit_mode: edit,
+            exclude_from_capture: s.cfg.exclude_from_capture,
+            surfaces: Vec::new(),
+            pixmap: None,
+        });
+    }
+}
+
+pub(in crate::ui) fn push_map_overlay(s: &mut SharedRuntime, host: &OverlayHost, allow_vis: bool, active_game: Option<WindowRect>) {
+    let studio = s.layout_studio_mode;
+    let edit = s.any_edit_mode();
+    let optical = s.optical_active();
+    let excl = s.cfg.exclude_from_capture;
+    let map_active = s.cfg.map.enabled && !s.cfg.map_hidden;
+    if allow_vis && (studio || (s.cfg.map.enabled && (!s.cfg.map_hidden || s.cfg.edit_mode))) {
+        let frame = s.loaded_map.as_ref().map_or(0, |map| map.picture.playback(Instant::now()).0);
+        let key = MapRenderKey {
+            theme: s.cfg.ui_theme,
+            lang: s.cfg.ui_lang,
+            optical,
+            studio,
+            enabled: map_active,
+            game: active_game,
+            desktop: virtual_screen_bounds(),
+            selection: s.map_requests.generation,
+            loaded: s.loaded_map.as_ref().map(|map| (map.file_path.clone(), map.md5.clone(), frame)),
+            position: (s.cfg.map.x, s.cfg.map.y, s.cfg.map_corner_preset),
+            scale: s.cfg.map.scale,
+            rotation: s.cfg.map_rotation,
+            title: s.cfg.map_show_title,
+            editing: edit,
+        };
+        if s.map_render_cache.as_ref().is_none_or(|(cached, ..)| *cached != key) {
+            let ((mut pixmap, x, y), surfaces) = crate::glass_scene::collect_optical(optical, || {
+                render_map_overlay(&s.cfg, s.loaded_map.as_ref(), active_game, frame)
+            });
+            if studio {
+                pixmap = crate::overlay::decorate_layout_studio(
+                    pixmap,
+                    s.cfg.ui_lang.t("Карта", "Map"),
+                    map_active,
+                    s.cfg.ui_theme.is_glass(),
+                    s.cfg.ui_lang,
+                );
+            }
+            s.map_render_cache = Some((key, Arc::new(pixmap), x, y, surfaces));
+        }
+        let (_, pm, x, y, surfaces) = s.map_render_cache.as_ref().expect("just rendered the map");
+        host.push(OverlayUpdate {
+            id: OverlayId::Map,
+            visible: true,
+            x: *x,
+            y: *y,
+            opacity: (s.cfg.map.opacity.clamp(25, 100) * 255 / 100) as u8,
+            edit_mode: edit,
+            exclude_from_capture: excl,
+            surfaces: surfaces.clone(), pixmap: Some(Arc::clone(pm)),
+        });
+    } else {
+        s.map_render_cache = None;
+        host.push(OverlayUpdate { id: OverlayId::Map, visible: false, x: 0, y: 0, opacity: 255, edit_mode: edit, exclude_from_capture: excl, surfaces: Vec::new(), pixmap: None });
+    }
+}
+
+pub(in crate::ui) fn push_all_overlays(shared: &Arc<Mutex<SharedRuntime>>, host: &OverlayHost, dbd_fg: bool, game: Option<WindowRect>, tab_hides_perks: bool) {
+    let mut s = shared.lock().unwrap();
+    s.overlays_dirty = false;
+    let studio = s.layout_studio_mode;
+    let edit = s.any_edit_mode();
+    let optical = s.optical_active();
+    let allow_vis = !s.cfg.only_when_dbd_active || dbd_fg || edit;
+    let excl = s.cfg.exclude_from_capture;
+    let active_game = s.hud_window(game);
+    let bounds = game_bounds(active_game);
+    let desktop = virtual_screen_bounds();
+    let (vx, vy, vw, vh) = desktop;
+    let hex_preview = studio || (s.cfg.edit_mode && s.cfg.pablo_hex_tracker);
+    let hex_want = hex_preview || (dbd_fg && s.cfg.pablo_hex_tracker);
+    if hex_want {
+        let hex_key = HexRenderKey {
+            theme: s.cfg.ui_theme,
+            lang: s.cfg.ui_lang,
+            optical,
+            studio,
+            preview: hex_preview,
+            enabled: s.cfg.pablo_hex_tracker,
+            font_style: s.cfg.hex_font_style,
+            pos: (s.cfg.hex_x, s.cfg.hex_y),
+            bounds,
+            desktop,
+            hud_scale: s.effective_hud_scale(),
+            hex_sig: s.hex.render_signature(),
+        };
+        if s.hex_render_cache.as_ref().is_none_or(|(cached, ..)| *cached != hex_key) {
+            let (mut hex, surfaces) = crate::glass_scene::collect_optical(optical, || {
+                if hex_preview {
+                    s.hex.render_preview_in_lang_styled(
+                        s.cfg.ui_theme,
+                        s.cfg.ui_lang,
+                        s.cfg.hex_font_style,
+                        bounds.2.max(0) as u32,
+                        bounds.3.max(0) as u32,
+                    )
+                } else {
+                    s.hex.render_in_lang_styled(
+                        s.cfg.ui_theme,
+                        s.cfg.ui_lang,
+                        s.cfg.hex_font_style,
+                        bounds.2.max(0) as u32,
+                        bounds.3.max(0) as u32,
+                    )
+                }
+            });
+            if studio {
+                hex = hex.map(|pm| {
+                    crate::overlay::decorate_layout_studio(
+                        pm,
+                        s.cfg.ui_lang.t("Порчи (Hex)", "Hexes"),
+                        s.cfg.pablo_hex_tracker,
+                        s.cfg.ui_theme.is_glass(),
+                        s.cfg.ui_lang,
+                    )
+                });
+            }
+            let (hx, hy) = hex.as_ref().map_or((0, 0), |pm| {
+                if s.cfg.hex_x != -1 || s.cfg.hex_y != -1 {
+                    (
+                        s.cfg.hex_x.clamp(vx, (vx + vw - pm.width() as i32).max(vx)),
+                        s.cfg.hex_y.clamp(vy, (vy + vh - pm.height() as i32).max(vy)),
+                    )
+                } else {
+                    hex_overlay_position(bounds, (pm.width(), pm.height()), s.effective_hud_scale())
+                }
+            });
+            s.hex_render_cache = Some((hex_key, hex.map(Arc::new), hx, hy, surfaces));
+        }
+        let (_, hex_pm, hx, hy, surfaces) = s.hex_render_cache.as_ref().unwrap();
+        host.push(OverlayUpdate {
+            id: OverlayId::HexTracker,
+            visible: hex_pm.is_some(),
+            x: *hx,
+            y: *hy,
+            opacity: 255,
+            edit_mode: edit,
+            exclude_from_capture: excl,
+            surfaces: surfaces.clone(),
+            pixmap: hex_pm.as_ref().map(Arc::clone),
+        });
+    } else {
+        s.hex_render_cache = None;
+        host.push(OverlayUpdate {
+            id: OverlayId::HexTracker,
+            visible: false,
+            x: 0,
+            y: 0,
+            opacity: 255,
+            edit_mode: edit,
+            exclude_from_capture: excl,
+            surfaces: Vec::new(),
+            pixmap: None,
+        });
+    }
+
+    if allow_vis && (s.cfg.timer.enabled || studio) {
+        host.push(timer_overlay_update(&s, game));
+    } else {
+        host.push(OverlayUpdate { id: OverlayId::Timer, visible: false, x: 0, y: 0, opacity: 255, edit_mode: edit, exclude_from_capture: excl, surfaces: Vec::new(), pixmap: None });
+    }
+
+    if allow_vis && (s.cfg.chase_timer.enabled || studio) {
+        host.push(pablo_overlay_update(&s, game));
+    } else {
+        host.push(OverlayUpdate { id: OverlayId::ChaseTimer, visible: false, x: 0, y: 0, opacity: 255, edit_mode: edit, exclude_from_capture: excl, surfaces: Vec::new(), pixmap: None });
+    }
+
+    let perks_vis = !tab_hides_perks || studio;
+    push_map_overlay(&mut s, host, allow_vis, active_game);
+    push_ds(&mut s, host, allow_vis && perks_vis, game, perks_vis);
+    push_teammate_perks(&mut s, host, allow_vis && perks_vis, game);
+
+    // 5. Winstreak (cached `Arc<Pixmap>` avoids Bicubic portrait scaling on unrelated UI slider ticks)
+    if allow_vis && (s.cfg.streak.enabled || studio) {
+        let skey = StreakRenderKey {
+            theme: s.cfg.ui_theme,
+            lang: s.cfg.ui_lang,
+            optical,
+            studio,
+            edit_mode: s.cfg.edit_mode,
+            enabled: s.cfg.streak.enabled,
+            streak_theme: s.cfg.streak_theme,
+            character: s.cfg.streak_character.clone(),
+            title: s.cfg.streak_title.clone(),
+            current: s.cfg.streak_current,
+            best: s.cfg.streak_best,
+            world_record: s.cfg.streak_world_record,
+            wins: s.cfg.session_wins,
+            losses: s.cfg.session_losses,
+            accent_index: s.cfg.accent_index,
+            use_square_font: s.cfg.use_square_font,
+            pos: (
+                s.cfg.streak.x,
+                s.cfg.streak.y,
+                s.cfg.streak.scale,
+                s.cfg.streak_anchor_right,
+                s.cfg.streak_right_margin,
+            ),
+            game: active_game,
+            desktop,
+            portrait_gen: s.portrait_gen,
+        };
+        if s.streak_render_cache.as_ref().is_none_or(|(cached, ..)| *cached != skey) {
+            let ((mut image, x, y), surfaces) = crate::glass_scene::collect_optical(optical, || {
+                render_streak_overlay(&s.cfg, s.loaded_portrait.as_ref(), active_game)
+            });
+            if studio {
+                image = crate::overlay::decorate_layout_studio(
+                    image,
+                    s.cfg.ui_lang.t("Винстрик", "Winstreak"),
+                    s.cfg.streak.enabled,
+                    s.cfg.ui_theme.is_glass(),
+                    s.cfg.ui_lang,
+                );
+            }
+            s.streak_render_cache = Some((skey, Arc::new(image), x, y, surfaces));
+        }
+        let (_, pm, sx, sy, surfaces) = s.streak_render_cache.as_ref().unwrap();
+        host.push(OverlayUpdate {
+            id: OverlayId::Streak,
+            visible: true,
+            x: *sx,
+            y: *sy,
+            surfaces: surfaces.clone(),
+            edit_mode: edit,
+            opacity: (s.cfg.streak.opacity.clamp(25, 100) * 255 / 100) as u8,
+            exclude_from_capture: excl,
+            pixmap: Some(Arc::clone(pm)),
+        });
+    } else {
+        s.streak_render_cache = None;
+        host.push(OverlayUpdate { id: OverlayId::Streak, visible: false, x: 0, y: 0, opacity: 255, edit_mode: edit, exclude_from_capture: excl, surfaces: Vec::new(), pixmap: None });
+    }
+
+    // 6. Crosshair (pixel-exact centering on active DBD viewport or current monitor, cached by params)
+    if allow_vis && s.cfg.crosshair.enabled {
+        let menu_raw = crate::glass_scene::menu_hwnd().map_or(0, |h| h.0 as isize);
+        let cross_bounds = crosshair_target_bounds(active_game, menu_raw);
+        s.crosshair_bounds = cross_bounds;
+        let ckey = CrosshairRenderKey {
+            style: s.cfg.cross_style,
+            size: s.cfg.cross_size,
+            thickness: s.cfg.cross_thickness,
+            gap: s.cfg.cross_gap,
+            center_dot: s.cfg.cross_center_dot,
+            outline: s.cfg.cross_outline,
+            color: s.cfg.cross_color,
+            bounds: cross_bounds,
+        };
+        if s.crosshair_render_cache.as_ref().is_none_or(|(cached, ..)| *cached != ckey) {
+            let (pm, cx, cy) = render_crosshair_in_bounds(&s.cfg, cross_bounds);
+            s.crosshair_render_cache = Some((ckey, Arc::new(pm), cx, cy));
+        }
+        let (_, pm, cx, cy) = s.crosshair_render_cache.as_ref().unwrap();
+        host.push(OverlayUpdate {
+            id: OverlayId::Crosshair,
+            visible: true,
+            x: *cx,
+            y: *cy,
+            opacity: (s.cfg.crosshair.opacity.clamp(25, 100) * 255 / 100) as u8,
+            edit_mode: false,
+            exclude_from_capture: excl,
+            surfaces: Vec::new(),
+            pixmap: Some(Arc::clone(pm)),
+        });
+    } else {
+        s.crosshair_render_cache = None;
+        host.push(OverlayUpdate { id: OverlayId::Crosshair, visible: false, x: 0, y: 0, opacity: 255, edit_mode: false, exclude_from_capture: excl, surfaces: Vec::new(), pixmap: None });
+    }
+
+    // 7. Bloodweb Scanner Debug Preview (always click-through, excluded from screen capture!)
+    if dbd_fg && s.cfg.bw_preview_enabled {
+        if let Some((wx, wy, ww, wh, scan)) = s.bw_preview.as_deref() {
+            if let Some((pm, x, y)) = render_bloodweb_preview_lang(scan, *wx, *wy, *ww, *wh, s.cfg.ui_lang) {
+                host.push(OverlayUpdate {
+                    id: OverlayId::BloodwebPreview,
+                    visible: true,
+                    x,
+                    y,
+                    opacity: 235,
+                    edit_mode: false,
+                    exclude_from_capture: true,
+                    surfaces: Vec::new(), pixmap: Some(Arc::new(pm)),
+                });
+            } else {
+                host.push(OverlayUpdate { id: OverlayId::BloodwebPreview, visible: false, x: 0, y: 0, opacity: 255, edit_mode: false, exclude_from_capture: true, surfaces: Vec::new(), pixmap: None });
+            }
+        } else {
+            host.push(OverlayUpdate { id: OverlayId::BloodwebPreview, visible: false, x: 0, y: 0, opacity: 255, edit_mode: false, exclude_from_capture: true, surfaces: Vec::new(), pixmap: None });
+        }
+    } else {
+        host.push(OverlayUpdate { id: OverlayId::BloodwebPreview, visible: false, x: 0, y: 0, opacity: 255, edit_mode: false, exclude_from_capture: true, surfaces: Vec::new(), pixmap: None });
+    }
+}

@@ -1,0 +1,713 @@
+{
+  "schema": 1,
+  "version": "v4.3",
+  "entries": [
+    {
+      "id": "wiki_survivor_common_addons_7913557cb9da",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/7913557cb9da1ae7fd3b6446e0c4819251436a805abd0aeff9bae0fa3becabff.png",
+      "source": "assets/survivors/addons/wiki_originals/7913557cb9da1ae7fd3b6446e0c4819251436a805abd0aeff9bae0fa3becabff.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "green",
+      "fingerprint": "7913557cb9da1ae7fd3b6446e0c4819251436a805abd0aeff9bae0fa3becabff"
+    },
+    {
+      "id": "wiki_survivor_common_addons_eb9f7e18c4e3",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/eb9f7e18c4e329df4827f26d3bd7e35dbdaa287c0b2be7112a309c71dafa5766.png",
+      "source": "assets/survivors/addons/wiki_originals/eb9f7e18c4e329df4827f26d3bd7e35dbdaa287c0b2be7112a309c71dafa5766.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "blue",
+      "fingerprint": "eb9f7e18c4e329df4827f26d3bd7e35dbdaa287c0b2be7112a309c71dafa5766"
+    },
+    {
+      "id": "wiki_survivor_common_addons_69cf520f0aa9",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/69cf520f0aa95497c71eec78b263b246e0c7ed665bae392d9c5452721f209462.png",
+      "source": "assets/survivors/addons/wiki_originals/69cf520f0aa95497c71eec78b263b246e0c7ed665bae392d9c5452721f209462.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "purple",
+      "fingerprint": "69cf520f0aa95497c71eec78b263b246e0c7ed665bae392d9c5452721f209462"
+    },
+    {
+      "id": "wiki_survivor_common_addons_03876b39311a",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/03876b39311a9585b2eb001219e9ec8543308a05190676993032cadf2f6e3ee4.png",
+      "source": "assets/survivors/addons/wiki_originals/03876b39311a9585b2eb001219e9ec8543308a05190676993032cadf2f6e3ee4.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "brown",
+      "fingerprint": "03876b39311a9585b2eb001219e9ec8543308a05190676993032cadf2f6e3ee4"
+    },
+    {
+      "id": "wiki_survivor_common_addons_5a835dc56d8a",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/5a835dc56d8afad4c1060a162428d4bef0bbedbc9f8472ffb50adba437f86491.png",
+      "source": "assets/survivors/addons/wiki_originals/5a835dc56d8afad4c1060a162428d4bef0bbedbc9f8472ffb50adba437f86491.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "brown",
+      "fingerprint": "5a835dc56d8afad4c1060a162428d4bef0bbedbc9f8472ffb50adba437f86491"
+    },
+    {
+      "id": "wiki_survivor_common_addons_e10c205baa56",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/e10c205baa56052696ed9cb45f7f53b3b13d9624d44ff85a3edeea0341909a45.png",
+      "source": "assets/survivors/addons/wiki_originals/e10c205baa56052696ed9cb45f7f53b3b13d9624d44ff85a3edeea0341909a45.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "blue",
+      "fingerprint": "e10c205baa56052696ed9cb45f7f53b3b13d9624d44ff85a3edeea0341909a45"
+    },
+    {
+      "id": "wiki_survivor_common_addons_ce2e1fb39ced",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/ce2e1fb39cedf3d16592cb10e0697e7cb0d6cd928492421cef22493832762ed6.png",
+      "source": "assets/survivors/addons/wiki_originals/ce2e1fb39cedf3d16592cb10e0697e7cb0d6cd928492421cef22493832762ed6.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "blue",
+      "fingerprint": "ce2e1fb39cedf3d16592cb10e0697e7cb0d6cd928492421cef22493832762ed6"
+    },
+    {
+      "id": "wiki_survivor_common_addons_b07824b97674",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/b07824b976743b847a58588a503ec14b930213b37eb74cd28ddf52b0156b9f94.png",
+      "source": "assets/survivors/addons/wiki_originals/b07824b976743b847a58588a503ec14b930213b37eb74cd28ddf52b0156b9f94.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "green",
+      "fingerprint": "b07824b976743b847a58588a503ec14b930213b37eb74cd28ddf52b0156b9f94"
+    },
+    {
+      "id": "wiki_survivor_common_addons_e937c1a62807",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/e937c1a6280721257a7012f96647b32efd9660007c689f4802fb574717403372.png",
+      "source": "assets/survivors/addons/wiki_originals/e937c1a6280721257a7012f96647b32efd9660007c689f4802fb574717403372.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "blue",
+      "fingerprint": "e937c1a6280721257a7012f96647b32efd9660007c689f4802fb574717403372"
+    },
+    {
+      "id": "wiki_survivor_common_addons_2edd7c2a0a77",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/2edd7c2a0a771d2721eca72af8c5ccded36318f78a3abe16cbfb41390ed1d983.png",
+      "source": "assets/survivors/addons/wiki_originals/2edd7c2a0a771d2721eca72af8c5ccded36318f78a3abe16cbfb41390ed1d983.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "green",
+      "fingerprint": "2edd7c2a0a771d2721eca72af8c5ccded36318f78a3abe16cbfb41390ed1d983"
+    },
+    {
+      "id": "wiki_survivor_common_addons_7c95f200a9d5",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/7c95f200a9d5f2001953306e1a2cda896cc17104a9d71ea2eb5a103faf466181.png",
+      "source": "assets/survivors/addons/wiki_originals/7c95f200a9d5f2001953306e1a2cda896cc17104a9d71ea2eb5a103faf466181.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "green",
+      "fingerprint": "7c95f200a9d5f2001953306e1a2cda896cc17104a9d71ea2eb5a103faf466181"
+    },
+    {
+      "id": "wiki_survivor_common_addons_7f9a9fb8e96d",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/7f9a9fb8e96dd0f03a855d3601f8b1e7baa4d39d61aed717e6221ca71f307c97.png",
+      "source": "assets/survivors/addons/wiki_originals/7f9a9fb8e96dd0f03a855d3601f8b1e7baa4d39d61aed717e6221ca71f307c97.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "green",
+      "fingerprint": "7f9a9fb8e96dd0f03a855d3601f8b1e7baa4d39d61aed717e6221ca71f307c97"
+    },
+    {
+      "id": "wiki_survivor_common_addons_93d6dee5e243",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/93d6dee5e243b79577fcc0d73f7cb606b324d72b5c2b9b323aee7b80c19e091e.png",
+      "source": "assets/survivors/addons/wiki_originals/93d6dee5e243b79577fcc0d73f7cb606b324d72b5c2b9b323aee7b80c19e091e.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "brown",
+      "fingerprint": "93d6dee5e243b79577fcc0d73f7cb606b324d72b5c2b9b323aee7b80c19e091e"
+    },
+    {
+      "id": "wiki_survivor_common_addons_4735998ab839",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/4735998ab8391a8c5ef632426b3c800681e6ed3f416e742a49d3ce6d71d15538.png",
+      "source": "assets/survivors/addons/wiki_originals/4735998ab8391a8c5ef632426b3c800681e6ed3f416e742a49d3ce6d71d15538.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "blue",
+      "fingerprint": "4735998ab8391a8c5ef632426b3c800681e6ed3f416e742a49d3ce6d71d15538"
+    },
+    {
+      "id": "wiki_survivor_common_addons_e178385bb7e2",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/e178385bb7e222e578a6de6181fb6bd51be76e8d33914de46b9474831353c4b9.png",
+      "source": "assets/survivors/addons/wiki_originals/e178385bb7e222e578a6de6181fb6bd51be76e8d33914de46b9474831353c4b9.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "purple",
+      "fingerprint": "e178385bb7e222e578a6de6181fb6bd51be76e8d33914de46b9474831353c4b9"
+    },
+    {
+      "id": "wiki_survivor_common_addons_a7fab60eaa24",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/a7fab60eaa24452f7fc675835cfcbb900c1b882b84126a8c8cf821f945f3912f.png",
+      "source": "assets/survivors/addons/wiki_originals/a7fab60eaa24452f7fc675835cfcbb900c1b882b84126a8c8cf821f945f3912f.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "purple",
+      "fingerprint": "a7fab60eaa24452f7fc675835cfcbb900c1b882b84126a8c8cf821f945f3912f"
+    },
+    {
+      "id": "wiki_survivor_common_addons_c682bf377adf",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/c682bf377adf6d58f8b0fcc74c32e7445322ce8d53364bfc4e5965a8b0823c5f.png",
+      "source": "assets/survivors/addons/wiki_originals/c682bf377adf6d58f8b0fcc74c32e7445322ce8d53364bfc4e5965a8b0823c5f.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "purple",
+      "fingerprint": "c682bf377adf6d58f8b0fcc74c32e7445322ce8d53364bfc4e5965a8b0823c5f"
+    },
+    {
+      "id": "wiki_survivor_common_addons_c711236ae0dc",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/c711236ae0dcb658a4427a96cf2232a7df1e07ffa8b9a34e02c19cc38146d1d9.png",
+      "source": "assets/survivors/addons/wiki_originals/c711236ae0dcb658a4427a96cf2232a7df1e07ffa8b9a34e02c19cc38146d1d9.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "brown",
+      "fingerprint": "c711236ae0dcb658a4427a96cf2232a7df1e07ffa8b9a34e02c19cc38146d1d9"
+    },
+    {
+      "id": "wiki_survivor_common_addons_3d8af63acd10",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/3d8af63acd104406b83e5c9cc5b0032fb56a8cb0101dd9036b1a11eeadf74901.png",
+      "source": "assets/survivors/addons/wiki_originals/3d8af63acd104406b83e5c9cc5b0032fb56a8cb0101dd9036b1a11eeadf74901.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "blue",
+      "fingerprint": "3d8af63acd104406b83e5c9cc5b0032fb56a8cb0101dd9036b1a11eeadf74901"
+    },
+    {
+      "id": "wiki_survivor_common_addons_8e5cbcc5a2e5",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/8e5cbcc5a2e53e1d776a7819b627db3bce98c97b4a372a62c0d1a1913468802e.png",
+      "source": "assets/survivors/addons/wiki_originals/8e5cbcc5a2e53e1d776a7819b627db3bce98c97b4a372a62c0d1a1913468802e.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "green",
+      "fingerprint": "8e5cbcc5a2e53e1d776a7819b627db3bce98c97b4a372a62c0d1a1913468802e"
+    },
+    {
+      "id": "wiki_survivor_common_addons_0a0e7617a6ab",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/0a0e7617a6ab0d59f8f68923e32deee4061ab7b48509fb8992a0a3df9b87fc91.png",
+      "source": "assets/survivors/addons/wiki_originals/0a0e7617a6ab0d59f8f68923e32deee4061ab7b48509fb8992a0a3df9b87fc91.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "brown",
+      "fingerprint": "0a0e7617a6ab0d59f8f68923e32deee4061ab7b48509fb8992a0a3df9b87fc91"
+    },
+    {
+      "id": "wiki_survivor_common_addons_1a4f09c298e1",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/1a4f09c298e1cce2824aa082b84f8f481ad8e9eb6be37661a9d9306bbcf97f4d.png",
+      "source": "assets/survivors/addons/wiki_originals/1a4f09c298e1cce2824aa082b84f8f481ad8e9eb6be37661a9d9306bbcf97f4d.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "brown",
+      "fingerprint": "1a4f09c298e1cce2824aa082b84f8f481ad8e9eb6be37661a9d9306bbcf97f4d"
+    },
+    {
+      "id": "wiki_survivor_common_addons_069d1cee0caf",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/069d1cee0cafe2b4d9aed90ef4e6a84f86a92858e5aaab90a486dbb26830c3e7.png",
+      "source": "assets/survivors/addons/wiki_originals/069d1cee0cafe2b4d9aed90ef4e6a84f86a92858e5aaab90a486dbb26830c3e7.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "green",
+      "fingerprint": "069d1cee0cafe2b4d9aed90ef4e6a84f86a92858e5aaab90a486dbb26830c3e7"
+    },
+    {
+      "id": "wiki_survivor_common_addons_bdf60a5a934b",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/bdf60a5a934bf0228c3d854cf8d3430b6abab85d40252dd1b24d3cb48b8c7bb2.png",
+      "source": "assets/survivors/addons/wiki_originals/bdf60a5a934bf0228c3d854cf8d3430b6abab85d40252dd1b24d3cb48b8c7bb2.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "green",
+      "fingerprint": "bdf60a5a934bf0228c3d854cf8d3430b6abab85d40252dd1b24d3cb48b8c7bb2"
+    },
+    {
+      "id": "wiki_survivor_common_addons_0b790be5fb97",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/0b790be5fb97438745432de77cb58e2397c896c6e11cf61e6ae8faa5966edb1f.png",
+      "source": "assets/survivors/addons/wiki_originals/0b790be5fb97438745432de77cb58e2397c896c6e11cf61e6ae8faa5966edb1f.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "green",
+      "fingerprint": "0b790be5fb97438745432de77cb58e2397c896c6e11cf61e6ae8faa5966edb1f"
+    },
+    {
+      "id": "wiki_survivor_common_addons_55cbf6ad7c5e",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/55cbf6ad7c5e47168ab66e4fb4c9b302c98a7e9a60d2d92dd5142d0d4c336665.png",
+      "source": "assets/survivors/addons/wiki_originals/55cbf6ad7c5e47168ab66e4fb4c9b302c98a7e9a60d2d92dd5142d0d4c336665.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "pink",
+      "fingerprint": "55cbf6ad7c5e47168ab66e4fb4c9b302c98a7e9a60d2d92dd5142d0d4c336665"
+    },
+    {
+      "id": "wiki_survivor_common_addons_eeec30999dc0",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/eeec30999dc06c1d2f564da76173b6fbfec459eb46bc73779381c6bdbff1665b.png",
+      "source": "assets/survivors/addons/wiki_originals/eeec30999dc06c1d2f564da76173b6fbfec459eb46bc73779381c6bdbff1665b.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "brown",
+      "fingerprint": "eeec30999dc06c1d2f564da76173b6fbfec459eb46bc73779381c6bdbff1665b"
+    },
+    {
+      "id": "wiki_survivor_common_addons_b1eb7e2a6c7f",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/b1eb7e2a6c7fc471462f4efb1d9af3bd84d948a59a8e8f84fe80d465b56add3c.png",
+      "source": "assets/survivors/addons/wiki_originals/b1eb7e2a6c7fc471462f4efb1d9af3bd84d948a59a8e8f84fe80d465b56add3c.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "green",
+      "fingerprint": "b1eb7e2a6c7fc471462f4efb1d9af3bd84d948a59a8e8f84fe80d465b56add3c"
+    },
+    {
+      "id": "wiki_survivor_common_addons_9bfb24d63a5d",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/9bfb24d63a5d018d6191c9f78809673cce136acadc5d64499821d5a21e135c7b.png",
+      "source": "assets/survivors/addons/wiki_originals/9bfb24d63a5d018d6191c9f78809673cce136acadc5d64499821d5a21e135c7b.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "blue",
+      "fingerprint": "9bfb24d63a5d018d6191c9f78809673cce136acadc5d64499821d5a21e135c7b"
+    },
+    {
+      "id": "wiki_survivor_common_addons_b249f32208a8",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/b249f32208a8b96db2d159960039ae2eecc313ce75a282aefc938810df78bc5e.png",
+      "source": "assets/survivors/addons/wiki_originals/b249f32208a8b96db2d159960039ae2eecc313ce75a282aefc938810df78bc5e.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "purple",
+      "fingerprint": "b249f32208a8b96db2d159960039ae2eecc313ce75a282aefc938810df78bc5e"
+    },
+    {
+      "id": "wiki_survivor_common_addons_c68b091a93f1",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/c68b091a93f1ae7b07d2c7f60595cb9462fd05693ca734fa55153e86ca7b3b8e.png",
+      "source": "assets/survivors/addons/wiki_originals/c68b091a93f1ae7b07d2c7f60595cb9462fd05693ca734fa55153e86ca7b3b8e.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "pink",
+      "fingerprint": "c68b091a93f1ae7b07d2c7f60595cb9462fd05693ca734fa55153e86ca7b3b8e"
+    },
+    {
+      "id": "wiki_survivor_common_addons_5bfc58f8fa1e",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/5bfc58f8fa1e4c50652ae8938c809de6e787b70e8def43cd376fedd79d3ceb16.png",
+      "source": "assets/survivors/addons/wiki_originals/5bfc58f8fa1e4c50652ae8938c809de6e787b70e8def43cd376fedd79d3ceb16.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "brown",
+      "fingerprint": "5bfc58f8fa1e4c50652ae8938c809de6e787b70e8def43cd376fedd79d3ceb16"
+    },
+    {
+      "id": "wiki_survivor_common_addons_c63ca5484103",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/c63ca548410384ce88c77da53f0a8136a201f3fe3f1ce66dfb6ebcb38a6046f8.png",
+      "source": "assets/survivors/addons/wiki_originals/c63ca548410384ce88c77da53f0a8136a201f3fe3f1ce66dfb6ebcb38a6046f8.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "purple",
+      "fingerprint": "c63ca548410384ce88c77da53f0a8136a201f3fe3f1ce66dfb6ebcb38a6046f8"
+    },
+    {
+      "id": "wiki_survivor_common_addons_84be1a2c2070",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/84be1a2c207011fce86b5d74e51367c327ab5de82f0a470bd419a88571712e4a.png",
+      "source": "assets/survivors/addons/wiki_originals/84be1a2c207011fce86b5d74e51367c327ab5de82f0a470bd419a88571712e4a.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "pink",
+      "fingerprint": "84be1a2c207011fce86b5d74e51367c327ab5de82f0a470bd419a88571712e4a"
+    },
+    {
+      "id": "wiki_survivor_common_addons_c32d6f22f564",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/c32d6f22f5646f40c1880dbe1db4e12866e64ad51d1cb655db8449f3eaaaf907.png",
+      "source": "assets/survivors/addons/wiki_originals/c32d6f22f5646f40c1880dbe1db4e12866e64ad51d1cb655db8449f3eaaaf907.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "brown",
+      "fingerprint": "c32d6f22f5646f40c1880dbe1db4e12866e64ad51d1cb655db8449f3eaaaf907"
+    },
+    {
+      "id": "wiki_survivor_common_addons_66e03cc2c308",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/66e03cc2c30822538b8c214922bcee79a63fc2c41b01444e76d5dc77cdf8ce41.png",
+      "source": "assets/survivors/addons/wiki_originals/66e03cc2c30822538b8c214922bcee79a63fc2c41b01444e76d5dc77cdf8ce41.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "green",
+      "fingerprint": "66e03cc2c30822538b8c214922bcee79a63fc2c41b01444e76d5dc77cdf8ce41"
+    },
+    {
+      "id": "wiki_survivor_common_addons_0988bf92994f",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/0988bf92994f773de75ce16c30968c11d0876cc3cb323ffcc0e28312d47b8d4d.png",
+      "source": "assets/survivors/addons/wiki_originals/0988bf92994f773de75ce16c30968c11d0876cc3cb323ffcc0e28312d47b8d4d.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "green",
+      "fingerprint": "0988bf92994f773de75ce16c30968c11d0876cc3cb323ffcc0e28312d47b8d4d"
+    },
+    {
+      "id": "wiki_survivor_common_addons_45a87bf07b2e",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/45a87bf07b2ea3bef3a1e582ec06bcdfce6664667ce3f492268e781122ad5806.png",
+      "source": "assets/survivors/addons/wiki_originals/45a87bf07b2ea3bef3a1e582ec06bcdfce6664667ce3f492268e781122ad5806.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "pink",
+      "fingerprint": "45a87bf07b2ea3bef3a1e582ec06bcdfce6664667ce3f492268e781122ad5806"
+    },
+    {
+      "id": "wiki_survivor_common_addons_570ccd3f3f75",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/570ccd3f3f758590bfb044d0745e8173f6d017268d95f5e3af917566837e1787.png",
+      "source": "assets/survivors/addons/wiki_originals/570ccd3f3f758590bfb044d0745e8173f6d017268d95f5e3af917566837e1787.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "pink",
+      "fingerprint": "570ccd3f3f758590bfb044d0745e8173f6d017268d95f5e3af917566837e1787"
+    },
+    {
+      "id": "wiki_survivor_common_addons_44745fd5464a",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/44745fd5464a7a480d24be2f7a3dcd81da85db8ba6d9978888d5b6f4e92f7aea.png",
+      "source": "assets/survivors/addons/wiki_originals/44745fd5464a7a480d24be2f7a3dcd81da85db8ba6d9978888d5b6f4e92f7aea.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "brown",
+      "fingerprint": "44745fd5464a7a480d24be2f7a3dcd81da85db8ba6d9978888d5b6f4e92f7aea"
+    },
+    {
+      "id": "wiki_survivor_common_addons_e379f3bb1375",
+      "role": "survivor",
+      "category": "addons",
+      "character": null,
+      "image": "assets/survivors/addons/wiki_normalized/e379f3bb1375f5c652deabdbf4d16011b6c27a27b19bc68a8c1df0e25b542d99.png",
+      "source": "assets/survivors/addons/wiki_originals/e379f3bb1375f5c652deabdbf4d16011b6c27a27b19bc68a8c1df0e25b542d99.png",
+      "box": [
+        0,
+        0,
+        256,
+        256
+      ],
+      "rarity": "pink",
+      "fingerprint": "e379f3bb1375f5c652deabdbf4d16011b6c27a27b19bc68a8c1df0e25b542d99"
+    }
+  ],
+  "review": "Five genuinely missing survivor add-ons, visually reviewed against current user captures and all 11 legacy addon icons. Existing Wiki originals; no new images/duplicate IDs.",
+  "review_image": "debug/v43/unknown_wiki_review.png",
+  "v45_review": {
+    "source": "Bloodweb level 48, visual original/crop comparison",
+    "development": true,
+    "ids": [
+      "wiki_survivor_common_addons_e10c205baa56",
+      "wiki_survivor_common_addons_ce2e1fb39ced",
+      "wiki_survivor_common_addons_b07824b97674",
+      "wiki_survivor_common_addons_e937c1a62807",
+      "wiki_survivor_common_addons_2edd7c2a0a77"
+    ]
+  },
+  "v46_review": {
+    "ids": [
+      "wiki_survivor_common_addons_4735998ab839",
+      "wiki_survivor_common_addons_7c95f200a9d5",
+      "wiki_survivor_common_addons_7f9a9fb8e96d",
+      "wiki_survivor_common_addons_93d6dee5e243",
+      "wiki_survivor_common_addons_a7fab60eaa24",
+      "wiki_survivor_common_addons_e178385bb7e2"
+    ],
+    "proof": "assets/reference_versions/v46_survivor.json",
+    "development": true
+  },
+  "v101_review": {
+    "ids": [
+      "wiki_survivor_common_addons_0a0e7617a6ab",
+      "wiki_survivor_common_addons_1a4f09c298e1",
+      "wiki_survivor_common_addons_069d1cee0caf",
+      "wiki_survivor_common_addons_bdf60a5a934b",
+      "wiki_survivor_common_addons_0b790be5fb97",
+      "wiki_survivor_common_addons_55cbf6ad7c5e",
+      "wiki_survivor_common_addons_eeec30999dc0",
+      "wiki_survivor_common_addons_b1eb7e2a6c7f",
+      "wiki_survivor_common_addons_9bfb24d63a5d",
+      "wiki_survivor_common_addons_b249f32208a8",
+      "wiki_survivor_common_addons_c68b091a93f1",
+      "wiki_survivor_common_addons_5bfc58f8fa1e",
+      "wiki_survivor_common_addons_c63ca5484103",
+      "wiki_survivor_common_addons_84be1a2c2070",
+      "wiki_survivor_common_addons_c32d6f22f564",
+      "wiki_survivor_common_addons_66e03cc2c308",
+      "wiki_survivor_common_addons_0988bf92994f",
+      "wiki_survivor_common_addons_45a87bf07b2e",
+      "wiki_survivor_common_addons_570ccd3f3f75",
+      "wiki_survivor_common_addons_44745fd5464a",
+      "wiki_survivor_common_addons_e379f3bb1375"
+    ],
+    "note": "Hotfix 1.0.1: Wiki survivor item add-ons that were downloaded and file-verified but never activated (e.g. Gel Dressings, Odd Bulb, Blood Amber). Checked for duplicates of the 11 legacy toolbox add-ons by Wiki URL and glyph similarity."
+  }
+}

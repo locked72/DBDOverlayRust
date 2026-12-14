@@ -1,0 +1,894 @@
+//! Physical geometry reported by native overlay painters, plus native Windows DWM Acrylic
+//! backdrop management for the main settings window (0 ms startup blur, 0 px drag lag).
+use serde::Serialize;
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicIsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMSBT_NONE, DWMWA_CAPTION_COLOR, DWMWA_CLOAKED,
+    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+pub struct Surface {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub r: i32,
+}
+impl Surface {
+    pub fn intersects(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
+        self.x < x + w && x < self.x + self.w && self.y < y + h && y < self.y + self.h
+    }
+    pub fn contained_in(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
+        let tol = 2;
+        self.x >= x - tol
+            && self.y >= y - tol
+            && self.x + self.w <= x + w + tol
+            && self.y + self.h <= y + h + tol
+    }
+    pub fn translated(mut self, x: i32, y: i32) -> Self {
+        self.x += x;
+        self.y += y;
+        self
+    }
+}
+thread_local! {
+    static DRAW: RefCell<Option<Vec<Surface>>> = const { RefCell::new(None) };
+    static OPTICAL_ACTIVE: Cell<bool> = const { Cell::new(false) };
+}
+pub fn begin() {
+    DRAW.with(|v| *v.borrow_mut() = Some(Vec::new()));
+}
+pub fn finish() -> Vec<Surface> {
+    DRAW.with(|v| v.borrow_mut().take().unwrap_or_default())
+}
+pub fn is_optical_active() -> bool {
+    OPTICAL_ACTIVE.with(Cell::get)
+}
+#[cfg(test)]
+pub fn collect<T>(paint: impl FnOnce() -> T) -> (T, Vec<Surface>) {
+    collect_optical(false, paint)
+}
+pub fn collect_optical<T>(optical: bool, paint: impl FnOnce() -> T) -> (T, Vec<Surface>) {
+    let prev = OPTICAL_ACTIVE.with(|c| c.replace(optical));
+    begin();
+    let result = paint();
+    let surfaces = finish();
+    OPTICAL_ACTIVE.with(|c| c.set(prev));
+    (result, surfaces)
+}
+pub fn plate(x: f32, y: f32, w: f32, h: f32, r: f32) {
+    DRAW.with(|v| {
+        if let Some(list) = v.borrow_mut().as_mut() {
+            let s = Surface {
+                x: x.round() as i32,
+                y: y.round() as i32,
+                w: w.round() as i32,
+                h: h.round() as i32,
+                r: r.round() as i32,
+            };
+            if s.w > 1 && s.h > 1 {
+                list.push(s);
+            }
+        }
+    });
+}
+pub fn control(ui: &egui::Ui, rect: egui::Rect, radius: f32) {
+    if ui.clip_rect().contains_rect(rect) {
+        let p = ui.ctx().pixels_per_point();
+        plate(
+            rect.left() * p,
+            rect.top() * p,
+            rect.width() * p,
+            rect.height() * p,
+            radius * p,
+        );
+    }
+}
+static MENU_HWND: AtomicIsize = AtomicIsize::new(0);
+static MENU_AFFINITY: AtomicI8 = AtomicI8::new(-1);
+static MENU_GLASS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static MENU_SUBCLASSED: AtomicBool = AtomicBool::new(false);
+static PREV_MENU_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+static MENU_IN_MOVESIZE: AtomicBool = AtomicBool::new(false);
+static MENU_TOUCHED_TOP_SNAP: AtomicBool = AtomicBool::new(false);
+static MENU_SNAP_PAUSED: AtomicBool = AtomicBool::new(false);
+static MENU_BG_OCCLUDED: AtomicBool = AtomicBool::new(false);
+static MENU_RECT_CACHE: Mutex<Option<RECT>> = Mutex::new(None);
+static WCA_STATE_LOCK: Mutex<Option<bool>> = Mutex::new(None);
+static OPTICAL_WAKE_EVENT: OnceLock<Mutex<Option<std::sync::Arc<crate::optical_native::WakeEvent>>>> = OnceLock::new();
+static OPTICAL_WAKE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn register_optical_wake(event: Option<std::sync::Arc<crate::optical_native::WakeEvent>>) {
+    OPTICAL_WAKE_ACTIVE.store(event.is_some(), Ordering::Release);
+    let lock = OPTICAL_WAKE_EVENT.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = event;
+    }
+}
+
+pub fn signal_optical_wake() {
+    crate::optical_native::mark_scene_dirty();
+    if !OPTICAL_WAKE_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(lock) = OPTICAL_WAKE_EVENT.get() {
+        let ev = lock.lock().ok().and_then(|g| g.clone());
+        if let Some(ev) = ev {
+            ev.signal();
+        }
+    }
+}
+
+pub fn is_menu_snap_paused() -> bool {
+    MENU_SNAP_PAUSED.load(Ordering::Relaxed)
+}
+
+pub fn is_menu_source(source: &Source) -> bool {
+    if source.kind != SourceKind::Window {
+        return false;
+    }
+    let Some(m) = menu_hwnd() else {
+        return false;
+    };
+    source.id.parse::<isize>().ok() == Some(m.0 as isize)
+}
+
+unsafe fn is_win11_snap_bar_visible(mon: RECT) -> bool {
+    let Ok(mut cur) = GetTopWindow(None) else {
+        return false;
+    };
+    let mut buf = [0u16; 64];
+    for _ in 0..48 {
+        if IsWindowVisible(cur).as_bool() {
+            let len = GetClassNameW(cur, &mut buf);
+            if len > 0 {
+                let wide = &buf[..len as usize];
+                if utf16_eq_ascii(wide, "XamlExplorerHostIslandWindow")
+                    || utf16_eq_ascii(wide, "Shell_LightDismissOverlay")
+                {
+                    let mut cloaked = 0u32;
+                    let _ = DwmGetWindowAttribute(
+                        cur,
+                        DWMWA_CLOAKED,
+                        (&mut cloaked as *mut u32).cast(),
+                        4,
+                    );
+                    let mut r = RECT::default();
+                    if cloaked == 0
+                        && GetWindowRect(cur, &mut r).is_ok()
+                        && r.top >= mon.top - 12
+                        && r.top <= mon.top + 64
+                        && r.bottom <= mon.top + 220
+                        && (r.right - r.left) >= 240
+                        && (r.bottom - r.top) >= 40
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        let Ok(next) = GetWindow(cur, GW_HWNDNEXT) else {
+            break;
+        };
+        cur = next;
+    }
+    false
+}
+
+unsafe fn sync_menu_snap_blur(hwnd: HWND) {
+    if !MENU_GLASS_ACTIVE.load(Ordering::Relaxed) || !MENU_IN_MOVESIZE.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut pt = POINT::default();
+    if GetCursorPos(&mut pt).is_err() {
+        return;
+    }
+    let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+        return;
+    }
+    let mon = mi.rcMonitor;
+    if pt.y <= mon.top + 14 {
+        MENU_TOUCHED_TOP_SNAP.store(true, Ordering::Relaxed);
+    }
+    let snap_win = is_win11_snap_bar_visible(mon);
+    let mut cloaked = 0u32;
+    let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4);
+    if MENU_TOUCHED_TOP_SNAP.load(Ordering::Relaxed)
+        && pt.y > mon.top + 240
+        && !snap_win
+        && cloaked == 0
+    {
+        MENU_TOUCHED_TOP_SNAP.store(false, Ordering::Relaxed);
+    }
+    let should_pause = snap_win || cloaked != 0 || MENU_TOUCHED_TOP_SNAP.load(Ordering::Relaxed);
+    if should_pause {
+        if !MENU_SNAP_PAUSED.swap(true, Ordering::Relaxed) {
+            apply_wca_blur(hwnd, false);
+        }
+    } else if MENU_SNAP_PAUSED.swap(false, Ordering::Relaxed) {
+        apply_wca_blur(hwnd, true);
+    }
+}
+
+unsafe extern "system" fn menu_snap_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // Keep ACCENT_ENABLE_ACRYLICBLURBEHIND active continuously during normal dragging,
+    // resizing, maximizing, and restoring — ONLY suppress it while Windows 11's top Snap Bar
+    // shrinks the dragged window thumbnail, which otherwise detaches the legacy WCA Acrylic quad
+    // as a giant empty blurred ghost sheet behind the window.
+    match msg {
+        WM_ENTERSIZEMOVE => {
+            MENU_IN_MOVESIZE.store(true, Ordering::Relaxed);
+            MENU_TOUCHED_TOP_SNAP.store(false, Ordering::Relaxed);
+        }
+        WM_MOVING => {
+            sync_menu_snap_blur(hwnd);
+            if OPTICAL_WAKE_ACTIVE.load(Ordering::Relaxed) {
+                signal_optical_wake();
+            }
+        }
+        WM_WINDOWPOSCHANGING => {
+            sync_menu_snap_blur(hwnd);
+            if OPTICAL_WAKE_ACTIVE.load(Ordering::Relaxed) && lparam.0 != 0 {
+                let wp = &*(lparam.0 as *const WINDOWPOS);
+                let unchanged = SWP_NOMOVE.0 | SWP_NOSIZE.0 | SWP_NOZORDER.0;
+                if (wp.flags.0 & unchanged) != unchanged {
+                    signal_optical_wake();
+                }
+            }
+        }
+        WM_WINDOWPOSCHANGED => {
+            if let Ok(mut cache) = MENU_RECT_CACHE.lock() {
+                *cache = None;
+            }
+            if OPTICAL_WAKE_ACTIVE.load(Ordering::Relaxed) && lparam.0 != 0 {
+                let wp = &*(lparam.0 as *const WINDOWPOS);
+                let unchanged = SWP_NOMOVE.0 | SWP_NOSIZE.0 | SWP_NOZORDER.0;
+                if (wp.flags.0 & unchanged) != unchanged {
+                    signal_optical_wake();
+                }
+            }
+        }
+        WM_EXITSIZEMOVE => {
+            MENU_IN_MOVESIZE.store(false, Ordering::Relaxed);
+            MENU_TOUCHED_TOP_SNAP.store(false, Ordering::Relaxed);
+            if let Ok(mut cache) = MENU_RECT_CACHE.lock() {
+                *cache = None;
+            }
+            if MENU_SNAP_PAUSED.swap(false, Ordering::Relaxed)
+                && MENU_GLASS_ACTIVE.load(Ordering::Relaxed)
+                && !MENU_BG_OCCLUDED.load(Ordering::Relaxed)
+            {
+                apply_wca_blur(hwnd, true);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            if OPTICAL_WAKE_ACTIVE.load(Ordering::Relaxed) {
+                signal_optical_wake();
+            }
+        }
+        WM_SIZE if !MENU_IN_MOVESIZE.load(Ordering::Relaxed) => {
+            if MENU_SNAP_PAUSED.swap(false, Ordering::Relaxed)
+                && MENU_GLASS_ACTIVE.load(Ordering::Relaxed)
+                && !MENU_BG_OCCLUDED.load(Ordering::Relaxed)
+            {
+                apply_wca_blur(hwnd, true);
+            }
+        }
+        WM_ACTIVATE if (wparam.0 & 0xFFFF) != 0 => {
+            if MENU_BG_OCCLUDED.swap(false, Ordering::Relaxed)
+                && MENU_GLASS_ACTIVE.load(Ordering::Relaxed)
+                && !MENU_SNAP_PAUSED.load(Ordering::Relaxed)
+            {
+                apply_wca_blur(hwnd, true);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+        WM_SHOWWINDOW if wparam.0 != 0 => {
+            if MENU_BG_OCCLUDED.swap(false, Ordering::Relaxed)
+                && MENU_GLASS_ACTIVE.load(Ordering::Relaxed)
+                && !MENU_SNAP_PAUSED.load(Ordering::Relaxed)
+            {
+                apply_wca_blur(hwnd, true);
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+        _ => {}
+    }
+    let prev = PREV_MENU_WNDPROC.load(Ordering::Acquire);
+    if prev != 0 {
+        let prev_proc: WNDPROC = std::mem::transmute(prev);
+        CallWindowProcW(prev_proc, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+unsafe fn ensure_menu_subclass(hwnd: HWND) {
+    if !MENU_SUBCLASSED.swap(true, Ordering::AcqRel) {
+        let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, menu_snap_wnd_proc as *const () as isize);
+        if prev != 0 {
+            PREV_MENU_WNDPROC.store(prev, Ordering::Release);
+        } else {
+            MENU_SUBCLASSED.store(false, Ordering::Release);
+        }
+    }
+}
+
+pub fn menu_window(hwnd: isize) {
+    MENU_HWND.store(hwnd, Ordering::Release);
+    if let Ok(mut cache) = MENU_RECT_CACHE.lock() {
+        *cache = None;
+    }
+    if hwnd != 0 {
+        unsafe { ensure_menu_subclass(HWND(hwnd as *mut _)) };
+    }
+}
+pub fn menu_hwnd() -> Option<HWND> {
+    let raw = MENU_HWND.load(Ordering::Acquire);
+    (raw != 0).then_some(HWND(raw as *mut _))
+}
+pub fn sync_menu_capture_affinity(excluded: bool) {
+    let target = i8::from(excluded);
+    if MENU_AFFINITY.load(Ordering::Relaxed) == target {
+        return;
+    }
+    let Some(hwnd) = menu_hwnd() else { return };
+    let aff = if excluded {
+        WDA_EXCLUDEFROMCAPTURE
+    } else {
+        WDA_NONE
+    };
+    if unsafe { SetWindowDisplayAffinity(hwnd, aff) }.is_ok() {
+        MENU_AFFINITY.store(target, Ordering::Relaxed);
+    }
+}
+
+/// Pauses DWM Acrylic backdrop composition on the settings window while it is minimized
+/// or completely hidden behind fullscreen DBD on the same monitor, eliminating hidden-window
+/// DWM Acrylic GPU blur work during gameplay, and restores it immediately upon focus/return.
+/// Returns `true` when the settings window is currently occluded or minimized.
+pub fn sync_menu_background_occlusion(dbd_fg: bool, dbd_win: Option<crate::capture::WindowRect>) -> bool {
+    let Some(hwnd) = menu_hwnd() else { return false };
+    let occluded = unsafe {
+        if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            true
+        } else if dbd_fg {
+            if let Some(game) = dbd_win {
+                let fg = GetForegroundWindow();
+                if fg == hwnd {
+                    false
+                } else {
+                    let cached_r = MENU_RECT_CACHE.lock().ok().and_then(|g| *g);
+                    let rect_opt = cached_r.or_else(|| {
+                        let mut r = RECT::default();
+                        let ok = DwmGetWindowAttribute(
+                            hwnd,
+                            DWMWA_EXTENDED_FRAME_BOUNDS,
+                            (&mut r as *mut RECT).cast(),
+                            std::mem::size_of::<RECT>() as u32,
+                        )
+                        .is_ok()
+                            || GetWindowRect(hwnd, &mut r).is_ok();
+                        if ok && r.right > r.left && r.bottom > r.top {
+                            if let Ok(mut cache) = MENU_RECT_CACHE.lock() {
+                                *cache = Some(r);
+                            }
+                            Some(r)
+                        } else {
+                            None
+                        }
+                    });
+                    rect_opt.is_some_and(|r| {
+                        r.left >= game.x - 4
+                            && r.top >= game.y - 4
+                            && r.right <= game.x + game.width + 4
+                            && r.bottom <= game.y + game.height + 4
+                    })
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    let prev = MENU_BG_OCCLUDED.swap(occluded, Ordering::Relaxed);
+    if prev != occluded
+        && MENU_GLASS_ACTIVE.load(Ordering::Relaxed)
+        && !MENU_SNAP_PAUSED.load(Ordering::Relaxed)
+    {
+        unsafe {
+            apply_wca_blur(hwnd, !occluded);
+            if !occluded {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+    }
+    occluded
+}
+
+/// Applies persistent native hardware DWM blur behind a transparent WGL (`eframe/glow`) window
+/// via `SetWindowCompositionAttribute(WCA_ACCENT_POLICY)`.
+/// Uses `ACCENT_ENABLE_ACRYLICBLURBEHIND` (4) with an ultra-light 8% dark tint so blur stays active
+/// continuously (including during dragging, resizing, maximizing, and when unfocused) without the
+/// Windows 11 Solitaire drag-trail artifacts of legacy state 3, falling back to state 3 on Win10 <1803.
+unsafe fn apply_wca_blur(hwnd: HWND, enable: bool) {
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+    #[repr(C)]
+    struct WindowCompositionAttribData {
+        attrib: u32,
+        pv_data: *mut core::ffi::c_void,
+        cb_data: usize,
+    }
+    type SetWcaFn = unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+
+    static SET_WCA: OnceLock<Option<SetWcaFn>> = OnceLock::new();
+    let Some(set_wca) = *SET_WCA.get_or_init(|| {
+        let user32: [u16; 11] = [
+            b'u' as u16, b's' as u16, b'e' as u16, b'r' as u16, b'3' as u16, b'2' as u16,
+            b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+        ];
+        let module = GetModuleHandleW(windows::core::PCWSTR(user32.as_ptr())).ok()?;
+        let proc = GetProcAddress(module, windows::core::s!("SetWindowCompositionAttribute"))?;
+        Some(std::mem::transmute::<_, SetWcaFn>(proc))
+    }) else {
+        return;
+    };
+    let Ok(mut state_guard) = WCA_STATE_LOCK.lock() else {
+        return;
+    };
+    if *state_guard == Some(enable) {
+        return;
+    }
+    let mut policy = if enable {
+        AccentPolicy {
+            accent_state: 4,             // ACCENT_ENABLE_ACRYLICBLURBEHIND (Win10 1803+ & all Win11)
+            accent_flags: 2,             // required so gradient_color alpha is respected
+            gradient_color: 0x14_14_11_0e, // ABGR: ~8% dark tint so background stays clearly visible
+            animation_id: 0,
+        }
+    } else {
+        AccentPolicy {
+            accent_state: 0, // ACCENT_DISABLED
+            accent_flags: 0,
+            gradient_color: 0,
+            animation_id: 0,
+        }
+    };
+    let mut data = WindowCompositionAttribData {
+        attrib: 19, // WCA_ACCENT_POLICY
+        pv_data: (&mut policy as *mut AccentPolicy).cast(),
+        cb_data: std::mem::size_of::<AccentPolicy>(),
+    };
+    let mut ok = set_wca(hwnd, &mut data);
+    if enable && ok == 0 {
+        // Fallback for older Windows 10 builds (< 1803) without Acrylic policy.
+        let mut fallback = AccentPolicy {
+            accent_state: 3, // ACCENT_ENABLE_BLURBEHIND
+            accent_flags: 0,
+            gradient_color: 0,
+            animation_id: 0,
+        };
+        data.pv_data = (&mut fallback as *mut AccentPolicy).cast();
+        ok = set_wca(hwnd, &mut data);
+    }
+    if ok != 0 {
+        *state_guard = Some(enable);
+    }
+}
+
+/// Applies native see-through DWM blur to the main settings window in Liquid Glass mode
+/// while preserving `winit`/`eframe` WGL per-pixel alpha transparency, or disables blur in Graphite.
+pub fn caption(theme: crate::config::UiTheme) {
+    let Some(hwnd) = menu_hwnd() else { return };
+    let dark: i32 = 1;
+    let glass = theme.is_glass();
+    MENU_GLASS_ACTIVE.store(glass, Ordering::Relaxed);
+    if !glass {
+        MENU_SNAP_PAUSED.store(false, Ordering::Relaxed);
+        MENU_BG_OCCLUDED.store(false, Ordering::Relaxed);
+    }
+    let backdrop = DWMSBT_NONE;
+    let corners = DWMWCP_ROUND;
+    let caption_bgr: u32 = 0x001d_1917;
+    unsafe {
+        ensure_menu_subclass(hwnd);
+        // Keep `winit`'s WGL alpha transparency active (do NOT disable `DwmEnableBlurBehindWindow`,
+        // which makes WGL framebuffers solid opaque on Win11!) and clear `DWMSBT_*` so it cannot
+        // conflict with `SetWindowCompositionAttribute`.
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            std::ptr::from_ref(&corners).cast(),
+            std::mem::size_of_val(&corners) as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            std::ptr::from_ref(&caption_bgr).cast(),
+            std::mem::size_of_val(&caption_bgr) as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            std::ptr::from_ref(&backdrop).cast(),
+            std::mem::size_of_val(&backdrop) as u32,
+        );
+        apply_wca_blur(
+            hwnd,
+            glass
+                && !MENU_SNAP_PAUSED.load(Ordering::Relaxed)
+                && !MENU_BG_OCCLUDED.load(Ordering::Relaxed),
+        );
+    }
+}
+
+#[cfg(test)]
+fn order_menu_surfaces(list: &mut [Surface]) {
+    // egui resolves a Frame's outer rect after the children have painted.
+    list.sort_by_key(|s| std::cmp::Reverse(i64::from(s.w) * i64::from(s.h)));
+}
+
+pub fn publish_menu() {
+    let _ = finish();
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    Window,
+    Wallpaper,
+    Screen,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Source {
+    pub kind: SourceKind,
+    pub id: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub client: [i32; 4],
+    pub win_rect: [i32; 4],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wallpaper: Option<crate::desktop_wallpaper::Wallpaper>,
+}
+impl Source {
+    pub fn window(win: crate::capture::WindowRect) -> Option<Self> {
+        let (x, y, w, h) = win.capture_window_bounds()?;
+        let mut win_rect = [x, y, w, h];
+        let mut wr = RECT::default();
+        if unsafe { GetWindowRect(HWND(win.hwnd as *mut _), &mut wr) }.is_ok()
+            && wr.right > wr.left
+            && wr.bottom > wr.top
+        {
+            win_rect = [wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top];
+        }
+        Some(Self {
+            kind: SourceKind::Window,
+            id: win.hwnd.to_string(),
+            x,
+            y,
+            w,
+            h,
+            client: [win.x, win.y, win.width, win.height],
+            win_rect,
+            wallpaper: None,
+        })
+    }
+}
+
+#[inline]
+fn utf16_eq_ascii(wide: &[u16], ascii: &str) -> bool {
+    let bytes = ascii.as_bytes();
+    wide.len() == bytes.len()
+        && wide
+            .iter()
+            .zip(bytes.iter())
+            .all(|(&w, &b)| w == u16::from(b))
+}
+
+/// Identifies Windows desktop/shell windows that cannot be captured as standalone WGC window
+/// sources by Windows.Graphics.Capture (`CreateForWindow`).
+pub fn is_desktop_shell_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return true;
+    }
+    let mut buf = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return false;
+    }
+    let wide = &buf[..len as usize];
+    const SHELL_CLASSES: [&str; 13] = [
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "NotifyIconOverflowWindow",
+        "TaskListThumbnailWnd",
+        "Windows.UI.Core.CoreWindow",
+        "ApplicationFrameInputSinkWindow",
+        "EdgeUiInputTopWndClass",
+        "DummyDWMListenerWindow",
+        "MultitaskingViewFrame",
+        "XamlExplorerHostIslandWindow",
+        "Shell_LightDismissOverlay",
+    ];
+    SHELL_CLASSES.iter().any(|cls| utf16_eq_ascii(wide, cls))
+}
+
+pub fn covers_surfaces(source: &Source, surfaces: &[Surface]) -> bool {
+    !surfaces.is_empty()
+        && surfaces
+            .iter()
+            .all(|s| s.contained_in(source.x, source.y, source.w, source.h))
+}
+
+fn is_capturable_window(item: HWND, plane: HWND, allow_menu: bool) -> bool {
+    if item.0.is_null() || item == plane || is_desktop_shell_window(item) {
+        return false;
+    }
+    let is_our_menu = allow_menu && menu_hwnd().is_some_and(|m| m == item) && !is_menu_snap_paused();
+    unsafe {
+        if !IsWindowVisible(item).as_bool() || IsIconic(item).as_bool() {
+            return false;
+        }
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(item, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4);
+        if cloaked != 0 {
+            return false;
+        }
+        let ex = GetWindowLongPtrW(item, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_TOOLWINDOW.0) != 0 && (ex & WS_EX_APPWINDOW.0) == 0 {
+            return false;
+        }
+        // Skip transparent click-through overlays (e.g. NVIDIA / Discord / RivaTuner overlays)
+        // which WGC window capture cannot capture reliably.
+        if (ex & WS_EX_LAYERED.0) != 0 && (ex & WS_EX_TRANSPARENT.0) != 0 {
+            return false;
+        }
+        if GetWindowTextLengthW(item) == 0 {
+            return false;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(item, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        if pid == std::process::id() {
+            return is_our_menu;
+        }
+        true
+    }
+}
+
+/// Returns the visible DWM extended frame bounds (excluding Windows' invisible 7px shadow border),
+/// falling back to `GetWindowRect` if DWM bounds aren't available.
+unsafe fn visible_window_bounds(hwnd: HWND) -> Option<RECT> {
+    let mut r = RECT::default();
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        (&mut r as *mut RECT).cast(),
+        std::mem::size_of::<RECT>() as u32,
+    )
+    .is_ok()
+        && r.right > r.left
+        && r.bottom > r.top
+    {
+        return Some(r);
+    }
+    GetWindowRect(hwnd, &mut r).ok().map(|()| r)
+}
+
+/// Finds the foremost real external non-shell window that **fully contains** every visible
+/// glass surface so overlays are never sliced in half by a smaller foreground window.
+pub fn find_backing_window(
+    plane: HWND,
+    surfaces: &[Surface],
+    skip_hwnds: &[isize],
+) -> Option<Source> {
+    if surfaces.is_empty() {
+        return None;
+    }
+    let min_x = surfaces.iter().map(|s| s.x).min()?;
+    let min_y = surfaces.iter().map(|s| s.y).min()?;
+    let max_x = surfaces.iter().map(|s| s.x + s.w).max()?;
+    let max_y = surfaces.iter().map(|s| s.y + s.h).max()?;
+    unsafe {
+        let mut item = GetTopWindow(None).ok()?;
+        for _ in 0..256 {
+            let cur = item;
+            let next_opt = GetWindow(cur, GW_HWNDNEXT).ok();
+            if !skip_hwnds.contains(&(cur.0 as isize))
+                && is_capturable_window(cur, plane, false)
+            {
+                if let Some(r) = visible_window_bounds(cur) {
+                    if r.left <= min_x + 16
+                        && r.right >= max_x - 16
+                        && r.top <= min_y + 16
+                        && r.bottom >= max_y - 16
+                    {
+                        let mut pid = 0;
+                        GetWindowThreadProcessId(cur, Some(&mut pid));
+                        if let Some(source) =
+                            crate::capture::get_window_client_rect(cur, pid).and_then(Source::window)
+                        {
+                            if covers_surfaces(&source, surfaces) {
+                                return Some(source);
+                            }
+                        }
+                    }
+                }
+            }
+            let Some(next) = next_opt else { break };
+            item = next;
+        }
+    }
+    None
+}
+
+/// Collects the visible desktop Z-order stack (returned **back-to-front**) covering all `surfaces`:
+/// starts from a guaranteed full-coverage base (either the foremost opaque external window that
+/// fully contains every overlay, or the monitor's Windows Wallpaper), and stacks up to 5 foremost
+/// overlapping windows on top (including our own translucent `DBD Overlay Suite` settings menu,
+/// Explorer, Chrome, OBS, Discord, etc.) so every overlay refracts the exact real windows behind
+/// it without ever losing blur, dropping Chrome/Explorer, or getting sliced in half.
+pub fn collect_backing_layers(
+    plane: HWND,
+    surfaces: &[Surface],
+    skip_hwnds: &[isize],
+) -> Vec<Source> {
+    if surfaces.is_empty() {
+        return Vec::new();
+    }
+    const PAD: i32 = 48;
+    const MAX_PARTIAL_LAYERS: usize = 5;
+    let mut front_to_back: Vec<Source> = Vec::with_capacity(MAX_PARTIAL_LAYERS + 1);
+    let mut has_full_opaque_base = false;
+    let menu = menu_hwnd();
+
+    unsafe {
+        if let Ok(mut item) = GetTopWindow(None) {
+            for _ in 0..256 {
+                let cur = item;
+                let next_opt = GetWindow(cur, GW_HWNDNEXT).ok();
+                if !skip_hwnds.contains(&(cur.0 as isize))
+                    && is_capturable_window(cur, plane, true)
+                {
+                    if let Some(r) = visible_window_bounds(cur) {
+                        let rw = r.right - r.left;
+                        let rh = r.bottom - r.top;
+                        let touches = surfaces.iter().any(|s| {
+                            s.intersects(r.left - PAD, r.top - PAD, rw + PAD * 2, rh + PAD * 2)
+                        });
+                        if touches {
+                            let mut pid = 0;
+                            GetWindowThreadProcessId(cur, Some(&mut pid));
+                            if let Some(source) = crate::capture::get_window_client_rect(cur, pid)
+                                .and_then(Source::window)
+                            {
+                                let is_menu = menu.is_some_and(|m| m == cur);
+                                let full_opaque = !is_menu && covers_surfaces(&source, surfaces);
+                                if full_opaque {
+                                    front_to_back.push(source);
+                                    has_full_opaque_base = true;
+                                    break;
+                                } else if front_to_back.len() < MAX_PARTIAL_LAYERS {
+                                    front_to_back.push(source);
+                                }
+                            }
+                        }
+                    }
+                }
+                let Some(next) = next_opt else { break };
+                item = next;
+            }
+        }
+    }
+
+    if !has_full_opaque_base {
+        if let Some(wp) = crate::desktop_wallpaper::wallpaper_source(surfaces) {
+            front_to_back.push(wp);
+        }
+    }
+    front_to_back.reverse();
+    front_to_back
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn nested_control_remains_above_its_panel() {
+        let (_, mut shapes) = collect(|| {
+            plate(27., 14., 16., 16., 8.);
+            plate(12., 12., 36., 20., 10.);
+            plate(0., 0., 120., 96., 12.);
+        });
+        order_menu_surfaces(&mut shapes);
+        assert_eq!(shapes.iter().map(|s| s.w).collect::<Vec<_>>(), [120, 36, 16]);
+    }
+
+    #[test]
+    fn partially_overlapping_backdrop_keeps_its_surface() {
+        let s = Surface { x: -40, y: 80, w: 600, h: 48, r: 12 };
+        assert!(s.intersects(0, 0, 1920, 1080));
+        assert!(!s.intersects(560, 0, 1920, 1080));
+    }
+
+    #[test]
+    fn separate_paints_preserve_physical_origins_and_group_shapes() {
+        let (_, v) = collect(|| {
+            plate(2., 5., 32., 18., 7.);
+            plate(2., 45., 32., 18., 7.);
+        });
+        assert_eq!(
+            v[1].translated(-960, 70),
+            Surface {
+                x: -958,
+                y: 115,
+                w: 32,
+                h: 18,
+                r: 7
+            }
+        );
+        assert!(collect(|| {}).1.is_empty());
+    }
+
+    #[test]
+    fn covers_surfaces_requires_full_surface_containment() {
+        let win = Source {
+            kind: SourceKind::Window,
+            id: "1".into(),
+            x: 420,
+            y: 55,
+            w: 1401,
+            h: 886,
+            client: [421, 86, 1399, 854],
+            win_rect: [413, 55, 1415, 893],
+            wallpaper: None,
+        };
+        let inside = Surface { x: 710, y: 80, w: 480, h: 100, r: 12 };
+        let half_sliced_top = Surface { x: 710, y: 15, w: 480, h: 100, r: 12 };
+        let half_sliced_left = Surface { x: 350, y: 80, w: 480, h: 100, r: 12 };
+        let outside = Surface { x: 1850, y: 80, w: 300, h: 120, r: 12 };
+        assert!(covers_surfaces(&win, &[inside]));
+        assert!(!covers_surfaces(&win, &[half_sliced_top]));
+        assert!(!covers_surfaces(&win, &[half_sliced_left]));
+        assert!(!covers_surfaces(&win, &[inside, outside]));
+    }
+}
