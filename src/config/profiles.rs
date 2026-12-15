@@ -1,0 +1,350 @@
+use serde::{Deserialize, Serialize};
+
+use super::{Config, OverlayPos};
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiLang {
+    En,
+    #[default]
+    #[serde(other)]
+    Ru,
+}
+
+impl UiLang {
+    #[inline]
+    pub fn is_en(self) -> bool {
+        self == Self::En
+    }
+
+    #[inline]
+    pub fn t<'a>(self, ru: &'a str, en: &'a str) -> &'a str {
+        if self == Self::En { en } else { ru }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiTheme {
+    LiquidGlass,
+    #[default]
+    #[serde(other)]
+    Graphite,
+}
+
+impl UiTheme {
+    pub fn is_glass(self) -> bool {
+        self == Self::LiquidGlass
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreakPortraitSet {
+    Competitive,
+    #[default]
+    #[serde(other)]
+    Classic,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HexFontStyle {
+    Tactical,
+    Modern,
+    Mono,
+    #[default]
+    #[serde(other)]
+    Gothic,
+}
+
+impl HexFontStyle {
+    #[cfg(test)]
+    pub const ALL: [Self; 4] = [Self::Gothic, Self::Tactical, Self::Modern, Self::Mono];
+
+    pub fn label(self, lang: UiLang) -> &'static str {
+        match self {
+            Self::Gothic => lang.t("Готика", "Gothic"),
+            Self::Tactical => lang.t("Тактический", "Tactical"),
+            Self::Modern => lang.t("Модерн", "Modern"),
+            Self::Mono => lang.t("Моно", "Mono"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModeProfileId {
+    PublicSurvivor,
+    PublicKiller,
+    OneVOne,
+    Stream,
+}
+
+impl ModeProfileId {
+    pub const ALL: [Self; 4] = [
+        Self::PublicSurvivor,
+        Self::PublicKiller,
+        Self::OneVOne,
+        Self::Stream,
+    ];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::PublicSurvivor => Self::PublicKiller,
+            Self::PublicKiller => Self::OneVOne,
+            Self::OneVOne => Self::Stream,
+            Self::Stream => Self::PublicSurvivor,
+        }
+    }
+
+    pub fn short_label(self, lang: UiLang) -> &'static str {
+        match self {
+            Self::PublicSurvivor => lang.t("Сурв", "Surv"),
+            Self::PublicKiller => lang.t("Киллер", "Killer"),
+            Self::OneVOne => "1v1",
+            Self::Stream => lang.t("Стрим", "Stream"),
+        }
+    }
+
+    pub fn full_label(self, lang: UiLang) -> &'static str {
+        match self {
+            Self::PublicSurvivor => lang.t("Паблик Сурв", "Public Surv"),
+            Self::PublicKiller => lang.t("Паблик Киллер", "Public Killer"),
+            Self::OneVOne => "1v1",
+            Self::Stream => lang.t("Стрим", "Stream"),
+        }
+    }
+
+    pub fn description(self, lang: UiLang) -> &'static str {
+        match self {
+            Self::PublicSurvivor => lang.t(
+                "Карта, перки тиммейтов, DS (60с), таймер погони Pablo и трекер Порч",
+                "Map callouts, Teammate Perks, DS (60s), Pablo chase timer & Hex tracker",
+            ),
+            Self::PublicKiller => lang.t(
+                "Карта, DS (60с), винстрик и прицел; без перков тиммейтов и Pablo",
+                "Map callouts, DS (60s), Winstreak & Crosshair; hides Teammate Perks & Pablo",
+            ),
+            Self::OneVOne => lang.t(
+                "1v1-таймер и карта коллаутов; лишние паблик-оверлеи выключены",
+                "1v1 Chase Timer & Map callouts; disables public match clutter",
+            ),
+            Self::Stream => lang.t(
+                "Винстрик, Pablo, Порчи и DS (видно в OBS); карта скрыта от стримснайперов",
+                "Winstreak, Pablo, Hex & DS (OBS-visible); Map hidden against stream sniping",
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModeProfileSnapshot {
+    pub map: OverlayPos,
+    pub map_corner_preset: i32,
+    pub map_auto_detect: bool,
+    pub map_detect_on_tab: bool,
+    pub map_auto_hide_endgame: bool,
+    pub map_auto_show_on_detect: bool,
+    pub map_hidden: bool,
+    pub map_auto_hidden: bool,
+    pub map_show_title: bool,
+    pub timer: OverlayPos,
+    pub timer_auto_mode: bool,
+    pub timer_style: i32,
+    pub chase_timer: OverlayPos,
+    pub pablo_auto_timer: bool,
+    pub pablo_hex_tracker: bool,
+    pub hex_x: i32,
+    pub hex_y: i32,
+    pub ds: OverlayPos,
+    pub ds_position_mode: i32,
+    pub ds_auto_detect: bool,
+    pub ds_always_show_slots: bool,
+    pub ds_style: i32,
+    pub tp_enabled: bool,
+    pub teammate_perks: OverlayPos,
+    pub tp_position_mode: i32,
+    pub tp_layout_mode: i32,
+    pub tp_size_mode: i32,
+    pub streak: OverlayPos,
+    pub streak_anchor_right: bool,
+    pub streak_right_margin: i32,
+    pub streak_theme: i32,
+    pub crosshair: OverlayPos,
+    pub exclude_from_capture: bool,
+}
+
+impl Default for ModeProfileSnapshot {
+    fn default() -> Self {
+        Self::neutral_base()
+    }
+}
+
+impl ModeProfileSnapshot {
+    fn neutral_base() -> Self {
+        Self {
+            map: OverlayPos { x: 0, y: 0, scale: 100, opacity: 92, enabled: false },
+            map_corner_preset: 1,
+            map_auto_detect: true,
+            map_detect_on_tab: true,
+            map_auto_hide_endgame: true,
+            map_auto_show_on_detect: true,
+            map_hidden: false,
+            map_auto_hidden: false,
+            map_show_title: true,
+            timer: OverlayPos { x: -1, y: -1, scale: 100, opacity: 96, enabled: false },
+            timer_auto_mode: true,
+            timer_style: 0,
+            chase_timer: OverlayPos { x: -1, y: -1, scale: 100, opacity: 96, enabled: false },
+            pablo_auto_timer: true,
+            pablo_hex_tracker: false,
+            hex_x: -1,
+            hex_y: -1,
+            ds: OverlayPos { x: -1, y: -1, scale: 100, opacity: 96, enabled: false },
+            ds_position_mode: 0,
+            ds_auto_detect: true,
+            ds_always_show_slots: false,
+            ds_style: 0,
+            tp_enabled: false,
+            teammate_perks: OverlayPos { x: -1, y: -1, scale: 100, opacity: 96, enabled: false },
+            tp_position_mode: 1,
+            tp_layout_mode: 0,
+            tp_size_mode: 1,
+            streak: OverlayPos { x: -1, y: -1, scale: 100, opacity: 96, enabled: false },
+            streak_anchor_right: true,
+            streak_right_margin: 16,
+            streak_theme: 2,
+            crosshair: OverlayPos { x: -1, y: -1, scale: 100, opacity: 90, enabled: false },
+            exclude_from_capture: false,
+        }
+    }
+
+    pub fn preset(id: ModeProfileId) -> Self {
+        let mut base = Self::neutral_base();
+        match id {
+            ModeProfileId::PublicSurvivor => {
+                base.map.enabled = true;
+                base.tp_enabled = true;
+                base.teammate_perks.enabled = true;
+                base.ds.enabled = true;
+                base.chase_timer.enabled = true;
+                base.pablo_hex_tracker = true;
+            }
+            ModeProfileId::PublicKiller => {
+                base.map.enabled = true;
+                base.ds.enabled = true;
+                base.streak.enabled = true;
+                base.crosshair.enabled = true;
+            }
+            ModeProfileId::OneVOne => {
+                base.timer.enabled = true;
+                base.map.enabled = true;
+            }
+            ModeProfileId::Stream => {
+                base.streak.enabled = true;
+                base.chase_timer.enabled = true;
+                base.pablo_hex_tracker = true;
+                base.ds.enabled = true;
+                base.exclude_from_capture = false;
+            }
+        }
+        base
+    }
+
+    pub fn from_config(cfg: &Config) -> Self {
+        let mut tp = cfg.teammate_perks.clone();
+        tp.enabled = cfg.tp_enabled;
+        Self {
+            map: cfg.map.clone(),
+            map_corner_preset: cfg.map_corner_preset,
+            map_auto_detect: cfg.map_auto_detect,
+            map_detect_on_tab: cfg.map_detect_on_tab,
+            map_auto_hide_endgame: cfg.map_auto_hide_endgame,
+            map_auto_show_on_detect: cfg.map_auto_show_on_detect,
+            map_hidden: cfg.map_hidden,
+            map_auto_hidden: cfg.map_auto_hidden,
+            map_show_title: cfg.map_show_title,
+            timer: cfg.timer.clone(),
+            timer_auto_mode: cfg.timer_auto_mode,
+            timer_style: cfg.timer_style,
+            chase_timer: cfg.chase_timer.clone(),
+            pablo_auto_timer: cfg.pablo_auto_timer,
+            pablo_hex_tracker: cfg.pablo_hex_tracker,
+            hex_x: cfg.hex_x,
+            hex_y: cfg.hex_y,
+            ds: cfg.ds.clone(),
+            ds_position_mode: cfg.ds_position_mode,
+            ds_auto_detect: cfg.ds_auto_detect,
+            ds_always_show_slots: cfg.ds_always_show_slots,
+            ds_style: cfg.ds_style,
+            tp_enabled: cfg.tp_enabled,
+            teammate_perks: tp,
+            tp_position_mode: cfg.tp_position_mode,
+            tp_layout_mode: cfg.tp_layout_mode,
+            tp_size_mode: cfg.tp_size_mode,
+            streak: cfg.streak.clone(),
+            streak_anchor_right: cfg.streak_anchor_right,
+            streak_right_margin: cfg.streak_right_margin,
+            streak_theme: cfg.streak_theme,
+            crosshair: cfg.crosshair.clone(),
+            exclude_from_capture: cfg.exclude_from_capture,
+        }
+    }
+
+    pub fn apply_to(&self, cfg: &mut Config) {
+        cfg.map = self.map.clone();
+        cfg.map_corner_preset = self.map_corner_preset;
+        cfg.map_auto_detect = self.map_auto_detect;
+        cfg.map_detect_on_tab = self.map_detect_on_tab;
+        cfg.map_auto_hide_endgame = self.map_auto_hide_endgame;
+        cfg.map_auto_show_on_detect = self.map_auto_show_on_detect;
+        cfg.map_hidden = self.map_hidden;
+        cfg.map_auto_hidden = self.map_auto_hidden;
+        cfg.map_show_title = self.map_show_title;
+        cfg.timer = self.timer.clone();
+        cfg.timer_auto_mode = self.timer_auto_mode;
+        cfg.timer_style = self.timer_style;
+        cfg.chase_timer = self.chase_timer.clone();
+        cfg.pablo_auto_timer = self.pablo_auto_timer;
+        cfg.pablo_hex_tracker = self.pablo_hex_tracker;
+        cfg.hex_x = self.hex_x;
+        cfg.hex_y = self.hex_y;
+        cfg.ds = self.ds.clone();
+        cfg.ds_position_mode = self.ds_position_mode;
+        cfg.ds_auto_detect = self.ds_auto_detect;
+        cfg.ds_always_show_slots = self.ds_always_show_slots;
+        cfg.ds_style = self.ds_style;
+        cfg.tp_enabled = self.tp_enabled;
+        cfg.teammate_perks = self.teammate_perks.clone();
+        cfg.teammate_perks.enabled = self.tp_enabled;
+        cfg.tp_position_mode = self.tp_position_mode;
+        cfg.tp_layout_mode = self.tp_layout_mode;
+        cfg.tp_size_mode = self.tp_size_mode;
+        cfg.streak = self.streak.clone();
+        cfg.streak_anchor_right = self.streak_anchor_right;
+        cfg.streak_right_margin = self.streak_right_margin;
+        cfg.streak_theme = self.streak_theme;
+        cfg.crosshair = self.crosshair.clone();
+        cfg.exclude_from_capture = self.exclude_from_capture;
+    }
+
+    pub fn summary(&self, lang: UiLang) -> String {
+        let mut active: Vec<&'static str> = Vec::new();
+        if self.map.enabled { active.push(lang.t("Карта", "Map")); }
+        if self.timer.enabled { active.push("1v1"); }
+        if self.chase_timer.enabled { active.push("Pablo"); }
+        if self.pablo_hex_tracker { active.push(lang.t("Порчи", "Hex")); }
+        if self.ds.enabled { active.push("DS"); }
+        if self.tp_enabled { active.push(lang.t("Перки", "Perks")); }
+        if self.streak.enabled { active.push(lang.t("Стрик", "Streak")); }
+        if self.crosshair.enabled { active.push(lang.t("Прицел", "Crosshair")); }
+        if active.is_empty() {
+            lang.t("Все оверлеи выключены", "All overlays off").to_string()
+        } else {
+            active.join(" · ")
+        }
+    }
+}
+
