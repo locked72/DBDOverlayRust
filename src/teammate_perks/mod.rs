@@ -199,17 +199,22 @@ pub(super) fn previous_tab_player<'a>(current: &TabRow, rows: &[TabRow], previou
 }
 
 
-mod matching;
+mod nick_ocr;
 mod render;
 mod scoreboard;
 #[cfg(test)]
 mod scoreboard_tests;
+mod state;
+mod tiles;
 
-use self::matching::*;
-
-pub use matching::{resolve_cached_tab_names_against_hud, TabReadAnalysis, TeammatePerksState};
 #[cfg(test)]
-pub use matching::perk_diamond_score;
+use self::nick_ocr::*;
+use self::tiles::*;
+
+pub use nick_ocr::{resolve_cached_tab_names_against_hud, TabReadAnalysis};
+pub use state::TeammatePerksState;
+#[cfg(test)]
+pub use tiles::perk_diamond_score;
 pub use render::{render_teammate_perks_overlay_ex, teammate_perks_bounds_ex};
 pub use scoreboard::analyze_tab_for_overlay;
 #[cfg(test)]

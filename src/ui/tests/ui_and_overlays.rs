@@ -1,0 +1,916 @@
+use super::super::*;
+
+#[test]
+fn preview_leaves_center_unselected_without_a_purchasable_node() {
+    let cfg = Config { bw_auto_prestige: true, bw_use_center_node: true, ..Config::default() };
+    let mut scan = BwScanSummary { center: Some((30, 30, 20)), nodes: Vec::new(), edges: Vec::new(),
+        chosen_id: None, route: Vec::new(), reason: String::new() };
+    set_preview_route(&mut scan, &cfg);
+    assert!(scan.chosen_id.is_none() && scan.route.is_empty());
+}
+
+#[test]
+fn all_eight_pages_render_at_minimum_window_size_with_rebound_keys() {
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = Config::default();
+    cfg.hotkeys.insert("map_detect_now".into(), "Alt+M".into());
+    cfg.hotkeys.insert("t_main".into(), String::new());
+    let shared = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+    let mut app = DbdSuiteApp {
+        bw_catalog: Arc::new(IconCatalog::load(&root)),
+        bw_detector: Arc::new(BloodwebDetector::load(&root)),
+        bw_ctrl: Arc::new(Mutex::new(BloodwebController::new())),
+        root, tab: Tab::Bloodweb, shared: Arc::new(RwLock::new(shared)),
+        bw_search: String::new(), bw_killer_search: String::new(), bw_cat_filter: "all".into(), bw_drag_idx: None, map_search: String::new(),
+        streak_char_search: String::new(), icon_textures: HashMap::new(), icon_decodes_this_frame: 0, map_preview_tex: None,
+        editing_hotkey: None, hotkey_buf: String::new(), hotkey_just_opened: false,
+        last_save: Instant::now(), dirty_cfg: false, save_err_retries: 0,
+        updater: crate::updater::Updater::new(crate::updater::Status::Idle),
+        update_startup: None,
+        update_prompt_deferred: false,
+        update_modal_downloading: false,
+        confirm_profile_reset: None,
+    };
+    {
+        let mut s = app.shared.write_or_recover();
+        let entry = s.map_catalog.match_tab_map(
+            &["SILENT HILL - MIDWICH ELEMENTARY SCHOOL".into()], "Hens333", &[],
+        ).unwrap().clone();
+        s.cfg.map_last_key.clone_from(&entry.file_path);
+        s.loaded_map = Some(LoadedMapImage {
+            file_path: entry.file_path,
+            md5: entry.md5,
+            creator: entry.creator,
+            title: entry.name_en,
+            picture: crate::map_overlay::decode_map(include_bytes!("../../../tests/fixtures/map-ocr/hens-midwich.webp")).unwrap(),
+        });
+    }
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut render = |app: &mut DbdSuiteApp, events, size: egui::Vec2, dpi| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpi);
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, &mut frame))
+    };
+    let minimum = egui::vec2(860.0, 580.0);
+    app.tab = Tab::Settings;
+    let output = render(&mut app, vec![], minimum, 1.0);
+    let point = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(label) if label.galley.job.text == "Liquid Glass" => Some(label.visual_bounding_rect().center()),
+        _ => None,
+    }).expect("theme selector is visible");
+    for pressed in [true, false] {
+        render(&mut app, vec![
+            egui::Event::PointerMoved(point),
+            egui::Event::PointerButton { pos: point, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+        ], minimum, 1.0);
+    }
+    assert_eq!(app.shared.read_or_recover().cfg.ui_theme, UiTheme::LiquidGlass);
+    assert!(app.dirty_cfg);
+    // Do not save the test's settings to the user's profile.
+    app.dirty_cfg = false;
+    for theme in [UiTheme::LiquidGlass, UiTheme::Graphite] {
+        app.shared.write_or_recover().cfg.ui_theme = theme;
+        for (size, dpi) in [
+            (minimum, 1.0),
+            (egui::vec2(1024.0, 819.2), 1.25), // 1280×1024
+            (egui::vec2(1920.0, 1080.0), 1.0),
+            (egui::vec2(2560.0 / 1.5, 960.0), 1.5), // 2560×1440
+            (egui::vec2(1920.0, 1080.0), 2.0), // 3840×2160
+        ] {
+        for (tab, content) in [
+            (Tab::Bloodweb, "Запустить"), (Tab::Timer1v1, "1v1 Таймер погони"),
+            (Tab::Map, "Считать сейчас (Alt+M)"), (Tab::Ds, "Отсчитывает выбранное время"),
+            (Tab::TeammatePerks, "Считывает иконки"), (Tab::StreakCrosshair, "Винстрик и прицел"),
+            (Tab::Pablo, "ТАЙМЕР ПОГОНИ"), (Tab::Settings, "Настройки и бинды"),
+        ] {
+            app.tab = tab;
+            let output = render(&mut app, vec![], size, dpi);
+            assert_eq!(current_theme(&ctx), theme);
+            let labels: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                _ => None,
+            }).collect();
+            assert!(labels.iter().any(|l| l.contains(content)), "missing {content}: {labels:?}");
+            if tab == Tab::Bloodweb {
+                for expected in ["Дешёвый престиж", "Поднош."] {
+                    let shape = output.shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.job.text == expected => Some(t),
+                        _ => None,
+                    }).unwrap_or_else(|| panic!("missing {expected}"));
+                    assert!(shape.visual_bounding_rect().right() <= size.x, "{expected} falls outside the window");
+                }
+                let cfg = &app.shared.read_or_recover().cfg;
+                let first = app.bw_catalog.filter(&cfg.bw_role, &cfg.bw_character)[0];
+                let texture = app
+                    .icon_textures
+                    .get(&first.id)
+                    .and_then(|(o, _)| o.as_ref())
+                    .expect("first icon is loaded")
+                    .id();
+                let meshes = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+                assert!(meshes.iter().any(|shape| match &shape.primitive {
+                    egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == texture => {
+                        mesh.calc_bounds().top() >= shape.clip_rect.top() - 0.5
+                    }
+                    _ => false,
+                }), "top of the first Bloodweb icon is clipped at {size:?} ({theme:?})");
+            }
+            if tab == Tab::Timer1v1 {
+                assert!(!labels.iter().any(|l| l.contains("Старт (F5)")));
+            }
+            if tab == Tab::Map {
+                let (_, _, _, _, tex) = app.map_preview_tex.as_ref().expect("Hens333 GIF preview loads");
+                assert_eq!(tex.size(), [340, 340]);
+            }
+            if tab == Tab::Settings {
+                assert!(labels.contains(&"Проверить обновления"));
+            }
+        }
+        }
+    }
+}
+
+#[test]
+fn all_eight_pages_render_in_english_for_both_themes() {
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = Config::default();
+    cfg.ui_lang = UiLang::En;
+    let shared = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+    let mut app = DbdSuiteApp {
+        bw_catalog: Arc::new(IconCatalog::load(&root)),
+        bw_detector: Arc::new(BloodwebDetector::load(&root)),
+        bw_ctrl: Arc::new(Mutex::new(BloodwebController::new())),
+        root, tab: Tab::Bloodweb, shared: Arc::new(RwLock::new(shared)),
+        bw_search: String::new(), bw_killer_search: String::new(), bw_cat_filter: "all".into(), bw_drag_idx: None, map_search: String::new(),
+        streak_char_search: String::new(), icon_textures: HashMap::new(), icon_decodes_this_frame: 0, map_preview_tex: None,
+        editing_hotkey: None, hotkey_buf: String::new(), hotkey_just_opened: false,
+        last_save: Instant::now(), dirty_cfg: false, save_err_retries: 0,
+        updater: crate::updater::Updater::new(crate::updater::Status::Idle),
+        update_startup: None,
+        update_prompt_deferred: false,
+        update_modal_downloading: false,
+        confirm_profile_reset: None,
+    };
+    let mut frame = eframe::Frame::_new_kittest();
+    let size = egui::vec2(960.0, 640.0);
+    for theme in [UiTheme::LiquidGlass, UiTheme::Graphite] {
+        app.shared.write_or_recover().cfg.ui_theme = theme;
+        app.shared.write_or_recover().cfg.ui_lang = UiLang::En;
+        for (tab, content) in [
+            (Tab::Bloodweb, "Start"), (Tab::Timer1v1, "1v1 Chase Timer"),
+            (Tab::Map, "Detect Now"), (Tab::Ds, "Counts down"),
+            (Tab::TeammatePerks, "Reads perk icons"), (Tab::StreakCrosshair, "Streak & Crosshair"),
+            (Tab::Pablo, "CHASE TIMER"), (Tab::Settings, "Settings & Binds"),
+        ] {
+            app.tab = tab;
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+            let output = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+            assert_eq!(current_theme(&ctx), theme);
+            assert_eq!(current_lang(&ctx), UiLang::En);
+            let labels: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                _ => None,
+            }).collect();
+            assert!(labels.iter().any(|l| l.contains(content)), "missing EN {content} on {tab:?}/{theme:?}: {labels:?}");
+        }
+    }
+}
+
+#[test]
+fn sidebar_footer_layout_has_clean_spacing_alignment_and_bottom_margin() {
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let shared = SharedRuntime::new(Config::default(), &root, MapCatalog::load(&root), None);
+    let mut app = DbdSuiteApp {
+        bw_catalog: Arc::new(IconCatalog::load(&root)),
+        bw_detector: Arc::new(BloodwebDetector::load(&root)),
+        bw_ctrl: Arc::new(Mutex::new(BloodwebController::new())),
+        root, tab: Tab::Map, shared: Arc::new(RwLock::new(shared)),
+        bw_search: String::new(), bw_killer_search: String::new(), bw_cat_filter: "all".into(), bw_drag_idx: None, map_search: String::new(),
+        streak_char_search: String::new(), icon_textures: HashMap::new(), icon_decodes_this_frame: 0, map_preview_tex: None,
+        editing_hotkey: None, hotkey_buf: String::new(), hotkey_just_opened: false,
+        last_save: Instant::now(), dirty_cfg: false, save_err_retries: 0,
+        updater: crate::updater::Updater::new(crate::updater::Status::Idle),
+        update_startup: None,
+        update_prompt_deferred: false,
+        update_modal_downloading: false,
+        confirm_profile_reset: None,
+    };
+    let mut frame = eframe::Frame::_new_kittest();
+    for theme in [UiTheme::LiquidGlass, UiTheme::Graphite] {
+        for lang in [UiLang::Ru, UiLang::En] {
+            for size in [egui::vec2(860.0, 580.0), egui::vec2(1060.0, 710.0)] {
+                {
+                    let mut s = app.shared.write_or_recover();
+                    s.cfg.ui_theme = theme;
+                    s.cfg.ui_lang = lang;
+                }
+                // Run 2 frames so egui panel sizing settles cleanly.
+                let mut output = egui::FullOutput::default();
+                for _ in 0..2 {
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        ..Default::default()
+                    };
+                    input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+                    output = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+                }
+                let find_rect = |needle: &str| -> egui::Rect {
+                    output.shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.job.text == needle => Some(t.visual_bounding_rect()),
+                        _ => None,
+                    }).unwrap_or_else(|| panic!("missing layout label {needle:?} for {theme:?}/{lang:?}/{size:?}"))
+                };
+                let compact = (size.x - 28.0) < 980.0;
+                let brand = find_rect("DBD Overlay");
+                let prof_surv = find_rect(if compact { lang.t("Сурв", "Surv") } else { lang.t("Паблик Сурв", "Public Surv") });
+                let prof_stream = find_rect(lang.t("Стрим", "Stream"));
+                let studio = find_rect(if compact { lang.t("Макет", "Layout") } else { lang.t("Макет HUD", "HUD Layout") });
+                let move_btn = find_rect(if compact { lang.t("Двигать", "Move") } else { lang.t("Перемещение", "Move") });
+                let dbd_only = find_rect(if compact { "DBD" } else { lang.t("Только DBD", "DBD Only") });
+                let hide_obs = find_rect("OBS");
+                let lang_btn = find_rect(if lang.is_en() { "EN" } else { "RU" });
+
+                // Strict left-to-right non-overlapping order across the Top Command Bar
+                assert!(brand.right() < prof_surv.left() - 6.0, "Brand overlaps profiles ({size:?}): {brand:?} vs {prof_surv:?}");
+                assert!(prof_surv.right() < prof_stream.left(), "Profiles misordered: {prof_surv:?} vs {prof_stream:?}");
+                assert!(prof_stream.right() < studio.left() - 6.0, "Profiles overlap utility buttons ({size:?}): {prof_stream:?} vs {studio:?}");
+                assert!(studio.right() < move_btn.left() - 4.0, "Layout overlaps Move: {studio:?} vs {move_btn:?}");
+                assert!(move_btn.right() < dbd_only.left() - 4.0, "Move overlaps DBD-Only: {move_btn:?} vs {dbd_only:?}");
+                assert!(dbd_only.right() < hide_obs.left() - 4.0, "DBD-Only overlaps OBS: {dbd_only:?} vs {hide_obs:?}");
+                assert!(hide_obs.right() < lang_btn.left() - 4.0, "OBS overlaps Lang: {hide_obs:?} vs {lang_btn:?}");
+                assert!(lang_btn.right() <= size.x - 10.0, "Lang button clipped on right ({size:?}): {lang_btn:?}");
+
+                // All top command bar items share the same single horizontal centerline
+                for (name, r) in [
+                    ("prof_surv", prof_surv),
+                    ("studio", studio),
+                    ("move_btn", move_btn),
+                    ("dbd_only", dbd_only),
+                    ("hide_obs", hide_obs),
+                    ("lang_btn", lang_btn),
+                ] {
+                    assert!(
+                        (brand.center().y - r.center().y).abs() <= 3.5,
+                        "Topbar {name} misaligned vertically ({theme:?}/{size:?}): brand={brand:?} vs {r:?}"
+                    );
+                }
+
+                // Freed left sidebar: grouped section headers in order + compact status card with bottom breathing room
+                let sec_auto = find_rect(lang.t("АВТОМАТИЗАЦИЯ", "AUTOMATION"));
+                let pablo_tab = find_rect("Pablo");
+                let map_tab = find_rect(lang.t("Карта и коллауты", "Map & Callouts"));
+                let sec_mods = find_rect(lang.t("ИГРОВЫЕ МОДУЛИ", "GAME MODULES"));
+                let sec_sys = find_rect(lang.t("СИСТЕМА", "SYSTEM"));
+                let dbd_status = find_rect(lang.t("Ожидание DBD", "Waiting DBD"));
+                assert!(sec_auto.top() > brand.bottom() + 8.0, "Sidebar nav overlaps topbar: {brand:?} vs {sec_auto:?}");
+                assert!(pablo_tab.top() > sec_auto.bottom() && pablo_tab.bottom() < sec_mods.top(), "Pablo must be inside Automation group");
+                assert!(map_tab.top() > pablo_tab.bottom() && map_tab.bottom() < sec_mods.top(), "Map & Callouts must be inside Automation group");
+                assert!(sec_mods.top() > sec_auto.bottom() + 80.0, "Automation/Modules too close: {sec_auto:?} vs {sec_mods:?}");
+                assert!(sec_sys.top() > sec_mods.bottom() + 110.0, "Modules/System too close: {sec_mods:?} vs {sec_sys:?}");
+                assert!(dbd_status.top() > sec_sys.bottom() + 24.0, "Status footer overlaps System nav: {sec_sys:?} vs {dbd_status:?}");
+                assert!(dbd_status.bottom() <= size.y - 16.0, "Sidebar status clipped near bottom ({theme:?}/{size:?}): {dbd_status:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn bloodweb_priority_drag_reorder_handles_all_positions() {
+    let mut q: Vec<String> = ["a", "b", "c", "d"].into_iter().map(String::from).collect();
+    // No-op drops onto own slot or immediate gap after self
+    assert!(!reorder_priority_item(&mut q, 0, 0));
+    assert!(!reorder_priority_item(&mut q, 0, 1));
+    assert_eq!(q, vec!["a", "b", "c", "d"]);
+
+    // Drag bottom item ("d") to very top (gap 0)
+    assert!(reorder_priority_item(&mut q, 3, 0));
+    assert_eq!(q, vec!["d", "a", "b", "c"]);
+
+    // Drag top item ("d") down between "a" and "b" (gap 2)
+    assert!(reorder_priority_item(&mut q, 0, 2));
+    assert_eq!(q, vec!["a", "d", "b", "c"]);
+
+    // Drag "a" to very bottom (gap 4)
+    assert!(reorder_priority_item(&mut q, 0, 4));
+    assert_eq!(q, vec!["d", "b", "c", "a"]);
+
+    // Out-of-bounds index safely returns false
+    assert!(!reorder_priority_item(&mut q, 99, 0));
+
+    // End-to-end pointer drag-and-drop test inside live rendered ui_bloodweb
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let catalog = Arc::new(IconCatalog::load(&root));
+    let sample_ids: Vec<String> = catalog.filter("survivor", "").into_iter().take(3).map(|it| it.id.clone()).collect();
+    assert_eq!(sample_ids.len(), 3);
+    let mut cfg = Config::default();
+    cfg.bw_role = "survivor".into();
+    let ck = cfg.char_key();
+    cfg.bw_priorities_by_char.insert(ck, sample_ids.clone());
+    let shared = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+    let mut app = DbdSuiteApp {
+        bw_catalog: catalog,
+        bw_detector: Arc::new(BloodwebDetector::load(&root)),
+        bw_ctrl: Arc::new(Mutex::new(BloodwebController::new())),
+        root, tab: Tab::Bloodweb, shared: Arc::new(RwLock::new(shared)),
+        bw_search: String::new(), bw_killer_search: String::new(), bw_cat_filter: "all".into(), bw_drag_idx: None, map_search: String::new(),
+        streak_char_search: String::new(), icon_textures: HashMap::new(), icon_decodes_this_frame: 0, map_preview_tex: None,
+        editing_hotkey: None, hotkey_buf: String::new(), hotkey_just_opened: false,
+        last_save: Instant::now(), dirty_cfg: false, save_err_retries: 0,
+        updater: crate::updater::Updater::new(crate::updater::Status::Idle),
+        update_startup: None,
+        update_prompt_deferred: false,
+        update_modal_downloading: false,
+        confirm_profile_reset: None,
+    };
+    let mut frame = eframe::Frame::_new_kittest();
+    let size = egui::vec2(1060.0, 710.0);
+    let mut run = |app: &mut DbdSuiteApp, events: Vec<egui::Event>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, &mut frame))
+    };
+    let out = run(&mut app, vec![]);
+    let row_pos = |rank: &str| {
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == rank => Some(t.visual_bounding_rect().center()),
+            _ => None,
+        }).unwrap_or_else(|| panic!("missing rank {rank}"))
+    };
+    let p01 = row_pos("#1");
+    let p03 = row_pos("#3");
+    // Grab row 03 (start slightly right of rank badge, inside row drag area), drag above row 01, and release
+    let start = egui::pos2(p03.x + 60.0, p03.y);
+    let target = egui::pos2(p01.x + 60.0, p01.y - 10.0);
+    run(&mut app, vec![
+        egui::Event::PointerMoved(start),
+        egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+    ]);
+    run(&mut app, vec![egui::Event::PointerMoved(target)]);
+    assert_eq!(app.bw_drag_idx, Some(2), "dragging row 03 should activate bw_drag_idx=2");
+    run(&mut app, vec![
+        egui::Event::PointerMoved(target),
+        egui::Event::PointerButton { pos: target, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+    ]);
+    assert_eq!(app.bw_drag_idx, None);
+    let after = app.shared.read_or_recover().cfg.current_priorities();
+    assert_eq!(after, vec![sample_ids[2].clone(), sample_ids[0].clone(), sample_ids[1].clone()]);
+}
+
+#[test]
+fn timers_follow_game_and_fit_small_or_negative_desktops() {
+    let game = (-900, 80, 800, 600);
+    let bounds = (-1000, 0, 1800, 900);
+    assert_eq!(timer_position((-1, -1), (200, 100), game, bounds, 32), (-600, 112));
+    assert_eq!(timer_position((-850, 16), (200, 100), game, bounds, 14), (-850, 16));
+    assert_eq!(timer_position((40, 40), (550, 110), game, (0, 0, 320, 96), 14), (0, 0));
+}
+
+#[test]
+fn enabling_either_timer_stops_the_other() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut s = SharedRuntime::new(Config::default(), root, MapCatalog::load(root), None);
+    s.set_1v1_enabled(true);
+    s.timer.main_toggle(false, 0);
+    s.set_pablo_enabled(true);
+    assert!(s.cfg.chase_timer.enabled && !s.cfg.timer.enabled);
+    assert_eq!(s.timer.state, OneVOneState::Paused);
+    s.chase_timer.toggle_manual();
+    assert!(s.chase_timer.running);
+    s.set_1v1_enabled(true);
+    assert!(s.cfg.timer.enabled && !s.cfg.chase_timer.enabled);
+    assert!(!s.chase_timer.running);
+    assert_eq!(s.timer.state, OneVOneState::Paused);
+}
+
+#[test]
+fn old_timer_settings_keep_1v1_and_move_the_default_pablo_position_up() {
+    let mut cfg = Config::default();
+    cfg.timer.enabled = true;
+    cfg.chase_timer.enabled = true;
+    cfg.chase_timer.y = 134;
+    cfg.timer.y = 14;
+    cfg.streak.y = 16;
+    let mut old = serde_json::to_value(&cfg).unwrap();
+    old.as_object_mut().unwrap().remove("pablo_auto_timer");
+    old["memes_chase_auto_timer"] = false.into();
+    let mut cfg: Config = serde_json::from_value(old).unwrap();
+    cfg.fix();
+    assert!(cfg.timer.enabled && !cfg.chase_timer.enabled);
+    assert!(!cfg.pablo_auto_timer);
+    assert_eq!((cfg.timer.y, cfg.chase_timer.y, cfg.streak.y), (-1, -1, -1));
+    cfg.chase_timer.x = 80;
+    cfg.chase_timer.y = 134;
+    cfg.fix();
+    assert_eq!((cfg.chase_timer.x, cfg.chase_timer.y), (80, 134));
+}
+
+#[test]
+fn catalog_search_respects_role_and_accepts_both_languages() {
+    let catalog = IconCatalog::load(std::path::Path::new(env!("CARGO_MANIFEST_DIR")));
+    let lookup = |role, query| {
+        let query = normalize_catalog_search(query);
+        catalog.filter(role, "hag").into_iter()
+            .filter(|it| it.matches_search(&query)).map(|it| it.name.as_str()).collect::<Vec<_>>()
+    };
+    assert_eq!(lookup("survivor", "  ПОБЕГ   ТОРТ "), ["Escape! Cake"]);
+    assert_eq!(lookup("survivor", "escape cake"), ["Escape! Cake"]);
+    assert!(lookup("killer", "торт побег").is_empty());
+    assert!(lookup("killer", "пудинг").contains(&"Survivor Pudding"));
+    assert!(!lookup("survivor", "пудинг").contains(&"Survivor Pudding"));
+    assert!(lookup("killer", "крылья стрекозы").contains(&"Dragonfly Wings"));
+    assert!(lookup("survivor", "крылья стрекозы").is_empty());
+    assert!(!lookup("killer", "ЗЕЛЁНЫЙ аддон").is_empty());
+}
+
+#[test]
+fn every_catalog_entry_has_a_searchable_russian_name_and_colored_thumbnail() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let catalog = IconCatalog::load(root);
+    assert!(catalog.items.len() > 1000);
+    for item in &catalog.items {
+        assert!(item.name_ru.chars().any(|c| ('А'..='я').contains(&c)), "{}", item.id);
+        assert!(item.matches_search(&normalize_catalog_search(&item.name_ru)), "{}", item.id);
+        let original = image::open(root.join(&item.image)).unwrap();
+        let icon = catalog_thumbnail(&original, &item.rarity);
+        let colored = icon.pixels().filter(|p| p[3] >= 100
+            && p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]) >= 34).count();
+        assert!(colored >= 20, "no visible rarity color on {}", item.name);
+    }
+}
+
+#[test]
+fn unified_optical_glass_coat_applies_to_timers_hex_and_streak() {
+    let cfg = Config {
+        ui_theme: UiTheme::LiquidGlass,
+        optical_streak: true,
+        ..Config::default()
+    };
+    let logic = OneVOneLogic::new();
+    let ct = ChaseTimerState::new();
+    let hex = HexTracker::default();
+
+    let (timer_opt, timer_surf) = crate::glass_scene::collect_optical(true, || render_timer_overlay(&cfg, &logic));
+    let (timer_fb, _) = crate::glass_scene::collect_optical(false, || render_timer_overlay(&cfg, &logic));
+    let (pablo_opt, pablo_surf) = crate::glass_scene::collect_optical(true, || render_chase_timer_overlay(&cfg, &ct));
+    let (pablo_fb, _) = crate::glass_scene::collect_optical(false, || render_chase_timer_overlay(&cfg, &ct));
+    let ((streak_opt, _, _), streak_surf) = crate::glass_scene::collect_optical(true, || render_streak_overlay(&cfg, None, None));
+    let (hex_opt, hex_surf) = crate::glass_scene::collect_optical(true, || hex.render_preview_in(cfg.ui_theme, 304, 232));
+
+    assert!(!timer_surf.is_empty() && !pablo_surf.is_empty() && !streak_surf.is_empty() && !hex_surf.is_empty());
+    let hex_pm = hex_opt.expect("hex preview renders");
+
+    // Sample an empty background pixel on each glass card: optical mode must be sheer (< 90 alpha)
+    // so live D3D11 refraction & blur shines through uniformly on 1v1, Pablo, Winstreak & Hex!
+    let alpha_at = |pm: &tiny_skia::Pixmap, x: u32, y: u32| pm.pixel(x, y).unwrap().alpha();
+    assert!(alpha_at(&timer_opt, 240, 10) < 90, "1v1 timer optical coat must stay sheer");
+    assert!(alpha_at(&timer_fb, 240, 10) > 140, "1v1 timer fallback coat must stay dense");
+    assert!(alpha_at(&pablo_opt, 180, 10) < 90, "Pablo timer optical coat must stay sheer");
+    assert!(alpha_at(&pablo_fb, 180, 10) > 140, "Pablo timer fallback coat must stay dense");
+    assert!(alpha_at(&streak_opt, 280, 10) < 90, "Winstreak optical coat must stay sheer");
+    assert!(alpha_at(&hex_pm, 280, 10) < 90, "Hex tracker optical coat must stay sheer");
+
+    // Verify layout studio decorator produces distinct enabled (green) vs disabled (red) badges.
+    let on_pm = crate::overlay::decorate_layout_studio(timer_opt.clone(), "1v1 Таймер", true, true, UiLang::Ru);
+    let off_pm = crate::overlay::decorate_layout_studio(timer_opt, "1v1 Таймер", false, true, UiLang::Ru);
+    assert_ne!(on_pm.data(), off_pm.data());
+    // Emerald top border vs coral-red top border at (w/2, 1):
+    let on_edge = on_pm.pixel(on_pm.width() / 2, 1).unwrap();
+    let off_edge = off_pm.pixel(off_pm.width() / 2, 1).unwrap();
+    assert!(on_edge.green() > on_edge.red(), "enabled studio border must be green");
+    assert!(off_edge.red() > off_edge.green(), "disabled studio border must be red");
+}
+
+#[test]
+fn startup_update_modal_supports_download_later_and_dismiss_per_version() {
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let make_app = |cfg: Config, status: crate::updater::Status| {
+        let shared = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+        DbdSuiteApp {
+            bw_catalog: Arc::new(IconCatalog::load(&root)),
+            bw_detector: Arc::new(BloodwebDetector::load(&root)),
+            bw_ctrl: Arc::new(Mutex::new(BloodwebController::new())),
+            root: root.clone(),
+            tab: Tab::Bloodweb,
+            shared: Arc::new(RwLock::new(shared)),
+            bw_search: String::new(),
+            bw_killer_search: String::new(),
+            bw_cat_filter: "all".into(),
+            bw_drag_idx: None,
+            map_search: String::new(),
+            streak_char_search: String::new(),
+            icon_textures: HashMap::new(),
+            icon_decodes_this_frame: 0,
+            map_preview_tex: None,
+            editing_hotkey: None,
+            hotkey_buf: String::new(),
+            hotkey_just_opened: false,
+            last_save: Instant::now(),
+            dirty_cfg: false,
+            save_err_retries: 0,
+            updater: crate::updater::Updater::new(status),
+            update_startup: None,
+            update_prompt_deferred: false,
+            update_modal_downloading: false,
+        confirm_profile_reset: None,
+        }
+    };
+
+    let notes = "### Что нового\n- Обновлён Competitive пак портретов\n- Новый шрифт для порч";
+    let release = crate::updater::test_release("4.6.0", notes, 42 * 1024 * 1024);
+    let mut app = make_app(Config::default(), crate::updater::Status::Available(release));
+    let mut frame = eframe::Frame::_new_kittest();
+    let size = egui::vec2(960.0, 640.0);
+
+    let mut run_frame = |app: &mut DbdSuiteApp, events: Vec<egui::Event>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, &mut frame))
+    };
+
+    let collect_labels = |shapes: &[egui::epaint::ClippedShape]| -> Vec<(String, egui::Rect)> {
+        fn visit(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push((t.galley.job.text.clone(), egui::Rect::from_min_size(t.pos, t.galley.size())));
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        visit(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            visit(&cs.shape, &mut out);
+        }
+        out
+    };
+
+    // Warmup 1 layout pass so egui::Area::anchor(CENTER_CENTER) measures its exact size
+    let _ = run_frame(&mut app, vec![]);
+
+    // 1. Renders cleanly in both themes & both languages with all 3 action buttons visible
+    for theme in [UiTheme::Graphite, UiTheme::LiquidGlass] {
+        for (lang, title, dl, later, dismiss) in [
+            (UiLang::Ru, "Доступно обновление", "Скачать", "Позже", "Больше не показывать"),
+            (UiLang::En, "Update Available", "Download", "Later", "Don't show again"),
+        ] {
+            {
+                let mut s = app.shared.write_or_recover();
+                s.cfg.ui_theme = theme;
+                s.cfg.ui_lang = lang;
+            }
+            let _ = run_frame(&mut app, vec![]);
+            let out = run_frame(&mut app, vec![]);
+            let labels = collect_labels(&out.shapes);
+            for expected in [title, dl, later, dismiss, "v4.6.0"] {
+                assert!(
+                    labels.iter().any(|(txt, _)| txt.contains(expected)),
+                    "missing {expected:?} in update modal ({theme:?}/{lang:?})"
+                );
+            }
+            let dismiss_rect = labels.iter().find(|(t, _)| t == dismiss).unwrap().1;
+            let later_rect = labels.iter().find(|(t, _)| t == later).unwrap().1;
+            let dl_rect = labels.iter().find(|(t, _)| t == dl).unwrap().1;
+            assert!(
+                dismiss_rect.right() < later_rect.left() && later_rect.right() < dl_rect.left(),
+                "update modal footer buttons overlapped ({theme:?}/{lang:?}): dismiss={dismiss_rect:?}, later={later_rect:?}, dl={dl_rect:?}"
+            );
+        }
+    }
+
+    // 2. Clicking "Позже" hides for this session without persisting dismissed_update_version
+    {
+        let mut s = app.shared.write_or_recover();
+        s.cfg.ui_theme = UiTheme::Graphite;
+        s.cfg.ui_lang = UiLang::Ru;
+    }
+    let _ = run_frame(&mut app, vec![]);
+    let out = run_frame(&mut app, vec![]);
+    let later_pos = collect_labels(&out.shapes)
+        .into_iter()
+        .find_map(|(t, r)| (t == "Позже").then_some(r.center()))
+        .expect("Later button position");
+    let _ = run_frame(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(later_pos),
+            egui::Event::PointerButton {
+                pos: later_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: later_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(app.update_prompt_deferred);
+    assert!(app.shared.read_or_recover().cfg.dismissed_update_version.is_empty());
+
+    // 3. Re-open on simulated next launch, then click "Больше не показывать"
+    app.update_prompt_deferred = false;
+    let _ = run_frame(&mut app, vec![]);
+    let out = run_frame(&mut app, vec![]);
+    let dismiss_pos = collect_labels(&out.shapes)
+        .into_iter()
+        .find_map(|(t, r)| (t == "Больше не показывать").then_some(r.center()))
+        .expect("Dismiss button position");
+    let _ = run_frame(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(dismiss_pos),
+            egui::Event::PointerButton {
+                pos: dismiss_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: dismiss_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(app.dirty_cfg);
+    assert_eq!(app.shared.read_or_recover().cfg.dismissed_update_version, "4.6.0");
+
+    // Same version stays suppressed on fresh session; newer version reappears automatically!
+    app.update_prompt_deferred = false;
+    assert!(!app.should_show_update_modal("4.6.0"));
+    app.updater = crate::updater::Updater::new(crate::updater::Status::Available(
+        crate::updater::test_release("4.7.0", "Next update", 40 * 1024 * 1024),
+    ));
+    assert!(app.should_show_update_modal("4.6.0"));
+
+    // 4. Downloading progress state renders smoothly inside modal
+    let progress = Arc::new(std::sync::atomic::AtomicU64::new(20 * 1024 * 1024));
+    app.updater = crate::updater::Updater::new(crate::updater::Status::Downloading(
+        progress,
+        40 * 1024 * 1024,
+    ));
+    app.update_modal_downloading = true;
+    let _ = run_frame(&mut app, vec![]);
+    let out = run_frame(&mut app, vec![]);
+    assert!(collect_labels(&out.shapes).iter().any(|(t, _)| t.contains("50%")));
+}
+
+#[test]
+#[ignore = "renders visual UI previews when UI_PREVIEW_DIR is set"]
+fn render_visual_redesign_previews() {
+    let out_dir = PathBuf::from(
+        std::env::var("UI_PREVIEW_DIR").expect("set UI_PREVIEW_DIR to output folder"),
+    );
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    struct TexStore(HashMap<egui::TextureId, (usize, usize, Vec<[f32; 4]>)>);
+    impl TexStore {
+        fn apply(&mut self, delta: &egui::TexturesDelta) {
+            for (id, img_delta) in &delta.set {
+                let (w, h, pixels): (usize, usize, Vec<[f32; 4]>) = match &img_delta.image {
+                    egui::ImageData::Color(c) => (
+                        c.width(),
+                        c.height(),
+                        c.pixels.iter().map(|p| {
+                            [p.r() as f32 / 255.0, p.g() as f32 / 255.0, p.b() as f32 / 255.0, p.a() as f32 / 255.0]
+                        }).collect(),
+                    ),
+                    egui::ImageData::Font(f) => (
+                        f.width(),
+                        f.height(),
+                        f.srgba_pixels(None).map(|p| {
+                            [p.r() as f32 / 255.0, p.g() as f32 / 255.0, p.b() as f32 / 255.0, p.a() as f32 / 255.0]
+                        }).collect(),
+                    ),
+                };
+                if let Some([ox, oy]) = img_delta.pos {
+                    if let Some((tw, _th, dst)) = self.0.get_mut(id) {
+                        for y in 0..h {
+                            for x in 0..w {
+                                dst[(oy + y) * (*tw) + (ox + x)] = pixels[y * w + x];
+                            }
+                        }
+                    }
+                } else {
+                    self.0.insert(*id, (w, h, pixels));
+                }
+            }
+            for id in &delta.free {
+                self.0.remove(id);
+            }
+        }
+        fn sample(&self, id: egui::TextureId, u: f32, v: f32) -> [f32; 4] {
+            let Some((w, h, px)) = self.0.get(&id) else {
+                return [1.0, 1.0, 1.0, 1.0];
+            };
+            let fx = (u * (*w as f32) - 0.5).clamp(0.0, (*w - 1) as f32);
+            let fy = (v * (*h as f32) - 0.5).clamp(0.0, (*h - 1) as f32);
+            let x0 = fx.floor() as usize;
+            let y0 = fy.floor() as usize;
+            let x1 = (x0 + 1).min(w - 1);
+            let y1 = (y0 + 1).min(h - 1);
+            let tx = fx - x0 as f32;
+            let ty = fy - y0 as f32;
+            let p00 = px[y0 * w + x0];
+            let p10 = px[y0 * w + x1];
+            let p01 = px[y1 * w + x0];
+            let p11 = px[y1 * w + x1];
+            let mut out = [0.0_f32; 4];
+            for c in 0..4 {
+                let top = p00[c] + (p10[c] - p00[c]) * tx;
+                let bot = p01[c] + (p11[c] - p01[c]) * tx;
+                out[c] = top + (bot - top) * ty;
+            }
+            out
+        }
+    }
+
+    let rasterize = |prims: &[egui::ClippedPrimitive], store: &TexStore, w: u32, h: u32, bg_mode: u8| -> image::RgbaImage {
+        let mut buf = vec![[0.0_f32; 3]; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let u = x as f32 / w as f32;
+                let v = y as f32 / h as f32;
+                buf[(y * w + x) as usize] = match bg_mode {
+                    1 => {
+                        // Soft atmospheric dark game/wallpaper backdrop behind Liquid Glass
+                        let glow1 = (-((u - 0.25).powi(2) + (v - 0.30).powi(2)) * 4.5).exp();
+                        let glow2 = (-((u - 0.78).powi(2) + (v - 0.68).powi(2)) * 3.8).exp();
+                        [
+                            (0.08 + 0.14 * glow1 + 0.16 * glow2).clamp(0.0, 1.0),
+                            (0.11 + 0.22 * glow1 + 0.13 * glow2).clamp(0.0, 1.0),
+                            (0.16 + 0.30 * glow1 + 0.28 * glow2).clamp(0.0, 1.0),
+                        ]
+                    }
+                    2 => {
+                        // Stress-test: bright white/light-blue browser window behind Liquid Glass!
+                        [0.86 - 0.08 * v, 0.89 - 0.06 * v, 0.94 - 0.04 * u]
+                    }
+                    _ => [13.0 / 255.0, 16.0 / 255.0, 21.0 / 255.0],
+                };
+            }
+        }
+        for cp in prims {
+            let egui::epaint::Primitive::Mesh(mesh) = &cp.primitive else { continue };
+            let cx0 = (cp.clip_rect.min.x.floor() as i32).max(0) as u32;
+            let cy0 = (cp.clip_rect.min.y.floor() as i32).max(0) as u32;
+            let cx1 = (cp.clip_rect.max.x.ceil() as i32).min(w as i32).max(0) as u32;
+            let cy1 = (cp.clip_rect.max.y.ceil() as i32).min(h as i32).max(0) as u32;
+            if cx0 >= cx1 || cy0 >= cy1 { continue; }
+            for tri in mesh.indices.chunks_exact(3) {
+                let v0 = mesh.vertices[tri[0] as usize];
+                let v1 = mesh.vertices[tri[1] as usize];
+                let v2 = mesh.vertices[tri[2] as usize];
+                let min_x = v0.pos.x.min(v1.pos.x).min(v2.pos.x).floor().max(cx0 as f32) as u32;
+                let max_x = v0.pos.x.max(v1.pos.x).max(v2.pos.x).ceil().min(cx1 as f32) as u32;
+                let min_y = v0.pos.y.min(v1.pos.y).min(v2.pos.y).floor().max(cy0 as f32) as u32;
+                let max_y = v0.pos.y.max(v1.pos.y).max(v2.pos.y).ceil().min(cy1 as f32) as u32;
+                if min_x >= max_x || min_y >= max_y { continue; }
+                let area = (v1.pos.x - v0.pos.x) * (v2.pos.y - v0.pos.y)
+                    - (v2.pos.x - v0.pos.x) * (v1.pos.y - v0.pos.y);
+                if area.abs() < 1e-6 { continue; }
+                let inv_area = 1.0 / area;
+                let c0 = [v0.color.r() as f32 / 255.0, v0.color.g() as f32 / 255.0, v0.color.b() as f32 / 255.0, v0.color.a() as f32 / 255.0];
+                let c1 = [v1.color.r() as f32 / 255.0, v1.color.g() as f32 / 255.0, v1.color.b() as f32 / 255.0, v1.color.a() as f32 / 255.0];
+                let c2 = [v2.color.r() as f32 / 255.0, v2.color.g() as f32 / 255.0, v2.color.b() as f32 / 255.0, v2.color.a() as f32 / 255.0];
+                for py in min_y..max_y {
+                    let y = py as f32 + 0.5;
+                    for px in min_x..max_x {
+                        let x = px as f32 + 0.5;
+                        let w0 = ((v1.pos.x - x) * (v2.pos.y - y) - (v2.pos.x - x) * (v1.pos.y - y)) * inv_area;
+                        let w1 = ((v2.pos.x - x) * (v0.pos.y - y) - (v0.pos.x - x) * (v2.pos.y - y)) * inv_area;
+                        let w2 = 1.0 - w0 - w1;
+                        if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
+                            let u = v0.uv.x * w0 + v1.uv.x * w1 + v2.uv.x * w2;
+                            let v = v0.uv.y * w0 + v1.uv.y * w1 + v2.uv.y * w2;
+                            let tc = store.sample(mesh.texture_id, u, v);
+                            let vc = [
+                                c0[0] * w0 + c1[0] * w1 + c2[0] * w2,
+                                c0[1] * w0 + c1[1] * w1 + c2[1] * w2,
+                                c0[2] * w0 + c1[2] * w1 + c2[2] * w2,
+                                c0[3] * w0 + c1[3] * w1 + c2[3] * w2,
+                            ];
+                            let sr = vc[0] * tc[0];
+                            let sg = vc[1] * tc[1];
+                            let sb = vc[2] * tc[2];
+                            let sa = (vc[3] * tc[3]).clamp(0.0, 1.0);
+                            let dst = &mut buf[(py * w + px) as usize];
+                            let inv = 1.0 - sa;
+                            dst[0] = (sr + dst[0] * inv).clamp(0.0, 1.0);
+                            dst[1] = (sg + dst[1] * inv).clamp(0.0, 1.0);
+                            dst[2] = (sb + dst[2] * inv).clamp(0.0, 1.0);
+                        }
+                    }
+                }
+            }
+        }
+        let mut img = image::RgbaImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let c = buf[(y * w + x) as usize];
+                img.put_pixel(x, y, image::Rgba([
+                    (c[0] * 255.0).round() as u8,
+                    (c[1] * 255.0).round() as u8,
+                    (c[2] * 255.0).round() as u8,
+                    255,
+                ]));
+            }
+        }
+        img
+    };
+
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = Config::default();
+    cfg.ui_lang = UiLang::Ru;
+    cfg.ui_theme = UiTheme::Graphite;
+    cfg.bw_role = "survivor".into();
+    let catalog = Arc::new(IconCatalog::load(&root));
+    let sample_ids: Vec<String> = catalog.filter("survivor", "").into_iter().take(5).map(|i| i.id.clone()).collect();
+    let ck = cfg.char_key();
+    cfg.bw_priorities_by_char.insert(ck, sample_ids);
+    cfg.ds.enabled = true;
+    cfg.map.enabled = true;
+    cfg.tp_enabled = true;
+    configure_theme(&ctx, cfg.ui_theme);
+
+    let shared = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+    let mut app = DbdSuiteApp {
+        bw_catalog: catalog,
+        bw_detector: Arc::new(BloodwebDetector::load(&root)),
+        bw_ctrl: Arc::new(Mutex::new(BloodwebController::new())),
+        root, tab: Tab::Bloodweb, shared: Arc::new(RwLock::new(shared)),
+        bw_search: String::new(), bw_killer_search: String::new(), bw_cat_filter: "all".into(), bw_drag_idx: None, map_search: String::new(),
+        streak_char_search: String::new(), icon_textures: HashMap::new(), icon_decodes_this_frame: 0, map_preview_tex: None,
+        editing_hotkey: None, hotkey_buf: String::new(), hotkey_just_opened: false,
+        last_save: Instant::now(), dirty_cfg: false, save_err_retries: 0,
+        updater: crate::updater::Updater::new(crate::updater::Status::Idle),
+        update_startup: None, update_prompt_deferred: false, update_modal_downloading: false,
+        confirm_profile_reset: None,
+    };
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut store = TexStore(HashMap::new());
+    let w = 1040u32;
+    let h = 680u32;
+    let size = egui::vec2(w as f32, h as f32);
+
+    for (file, theme, tab, bg_mode) in [
+        ("preview_google_bloodweb.png", UiTheme::Graphite, Tab::Bloodweb, 0u8),
+        ("preview_google_settings.png", UiTheme::Graphite, Tab::Settings, 0u8),
+        ("preview_glass_settings.png", UiTheme::LiquidGlass, Tab::Settings, 1u8),
+        ("preview_glass_bright_bg.png", UiTheme::LiquidGlass, Tab::Settings, 2u8),
+    ] {
+        app.shared.write_or_recover().cfg.ui_theme = theme;
+        app.tab = tab;
+        let mut last_prims = Vec::new();
+        // Run 6 warmup frames so springs settle onto the active tab cleanly
+        for step in 0..6 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(step as f64 * 0.12),
+                ..Default::default()
+            };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+            let out = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+            store.apply(&out.textures_delta);
+            last_prims = ctx.tessellate(out.shapes, 1.0);
+        }
+        let img = rasterize(&last_prims, &store, w, h, bg_mode);
+        img.save(out_dir.join(file)).unwrap();
+    }
+}

@@ -1,0 +1,1247 @@
+use super::super::*;
+
+#[test]
+fn confirmed_endgame_cancels_only_an_unfinished_automatic_round() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for automatic in [true, false] {
+        let mut cfg = Config { timer_auto_mode: true, ..Config::default() };
+        cfg.timer.enabled = true;
+        let mut s = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
+        s.timer.main_toggle(false, 0);
+        s.timer.stop(false, 0, "previous_round");
+        if automatic {
+            s.timer.arm();
+            assert!(s.timer.trigger_auto_start_at(Instant::now()));
+            s.timer.pause();
+        } else {
+            s.timer.main_toggle(false, 0);
+        }
+        assert_eq!(s.timer.auto_round_in_progress(), automatic);
+        let epoch = s.match_state.epoch;
+        let shared = Arc::new(RwLock::new(s));
+        let tx = spawn_ocr_worker_with(shared.clone(), egui::Context::default(), |_, _| {
+            |_: &Frame, _: i32| vec!["CONTINUE".into()]
+        });
+        queue_endgame_ocr(&tx, &shared, Frame::empty(), 0);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let s = shared.read_or_recover();
+            if s.match_state.is_confirmed_lobby() {
+                if automatic {
+                    assert_ne!(s.match_state.epoch, epoch);
+                }
+                assert_eq!(s.timer.state, if automatic { OneVOneState::Idle } else { OneVOneState::Running });
+                assert_eq!(s.timer.rounds.len(), 1);
+                assert_eq!(s.timer.survivor, 1);
+                break;
+            }
+            drop(s);
+            assert!(Instant::now() < deadline, "endgame OCR did not complete");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[test]
+fn repeated_map_reopens_without_a_delay_or_a_duplicate_download() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let catalog = MapCatalog::load(root);
+    let entry = catalog.entries.iter().find(|e| e.name_en == "Midwich Elementary School" && e.creator == "Hens333").unwrap().clone();
+    let mut cfg = Config::default();
+    cfg.map.enabled = true;
+    cfg.map_last_key.clone_from(&entry.file_path);
+    let mut s = SharedRuntime::new(cfg, root, catalog, None);
+    assert!(!s.match_state.map_read_for_match, "a saved selection is not evidence about the running match");
+    s.dbd_running = true;
+    s.loaded_map = Some(LoadedMapImage {
+        file_path: entry.file_path.clone(), md5: None, creator: entry.creator, title: entry.name_en,
+        picture: image::RgbaImage::new(16, 16).into(),
+    });
+    let shared = Arc::new(RwLock::new(s));
+    let tx = spawn_ocr_worker_with(shared.clone(), egui::Context::default(), |_, _| {
+        |_: &Frame, _: i32| vec!["MIDWICH ELEMENTARY SCHOOL".into()]
+    });
+    for _ in 0..2 {
+        let (generation, epoch, revision) = {
+            let mut s = shared.write_or_recover();
+            s.advance_match();
+            s.cfg.map_hidden = true;
+            s.match_state.hidden_by_endgame_at = Some(Instant::now());
+            (s.map_requests.generation, s.match_state.epoch, s.vision_revision)
+        };
+        queue_map_ocr(&tx, Frame::from_bgra(16, 16, vec![255; 16 * 16 * 4]), 0,
+            generation, (epoch, revision), &mut false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let s = shared.read_or_recover();
+            if s.match_state.map_read_for_match {
+                assert!(!s.cfg.map_hidden);
+                assert_eq!(s.map_requests.generation, generation);
+                assert_eq!(s.loaded_map.as_ref().unwrap().file_path, entry.file_path);
+                break;
+            }
+            drop(s);
+            assert!(Instant::now() < deadline, "the current match never reopened its map");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[test]
+fn intro_capture_survives_only_its_own_confirmed_endgame() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut s = SharedRuntime::new(Config::default(), root, MapCatalog::load(root), None);
+    let now = Instant::now();
+    let frame_at = |at| Frame::from_bgra_at(4, 4, vec![255; 64], 0, 0, at);
+    for _ in 0..2 {
+        let old_epoch = s.match_state.epoch;
+        let old_gameplay = frame_at(now - Duration::from_secs(5));
+        let new_title = frame_at(now - Duration::from_millis(100));
+        s.advance_match();
+        let ep = s.match_state.epoch;
+        s.match_state.set_prev_epoch_map_grace(ep, now - Duration::from_secs(4));
+        s.note_hud_visibility(true, now);
+        assert!(s.accepts_map_capture(old_epoch, &new_title, false));
+        assert!(!s.accepts_map_capture(old_epoch, &old_gameplay, false));
+        assert!(!s.accepts_map_capture(old_epoch, &new_title, true));
+        s.advance_match();
+        assert!(!s.accepts_map_capture(old_epoch, &new_title, false));
+        assert!(!s.match_state.map_read_for_match);
+    }
+}
+
+#[test]
+fn pending_manual_map_ocr_expires_without_the_game_in_foreground() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut runtime = SharedRuntime::new(Config::default(), root, MapCatalog::load(root), None);
+    let now = Instant::now();
+    runtime.request_manual_ocr(now);
+    assert!(!runtime.force_ocr_now);
+    runtime.dbd_running = true;
+    runtime.request_manual_ocr(now);
+    assert!(runtime.force_ocr_now && runtime.ocr_status.contains("Переключитесь в DBD"));
+    runtime.expire_manual_ocr(now + Duration::from_secs(14));
+    assert!(runtime.force_ocr_now);
+    runtime.expire_manual_ocr(now + Duration::from_secs(15));
+    assert!(!runtime.force_ocr_now);
+}
+
+#[test]
+fn manual_ocr_survives_full_queue() {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let mut manual = false;
+    assert!(queue_map_ocr(&tx, Frame::empty(), 0, 0, (0, 0), &mut manual).unwrap());
+    manual = true;
+    assert!(!queue_map_ocr(&tx, Frame::empty(), 0, 1, (7, 0), &mut manual).unwrap());
+    assert!(manual);
+    rx.recv().unwrap();
+    assert!(queue_map_ocr(&tx, Frame::empty(), 0, 1, (7, 0), &mut manual).unwrap());
+    assert!(!manual);
+    assert!(matches!(rx.recv().unwrap(), OcrJob::Map { force_ocr: true, generation_before: 1, match_epoch: 7, .. }));
+}
+
+#[test]
+fn endgame_perk_cleanup_is_independent_of_map_visibility() {
+    let mut cfg = Config::default();
+    for (enabled, hidden, auto_hide, loaded) in [
+        (false, false, true, true), (true, true, true, true),
+        (true, false, false, true), (true, false, true, false),
+    ] {
+        cfg.map.enabled = enabled;
+        cfg.map_hidden = hidden;
+        cfg.map_auto_hide_endgame = auto_hide;
+        let hide = should_hide_map_at_end(&cfg, loaded);
+        assert!(!hide);
+        assert!(needs_endgame_ocr(hide, true, false));
+        assert!(!needs_endgame_ocr(hide, false, false));
+    }
+}
+
+#[test]
+fn old_map_completion_cannot_replace_new_selection() {
+    let mut requests = MapRequests::default();
+    let first = requests.begin();
+    let second = requests.begin();
+    assert!(!requests.finish(first));
+    assert!(requests.pending);
+    assert!(requests.finish(second));
+    assert!(!requests.finish(first));
+}
+
+#[test]
+fn delayed_endgame_ocr_from_match_a_leaves_match_b_intact() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let load_fixture = |name: &str| -> Frame {
+        let image = image::open(root.join(format!("tests/fixtures/teammate-perks/{name}.png")))
+            .unwrap()
+            .to_rgba8();
+        let mut bgra = image.into_raw();
+        for p in bgra.chunks_exact_mut(4) {
+            p.swap(0, 2);
+        }
+        Frame::from_bgra(1920, 1080, bgra)
+    };
+    let frame_a = load_fixture("pair02");
+    let frame_b = load_fixture("pair03");
+
+    let mut cfg = Config::default();
+    cfg.map.enabled = true;
+    cfg.map_auto_hide_endgame = true;
+    cfg.map_hidden = false;
+    cfg.tp_enabled = true;
+    cfg.timer.enabled = false;
+    cfg.chase_timer.enabled = true;
+    cfg.pablo_auto_timer = true;
+
+    let shared = Arc::new(RwLock::new(SharedRuntime::new(
+        cfg,
+        root,
+        MapCatalog::load(root),
+        None,
+    )));
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<u32>();
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel::<Vec<String>>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<u32>();
+    let call_idx = Arc::new(AtomicUsize::new(0));
+    let call_idx_bg = call_idx.clone();
+    let ocr_tx = spawn_ocr_worker_with(shared.clone(), egui::Context::default(), move |_, _| {
+        move |_frame: &Frame, _lang_mode: i32| {
+            let n = call_idx_bg.fetch_add(1, Ordering::SeqCst) as u32 + 1;
+            if started_tx.send(n).is_err() {
+                return Vec::new();
+            }
+            let Ok(out) = reply_rx.recv() else {
+                return Vec::new();
+            };
+            let _ = done_tx.send(n);
+            out
+        }
+    });
+
+    // 1. Current endgame OCR result properly finishes Match A1.
+    {
+        let mut s = shared.write_or_recover();
+        s.loaded_map = Some(LoadedMapImage {
+            file_path: "Hens333/CoalTower.png".into(),
+            md5: None,
+            creator: "Hens333".into(),
+            title: "Coal Tower".into(),
+            picture: image::RgbaImage::new(16, 16).into(),
+        });
+        s.cfg.map_hidden = false;
+        s.tp.update_hud_portraits(&frame_a, 100, [false; 4]);
+        assert!(s.tp.try_read_tab_scoreboard(&frame_a, 100));
+        s.chase_detector.in_chase = true;
+        assert!(s.chase_timer.on_chase_started());
+    }
+    queue_endgame_ocr(&ocr_tx, &shared, Frame::empty(), 0);
+    assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+    reply_tx.send(vec!["CONTINUE".into()]).unwrap();
+    assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+    // Send a barrier non-endgame job so we know job #1's state mutation finished before inspecting `shared`.
+    queue_endgame_ocr(&ocr_tx, &shared, Frame::empty(), 0);
+    assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+    reply_tx.send(Vec::new()).unwrap();
+    assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+
+    {
+        let s = shared.read_or_recover();
+        assert!(s.cfg.map_hidden, "current endgame result must hide Match A1 map");
+        assert!(!s.tp.has_match_perks(), "current endgame result must clear Match A1 perks");
+        assert!(!s.chase_detector.in_chase, "current endgame result must reset Match A1 detector");
+        assert!(!s.chase_timer.running, "current endgame result must stop Match A1 Pablo timer");
+    }
+
+    // 2. Match A2 queues endgame OCR, which is delayed until Match B has already started.
+    let t0 = Instant::now();
+    {
+        let mut s = shared.write_or_recover();
+        s.note_hud_visibility(true, t0);
+        s.loaded_map = Some(LoadedMapImage {
+            file_path: "Hens333/CoalTower.png".into(),
+            md5: None,
+            creator: "Hens333".into(),
+            title: "Coal Tower".into(),
+            picture: image::RgbaImage::new(16, 16).into(),
+        });
+        s.cfg.map_hidden = false;
+        s.tp.update_hud_portraits(&frame_a, 100, [false; 4]);
+        assert!(s.tp.try_read_tab_scoreboard(&frame_a, 100));
+        s.chase_detector.in_chase = true;
+        assert!(s.chase_timer.on_chase_started());
+        s.note_hud_visibility(false, t0 + Duration::from_secs(1));
+    }
+    queue_endgame_ocr(&ocr_tx, &shared, Frame::empty(), 0);
+    assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 3);
+
+    // Match A2 ends (HUD disappears in lobby/loading) and Match B begins while job #3 is still in flight!
+    {
+        let mut s = shared.write_or_recover();
+        s.tp.clear_if_match_ended();
+        s.chase_detector.reset();
+        s.chase_timer.on_chase_ended();
+        s.note_hud_visibility(true, t0 + Duration::from_secs(5));
+        s.loaded_map = Some(LoadedMapImage {
+            file_path: "Hens333/SuffocationPit.png".into(),
+            md5: None,
+            creator: "Hens333".into(),
+            title: "Suffocation Pit".into(),
+            picture: image::RgbaImage::new(16, 16).into(),
+        });
+        s.cfg.map_hidden = false;
+        s.tp.update_hud_portraits(&frame_b, 100, [false; 4]);
+        assert!(s.tp.try_read_tab_scoreboard(&frame_b, 100));
+        s.chase_detector.in_chase = true;
+        assert!(s.chase_timer.on_chase_started());
+    }
+
+    // Now Match A2's delayed endgame OCR finishes with "CONTINUE".
+    reply_tx.send(vec!["CONTINUE".into()]).unwrap();
+    assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 3);
+    // Barrier job #4 to ensure job #3's post-OCR lock section has completed.
+    queue_endgame_ocr(&ocr_tx, &shared, Frame::empty(), 0);
+    assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 4);
+    reply_tx.send(Vec::new()).unwrap();
+    assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 4);
+
+    let s = shared.read_or_recover();
+    assert!(!s.cfg.map_hidden, "stale Match A endgame OCR must NOT hide Match B map");
+    assert!(s.tp.has_match_perks() && s.tp.any_assigned(), "stale Match A endgame OCR must NOT clear Match B perks");
+    assert!(s.chase_detector.in_chase && s.chase_timer.running, "stale Match A endgame OCR must NOT stop Match B Pablo");
+}
+
+#[test]
+fn pablo_tab_displays_chase_breakdown_for_first_hit_and_down() {
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = Config::default();
+    cfg.timer_show_ms = false;
+    let shared = Arc::new(RwLock::new(SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None)));
+    let mut app = DbdSuiteApp {
+        bw_catalog: Arc::new(IconCatalog::load(&root)),
+        bw_detector: Arc::new(BloodwebDetector::load(&root)),
+        bw_ctrl: Arc::new(Mutex::new(BloodwebController::new())),
+        root,
+        tab: Tab::Pablo,
+        shared: shared.clone(),
+        bw_search: String::new(),
+        bw_killer_search: String::new(),
+        bw_cat_filter: "all".into(),
+        bw_drag_idx: None,
+        map_search: String::new(),
+        streak_char_search: String::new(),
+        icon_textures: HashMap::new(),
+        icon_decodes_this_frame: 0,
+        map_preview_tex: None,
+        editing_hotkey: None,
+        hotkey_buf: String::new(),
+        hotkey_just_opened: false,
+        last_save: Instant::now(),
+        dirty_cfg: false,
+        save_err_retries: 0,
+        updater: crate::updater::Updater::new(crate::updater::Status::Idle),
+        update_startup: None,
+        update_prompt_deferred: false,
+        update_modal_downloading: false,
+        confirm_profile_reset: None,
+    };
+    let mut frame = eframe::Frame::_new_kittest();
+
+    for (result, expected_text) in [
+        (
+            crate::memes::ChaseResult {
+                total_sec: 55.0,
+                breakdown: Some(crate::memes::ChaseBreakdown::FirstHit { before_sec: 38.0, after_sec: 17.0 }),
+            },
+            Some("До удара 0:38 · После удара 0:17"),
+        ),
+        (
+            crate::memes::ChaseResult {
+                total_sec: 29.0,
+                breakdown: Some(crate::memes::ChaseBreakdown::Down),
+            },
+            Some("До падения 0:29"),
+        ),
+        (
+            crate::memes::ChaseResult {
+                total_sec: 42.0,
+                breakdown: None,
+            },
+            None,
+        ),
+    ] {
+        {
+            let mut s = shared.write_or_recover();
+            assert!(s.chase_timer.on_chase_started());
+            assert!(s.chase_timer.on_chase_ended_after(result));
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(860.0, 580.0))),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+        let labels: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+            _ => None,
+        }).collect();
+        match expected_text {
+            Some(txt) => assert!(labels.iter().any(|l| l.contains(txt)), "missing '{txt}' in Pablo tab: {labels:?}"),
+            None => assert!(
+                !labels.iter().any(|l| l.contains("До удара") || l.contains("До падения")),
+                "uncertain chase must show total duration only in Pablo tab: {labels:?}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn lobby_and_endgame_ocr_plus_new_match_map_intro_clean_up_map_and_perks() {
+    for matched in [
+        &["CONTINUE"][..],
+        &["(RONTINUE"][..],
+        &["VAONTINUE"][..],
+        &["ПРОДОЛЖИТЬ"][..],
+        &["MATCH", "BLOODPOINTS EARNED"][..],
+        &["PLAY"][..],
+        &["READY"][..],
+        &["CANCEL"][..],
+        &["ИГРАТЬ"][..],
+        &["ГОТОВ"][..],
+        &["ОТМЕНА"][..],
+    ] {
+        let lines: Vec<String> = matched.iter().map(|s| (*s).to_string()).collect();
+        assert!(is_endgame_ocr(&lines), "expected post-match/lobby OCR match on {lines:?}");
+    }
+    for non_matched in [
+        &["Hold Shift during gameplay to sprint"][..],
+        &["Coldwind Farm"][..],
+        &["Disturbed Ward"][..],
+        &["Get ready to repair generators"][..],
+        &["TAB MATCH DETAILS"][..],
+        &["ПОДРОБНОСТИ МАТЧА"][..],
+        &["Continue repairing the generator"][..],
+    ] {
+        let lines: Vec<String> = non_matched.iter().map(|s| (*s).to_string()).collect();
+        assert!(!is_endgame_ocr(&lines), "must NOT match loading tip or map title {lines:?}");
+    }
+
+    // Verify that if the player skipped endgame/lobby (e.g. via Alt+Tab) so Match A perks remained,
+    // auto-detecting Match B's map intro (`force_ocr = false`) clears Match A perks and unhides the map,
+    // while manual `Ctrl+F8` (`force_ocr = true`) mid-match preserves current match perks!
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let image = image::open(root.join("tests/fixtures/teammate-perks/pair02.png"))
+        .unwrap()
+        .to_rgba8();
+    let mut bgra = image.into_raw();
+    for p in bgra.chunks_exact_mut(4) {
+        p.swap(0, 2);
+    }
+    let frame_a = Frame::from_bgra(1920, 1080, bgra);
+
+    let mut cfg = Config::default();
+    cfg.map.enabled = true;
+    cfg.map_auto_detect = true;
+    cfg.map_auto_show_on_detect = true;
+    cfg.map_auto_hide_endgame = true;
+    cfg.tp_enabled = true;
+
+    let shared = Arc::new(RwLock::new(SharedRuntime::new(
+        cfg,
+        root,
+        MapCatalog::load(root),
+        None,
+    )));
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let ocr_tx = spawn_ocr_worker_with(shared.clone(), egui::Context::default(), move |_, _| {
+        move |frame: &Frame, lang_mode: i32| {
+            // Verify endgame OCR receives lang_mode == 0 even when map OCR uses EN-only (2).
+            let out = if frame.width == 11 {
+                assert_eq!(lang_mode, 0);
+                vec!["ПРОДОЛЖИТЬ".into()]
+            } else {
+                vec!["DISTURBED WARD".into(), "CROTUS PRENN ASYLUM".into()]
+            };
+            let _ = done_tx.send(());
+            out
+        }
+    });
+
+    // 1. Russian endgame button hides map & clears perks even when `map_ocr_lang_mode == 2` (EN-only).
+    {
+        let mut s = shared.write_or_recover();
+        s.cfg.map_ocr_lang_mode = 2;
+        s.loaded_map = Some(LoadedMapImage {
+            file_path: "maps/Hens333/MacMillan/Coal Tower.webp".into(),
+            md5: None,
+            creator: "Hens333".into(),
+            title: "Coal Tower".into(),
+            picture: image::RgbaImage::new(16, 16).into(),
+        });
+        s.cfg.map_hidden = false;
+        s.tp.update_hud_portraits(&frame_a, 100, [false; 4]);
+        assert!(s.tp.try_read_tab_scoreboard(&frame_a, 100));
+    }
+    queue_endgame_ocr(&ocr_tx, &shared, Frame::from_bgra(11, 11, vec![255; 11 * 11 * 4]), 0);
+    done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    // Barrier job to ensure lock section completed
+    let mut dummy_force = false;
+    queue_map_ocr(&ocr_tx, Frame::from_bgra(13, 13, vec![0; 13 * 13 * 4]), 2, 999, (0, 0), &mut dummy_force).unwrap();
+    done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    {
+        let s = shared.read_or_recover();
+        assert!(s.cfg.map_hidden, "endgame must auto-hide map");
+        assert!(!s.tp.has_match_perks(), "endgame must clear teammate perks");
+    }
+
+    // 2. Simulate stale perks surviving Alt+Tab into Match B's map intro (`force_ocr = false`):
+    let (gen_before, match_epoch) = {
+        let mut s = shared.write_or_recover();
+        let now = Instant::now();
+        s.advance_match();
+        s.note_hud_visibility(true, now - Duration::from_secs(8));
+        s.note_hud_visibility(false, now - Duration::from_secs(5));
+        s.tp.update_hud_portraits(&frame_a, 100, [false; 4]);
+        assert!(s.tp.try_read_tab_scoreboard(&frame_a, 100));
+        assert!(s.tp.has_match_perks());
+        (s.map_requests.generation, s.match_state.epoch)
+    };
+    let mut manual = false;
+    queue_map_ocr(&ocr_tx, Frame::from_bgra(16, 16, vec![255; 16 * 16 * 4]), 2, gen_before, (match_epoch, 0), &mut manual).unwrap();
+    done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    queue_map_ocr(&ocr_tx, Frame::from_bgra(13, 13, vec![0; 13 * 13 * 4]), 2, 999_999, (0, 0), &mut dummy_force).unwrap();
+    done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    {
+        let s = shared.read_or_recover();
+        assert!(!s.cfg.map_hidden, "new match map intro must auto-show map");
+        assert!(!s.tp.has_match_perks(), "new match map intro must wipe leftover Match A perks");
+    }
+}
+
+#[test]
+fn delayed_map_ocr_from_previous_match_preserves_current_match() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let image = image::open(root.join("tests/fixtures/teammate-perks/pair03.png"))
+        .unwrap().to_rgba8();
+    let (width, height) = image.dimensions();
+    let mut bgra = image.into_raw();
+    for pixel in bgra.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let frame = Frame::from_bgra(width, height, bgra);
+
+    for manual in [false, true] {
+        let mut catalog = MapCatalog::load(root);
+        let entry = catalog.entries.iter().find(|e| e.name_en == "Coal Tower").unwrap().clone();
+        let file_path = entry.file_path.clone();
+        let mut cfg = Config::default();
+        cfg.tp_enabled = true;
+        cfg.map.enabled = true;
+        cfg.map_hidden = true;
+        cfg.map_auto_show_on_detect = true;
+        cfg.map_creator = entry.creator.clone();
+        cfg.chase_timer.enabled = true;
+        catalog.entries = vec![entry];
+        let shared = Arc::new(RwLock::new(SharedRuntime::new(cfg, root, catalog, None)));
+        let (generation_before, match_epoch) = {
+            let mut s = shared.write_or_recover();
+            s.loaded_map = Some(LoadedMapImage {
+                file_path: file_path.clone(),
+                md5: None,
+                creator: s.cfg.map_creator.clone(),
+                title: "Coal Tower".into(),
+                picture: image::RgbaImage::new(16, 16).into(),
+            });
+            s.match_state.hidden_by_endgame_at = Some(Instant::now() - Duration::from_secs(9));
+            (s.map_requests.generation, s.match_state.epoch)
+        };
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let (barrier_tx, barrier_rx) = std::sync::mpsc::channel();
+        let ocr_tx = spawn_ocr_worker_with(shared.clone(), egui::Context::default(), move |_, _| {
+            move |frame: &Frame, _: i32| {
+                if frame.width == 16 {
+                    started_tx.send(()).unwrap();
+                    reply_rx.recv().unwrap()
+                } else {
+                    barrier_tx.send(()).unwrap();
+                    Vec::new()
+                }
+            }
+        });
+        let mut force = manual;
+        queue_map_ocr(&ocr_tx, Frame::from_bgra(16, 16, vec![255; 16 * 16 * 4]),
+            0, generation_before, (match_epoch, 0), &mut force).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // The next match starts and acquires its own perks while old OCR is in flight.
+        let current_epoch = {
+            let mut s = shared.write_or_recover();
+            s.advance_match();
+            s.tp.update_hud_portraits(&frame, 100, [false; 4]);
+            assert!(s.tp.try_read_tab_scoreboard(&frame, 100));
+            assert!(s.tp.has_match_perks());
+            s.chase_detector.in_chase = true;
+            s.chase_detector.chase_started_at = Some(Instant::now());
+            assert!(s.chase_timer.on_chase_started());
+            s.ocr_status = "Current match".into();
+            s.match_state.epoch
+        };
+        reply_tx.send(vec!["COAL TOWER".into(), "MACMILLAN ESTATE".into()]).unwrap();
+        queue_endgame_ocr(&ocr_tx, &shared, Frame::empty(), 0);
+        barrier_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let s = shared.read_or_recover();
+        assert_eq!(s.match_state.epoch, current_epoch, "stale map OCR advanced match, manual={manual}");
+        assert!(s.tp.has_match_perks() && s.tp.any_assigned(), "stale map OCR cleared perks, manual={manual}");
+        assert!(s.chase_detector.in_chase && s.chase_timer.running, "stale map OCR stopped Pablo, manual={manual}");
+        assert!(s.cfg.map_hidden, "stale map OCR changed visibility, manual={manual}");
+        assert_eq!(s.loaded_map.as_ref().unwrap().file_path, file_path);
+        assert_eq!(s.ocr_status, "Current match");
+    }
+}
+
+#[test]
+fn pablo_history_auto_clears_20s_after_match_end_and_flushes_safely_on_early_new_match() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let image = image::open(root.join("tests/fixtures/teammate-perks/pair02.png"))
+        .unwrap()
+        .to_rgba8();
+    let mut bgra = image.into_raw();
+    for p in bgra.chunks_exact_mut(4) {
+        p.swap(0, 2);
+    }
+    let frame_a = Frame::from_bgra(1920, 1080, bgra);
+
+    let mut cfg = Config::default();
+    cfg.map.enabled = true;
+    cfg.map_auto_hide_endgame = true;
+    cfg.tp_enabled = true;
+    cfg.chase_timer.enabled = true;
+
+    let shared = Arc::new(RwLock::new(SharedRuntime::new(
+        cfg,
+        root,
+        MapCatalog::load(root),
+        None,
+    )));
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let ocr_tx = spawn_ocr_worker_with(shared.clone(), egui::Context::default(), move |_, _| {
+        move |frame: &Frame, _: i32| {
+            let out = if frame.width == 11 {
+                vec!["CONTINUE".into()]
+            } else {
+                Vec::new()
+            };
+            let _ = done_tx.send(());
+            out
+        }
+    });
+
+    // 1. Populate map, teammate perks, and two recorded Pablo chases in Match A.
+    let t0 = Instant::now();
+    {
+        let mut s = shared.write_or_recover();
+        s.loaded_map = Some(LoadedMapImage {
+            file_path: "maps/Hens333/MacMillan/Coal Tower.webp".into(),
+            md5: None,
+            creator: "Hens333".into(),
+            title: "Coal Tower".into(),
+            picture: image::RgbaImage::new(16, 16).into(),
+        });
+        s.cfg.map_hidden = false;
+        s.tp.update_hud_portraits(&frame_a, 100, [false; 4]);
+        assert!(s.tp.try_read_tab_scoreboard(&frame_a, 100));
+        assert!(s.chase_timer.on_chase_started_at(t0));
+        assert!(s.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
+            total_sec: 44.0,
+            breakdown: Some(crate::memes::ChaseBreakdown::FirstHit { before_sec: 27.0, after_sec: 17.0 }),
+        }));
+        assert!(s.chase_timer.has_recorded_data());
+    }
+
+    // Trigger endgame cleanup (map hides & teammate perks clear immediately; Pablo history scheduled for +20s).
+    queue_endgame_ocr(&ocr_tx, &shared, Frame::from_bgra(11, 11, vec![255; 11 * 11 * 4]), 0);
+    done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let mut dummy_force = false;
+    queue_map_ocr(&ocr_tx, Frame::from_bgra(13, 13, vec![0; 13 * 13 * 4]), 0, 999, (0, 0), &mut dummy_force).unwrap();
+    done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let due_at = {
+        let mut s = shared.write_or_recover();
+        assert!(s.cfg.map_hidden, "map must hide at match end");
+        assert!(!s.tp.has_match_perks(), "teammate perks must clear at match end");
+        let due = s.match_state.pablo_clear_due_at.expect("20s Pablo clear timer must be scheduled at match end");
+        // At +19.5s, chase timer & history must STILL be visible!
+        assert!(!s.poll_pablo_post_match_clear(due - Duration::from_millis(500)));
+        assert_eq!(s.chase_timer.current_sec(), 44.0);
+        assert_eq!(s.chase_timer.history.len(), 1);
+        assert!(s.chase_timer.last_breakdown_label(false).is_some());
+        due
+    };
+
+    // At +20.0s, chase timer, breakdown, and history auto-clear!
+    {
+        let mut s = shared.write_or_recover();
+        s.overlays_dirty = false;
+        assert!(s.poll_pablo_post_match_clear(due_at));
+        assert!(s.overlays_dirty, "overlay must be marked dirty when history clears");
+        assert_eq!(s.chase_timer.current_sec(), 0.0);
+        assert!(s.chase_timer.history.is_empty());
+        assert_eq!(s.chase_timer.last_breakdown_label(false), None);
+        assert!(s.match_state.pablo_clear_due_at.is_none());
+    }
+
+    // 2. Early new-match safety: if Match B begins at +8s (before +20s), old history flushes at +8s
+    //    and a new chase in Match B is NEVER wiped when +20s arrives!
+    {
+        let mut s = shared.write_or_recover();
+        let end_a = Instant::now();
+        assert!(s.chase_timer.on_chase_started_at(end_a));
+        assert!(s.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
+            total_sec: 19.0,
+            breakdown: Some(crate::memes::ChaseBreakdown::Down),
+        }));
+        s.note_hud_visibility(true, end_a);
+        s.note_hud_visibility(false, end_a + Duration::from_secs(1));
+        s.schedule_pablo_post_match_clear(end_a + Duration::from_secs(1));
+        assert!(s.match_state.pablo_clear_due_at.is_some());
+
+        // Match B HUD appears 8s later: old Match A history flushes immediately, disarming timer.
+        s.note_hud_visibility(true, end_a + Duration::from_secs(9));
+        assert!(s.match_state.pablo_clear_due_at.is_none());
+        assert!(s.chase_timer.history.is_empty());
+
+        // Match B records a fresh 31s chase at +15s; polling at +25s leaves Match B's chase intact!
+        assert!(s.chase_timer.on_chase_started_at(end_a + Duration::from_secs(10)));
+        assert!(s.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
+            total_sec: 31.0,
+            breakdown: None,
+        }));
+        assert!(!s.poll_pablo_post_match_clear(end_a + Duration::from_secs(25)));
+        assert_eq!(s.chase_timer.history.len(), 1);
+        assert_eq!(s.chase_timer.current_sec(), 31.0);
+    }
+}
+
+#[test]
+fn starting_pablo_manually_consumes_the_previous_match_clear() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut s = SharedRuntime::new(Config::default(), root, MapCatalog::load(root), None);
+    assert!(s.chase_timer.on_chase_started());
+    assert!(s.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
+        total_sec: 19.0,
+        breakdown: None,
+    }));
+    s.schedule_pablo_post_match_clear(Instant::now());
+    let due = s.match_state.pablo_clear_due_at.unwrap();
+
+    s.toggle_pablo_manual();
+    assert!(s.chase_timer.running);
+    assert!(s.chase_timer.history.is_empty());
+    s.toggle_pablo_manual();
+    assert!(!s.chase_timer.running);
+    assert!(!s.poll_pablo_post_match_clear(due));
+    assert!(s.match_state.pablo_clear_due_at.is_none());
+
+    // Starting again during the same match keeps already recorded runs.
+    assert!(s.chase_timer.on_chase_started());
+    assert!(s.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
+        total_sec: 12.0,
+        breakdown: None,
+    }));
+    s.toggle_pablo_manual();
+    assert_eq!(s.chase_timer.history[0].total_sec, 12.0);
+}
+
+#[test]
+fn missing_generic_hud_does_not_end_an_active_pablo_chase() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut s = SharedRuntime::new(Config::default(), root, MapCatalog::load(root), None);
+    let start = Instant::now();
+    s.note_hud_visibility(true, start);
+    s.chase_detector.in_chase = true;
+    assert!(s.chase_timer.on_chase_started_at(start));
+
+    s.note_hud_visibility(false, start + Duration::from_secs(1));
+    s.note_hud_visibility(false, start + Duration::from_secs(15));
+    assert!(s.chase_detector.in_chase && s.chase_timer.running);
+    assert!(s.match_state.pablo_clear_due_at.is_none());
+
+    s.chase_detector.reset();
+    assert!(s.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
+        total_sec: 15.0,
+        breakdown: None,
+    }));
+    let after_chase = start + Duration::from_secs(16);
+    s.note_hud_visibility(false, after_chase);
+    s.note_hud_visibility(true, after_chase + Duration::from_secs(2));
+    assert!(s.match_state.pablo_clear_due_at.is_none());
+    assert_eq!(s.chase_timer.history[0].total_sec, 15.0);
+}
+
+#[test]
+fn disabled_map_overlay_still_cleans_up_previous_match_on_new_map_intro() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cfg = Config {
+        map: crate::config::OverlayPos { enabled: false, ..Config::default().map },
+        map_auto_detect: true,
+        ..Config::default()
+    };
+    let mut s = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
+    let t0 = Instant::now();
+    s.note_hud_visibility(true, t0);
+    s.ds.trigger_manual(0);
+    assert!(s.chase_timer.on_chase_started_at(t0));
+    assert!(s.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
+        total_sec: 18.0,
+        breakdown: None,
+    }));
+    assert!(!s.needs_intro_cleanup_probe());
+
+    s.note_hud_visibility(false, t0 + Duration::from_secs(1));
+    assert!(s.needs_intro_cleanup_probe());
+    let intro_at = t0 + Duration::from_secs(5);
+    assert!(s.is_new_match_intro(intro_at));
+
+    s.confirm_new_map_intro(intro_at);
+    assert!(!s.cfg.map.enabled);
+    assert!(!s.ds.any_active());
+    assert!(!s.chase_timer.has_recorded_data());
+    assert!(!s.needs_intro_cleanup_probe());
+}
+
+#[test]
+fn missed_endgame_still_probes_and_recognizes_next_match_after_hud_returns() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = Config::default();
+    cfg.map.enabled = true;
+    cfg.map_auto_detect = true;
+    let mut s = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
+    let t0 = Instant::now();
+
+    // Match 1: HUD visible and map detected; endgame OCR never fires.
+    s.note_hud_visibility(true, t0);
+    s.match_state.map_observed_at = Some(t0);
+    s.match_state.map_read_for_match = true;
+    assert!(!s.has_recent_new_match_gap(t0 + Duration::from_secs(1)));
+
+    // Lobby + loading screen between Match 1 and Match 2 (HUD absent for 40s).
+    s.note_hud_visibility(false, t0 + Duration::from_secs(2));
+    // Match 2 starts: 4-survivor HUD appears BEFORE intro title finishes fading out.
+    let hud_back = t0 + Duration::from_secs(42);
+    s.note_hud_visibility(true, hud_back);
+    assert!(s.match_state.hud_absent_since().is_none());
+
+    // 3s after HUD appeared, map intro banner is still visible on screen.
+    let intro_at = hud_back + Duration::from_secs(3);
+    assert!(s.has_recent_new_match_gap(intro_at), "must keep probing map intro after HUD gap");
+    assert!(s.is_new_match_intro(intro_at), "must classify post-gap intro as a new match");
+
+    // Once Match 2 intro is confirmed, probing stops immediately.
+    s.confirm_new_map_intro(intro_at);
+    s.match_state.map_observed_at = Some(intro_at);
+    s.match_state.map_read_for_match = true;
+    assert!(!s.has_recent_new_match_gap(intro_at + Duration::from_secs(1)));
+    assert!(!s.is_new_match_intro(intro_at + Duration::from_secs(1)));
+}
+
+#[test]
+fn mode_profile_runtime_switch_pauses_timers_clears_hex_and_cycles_via_hotkey() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut s = SharedRuntime::new(Config::default(), root, MapCatalog::load(root), None);
+    // Start actively running 1v1 timer, then switch to PublicSurvivor -> 1v1 must pause cleanly.
+    s.apply_mode_profile(ModeProfileId::OneVOne);
+    s.timer.main_toggle(false, 0);
+    assert_eq!(s.timer.state, OneVOneState::Running);
+
+    s.apply_mode_profile(ModeProfileId::PublicSurvivor);
+    assert_eq!(s.cfg.active_profile, Some(ModeProfileId::PublicSurvivor));
+    assert_eq!(s.timer.state, OneVOneState::Paused);
+    assert!(!s.cfg.timer.enabled && s.cfg.chase_timer.enabled && s.cfg.tp_enabled && s.cfg.pablo_hex_tracker);
+
+    // Activate Pablo chase and verify cycling via next_mode_profile_id -> PublicKiller stops Pablo & bumps tp gen.
+    s.chase_timer.toggle_manual();
+    assert!(s.chase_timer.running);
+    let tp_gen_before = s.tp.generation();
+    let next = s.cfg.next_mode_profile_id();
+    assert_eq!(next, ModeProfileId::PublicKiller);
+    s.apply_mode_profile(next);
+    assert!(!s.chase_timer.running);
+    assert!(!s.cfg.chase_timer.enabled && !s.cfg.tp_enabled && s.cfg.streak.enabled && s.cfg.crosshair.enabled);
+    assert!(s.tp.generation() > tp_gen_before);
+
+    // Cycle through OneVOne -> Stream -> back to PublicSurvivor.
+    let next = s.cfg.next_mode_profile_id();
+    assert_eq!(next, ModeProfileId::OneVOne);
+    s.apply_mode_profile(next);
+    let next = s.cfg.next_mode_profile_id();
+    assert_eq!(next, ModeProfileId::Stream);
+    s.apply_mode_profile(next);
+    assert!(!s.cfg.map.enabled && s.cfg.streak.enabled && s.cfg.chase_timer.enabled && !s.cfg.exclude_from_capture);
+    assert_eq!(s.cfg.next_mode_profile_id(), ModeProfileId::PublicSurvivor);
+}
+
+#[test]
+fn endgame_multi_button_ocr_priority_queue_lobby_bloodweb_and_early_tab_perks() {
+    // 1. Multi-word endgame/lobby OCR lines must match cleanly while sentences stay rejected.
+    for hit in [
+        "SPECTATE   CONTINUE",
+        "НАБЛЮДАТЬ ПРОДОЛЖИТЬ",
+        "ГОТОВО",
+        "ОТМЕНИТЬ",
+        "BLOODWEB",
+        "КРОВАВАЯ ПАУТИНА",
+        "НАЙТИ МАТЧ",
+        "FIND MATCH",
+        "[ESC] LEAVE MATCH",
+    ] {
+        assert!(is_endgame_ocr(&[hit.into()]), "expected endgame/lobby match for {hit:?}");
+    }
+    for miss in [
+        "Continue repairing the generator",
+        "Ready to rescue survivor",
+        "MacMillan Estate",
+    ] {
+        assert!(!is_endgame_ocr(&[miss.into()]), "must not false-match {miss:?}");
+    }
+
+    // 2. Priority OCR worker must execute Endgame ahead of queued Map probes (no starvation!).
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = Config::default();
+    cfg.map.enabled = true;
+    cfg.map_auto_hide_endgame = true;
+    cfg.map_hidden = false;
+    cfg.tp_enabled = true;
+    let mut rt = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
+    rt.loaded_map = Some(LoadedMapImage {
+        file_path: "maps/Hens333/MacMillan/Coal Tower.webp".into(),
+        md5: None,
+        creator: "Hens333".into(),
+        title: "Coal Tower".into(),
+        picture: image::RgbaImage::new(8, 8).into(),
+    });
+    let img = image::open(root.join("tests/fixtures/teammate-perks/pair02.png")).unwrap().to_rgba8();
+    let mut bgra = img.into_raw();
+    for p in bgra.chunks_exact_mut(4) { p.swap(0, 2); }
+    let frame_a = Frame::from_bgra(1920, 1080, bgra);
+    rt.tp.update_hud_portraits(&frame_a, 100, [false; 4]);
+    assert!(rt.tp.try_read_tab_scoreboard(&frame_a, 100));
+    let shared = Arc::new(RwLock::new(rt));
+
+    let (block_tx, block_rx) = std::sync::mpsc::channel::<()>();
+    let (order_tx, order_rx) = std::sync::mpsc::channel::<u32>();
+    let ocr_tx = spawn_ocr_worker_with(shared.clone(), egui::Context::default(), move |_, _| {
+        move |f: &Frame, _| {
+            if f.width == 10 {
+                let _ = order_tx.send(10);
+                let _ = block_rx.recv();
+                Vec::new()
+            } else if f.width == 11 {
+                let _ = order_tx.send(11);
+                vec!["НАБЛЮДАТЬ ПРОДОЛЖИТЬ".into()]
+            } else {
+                let _ = order_tx.send(f.width);
+                Vec::new()
+            }
+        }
+    });
+    let mut force = false;
+    let epoch = { let s = shared.read_or_recover(); (s.match_state.epoch, s.vision_revision) };
+    // Job 1 (width 10) blocks worker while we enqueue Map (width 12) BEFORE Endgame (width 11).
+    assert!(queue_map_ocr(&ocr_tx, Frame::from_bgra(10, 10, vec![0; 400]), 0, 0, epoch, &mut force).unwrap());
+    assert_eq!(order_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 10);
+    assert!(queue_map_ocr(&ocr_tx, Frame::from_bgra(12, 12, vec![0; 576]), 0, 0, epoch, &mut force).unwrap());
+    queue_endgame_sample(&ocr_tx, Frame::from_bgra(11, 11, vec![0; 484]), 0, epoch);
+    block_tx.send(()).unwrap();
+    // Endgame (width 11) MUST run ahead of queued Map (width 12)!
+    assert_eq!(order_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 11);
+    assert_eq!(order_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 12);
+    {
+        let s = shared.read_or_recover();
+        assert!(s.cfg.map_hidden, "Endgame OCR must hide map even when Map probes were queued ahead of it");
+        assert!(!s.tp.has_match_perks(), "Endgame OCR must clear teammate perks");
+    }
+
+    // 3. Lobby Bloodweb cleanup clears lingering map & perks immediately!
+    {
+        let mut s = shared.write_or_recover();
+        s.cfg.map_hidden = false;
+        s.tp.update_hud_portraits(&frame_a, 100, [false; 4]);
+        assert!(s.tp.try_read_tab_scoreboard(&frame_a, 100));
+        assert!(s.cleanup_for_lobby_or_endgame(Instant::now(), "Обнаружено лобби (Кровавая паутина)"));
+        assert!(s.cfg.map_hidden && !s.tp.has_match_perks());
+    }
+
+    // 4. `confirm_new_map_intro` preserves perks read AFTER the intro timestamp!
+    {
+        let mut s = shared.write_or_recover();
+        let t_intro = Instant::now();
+        s.tp.update_hud_portraits(&frame_a, 100, [false; 4]);
+        assert!(s.tp.try_read_tab_scoreboard(&frame_a, 100));
+        s.match_state.tp_last_tab_at = Some(t_intro + Duration::from_millis(500));
+        s.confirm_new_map_intro(t_intro);
+        assert!(
+            s.tp.has_match_perks(),
+            "perks read AFTER new match intro must NOT be wiped by delayed map intro OCR!"
+        );
+    }
+}
+
+#[test]
+fn lobby_cleanup_clears_all_overlays_and_marks_confirmed_lobby() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut s = SharedRuntime::new(Config::default(), root, MapCatalog::load(root), None);
+    s.cfg.map.enabled = true;
+    s.cfg.map_auto_hide_endgame = true;
+    s.cfg.map_hidden = false;
+    s.cfg.ds.enabled = true;
+    s.cfg.ds_always_show_slots = true;
+    s.cfg.chase_timer.enabled = true;
+    s.cfg.timer.enabled = true;
+    s.cfg.timer_auto_mode = true;
+    s.loaded_map = Some(LoadedMapImage {
+        file_path: "ormond.png".into(),
+        creator: "Hens333".into(),
+        title: "Mount Ormond Resort".into(),
+        md5: None,
+        picture: image::RgbaImage::new(16, 16).into(),
+    });
+    let now = Instant::now();
+    s.note_hud_visibility(true, now);
+    assert!(!s.match_state.is_confirmed_lobby());
+    assert!(s.timer.auto_arm_if_ready(now));
+    s.ds.trigger_manual(0);
+    assert!(s.ds.has_visible_state());
+    assert!(s.chase_timer.on_chase_started());
+    assert!(s.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
+        total_sec: 22.5,
+        breakdown: None,
+    }));
+
+    // Lobby/endgame cleanup must clear DS, 1v1 auto-round, map, and set confirmed_lobby = true
+    assert!(s.cleanup_for_lobby_or_endgame(now + Duration::from_secs(5), "Матч завершён (HUD скрыт)"));
+    assert!(s.match_state.is_confirmed_lobby());
+    assert!(!s.is_lobby_ocr_clear_for_1v1());
+    assert!(s.cfg.map_hidden && s.cfg.map_auto_hidden);
+    assert!(!s.ds.has_visible_state());
+    assert_eq!(s.timer.state, OneVOneState::Idle);
+    assert!(s.match_state.pablo_clear_due_at.is_some());
+}
+
+#[test]
+fn lobby_ocr_clear_gate_blocks_1v1_until_verified_and_clears_on_lobby_button() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = Config::default();
+    cfg.timer.enabled = true;
+    cfg.timer_auto_mode = true;
+    let s = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
+    // Frame 0 in DBD (before bottom-right Lobby OCR has confirmed non-lobby): MUST NOT be clear!
+    assert!(!s.is_lobby_ocr_clear_for_1v1());
+    let shared = Arc::new(RwLock::new(s));
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<u32>();
+    let ocr_tx = spawn_ocr_worker_with(shared.clone(), egui::Context::default(), move |_, _| {
+        move |f: &Frame, _| {
+            let out = match f.width {
+                10 => vec!["PLAY +100%".into()],
+                11 => vec!["ИГРАТЬ".into()],
+                12 => vec!["40".into()], // in-match perk cooldown digit — NOT a lobby button!
+                _ => Vec::new(),
+            };
+            let _ = done_tx.send(f.width);
+            out
+        }
+    });
+
+    // 1. Killer Lobby with incentive badge ("PLAY +100%"): sets confirmed_lobby, cancels Armed, NOT clear!
+    {
+        let mut s = shared.write_or_recover();
+        s.timer.arm();
+        assert_eq!(s.timer.state, OneVOneState::Armed);
+    }
+    let epoch0 = { let s = shared.read_or_recover(); (s.match_state.epoch, s.vision_revision) };
+    queue_endgame_sample(&ocr_tx, Frame::from_bgra(10, 10, vec![0; 400]), 0, epoch0);
+    assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 10);
+    std::thread::sleep(Duration::from_millis(20));
+    let epoch_after_lobby1 = {
+        let s = shared.read_or_recover();
+        assert!(s.match_state.is_confirmed_lobby());
+        assert!(!s.is_lobby_ocr_clear_for_1v1());
+        assert_eq!(s.timer.state, OneVOneState::Idle, "Lobby PLAY button must disarm 1v1");
+        assert_ne!(s.match_state.epoch, epoch0.0);
+        (s.match_state.epoch, s.vision_revision)
+    };
+
+    // 2. Repeated idle Lobby tick ("ИГРАТЬ") must NOT spam match_epoch once already confirmed_lobby!
+    queue_endgame_sample(&ocr_tx, Frame::from_bgra(11, 11, vec![0; 484]), 0, epoch_after_lobby1);
+    assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 11);
+    std::thread::sleep(Duration::from_millis(20));
+    {
+        let s = shared.read_or_recover();
+        assert!(s.match_state.is_confirmed_lobby());
+        assert!(!s.is_lobby_ocr_clear_for_1v1());
+        assert_eq!(s.match_state.epoch, epoch_after_lobby1.0, "idle Lobby ticks must not spam advance_match");
+    }
+
+    // 2b. Negative OCR while still in confirmed Lobby (e.g. Bloodweb/Store) MUST NOT clear gate!
+    queue_endgame_sample(&ocr_tx, Frame::from_bgra(12, 12, vec![0; 576]), 0, epoch_after_lobby1);
+    assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 12);
+    std::thread::sleep(Duration::from_millis(20));
+    {
+        let mut s = shared.write_or_recover();
+        assert!(!s.is_lobby_ocr_clear_for_1v1(), "negative OCR in confirmed Lobby must NOT allow 1v1");
+        // Match HUD loads -> exits Lobby into InMatch!
+        s.note_hud_visibility(true, Instant::now());
+    }
+
+    // 3. In-match bottom-right frame (perk cooldown "40", no lobby words): verifies clear for 1v1!
+    queue_endgame_sample(&ocr_tx, Frame::from_bgra(12, 12, vec![0; 576]), 0, epoch_after_lobby1);
+    assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 12);
+    std::thread::sleep(Duration::from_millis(20));
+    {
+        let mut s = shared.write_or_recover();
+        assert!(s.is_lobby_ocr_clear_for_1v1(), "non-lobby bottom-right OCR must allow 1v1");
+        s.advance_match();
+        assert!(!s.is_lobby_ocr_clear_for_1v1(), "advance_match must invalidate prior match lobby-clear stamp");
+    }
+}
+
+#[test]
+fn match_c_missed_endgame_intro_cleans_up_after_match_b_endgame() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = Config::default();
+    cfg.map.enabled = true;
+    cfg.map_auto_detect = true;
+    cfg.map_auto_hide_endgame = true;
+    cfg.ds.enabled = true;
+    let mut s = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
+    let t0 = Instant::now();
+
+    // Match A -> clean Endgame OCR into Lobby (sets prev_epoch_map_grace)
+    s.note_hud_visibility(true, t0);
+    s.ds.trigger_manual(0);
+    assert!(s.enter_lobby_and_cleanup(t0 + Duration::from_secs(10), LobbyReason::EndgameOcr, "End A"));
+    assert!(s.match_state.is_confirmed_lobby());
+    let ep_b = s.match_state.epoch;
+
+    // Match B starts -> HUD visible -> DS active -> Match B endgame is MISSED!
+    s.note_hud_visibility(true, t0 + Duration::from_secs(20));
+    s.ds.trigger_manual(1);
+    s.match_state.map_observed_at = Some(t0 + Duration::from_secs(19));
+    s.match_state.map_read_for_match = true;
+
+    // HUD absent for 5s -> Match C intro arrives
+    s.note_hud_visibility(false, t0 + Duration::from_secs(90));
+    let intro_c = t0 + Duration::from_secs(95);
+    assert!(s.is_new_match_intro(intro_c), "Bug 1 regression: Match C intro MUST be detected!");
+    s.confirm_new_map_intro(intro_c);
+    assert_eq!(s.match_state.epoch, ep_b + 1);
+    assert!(!s.ds.has_any_match_state(), "Match B DS must be cleared on Match C intro");
+}
+
+#[test]
+fn lobby_cleanup_wipes_ds_used_and_portraits_and_profile_switch_disarms_1v1() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let image = image::open(root.join("tests/fixtures/teammate-perks/pair02.png"))
+        .unwrap()
+        .to_rgba8();
+    let (w, h) = image.dimensions();
+    let mut bgra = image.into_raw();
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    let frame = Frame::from_bgra(w, h, bgra);
+
+    let mut cfg = Config::default();
+    cfg.timer.enabled = true;
+    cfg.timer_auto_mode = true;
+    cfg.pablo_hex_tracker = true;
+    let mut s = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
+    // Populate ONLY spent `ds_used` + cached HUD portraits (no active DS timer, no Tab perks)
+    s.ds.mark_ds_used_for_test(2);
+    s.tp.update_hud_portraits(&frame, 100, [false; 4]);
+    assert!(s.ds.has_any_match_state());
+    assert!(s.tp.has_any_match_state());
+
+    assert!(s.enter_lobby_and_cleanup(Instant::now(), LobbyReason::EndgameOcr, "Lobby"));
+    assert!(!s.ds.has_any_match_state(), "Bug 5 regression: spent ds_used must clear in Lobby");
+    assert!(!s.tp.has_any_match_state(), "Bug 5 regression: cached hud_portraits must clear in Lobby");
+
+    // Profile switch disabling 1v1 + Hex must disarm OneVOneState::Armed AND bump hex_revision
+    s.cfg.timer.enabled = true;
+    s.cfg.pablo_hex_tracker = true;
+    s.timer.arm();
+    assert_eq!(s.timer.state, OneVOneState::Armed);
+    let prev_hex_rev = s.hex_revision;
+    s.cfg.timer.enabled = false;
+    s.cfg.pablo_hex_tracker = false;
+    s.sync_runtime_after_profile_change(false, true, false, true);
+    assert_eq!(s.timer.state, OneVOneState::Idle, "Bug 8 regression: profile switch must disarm Armed 1v1");
+    assert_ne!(s.hex_revision, prev_hex_rev, "Bug 8 regression: profile switch must bump hex_revision");
+}
+
+#[test]
+fn manual_ocr_rearms_on_generation_change_and_auto_map_jobs_coalesce() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = Config::default();
+    cfg.map.enabled = true;
+    cfg.map_auto_detect = true;
+    let s = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
+    let gen0 = s.map_requests.generation;
+    let epoch0 = (s.match_state.epoch, s.vision_revision);
+    let shared = Arc::new(RwLock::new(s));
+
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel::<u32>();
+    let (block_tx, block_rx) = std::sync::mpsc::channel::<()>();
+    let ocr_tx = spawn_ocr_worker_with(shared.clone(), egui::Context::default(), move |_, _| {
+        move |f: &Frame, _| {
+            let _ = seen_tx.send(f.width);
+            if f.width == 10 {
+                let _ = block_rx.recv();
+            }
+            Vec::new()
+        }
+    });
+
+    // 1. Block worker on manual Ctrl+F8 (width 10); bump map_requests.generation while OCR runs -> must re-arm force_ocr_now!
+    let mut manual = true;
+    assert!(queue_map_ocr(&ocr_tx, Frame::from_bgra(10, 10, vec![0; 400]), 0, gen0, epoch0, &mut manual).unwrap());
+    assert_eq!(seen_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 10);
+    // Queue 3 automatic Map probes (widths 11, 12, 13) while worker is blocked -> must coalesce to width 13 only!
+    let mut auto = false;
+    assert!(queue_map_ocr(&ocr_tx, Frame::from_bgra(11, 11, vec![0; 484]), 0, gen0, epoch0, &mut auto).unwrap());
+    assert!(queue_map_ocr(&ocr_tx, Frame::from_bgra(12, 12, vec![0; 576]), 0, gen0, epoch0, &mut auto).unwrap());
+    assert!(queue_map_ocr(&ocr_tx, Frame::from_bgra(13, 13, vec![0; 676]), 0, gen0, epoch0, &mut auto).unwrap());
+    shared.write_or_recover().map_requests.begin();
+    block_tx.send(()).unwrap();
+
+    assert_eq!(
+        seen_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        13,
+        "Bug 8 regression: queued automatic Map probes must coalesce to freshest frame (13)!"
+    );
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(
+        shared.read_or_recover().force_ocr_now,
+        "Bug 8 regression: manual Ctrl+F8 must re-arm force_ocr_now when generation changes mid-OCR!"
+    );
+}
+
+#[test]
+fn toggle_pablo_manual_resets_chase_detector_when_stopping_active_chase() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut s = SharedRuntime::new(Config::default(), root, MapCatalog::load(root), None);
+    s.chase_timer.on_chase_started();
+    s.chase_detector.in_chase = true;
+    assert!(s.chase_timer.running && s.chase_detector.in_chase);
+    s.toggle_pablo_manual();
+    assert!(!s.chase_timer.running);
+    assert!(
+        !s.chase_detector.in_chase,
+        "manual Pablo stop must reset ChaseDetector so it cannot later record a duplicate auto-stop"
+    );
+}

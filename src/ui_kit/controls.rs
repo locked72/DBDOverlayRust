@@ -1,0 +1,737 @@
+use std::ops::RangeInclusive;
+
+use eframe::egui;
+use egui::emath::GuiRounding;
+use egui::{Align, Color32, CornerRadius, Layout, Margin, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
+
+use super::surfaces::{glass_drop_optical, glass_surface, lerp_color, step_spring, step_spring_unit};
+use super::theme::{font_medium, text_medium, ui_palette};
+use super::*;
+
+/// Smooth Material 3 Expressive / Apple Liquid Glass pill toggle switch
+pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> Response {
+    let palette = ui_palette(ui);
+    let desired_size = Vec2::new(38.0, 21.0);
+    let (rect, mut response) = ui.allocate_exact_size(desired_size, Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *on, ""));
+
+    if ui.is_rect_visible(rect) {
+        let how_on = ui.ctx().animate_bool_with_time(response.id, *on, if palette.glass { 0.19 } else { 0.15 });
+        let painter = ui.painter();
+        let rect = rect.round_to_pixels(painter.pixels_per_point());
+        let radius = rect.height() * 0.5;
+        let pressed = response.is_pointer_button_down_on();
+        let (track, outline, knob) = if palette.glass {
+            glass_switch_colors(response.enabled(), response.hovered(), pressed, how_on)
+        } else {
+            (
+                lerp_color(
+                    if response.hovered() { Color32::from_rgb(44, 51, 65) } else { Color32::from_rgb(36, 42, 54) },
+                    if response.hovered() { Color32::from_rgb(186, 212, 255) } else { palette.accent },
+                    how_on,
+                ),
+                lerp_color(Color32::from_rgb(84, 94, 114), palette.accent, how_on),
+                lerp_color(Color32::from_rgb(142, 152, 172), palette.accent_text, how_on),
+            )
+        };
+        let rounding = CornerRadius::same(radius.round() as u8);
+        if palette.glass { crate::glass_scene::control(ui,rect,radius); }
+        let edge = Stroke::new(if palette.glass { 1.0_f32 } else { 1.25_f32 }, outline);
+        painter.rect(rect, rounding, track, edge, StrokeKind::Inside);
+        if response.has_focus() {
+            painter.rect_stroke(rect.expand(2.0), CornerRadius::same(rounding.nw + 2),
+                Stroke::new(1.0_f32, palette.accent), StrokeKind::Outside);
+        }
+
+        let center_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
+        let center = Pos2::new(center_x, rect.center().y);
+        // Material 3 Expressive thumb expands smoothly from 5.6px (OFF) to 7.6px (ON)!
+        let knob_radius = if palette.glass {
+            radius - if pressed { 3.8 } else { 3.0 }
+        } else {
+            egui::lerp(5.6..=7.6, how_on) + if pressed { 0.8 } else { 0.0 }
+        };
+        if palette.glass && response.enabled() {
+            painter.circle_filled(center + egui::vec2(0.0, 0.75), knob_radius, Color32::from_black_alpha(72));
+        }
+        if palette.glass && response.enabled() {
+            let press = ui.ctx().animate_bool_with_time(response.id.with("drop"), pressed, 0.14);
+            let travel = 4.0 * how_on * (1.0 - how_on);
+            let lift = (press.max(travel * 1.15)).clamp(0.0, 1.0);
+            let size = egui::vec2(
+                2.0 * knob_radius + 6.0 * travel + 5.5 * press,
+                2.0 * knob_radius - 1.2 * travel + 3.2 * press,
+            );
+            glass_drop_optical(ui, Rect::from_center_size(center, size), knob, lift);
+        } else {
+            painter.circle_filled(center, knob_radius, knob);
+        }
+
+    }
+
+    response
+}
+
+
+/// Resolve switch colors before painting. The knob keeps contrast with the
+/// track throughout the animation and does not inherit the global accent fill.
+pub(super) fn glass_switch_colors(enabled: bool, hover: bool, pressed: bool, t: f32) -> (Color32, Color32, Color32) {
+    let (off, on, edge_off, edge_on, knob) = match (enabled, pressed, hover) {
+        (false, _, _) => ([43, 46, 53], [58, 71, 83], [82, 88, 98], [91, 109, 123], [151, 158, 168]),
+        (true, true, _) => ([37, 42, 51], [47, 81, 105], [119, 130, 143], [118, 163, 193], [218, 227, 236]),
+        (true, false, true) => ([55, 61, 71], [60, 101, 133], [128, 138, 151], [146, 185, 210], [247, 250, 254]),
+        (true, false, false) => ([44, 49, 59], [49, 89, 120], [97, 108, 121], [120, 166, 195], [232, 240, 248]),
+    };
+    let rgb = |[r, g, b]: [u8; 3]| Color32::from_rgb(r, g, b);
+    (lerp_color(rgb(off), rgb(on), t), lerp_color(rgb(edge_off), rgb(edge_on), t), rgb(knob))
+}
+
+/// Clean two-column setting row: label + optional hotkey badge + optional hint on left, custom control on right
+pub fn setting_row(
+    ui: &mut Ui,
+    label: &str,
+    hint: Option<&str>,
+    hotkey: Option<&str>,
+    add_right: impl FnOnce(&mut Ui),
+) {
+    let palette = ui_palette(ui);
+    ui.horizontal(|ui| {
+        ui.set_min_height(28.0);
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(text_medium(label, 13.5, palette.text));
+                if let Some(hk) = hotkey {
+                    kbd(ui, hk);
+                }
+            });
+            if let Some(h) = hint {
+                ui.label(RichText::new(h).size(12.0).color(palette.muted));
+            }
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            add_right(ui);
+        });
+    });
+}
+
+/// Setting row with right-aligned smooth toggle switch
+pub fn setting_toggle_row(
+    ui: &mut Ui,
+    label: &str,
+    hint: Option<&str>,
+    hotkey: Option<&str>,
+    val: &mut bool,
+) -> bool {
+    let mut changed = false;
+    setting_row(ui, label, hint, hotkey, |ui| {
+        if toggle_switch(ui, val).changed() {
+            changed = true;
+        }
+    });
+    changed
+}
+
+/// Compact toggle row for sidebars (left label, right switch) with guaranteed height and vertical centering
+#[allow(dead_code)]
+pub fn compact_toggle_row(ui: &mut Ui, label: &str, val: &mut bool) -> bool {
+    let palette = ui_palette(ui);
+    let mut changed = false;
+    let w = ui.available_width();
+    ui.allocate_ui_with_layout(
+        Vec2::new(w, 23.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.label(RichText::new(label).size(12.0).color(palette.secondary));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if toggle_switch(ui, val).changed() {
+                    changed = true;
+                }
+            });
+        },
+    );
+    changed
+}
+
+/// Visual tone for action/toggle pill buttons in the top command bar or sidebar
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SidebarBtnTone {
+    Neutral,
+    ActiveAccent,
+    ActiveOk,
+    ActiveWarn,
+}
+
+/// Compact auto-width pill button for the top command bar with crisp hover/active tones
+/// and optional glowing status dot (works in both Google UI and Liquid Glass).
+pub fn topbar_pill_button(
+    ui: &mut Ui,
+    label: &str,
+    tone: SidebarBtnTone,
+    height: f32,
+    monospace: bool,
+) -> Response {
+    let palette = ui_palette(ui);
+    let font = if monospace {
+        egui::FontId::monospace(11.5)
+    } else {
+        font_medium(11.6)
+    };
+    let galley_w = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font.clone(), palette.text).size().x);
+    let has_dot = tone != SidebarBtnTone::Neutral;
+    let pad_x = if monospace { 9.0 } else { 10.0 };
+    let total_w = (galley_w + pad_x * 2.0 + if has_dot { 10.0 } else { 0.0 }).ceil().max(34.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let active_press = resp.is_pointer_button_down_on();
+        let (fill, stroke_col, text_col, dot_col) = match tone {
+            SidebarBtnTone::Neutral => (
+                if active_press {
+                    palette.active
+                } else if hovered {
+                    palette.hover
+                } else {
+                    palette.control
+                },
+                if hovered || active_press { palette.strong_border } else { palette.border },
+                if hovered || active_press { palette.text } else { palette.secondary },
+                None,
+            ),
+            SidebarBtnTone::ActiveAccent => (
+                if hovered {
+                    Color32::from_rgb(36, 64, 102)
+                } else {
+                    palette.active
+                },
+                palette.strong_border,
+                palette.accent_on_container,
+                Some(palette.accent),
+            ),
+            SidebarBtnTone::ActiveOk => (
+                if hovered { Color32::from_rgb(20, 52, 42) } else { Color32::from_rgb(16, 40, 32) },
+                Color32::from_rgb(44, 122, 92),
+                STATUS_OK,
+                Some(STATUS_OK),
+            ),
+            SidebarBtnTone::ActiveWarn => (
+                if hovered { Color32::from_rgb(52, 40, 20) } else { Color32::from_rgb(38, 30, 16) },
+                Color32::from_rgb(118, 86, 30),
+                STATUS_WARN,
+                Some(STATUS_WARN),
+            ),
+        };
+        let radius = f32::from(R_CONTROL);
+        let rounding = CornerRadius::same(R_CONTROL);
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            rounding,
+            fill,
+            if tone == SidebarBtnTone::Neutral && !hovered && !palette.glass {
+                Stroke::new(1.0_f32, palette.border)
+            } else {
+                Stroke::new(1.0_f32, stroke_col)
+            },
+            StrokeKind::Inside,
+        );
+        if palette.glass {
+            crate::glass_scene::control(ui, rect, radius);
+            if hovered || tone != SidebarBtnTone::Neutral {
+                painter.add(glass_surface(ui, rect, radius));
+            }
+        }
+        if let Some(dot) = dot_col {
+            let galley = painter.layout_no_wrap(label.to_owned(), font, text_col);
+            let content_w = 10.0 + galley.size().x;
+            let start_x = rect.center().x - content_w * 0.5;
+            painter.circle_filled(Pos2::new(start_x + 3.0, rect.center().y), 2.8, dot);
+            painter.galley(
+                Pos2::new(start_x + 10.0, rect.center().y - galley.size().y * 0.5),
+                galley,
+                text_col,
+            );
+        } else {
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, font, text_col);
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Full-width sidebar action button with guaranteed horizontally & vertically centered text,
+/// subtle glass specular bevel in Liquid Glass, and crisp hover/active states.
+#[allow(dead_code)]
+pub fn sidebar_action_button(ui: &mut Ui, label: &str, tone: SidebarBtnTone, height: f32) -> Response {
+    let palette = ui_palette(ui);
+    let w = ui.available_width().max(40.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let active_press = resp.is_pointer_button_down_on();
+        let (fill, stroke_col, text_col, dot_col) = match tone {
+            SidebarBtnTone::Neutral => (
+                if active_press {
+                    palette.active
+                } else if hovered {
+                    palette.hover
+                } else {
+                    palette.control
+                },
+                if hovered || active_press { palette.strong_border } else { palette.border },
+                if hovered || active_press { palette.text } else { palette.secondary },
+                None,
+            ),
+            SidebarBtnTone::ActiveAccent => (
+                palette.active,
+                palette.strong_border,
+                palette.accent_on_container,
+                Some(palette.accent),
+            ),
+            SidebarBtnTone::ActiveOk => (
+                if hovered { Color32::from_rgb(20, 50, 40) } else { Color32::from_rgb(16, 40, 32) },
+                Color32::from_rgb(42, 118, 90),
+                STATUS_OK,
+                Some(STATUS_OK),
+            ),
+            SidebarBtnTone::ActiveWarn => (
+                if hovered { Color32::from_rgb(48, 37, 19) } else { Color32::from_rgb(38, 30, 16) },
+                Color32::from_rgb(112, 82, 28),
+                STATUS_WARN,
+                Some(STATUS_WARN),
+            ),
+        };
+        let radius = f32::from(R_CONTROL);
+        let rounding = CornerRadius::same(R_CONTROL);
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            rounding,
+            fill,
+            if tone == SidebarBtnTone::Neutral && !hovered && !palette.glass {
+                Stroke::NONE
+            } else {
+                Stroke::new(1.0_f32, stroke_col)
+            },
+            StrokeKind::Inside,
+        );
+        if palette.glass {
+            crate::glass_scene::control(ui, rect, radius);
+            if hovered || tone != SidebarBtnTone::Neutral {
+                painter.add(glass_surface(ui, rect, radius));
+            }
+        }
+        let font = font_medium(11.8);
+        let clip = rect.shrink2(Vec2::new(8.0, 2.0));
+        let clipped = painter.with_clip_rect(clip);
+        if let Some(dot) = dot_col {
+            let galley = clipped.layout_no_wrap(label.to_owned(), font.clone(), text_col);
+            let total_w = 11.0 + galley.size().x;
+            let start_x = (rect.center().x - total_w * 0.5).max(clip.left());
+            clipped.circle_filled(Pos2::new(start_x + 3.0, rect.center().y), 3.0, dot);
+            clipped.galley(
+                Pos2::new(start_x + 11.0, rect.center().y - galley.size().y * 0.5),
+                galley,
+                text_col,
+            );
+        } else {
+            clipped.text(rect.center(), egui::Align2::CENTER_CENTER, label, font, text_col);
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Unified Segmented Control with strict concentric corners (outer 8px, 2px pad, inner 6px)
+pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, current: &mut T, options: &[(&str, T)]) -> bool {
+    let index = options.iter().position(|(_, value)| current == value);
+    if let Some(next) = segment_choice_sized(ui, index, options, 24.0, 0.0, 12.0, 2, (R_CONTAINER, R_CONTAINER), (R_CONTROL, R_CONTROL), Vec2::new(10.0, 4.0)) {
+        *current = options[next].1;
+        return true;
+    }
+    false
+}
+
+/// Compact Segmented Control sized to align cleanly with compact rows (outer 7px, 2px pad, inner 5px)
+#[allow(dead_code)]
+pub fn compact_segmented<T: PartialEq + Copy>(ui: &mut Ui, current: &mut T, options: &[(&str, T)]) -> bool {
+    let index = options.iter().position(|(_, value)| current == value);
+    if let Some(next) = segment_choice_sized(ui, index, options, 18.0, 26.0, 11.0, 2, (R_NAV, R_NAV), (5, 5), Vec2::new(6.0, 1.0)) {
+        *current = options[next].1;
+        return true;
+    }
+    false
+}
+
+pub fn segmented_str(ui: &mut Ui, current: &mut String, options: &[(&str, &str)]) -> bool {
+    let index = options.iter().position(|(_, value)| current == value);
+    if let Some(next) = segment_choice_sized(ui, index, options, 24.0, 0.0, 12.0, 2, (R_CONTAINER, R_CONTAINER), (R_CONTROL, R_CONTROL), Vec2::new(10.0, 4.0)) {
+        *current = options[next].1.to_owned();
+        return true;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn segment_choice_sized<T>(
+    ui: &mut Ui,
+    current: Option<usize>,
+    options: &[(&str, T)],
+    btn_h: f32,
+    min_btn_w: f32,
+    font_size: f32,
+    frame_pad: i8,
+    outer_r: (u8, u8),
+    inner_r: (u8, u8),
+    btn_pad: Vec2,
+) -> Option<usize> {
+    let palette = ui_palette(ui);
+    let mut choice = None;
+    let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
+    egui::Frame::new()
+        .fill(palette.track)
+        .stroke(Stroke::new(1.0_f32, palette.border))
+        .corner_radius(palette.radius(outer_r.0, outer_r.1))
+        .inner_margin(Margin::same(frame_pad))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().button_padding = btn_pad;
+            ui.horizontal(|ui| {
+                let lens_id = ui.next_auto_id().with("selection");
+                let use_gl_lens = palette.glass && crate::ui_lens_gl::is_available();
+                let layer = ui.painter().add(egui::Shape::Noop);
+                let mut selected_rect = None;
+                let mut option_rects: Vec<(usize, Rect)> = Vec::with_capacity(options.len());
+                let mut any_pressed = false;
+                for i in 0..options.len() {
+                    let idx = if rtl { options.len() - 1 - i } else { i };
+                    let selected = current == Some(idx);
+                    let text = if selected {
+                        text_medium(options[idx].0, font_size, palette.accent_on_container)
+                    } else {
+                        RichText::new(options[idx].0).size(font_size).color(palette.secondary)
+                    };
+                    let response = ui.add(egui::Button::new(text)
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(palette.radius(inner_r.0, inner_r.1)).min_size(Vec2::new(min_btn_w, btn_h)));
+                    if selected { selected_rect = Some(response.rect); }
+                    if response.is_pointer_button_down_on() { any_pressed = true; }
+                    if response.clicked() && !selected { choice = Some(idx); }
+                    option_rects.push((idx, response.rect));
+                }
+                // Anchor local spring X to the leftmost option rect (not `ui.max_rect().left()`)
+                // so RTL segmented controls never jump or stretch when the OS window resizes.
+                let origin = option_rects
+                    .iter()
+                    .map(|(_, r)| r.left())
+                    .fold(f32::INFINITY, f32::min);
+                let origin = if origin.is_finite() { origin } else { ui.max_rect().left() };
+                if !palette.glass {
+                    // Smooth Material 3 spring-gliding tonal pill in Google UI!
+                    if let Some(mut rect) = selected_rect {
+                        let target_l = rect.left() - origin;
+                        let target_r = rect.right() - origin;
+                        let (anim_l, _) = step_spring(ui.ctx(), lens_id.with("m3l"), target_l, 340.0, 28.0);
+                        let (anim_r, _) = step_spring(ui.ctx(), lens_id.with("m3r"), target_r, 340.0, 28.0);
+                        rect.min.x = origin + anim_l;
+                        rect.max.x = origin + anim_r;
+                        ui.painter().set(
+                            layer,
+                            egui::Shape::rect_filled(rect, CornerRadius::same(inner_r.0), palette.active),
+                        );
+                    }
+                }
+                if palette.glass {
+                    // Support iOS 26 drag-to-scrub across segmented options (hold & slide the magnifying droplet!).
+                    let scrub_id = lens_id.with("scrub");
+                    let was_scrubbing: bool = ui.ctx().data(|d| d.get_temp(scrub_id)).unwrap_or(false);
+                    let primary_down = ui.input(|i| i.pointer.primary_down());
+                    let pointer_pos = ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
+                    let scrubbing = (was_scrubbing && primary_down) || (any_pressed && primary_down);
+                    ui.ctx().data_mut(|d| d.insert_temp(scrub_id, scrubbing));
+
+                    let mut target_rect = selected_rect;
+                    if (scrubbing || was_scrubbing) && !option_rects.is_empty() {
+                        if let Some(pt) = pointer_pos {
+                            // Find the segment closest horizontally to the cursor.
+                            let &(hover_idx, hover_rect) = option_rects
+                                .iter()
+                                .min_by(|(_, a), (_, b)| {
+                                    let da = (pt.x - a.center().x).abs();
+                                    let db = (pt.x - b.center().x).abs();
+                                    da.total_cmp(&db)
+                                })
+                                .unwrap();
+                            if scrubbing {
+                                let track_min = option_rects.iter().map(|(_, r)| r.left()).fold(f32::INFINITY, f32::min);
+                                let track_max = option_rects.iter().map(|(_, r)| r.right()).fold(f32::NEG_INFINITY, f32::max);
+                                let w = hover_rect.width();
+                                let clamped_cx = pt.x.clamp(track_min + w * 0.5, (track_max - w * 0.5).max(track_min + w * 0.5));
+                                target_rect = Some(Rect::from_center_size(
+                                    Pos2::new(clamped_cx, hover_rect.center().y),
+                                    hover_rect.size(),
+                                ));
+                                if current != Some(hover_idx) {
+                                    choice = Some(hover_idx);
+                                }
+                            } else if was_scrubbing && !primary_down && current != Some(hover_idx) {
+                                choice = Some(hover_idx);
+                            }
+                        }
+                    }
+
+                    if let Some(mut rect) = target_rect {
+                        // Spring physics in local X coordinates so moving the OS window never stretches the lens!
+                        let target_l = rect.left() - origin;
+                        let target_r = rect.right() - origin;
+                        let (stiff, damp) = if scrubbing { (620.0, 36.0) } else { (290.0, 22.5) };
+                        let (anim_l, vel_l) = step_spring(ui.ctx(), lens_id.with("sl"), target_l, stiff, damp);
+                        let (anim_r, vel_r) = step_spring(ui.ctx(), lens_id.with("sr"), target_r, stiff, damp);
+                        rect.min.x = origin + anim_l;
+                        rect.max.x = origin + anim_r;
+
+                        let disp = (anim_l - target_l).abs().max((anim_r - target_r).abs());
+                        let speed = (vel_l.abs().max(vel_r.abs()) / 260.0).clamp(0.0, 1.0);
+                        let moving = speed > 0.03 || disp > 1.2;
+                        let lift_target = if scrubbing {
+                            1.0
+                        } else if any_pressed {
+                            0.90
+                        } else if moving {
+                            (speed.max((disp / 14.0).clamp(0.0, 1.0))).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let (lift, _) = step_spring_unit(ui.ctx(), lens_id.with("lift"), lift_target, 420.0, 30.0);
+                        let lift = lift.clamp(0.0, 1.0);
+
+                        // Elastic liquid squash-and-stretch + bubble pop-up strictly while moving/dragging!
+                        let stretch_x = (speed * 5.0).min(5.5) + lift * 2.4;
+                        let expand_y = lift * 3.0 - speed * 0.9;
+                        rect = rect.expand2(egui::vec2(stretch_x, expand_y));
+
+                        // At rest (`lift == 0`): calm, razor-sharp frosted pill behind text (0% warp!).
+                        // While moving/dragging (`lift > 0`): resting pill melts away and the real-time
+                        // OpenGL Liquid Glass magnifying droplet glides over the letters!
+                        let radius = f32::from(inner_r.1) + lift * 2.2;
+                        let rest_alpha = if use_gl_lens { (1.0 - lift * 0.95).clamp(0.0, 1.0) } else { 1.0 };
+                        if rest_alpha > 0.02 {
+                            let c = palette.active;
+                            let fill_col = Color32::from_rgba_premultiplied(
+                                (f32::from(c.r()) * rest_alpha).round() as u8,
+                                (f32::from(c.g()) * rest_alpha).round() as u8,
+                                (f32::from(c.b()) * rest_alpha).round() as u8,
+                                (f32::from(c.a()) * rest_alpha).round() as u8,
+                            );
+                            let fill = egui::Shape::rect_filled(rect, inner_r.1, fill_col);
+                            if rest_alpha > 0.65 {
+                                ui.painter().set(layer, egui::Shape::Vec(vec![fill, glass_surface(ui, rect, f32::from(inner_r.1))]));
+                            } else {
+                                ui.painter().set(layer, fill);
+                            }
+                        }
+                        if use_gl_lens && lift > 0.015 {
+                            crate::ui_lens_gl::paint_lens(
+                                ui,
+                                crate::ui_lens_gl::GlassLensParams::pill(rect, radius, lift, pointer_pos),
+                            );
+                        }
+                    }
+                }
+            });
+        });
+    choice
+}
+
+/// Minimalist thin 4px track slider with solid 12px knob + monospace value readout
+pub fn clean_slider(
+    ui: &mut Ui,
+    val: &mut i32,
+    range: RangeInclusive<i32>,
+    suffix: &str,
+    track_width: f32,
+) -> bool {
+    let palette = ui_palette(ui);
+    let mut changed = false;
+    let min = *range.start();
+    let max = *range.end();
+    let span = (max - min).max(1) as f32;
+    let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
+
+    let draw_track = |ui: &mut Ui, val: &mut i32, changed: &mut bool| {
+        let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(track_width, 22.0), Sense::click_and_drag());
+        let pad = 7.0;
+        let x0 = rect.left() + pad;
+        let x1 = rect.right() - pad;
+        let usable = (x1 - x0).max(1.0);
+
+        if resp.dragged() || resp.clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let t = ((pos.x - x0) / usable).clamp(0.0, 1.0);
+                let new_val = (min as f32 + t * span).round() as i32;
+                let clamped = new_val.clamp(min, max);
+                if clamped != *val {
+                    *val = clamped;
+                    *changed = true;
+                    resp.mark_changed();
+                }
+            }
+        }
+
+        if ui.is_rect_visible(rect) {
+            let cy = rect.center().y;
+            let t = ((*val - min) as f32 / span).clamp(0.0, 1.0);
+            let kx = x0 + t * usable;
+
+            let track_h: f32 = if palette.glass { 4.0 } else { 6.0 };
+            let track_r = (track_h * 0.5_f32).round() as u8;
+            if palette.glass {
+                let track_rect = Rect::from_min_max(Pos2::new(x0, cy - track_h * 0.5), Pos2::new(x1, cy + track_h * 0.5));
+                ui.painter().rect_filled(track_rect, CornerRadius::same(track_r), palette.hover);
+                let fill_rect = Rect::from_min_max(Pos2::new(x0, cy - track_h * 0.5), Pos2::new(kx, cy + track_h * 0.5));
+                ui.painter().rect_filled(fill_rect, CornerRadius::same(track_r), palette.accent);
+            } else {
+                // Material 3 Expressive segmented track with clean 5px cutout notch around the vertical handle
+                let notch = 5.5_f32;
+                let left_end = (kx - notch).max(x0);
+                let right_start = (kx + notch).min(x1);
+                if left_end > x0 + 1.0 {
+                    let fill_rect = Rect::from_min_max(Pos2::new(x0, cy - track_h * 0.5), Pos2::new(left_end, cy + track_h * 0.5));
+                    ui.painter().rect_filled(fill_rect, CornerRadius::same(track_r), palette.accent);
+                }
+                if x1 > right_start + 1.0 {
+                    let rem_rect = Rect::from_min_max(Pos2::new(right_start, cy - track_h * 0.5), Pos2::new(x1, cy + track_h * 0.5));
+                    ui.painter().rect_filled(rem_rect, CornerRadius::same(track_r), Color32::from_rgb(42, 49, 63));
+                }
+            }
+
+            let active = resp.hovered() || resp.dragged();
+            let kr = if palette.glass { 7.0 } else if active { 7.5 } else { 6.5 };
+            if palette.glass {
+                // Activate magnifying crystal droplet strictly while pressing/dragging (calm crisp pearl at rest!).
+                let drag_target = if resp.dragged() || resp.is_pointer_button_down_on() {
+                    1.0
+                } else {
+                    0.0
+                };
+                let (lift, _) = step_spring_unit(ui.ctx(), resp.id.with("lift"), drag_target, 460.0, 30.0);
+                let lift = lift.clamp(0.0, 1.0);
+                glass_drop_optical(
+                    ui,
+                    Rect::from_center_size(
+                        Pos2::new(kx, cy),
+                        egui::vec2(kr * 2.7 + lift * 8.5, kr * 2.0 + lift * 5.0),
+                    ),
+                    palette.accent,
+                    lift,
+                );
+            } else {
+                // Material 3 Expressive vertical rounded handle with calm hover halo
+                let handle_w = if resp.dragged() { 3.5 } else { 4.5 };
+                let handle_h = if active { 18.0 } else { 15.0 };
+                let handle = Rect::from_center_size(Pos2::new(kx, cy), Vec2::new(handle_w, handle_h));
+                // Clean 3px gap notch around handle like Google Material 3 Expressive sliders
+                ui.painter().rect_filled(handle.expand2(Vec2::new(2.5, 0.0)), CornerRadius::same(3), palette.card);
+                if active {
+                    ui.painter().rect_filled(
+                        handle.expand2(Vec2::new(3.5, 2.0)),
+                        CornerRadius::same(5),
+                        Color32::from_rgba_unmultiplied(168, 199, 250, 34),
+                    );
+                }
+                ui.painter().rect_filled(handle, CornerRadius::same(2), palette.accent_on_container);
+            }
+        }
+    };
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if rtl {
+            let dv = egui::DragValue::new(val).range(range).suffix(suffix).speed(0.5);
+            if ui.add_sized([58.0, 24.0], dv).changed() {
+                changed = true;
+            }
+            draw_track(ui, val, &mut changed);
+        } else {
+            draw_track(ui, val, &mut changed);
+            let dv = egui::DragValue::new(val).range(range).suffix(suffix).speed(0.5);
+            if ui.add_sized([58.0, 24.0], dv).changed() {
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+/// Primary filled action button (crisp 6px desktop geometry, Linear / Vercel / macOS style)
+pub fn primary_button(ui: &mut Ui, text: &str, min_size: Vec2) -> Response {
+    let palette = ui_palette(ui);
+    let r = R_CONTROL;
+    let btn = egui::Button::new(text_medium(text, 12.5, palette.accent_text))
+        .fill(palette.accent)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(r))
+        .min_size(min_size);
+    let response = ui.add(btn);
+    if palette.glass && response.hovered() {
+        ui.painter().add(glass_surface(ui, response.rect, f32::from(r)));
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Calm tonal secondary action button (6px concentric desktop radius)
+pub fn secondary_button(ui: &mut Ui, text: &str, min_size: Vec2) -> Response {
+    let palette = ui_palette(ui);
+    let r = R_CONTROL;
+    let btn = egui::Button::new(text_medium(text, 12.0, palette.text))
+        .fill(palette.control)
+        .stroke(Stroke::new(1.0_f32, palette.border))
+        .corner_radius(CornerRadius::same(r))
+        .min_size(min_size);
+    let response = ui.add(btn);
+    if palette.glass {
+        crate::glass_scene::control(ui, response.rect, f32::from(r));
+        if response.hovered() {
+            ui.painter().add(glass_surface(ui, response.rect, f32::from(r)));
+        }
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Understated dark crimson danger/stop action button (6px desktop radius)
+pub fn danger_button(ui: &mut Ui, text: &str, min_size: Vec2) -> Response {
+    let palette = ui_palette(ui);
+    let r = R_CONTROL;
+    let btn = egui::Button::new(text_medium(text, 12.5, DANGER_TEXT))
+        .fill(DANGER_BG)
+        .stroke(Stroke::new(1.0_f32, DANGER_BORDER))
+        .corner_radius(CornerRadius::same(r))
+        .min_size(min_size);
+    let response = ui.add(btn);
+    if palette.glass { crate::glass_scene::control(ui, response.rect, f32::from(r)); }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Compact filter chip (6px crisp desktop geometry for creator filters & map authors)
+pub fn filter_chip(ui: &mut Ui, selected: bool, text: &str) -> Response {
+    let palette = ui_palette(ui);
+    let label = if selected {
+        text_medium(text, 11.5, palette.accent_on_container)
+    } else {
+        RichText::new(text).size(11.5).color(palette.secondary)
+    };
+    let btn = egui::Button::new(label)
+        .fill(if selected { palette.active } else { palette.control })
+        .stroke(if selected {
+            Stroke::NONE
+        } else {
+            Stroke::new(1.0_f32, palette.border)
+        })
+        .corner_radius(CornerRadius::same(R_CONTROL))
+        .min_size(Vec2::new(0.0, 24.0));
+    let response = ui.add(btn);
+    if palette.glass { crate::glass_scene::control(ui, response.rect, f32::from(R_CONTROL)); }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}

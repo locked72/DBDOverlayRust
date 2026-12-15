@@ -1,0 +1,792 @@
+use super::super::*;
+
+#[test]
+fn tab_restores_an_automatically_hidden_map_and_clears_it_for_an_unavailable_one() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut catalog = MapCatalog::load(root);
+    catalog.entries.retain(|entry| !entry.name_en.contains("Hartshorne"));
+    let entry = catalog.entries.iter().find(|entry| {
+        entry.creator == "Hens333" && entry.name_en == "Nostromo Wreckage"
+    }).unwrap().clone();
+    let mut cfg = Config { map_hidden: true, map_auto_show_on_detect: true, ..Config::default() };
+    cfg.map.enabled = true;
+    let mut s = SharedRuntime::new(cfg, root, catalog, None);
+    s.match_state.hidden_by_endgame_at = Some(Instant::now());
+    s.cfg.map_last_key = entry.file_path.clone();
+    s.loaded_map = Some(LoadedMapImage {
+        file_path: entry.file_path,
+        creator: entry.creator,
+        title: entry.name_en,
+        md5: entry.md5,
+        picture: image::RgbaImage::new(16, 16).into(),
+    });
+    let mut job = TabJob {
+        revision: s.tab_revision(),
+        map_generation: Some(s.map_requests.generation),
+        map_ocr_lang_mode: 0,
+        press_seq: 1,
+        since_press_ms: 100,
+        ui_scale_pct: 100,
+        frame: Frame::empty(),
+    };
+    s.overlays_dirty = false;
+    let shared = Arc::new(RwLock::new(s));
+    let nostromo = ["DVARKA DEEPWOOD - NOSTROMO WRECKAGE".into()];
+    assert!(apply_tab_map(&shared, &job, &nostromo));
+    {
+        let mut s = shared.write_or_recover();
+        assert!(!s.cfg.map_hidden && s.overlays_dirty);
+        assert!(s.match_state.hidden_by_endgame_at.is_none());
+        assert_eq!(Some(s.map_requests.generation), job.map_generation);
+        assert!(!s.map_requests.pending);
+        s.cfg.map_hidden = true; // A manually hidden map stays hidden.
+    }
+    assert!(apply_tab_map(&shared, &job, &nostromo));
+    {
+        let mut s = shared.write_or_recover();
+        assert!(s.cfg.map_hidden);
+        s.cfg.map_hidden = false;
+        job.map_generation = Some(s.map_requests.begin());
+    }
+    assert!(!apply_tab_map(&shared, &job, &["THE SUBDIVISIONS - ???".into()]));
+    assert!(apply_tab_map(&shared, &job, &["THE SUBDIVISIONS - HARTSHORNE MALL".into()]));
+    let mut s = shared.write_or_recover();
+    assert!(s.loaded_map.is_none());
+    assert!(s.ocr_status.contains("Hartshorne Mall"));
+    assert!(!s.map_requests.finish(job.map_generation.unwrap()), "discard the earlier download");
+}
+
+#[test]
+fn tab_map_keeps_the_existing_scheme_and_rejects_a_stale_read() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let catalog = MapCatalog::load(root);
+    let current = catalog.entries.iter().find(|entry| {
+        entry.creator == "Hens333" && entry.name_en == "Nostromo Wreckage"
+    }).unwrap().clone();
+    let mut cfg = Config { map_creator: current.creator.clone(), ..Config::default() };
+    cfg.map.enabled = true;
+    let mut runtime = SharedRuntime::new(cfg, root, catalog, None);
+    runtime.loaded_map = Some(LoadedMapImage {
+        file_path: current.file_path.clone(),
+        md5: None,
+        creator: current.creator,
+        title: current.name_en,
+        picture: image::RgbaImage::new(16, 16).into(),
+    });
+    let mut job = TabJob {
+        revision: runtime.tab_revision(),
+        map_generation: Some(runtime.map_requests.generation),
+        map_ocr_lang_mode: 0,
+        press_seq: 1,
+        since_press_ms: 150,
+        ui_scale_pct: 100,
+        frame: Frame::empty(),
+    };
+    let shared = Arc::new(RwLock::new(runtime));
+    assert!(apply_tab_map(&shared, &job, &["DVARKA DEEPWOOD - NOSTROMO WRECKAGE".into()]));
+    {
+        let mut s = shared.write_or_recover();
+        assert_eq!(s.map_requests.generation, job.map_generation.unwrap());
+        assert_eq!(s.loaded_map.as_ref().unwrap().file_path, current.file_path);
+        s.advance_match();
+    }
+    let other = ["DVARKA DEEPWOOD - TOBA LANDING".into()];
+    assert!(!apply_tab_map(&shared, &job, &other));
+    {
+        let mut s = shared.write_or_recover();
+        job.revision = s.tab_revision();
+        s.map_requests.begin();
+    }
+    assert!(!apply_tab_map(&shared, &job, &other));
+    assert_eq!(shared.read_or_recover().loaded_map.as_ref().unwrap().file_path, current.file_path);
+}
+
+#[test]
+fn tab_after_clear_has_a_new_press_id_and_requires_a_new_press() {
+    let start = Instant::now();
+    let ms = |value| start + Duration::from_millis(value);
+    let mut capture = TabCapture::default();
+    capture.poll_elapsed(ms(0), true);
+    let completed_press = capture.press_seq;
+    capture.cancel(true);
+    assert!(capture.poll_elapsed(ms(40), true).is_none());
+    assert!(capture.poll_elapsed(ms(60), false).is_none());
+    assert!(capture.poll_elapsed(ms(80), true).is_none());
+    assert_ne!(completed_press, capture.press_seq);
+    assert!(capture.poll_elapsed(ms(120), false).is_some());
+}
+
+#[test]
+fn quick_tab_tap_still_probes_after_release_and_stops_after_a_read() {
+    let start = Instant::now();
+    let mut capture = TabCapture::default();
+    let ms = |t| start + Duration::from_millis(t);
+    assert!(!capture.poll(ms(0), true));
+    assert!(!capture.poll(ms(24), false));
+    assert!(capture.poll(ms(40), false));
+    assert!(!capture.poll(ms(120), false));
+    assert!(capture.poll(ms(140), false));
+    capture.accepted();
+    assert!(!capture.poll(ms(440), false));
+    assert!(!capture.poll(ms(500), true));
+    assert!(capture.poll(ms(550), true));
+    assert!(capture.poll(ms(2_000), true));
+    assert!(!capture.poll(ms(2_250), true));
+    assert!(capture.poll(ms(2_300), true));
+    assert!(!capture.poll(ms(2_305), false));
+    assert!(!capture.poll(ms(2_490), false));
+}
+
+#[test]
+fn held_tab_restarts_after_match_or_viewport_changes_but_respects_manual_clear() {
+    let start = Instant::now();
+    let ms = |value| start + Duration::from_millis(value);
+    let lobby = TabRevision { match_epoch: 0, perk_generation: 0, vision_revision: 0 };
+    let loading = TabRevision { match_epoch: 1, perk_generation: 1, ..lobby };
+    let resized = TabRevision { vision_revision: 1, ..loading };
+    let cleared = TabRevision { perk_generation: 2, ..resized };
+    let mut capture = TabCapture::default();
+    assert!(!capture.poll(ms(0), true));
+    assert!(capture.poll(ms(40), true));
+    let lobby_press = capture.press_seq;
+    capture.change_context(Some(lobby), loading, true);
+    assert!(!capture.poll(ms(4000), true));
+    assert!(capture.poll(ms(4040), true));
+    assert_ne!(capture.press_seq, lobby_press);
+    capture.change_context(Some(loading), resized, true);
+    assert!(!capture.poll(ms(5000), true));
+    assert!(capture.poll(ms(5040), true));
+    capture.change_context(Some(resized), cleared, true);
+    assert!(!capture.poll(ms(6000), true));
+    assert!(!capture.poll(ms(6100), false));
+    assert!(!capture.poll(ms(6200), true));
+    assert!(capture.poll(ms(6240), true));
+}
+
+#[test]
+fn tab_worker_recovers_after_loading_frame_with_key_still_held() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let image = image::open(root.join("tests/fixtures/teammate-perks/pair02.png"))
+        .unwrap()
+        .into_rgba8();
+    let (w, h) = image.dimensions();
+    let mut pixels = image.into_raw();
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let ready = Frame::from_bgra(w, h, pixels);
+    let cfg = Config { tp_enabled: true, ..Config::default() };
+    let shared = Arc::new(RwLock::new(SharedRuntime::new(cfg, root, MapCatalog::load(root), None)));
+    let worker = TabWorker::spawn(shared.clone(), egui::Context::default());
+    let start = Instant::now();
+    let mut capture = TabCapture::default();
+    assert!(capture.poll_elapsed(start, true).is_none());
+    let elapsed = capture.poll_elapsed(start + Duration::from_millis(40), true).unwrap();
+    worker.submit_test_frame(Frame::from_bgra(w, h, vec![0; (w * h * 4) as usize]),
+        100, elapsed, capture.press_seq, true);
+    assert!(worker.wait_until_idle(Duration::from_secs(8)));
+    assert!(!shared.read_or_recover().tp.has_match_perks());
+    worker.sync_completed(&mut capture);
+    let elapsed = capture.poll_elapsed(start + Duration::from_secs(9), true).unwrap();
+    worker.submit_test_frame(ready.clone(), 100, elapsed, capture.press_seq, true);
+    assert!(worker.wait_until_idle(Duration::from_secs(8)));
+
+    let mut s = shared.write_or_recover();
+    assert!(!s.tp.any_assigned(), "the loading sequence did not supply HUD portraits");
+    s.tp.update_hud_portraits(&ready, 100, [false; 4]);
+    assert!(s.tp.any_assigned(), "the queued reads must bind once the portraits are available");
+}
+
+#[test]
+fn temporary_hud_loss_preserves_match_perks_and_queued_tab() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut s = SharedRuntime::new(Config::default(), root, MapCatalog::load(root), None);
+    let image = image::open(root.join("tests/fixtures/teammate-perks/pair02.png")).unwrap().to_rgba8();
+    let (width, height) = image.dimensions();
+    let mut bgra = image.into_raw();
+    for pixel in bgra.chunks_exact_mut(4) { pixel.swap(0, 2); }
+    let frame = Frame::from_bgra(width, height, bgra);
+    let t0 = frame.captured_at;
+    s.note_hud_visibility(true, t0);
+    s.tp.update_hud_portraits(&frame, 100, [false; 4]);
+    assert!(s.tp.try_read_tab_scoreboard(&frame, 100));
+    let tab = s.tab_revision();
+    s.note_hud_visibility(false, t0 + Duration::from_secs(1));
+    s.note_hud_visibility(false, t0 + Duration::from_secs(17));
+    s.note_hud_visibility(true, t0 + Duration::from_secs(18));
+    assert!(s.tab_revision() == tab);
+    assert!(s.tp.any_assigned());
+    assert!(s.is_new_match_intro(t0 + Duration::from_secs(17)));
+    s.confirm_new_map_intro(t0 + Duration::from_secs(17));
+    assert!(s.tab_revision() != tab);
+    assert!(!s.tp.has_match_perks());
+    assert!(!s.is_new_match_intro(t0 + Duration::from_secs(17)));
+}
+
+#[test]
+fn a_same_map_tab_read_defeats_older_intro_without_needing_a_new_download() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let catalog = MapCatalog::load(root);
+    let entry = catalog.entries.iter().find(|e| {
+        e.creator == "Hens333" && e.name_en == "Nostromo Wreckage"
+    }).unwrap().clone();
+    let mut cfg = Config { map_creator: entry.creator.clone(), ..Config::default() };
+    cfg.map.enabled = true;
+    cfg.map_auto_detect = true;
+    cfg.map_detect_on_tab = true;
+    let mut s = SharedRuntime::new(cfg, root, catalog, None);
+    s.loaded_map = Some(LoadedMapImage {
+        file_path: entry.file_path.clone(),
+        md5: None,
+        creator: entry.creator,
+        title: entry.name_en,
+        picture: image::RgbaImage::new(4, 4).into(),
+    });
+    let now = Instant::now();
+    let old = Frame::from_bgra_at(4, 4, vec![255; 64], 0, 0, now - Duration::from_millis(100));
+    let tab = TabJob {
+        revision: s.tab_revision(),
+        map_generation: Some(s.map_requests.generation),
+        map_ocr_lang_mode: 0,
+        press_seq: 1,
+        since_press_ms: 150,
+        ui_scale_pct: 100,
+        frame: Frame::from_bgra_at(4, 4, vec![255; 64], 0, 0, now),
+    };
+    let shared = Arc::new(RwLock::new(s));
+    let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+    let worker = spawn_ocr_worker_with(shared.clone(), egui::Context::default(), move |_, _| {
+        move |_: &Frame, _| {
+            let _ = ack_tx.send(());
+            vec!["MIDWICH ELEMENTARY SCHOOL".into()]
+        }
+    });
+    assert!(apply_tab_map(&shared, &tab, &["DVARKA DEEPWOOD - NOSTROMO WRECKAGE".into()]));
+    let mut manual = false;
+    assert!(queue_map_ocr(&worker, old, 2, tab.map_generation.unwrap(), (tab.revision.match_epoch, tab.revision.vision_revision), &mut manual).unwrap());
+    ack_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    queue_endgame_sample(&worker, Frame::empty(), 0, (tab.revision.match_epoch, tab.revision.vision_revision));
+    ack_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let s = shared.read_or_recover();
+    assert_eq!(s.map_requests.generation, tab.map_generation.unwrap());
+    assert_eq!(s.loaded_map.as_ref().unwrap().file_path, entry.file_path);
+}
+
+#[test]
+fn hud_capture_covers_names_without_reading_the_center_of_the_screen() {
+    for (width, height) in [(1280, 720), (1920, 1080), (3440, 1440)] {
+        let strip = hud_capture_width(width, height);
+        assert!(strip as f32 >= 398.0 * 1.15 * height as f32 / 1080.0);
+        assert!(strip < width / 2);
+    }
+}
+
+#[test]
+fn tab_recognition_does_not_block_hotkeys_bounds_queue_and_ignores_stale_match() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let load_fixture = |name: &str| -> Frame {
+        let image = image::open(root.join(format!("tests/fixtures/teammate-perks/{name}.png")))
+            .unwrap()
+            .to_rgba8();
+        let mut bgra = image.into_raw();
+        for p in bgra.chunks_exact_mut(4) {
+            p.swap(0, 2);
+        }
+        Frame::from_bgra(1920, 1080, bgra)
+    };
+    let frame_a = load_fixture("pair02");
+    let frame_b = load_fixture("pair03");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let log_path = tmp.path().join("tab_async_diag.log");
+
+    let mut cfg = Config::default();
+    cfg.tp_enabled = true;
+    cfg.diag_log_enabled = true;
+    cfg.crosshair.enabled = false;
+
+    let mut rt = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
+    rt.diag_log = DiagLog::with_path_and_limit(log_path.clone(), 64 * 1024);
+    rt.tp.update_hud_portraits(&frame_a, 100, [false; 4]);
+    let shared = Arc::new(RwLock::new(rt));
+    let bw_cat = Arc::new(IconCatalog::load(root));
+    let bw_det = Arc::new(BloodwebDetector::load(root));
+    let bw_ctrl = Arc::new(Mutex::new(BloodwebController::new()));
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    let runs_bg = runs.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let tab_worker = TabWorker::spawn_with(shared.clone(), egui::Context::default(), move |f, scale| {
+        runs_bg.fetch_add(1, Ordering::SeqCst);
+        started_tx.send(()).unwrap();
+        resume_rx.recv_timeout(Duration::from_secs(5))
+            .expect("recognition must not block the input thread");
+        analyze_tab_scoreboard(f, scale)
+    });
+
+    // A short tap captures a frame while the input thread can still handle hotkeys.
+    let start = Instant::now();
+    let mut tab_capture = TabCapture::default();
+    assert!(tab_capture.poll_elapsed(start, true).is_none());
+    assert!(tab_capture.poll_elapsed(start + Duration::from_millis(15), false).is_none());
+    let since_ms = tab_capture
+        .poll_elapsed(start + Duration::from_millis(40), false)
+        .expect("quick tap must still probe at +40ms");
+
+    tab_worker.submit_test_frame(frame_a.clone(), 100, since_ms, tab_capture.press_seq, false);
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    handle_hotkey("c_toggle", &shared, &bw_cat, &bw_det, &bw_ctrl);
+    assert!(shared.read_or_recover().cfg.crosshair.enabled, "hotkey must apply immediately");
+
+    // Keep the worker occupied while rapid Tab presses replace the pending job.
+    for i in 0..20u64 {
+        let t = start + Duration::from_millis(50 + i * 2);
+        let _ = tab_capture.poll_elapsed(t, true);
+        if let Some(el) = tab_capture.poll_elapsed(t + Duration::from_millis(36), true) {
+            tab_worker.submit_test_frame(frame_a.clone(), 100, el, tab_capture.press_seq, true);
+            assert!(
+                tab_worker.queued_len() <= 1,
+                "rapid Tab presses grew queue beyond 1: {}",
+                tab_worker.queued_len()
+            );
+        }
+        let _ = tab_capture.poll_elapsed(t + Duration::from_millis(37), false);
+    }
+
+    for _ in 0..=tab_worker.queued_len() {
+        resume_tx.send(()).unwrap();
+    }
+    assert!(tab_worker.wait_until_idle(Duration::from_secs(4)));
+    started_rx.try_iter().for_each(drop);
+    assert!(
+        runs.load(Ordering::SeqCst) <= 2,
+        "expected bounded queue to run at most 2 recognitions, ran {}",
+        runs.load(Ordering::SeqCst)
+    );
+    tab_worker.sync_completed(&mut tab_capture);
+    assert!(
+        tab_capture.pending_since.is_none(),
+        "TabCapture must stop probing once full scoreboard read completes"
+    );
+
+    // 3. Stale Tab recognition from Match A finishing after Match B starts must NOT touch Match B's perks!
+    let m_t0 = Instant::now();
+    {
+        let mut s = shared.write_or_recover();
+        s.note_hud_visibility(true, m_t0);
+    }
+    // Submit Match A (`pair02`, 12 perks) right before Match A ends
+    tab_worker.submit_test_frame(frame_a.clone(), 100, 45, 99, true);
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // Match B has an empty perk slot while the old Match A read is still in flight.
+    {
+        let mut s = shared.write_or_recover();
+        s.note_hud_visibility(false, m_t0 + Duration::from_secs(1));
+        s.tp.clear_if_match_ended();
+        s.note_hud_visibility(true, m_t0 + Duration::from_secs(5));
+        s.tp.update_hud_portraits(&frame_b, 100, [false; 4]);
+        assert!(s.tp.try_read_tab_scoreboard(&frame_b, 100));
+        assert!(s.tp.slots[2].as_ref().unwrap().tiles[3].is_none());
+    }
+
+    resume_tx.send(()).unwrap();
+    assert!(tab_worker.wait_until_idle(Duration::from_secs(4)));
+
+    {
+        let s = shared.read_or_recover();
+        assert!(
+            s.tp.slots[2].as_ref().unwrap().tiles[3].is_none(),
+            "stale Match A Tab result overwrote Match B perks!"
+        );
+    }
+    let log_txt = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        log_txt.contains("outcome=stale_match_ignored"),
+        "diagnostic log should record stale_match_ignored, got:\n{log_txt}"
+    );
+}
+
+#[test]
+fn stale_tab_capture_never_reaches_the_recognizer() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = Config::default();
+    cfg.tp_enabled = true;
+    let shared = Arc::new(RwLock::new(SharedRuntime::new(cfg, root, MapCatalog::load(root), None)));
+    let tab_worker = TabWorker::spawn_with(shared.clone(), egui::Context::default(), |_, _| {
+        panic!("stale frame reached the recognizer");
+    });
+    let revision = shared.read_or_recover().tab_revision();
+    let mut frame = Frame::from_bgra(2, 2, vec![0; 16]);
+    frame.captured_at = Instant::now() - Duration::from_secs(1);
+    tab_worker.submit(TabJob {
+        revision, map_generation: None, map_ocr_lang_mode: 0, press_seq: 1, since_press_ms: 40,
+        ui_scale_pct: 100, frame,
+    }, true);
+    assert!(tab_worker.wait_until_idle(Duration::from_secs(1)));
+    assert!(shared.read_or_recover().tp.status.contains("Не удалось захватить"));
+}
+
+#[test]
+fn manual_perk_clear_blocks_in_flight_tab_worker_and_pending_probes() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let image = image::open(root.join("tests/fixtures/teammate-perks/pair02.png"))
+        .unwrap()
+        .to_rgba8();
+    let mut bgra = image.into_raw();
+    for p in bgra.chunks_exact_mut(4) {
+        p.swap(0, 2);
+    }
+    let frame = Frame::from_bgra(1920, 1080, bgra);
+
+    let mut cfg = Config::default();
+    cfg.tp_enabled = true;
+    let mut rt = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
+    rt.tp.update_hud_portraits(&frame, 100, [false; 4]);
+    let shared = Arc::new(RwLock::new(rt));
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let tab_worker = TabWorker::spawn_with(shared.clone(), egui::Context::default(), move |f, scale| {
+        let _ = started_tx.send(());
+        let _ = release_rx.recv();
+        analyze_tab_scoreboard(f, scale)
+    });
+
+    let now = Instant::now();
+    let mut tab_capture = TabCapture::default();
+    let _ = tab_capture.poll_elapsed(now, true);
+    let since_ms = tab_capture.poll_elapsed(now + Duration::from_millis(40), false).unwrap();
+    tab_worker.submit_test_frame(frame.clone(), 100, since_ms, tab_capture.press_seq, false);
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // User clicks "Очистить текущий матч" while background Tab recognition is still running!
+    {
+        let mut s = shared.write_or_recover();
+        s.tp.clear();
+        s.overlays_dirty = true;
+    }
+
+    // Background Tab recognition finishes and subsequent HUD portrait scan runs.
+    release_tx.send(()).unwrap();
+    assert!(tab_worker.wait_until_idle(Duration::from_secs(3)));
+    {
+        let mut s = shared.write_or_recover();
+        s.tp.update_hud_portraits(&frame, 100, [false; 4]);
+        assert!(
+            !s.tp.any_assigned() && !s.tp.has_match_perks(),
+            "background Tab restored perks after manual clear!"
+        );
+    }
+
+    // Capture began before Clear, but the frame arrived at the queue afterward.
+    let old_revision = {
+        let mut s = shared.write_or_recover();
+        let revision = s.tab_revision();
+        s.tp.clear();
+        s.tp.update_hud_portraits(&frame, 100, [false; 4]);
+        revision
+    };
+    let mut fresh_frame = frame.clone();
+    fresh_frame.captured_at = Instant::now();
+    tab_worker.submit(TabJob {
+        revision: old_revision,
+        map_generation: None,
+        map_ocr_lang_mode: 0,
+        press_seq: 2,
+        since_press_ms: 40,
+        ui_scale_pct: 100,
+        frame: fresh_frame,
+    }, false);
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    release_tx.send(()).unwrap();
+    assert!(tab_worker.wait_until_idle(Duration::from_secs(3)));
+    assert!(!shared.read_or_recover().tp.has_match_perks());
+
+    // Also verify disabling `tp_enabled` (e.g. Ctrl+F9) while TabWorker is in flight drops the result,
+    // and `clear_pending()` flushes any queued frame.
+    {
+        let mut s = shared.write_or_recover();
+        s.tp.update_hud_portraits(&frame, 100, [false; 4]);
+    }
+    tab_worker.submit_test_frame(frame.clone(), 100, 40, 3, true);
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    tab_worker.submit_test_frame(frame.clone(), 100, 140, 3, true);
+    assert_eq!(tab_worker.queued_len(), 1);
+    {
+        let mut s = shared.write_or_recover();
+        s.cfg.tp_enabled = false;
+        s.tp.bump_generation();
+    }
+    tab_worker.clear_pending();
+    assert_eq!(tab_worker.queued_len(), 0);
+    release_tx.send(()).unwrap();
+    assert!(tab_worker.wait_until_idle(Duration::from_secs(3)));
+    {
+        let mut s = shared.write_or_recover();
+        s.tp.update_hud_portraits(&frame, 100, [false; 4]);
+        assert!(!s.tp.any_assigned() && !s.tp.has_match_perks());
+    }
+}
+
+#[test]
+fn tab_unhides_new_map_and_restarted_auto_hidden_map_while_respecting_manual_hide() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let catalog = MapCatalog::load(root);
+    let nostromo = catalog.entries.iter().find(|e| {
+        e.creator == "Hens333" && e.name_en == "Nostromo Wreckage"
+    }).unwrap().clone();
+    let toba = catalog.entries.iter().find(|e| {
+        e.creator == "Hens333" && e.name_en == "Toba Landing"
+    }).unwrap().clone();
+
+    // Case 1: App restarted after endgame auto-hide (`map_hidden = true, map_auto_hidden = true`).
+    // Even the exact same map must unhide immediately when detected via Tab.
+    let mut cfg = Config {
+        map_hidden: true,
+        map_auto_hidden: true,
+        map_auto_show_on_detect: true,
+        map_last_key: nostromo.file_path.clone(),
+        ..Config::default()
+    };
+    cfg.map.enabled = true;
+    let mut s = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
+    assert!(s.match_state.hidden_by_endgame_at.is_some(), "restart must restore auto-hidden marker");
+    s.loaded_map = Some(LoadedMapImage {
+        file_path: nostromo.file_path.clone(),
+        md5: nostromo.md5.clone(),
+        creator: nostromo.creator.clone(),
+        title: nostromo.name_en.clone(),
+        picture: image::RgbaImage::new(8, 8).into(),
+    });
+    let job = TabJob {
+        revision: s.tab_revision(),
+        map_generation: Some(s.map_requests.generation),
+        map_ocr_lang_mode: 0,
+        press_seq: 1,
+        since_press_ms: 120,
+        ui_scale_pct: 100,
+        frame: Frame::empty(),
+    };
+    let shared = Arc::new(RwLock::new(s));
+    assert!(apply_tab_map(&shared, &job, &["DVARKA DEEPWOOD - NOSTROMO WRECKAGE".into()]));
+    {
+        let mut s = shared.write_or_recover();
+        assert!(!s.cfg.map_hidden && !s.cfg.map_auto_hidden, "same map after auto-hide restart must unhide");
+        // Manual hide during the same match must stay hidden when Tab reads the same map again.
+        s.cfg.map_hidden = true;
+        s.cfg.map_auto_hidden = false;
+        s.match_state.hidden_by_endgame_at = None;
+    }
+    assert!(apply_tab_map(&shared, &job, &["DVARKA DEEPWOOD - NOSTROMO WRECKAGE".into()]));
+    assert!(shared.read_or_recover().cfg.map_hidden, "manual hide on same map must stay hidden");
+
+    // Case 2: Detecting a DIFFERENT map via Tab while `map_hidden = true` and `hidden_by_endgame_at = None`
+    // (e.g. legacy settings.json or new match) must unhide automatically when `map_auto_show_on_detect` is ON.
+    let next_job = {
+        let s = shared.read_or_recover();
+        TabJob {
+            revision: s.tab_revision(),
+            map_generation: Some(s.map_requests.generation),
+            map_ocr_lang_mode: 0,
+            press_seq: 2,
+            since_press_ms: 120,
+            ui_scale_pct: 100,
+            frame: Frame::empty(),
+        }
+    };
+    assert!(apply_tab_map(&shared, &next_job, &["DVARKA DEEPWOOD - TOBA LANDING".into()]));
+    let s = shared.read_or_recover();
+    assert!(!s.cfg.map_hidden, "different map detected via Tab must unhide");
+    assert_eq!(s.cfg.map_last_key, toba.file_path);
+}
+
+#[test]
+fn early_spawn_tab_ocr_commits_across_delayed_map_intro_epoch() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let image = image::open(root.join("tests/fixtures/teammate-perks/pair02.png"))
+        .unwrap()
+        .to_rgba8();
+    let (w, h) = image.dimensions();
+    let mut bgra = image.into_raw();
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    let frame = Frame::from_bgra(w, h, bgra);
+
+    let mut cfg = Config::default();
+    cfg.tp_enabled = true;
+    let mut s = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
+    let t0 = Instant::now();
+    s.note_hud_visibility(true, t0 - Duration::from_secs(40));
+    s.note_hud_visibility(false, t0 - Duration::from_secs(10));
+    s.note_hud_visibility(true, t0 - Duration::from_secs(1));
+    s.tp.update_hud_portraits(&frame, 100, [false; 4]);
+    let pre_intro_rev = s.tab_revision();
+    let shared = Arc::new(RwLock::new(s));
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let worker = TabWorker::spawn_with(shared.clone(), egui::Context::default(), move |f, scale| {
+        let _ = started_tx.send(());
+        let _ = release_rx.recv();
+        crate::teammate_perks::analyze_tab_for_overlay(f, scale)
+    });
+
+    let mut tab_frame = frame.clone();
+    tab_frame.captured_at = Instant::now();
+    let intro_at = tab_frame.captured_at - Duration::from_millis(200);
+    worker.submit(
+        TabJob {
+            revision: pre_intro_rev,
+            map_generation: None,
+            map_ocr_lang_mode: 0,
+            press_seq: 1,
+            since_press_ms: 80,
+            ui_scale_pct: 100,
+            frame: tab_frame,
+        },
+        true,
+    );
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // While Tab OCR is in flight, delayed map intro OCR confirms Match B and bumps epoch!
+    {
+        let mut s = shared.write_or_recover();
+        s.confirm_new_map_intro(intro_at);
+        assert_eq!(s.match_state.epoch, pre_intro_rev.match_epoch + 1);
+        assert!(s.match_state.in_match_hud_visible(), "live Match B HUD must be preserved");
+    }
+    release_tx.send(()).unwrap();
+    assert!(worker.wait_until_idle(Duration::from_secs(15)));
+
+    let s = shared.read_or_recover();
+    assert!(
+        s.tp.has_match_perks() && s.tp.any_assigned(),
+        "Bug 4 regression: early-spawn Tab OCR must commit across confirm_new_map_intro epoch bump!"
+    );
+}
+
+#[test]
+fn tab_capture_stops_probing_after_held_release_and_manual_ocr_beats_endgame() {
+    // 1. Once Tab has been probed while held, releasing Tab stops probing immediately
+    //    so closed-Tab gameplay frames never overwrite/cancel a live Tab scoreboard read.
+    let t0 = Instant::now();
+    let mut cap = TabCapture::default();
+    assert_eq!(cap.poll_elapsed(t0, true), None);
+    assert!(cap.poll_elapsed(t0 + Duration::from_millis(45), true).is_some());
+    assert_eq!(
+        cap.poll_elapsed(t0 + Duration::from_millis(90), false),
+        None,
+        "releasing Tab after >=1 held probe must stop probing immediately!"
+    );
+    // Contrast: ultra-short <35ms tap that never probed while held STILL gets 180ms grace!
+    let t1 = t0 + Duration::from_secs(1);
+    assert_eq!(cap.poll_elapsed(t1, true), None);
+    assert!(
+        cap.poll_elapsed(t1 + Duration::from_millis(45), false).is_some(),
+        "quick <35ms Tab tap with zero held probes must still probe once within 180ms grace"
+    );
+
+    // 2. Manual Ctrl+F8 Map OCR (`force_ocr = true`) runs AHEAD of queued Endgame OCR!
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let rt = SharedRuntime::new(Config::default(), &root, MapCatalog::load(&root), None);
+    let shared = Arc::new(RwLock::new(rt));
+    let (block_tx, block_rx) = std::sync::mpsc::channel::<()>();
+    let (order_tx, order_rx) = std::sync::mpsc::channel::<u32>();
+    let ocr_tx = spawn_ocr_worker_with(shared.clone(), egui::Context::default(), move |_, _| {
+        move |f: &Frame, _| {
+            if f.width == 10 {
+                let _ = order_tx.send(10);
+                let _ = block_rx.recv();
+            } else {
+                let _ = order_tx.send(f.width);
+            }
+            Vec::new()
+        }
+    });
+    let epoch = { let s = shared.read_or_recover(); (s.match_state.epoch, s.vision_revision) };
+    let mut f_bg = false;
+    assert!(queue_map_ocr(&ocr_tx, Frame::from_bgra(10, 10, vec![0; 400]), 0, 0, epoch, &mut f_bg).unwrap());
+    assert_eq!(order_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 10);
+    // Queue Endgame (width 11) BEFORE Manual Map (width 13, force_ocr = true)
+    queue_endgame_sample(&ocr_tx, Frame::from_bgra(11, 11, vec![0; 484]), 0, epoch);
+    let mut f_manual = true;
+    assert!(queue_map_ocr(&ocr_tx, Frame::from_bgra(13, 13, vec![0; 676]), 0, 0, epoch, &mut f_manual).unwrap());
+    block_tx.send(()).unwrap();
+    assert_eq!(order_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 13);
+    assert_eq!(order_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 11);
+}
+
+#[test]
+fn tab_capture_quick_first_press_gets_second_probe_and_retries_empty_pre_tab_frame() {
+    let t0 = Instant::now();
+    // 1. Quick 95ms first Tab hold gets BOTH 35ms and 90ms probes BEFORE release!
+    let mut cap = TabCapture::default();
+    assert_eq!(cap.poll_elapsed(t0, true), None);
+    assert_eq!(cap.poll_elapsed(t0 + Duration::from_millis(35), true), Some(35));
+    cap.note_probe_result(t0 + Duration::from_millis(35), true, true);
+    assert_eq!(
+        cap.poll_elapsed(t0 + Duration::from_millis(90), true),
+        Some(90),
+        "2nd probe must fire at 90ms (55ms cadence) so quick ~95-130ms first Tab presses read a post-fade scoreboard"
+    );
+    cap.note_probe_result(t0 + Duration::from_millis(90), true, true);
+    assert_eq!(cap.poll_elapsed(t0 + Duration::from_millis(95), false), None);
+
+    // 2. If probe #1 at 35ms returns Frame::empty() because DXGI hadn't seen a post-Tab frame yet,
+    //    note_probe_result clears probed_while_held and retries 25ms later (even if released shortly after)!
+    let mut cap2 = TabCapture::default();
+    assert_eq!(cap2.poll_elapsed(t0, true), None);
+    assert_eq!(cap2.poll_elapsed(t0 + Duration::from_millis(35), true), Some(35));
+    cap2.note_probe_result(t0 + Duration::from_millis(35), false, true);
+    assert!(
+        !cap2.probed_while_held,
+        "empty pre-Tab capture must NOT mark probed_while_held and abort on release"
+    );
+    assert_eq!(
+        cap2.poll_elapsed(t0 + Duration::from_millis(60), false),
+        Some(60),
+        "25ms retry after empty pre-Tab capture must still fire on quick release"
+    );
+}
+
+#[test]
+fn first_tab_exiting_lobby_marks_overlays_dirty_even_when_perks_were_already_pending() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let image = image::open(root.join("tests/fixtures/teammate-perks/pair02.png"))
+        .unwrap()
+        .to_rgba8();
+    let (w, h) = image.dimensions();
+    let mut bgra = image.into_raw();
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    let frame = Frame::from_bgra(w, h, bgra);
+
+    let mut cfg = Config::default();
+    cfg.tp_enabled = true;
+    let mut s = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
+    let t0 = Instant::now();
+    s.tp.update_hud_portraits(&frame, 100, [false; 4]);
+    assert!(s.tp.try_read_tab_scoreboard(&frame, 100));
+    // Simulate lingering Confirmed Lobby phase right when perks exist and Tab confirms InMatch:
+    s.match_state.enter_lobby(t0, LobbyReason::EndgameOcr, false);
+    assert!(s.match_state.is_confirmed_lobby());
+    s.overlays_dirty = false;
+    let shared = Arc::new(RwLock::new(s));
+
+    let worker = TabWorker::spawn_with(shared.clone(), egui::Context::default(), |f, scale| {
+        crate::teammate_perks::analyze_tab_for_overlay(f, scale)
+    });
+    worker.submit_test_frame(frame, 100, 90, 1, true);
+    assert!(worker.wait_until_idle(Duration::from_secs(10)));
+
+    let s = shared.read_or_recover();
+    assert!(!s.match_state.is_confirmed_lobby(), "Tab read must exit Lobby");
+    assert!(
+        s.overlays_dirty,
+        "exiting Lobby via Tab must set overlays_dirty even when perks were unchanged"
+    );
+}

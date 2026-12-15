@@ -1,0 +1,474 @@
+use eframe::egui;
+use egui::{Color32, CornerRadius, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2};
+
+use super::surfaces::{glass_surface, lerp_color, step_spring, step_spring_unit};
+use super::theme::{font_medium, font_semibold, ui_palette, UiPalette};
+use super::*;
+
+/// Unified sidebar navigation list with optional uppercase section headers and:
+/// - In Liquid Glass: spring-sliding iOS 26 magnifying glass droplet strictly during clicks/motion/scrubbing,
+///   settling into a calm smoked-crystal stadium pill at rest.
+/// - In Google UI: spring-sliding Material 3 Expressive tonal stadium pill (`#1C3454`) with filled two-tone icons.
+pub fn sidebar_nav_grouped<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    current: T,
+    items: &[(Option<&str>, T, bool, &str, NavIcon)],
+) -> Option<T> {
+    let palette = ui_palette(ui);
+    let use_gl_lens = palette.glass && crate::ui_lens_gl::is_available();
+
+    let group_id = Id::new(if palette.glass { "sidebar_nav_glass_lens" } else { "sidebar_nav_m3_pill" });
+    let rest_layer = ui.painter().add(egui::Shape::Noop);
+    let origin_y = ui.cursor().top();
+    let mut clicked = None;
+    let mut active_rect = None;
+    let mut item_rects: Vec<(T, Rect)> = Vec::with_capacity(items.len());
+    let mut any_pressed = false;
+
+    for (idx, &(section_header, id, live_dot, label, icon)) in items.iter().enumerate() {
+        if let Some(header) = section_header {
+            if idx > 0 {
+                ui.add_space(10.0);
+            }
+            let (hrect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 17.0), Sense::hover());
+            if ui.is_rect_visible(hrect) {
+                ui.painter().text(
+                    Pos2::new(hrect.left() + 12.0, hrect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    header,
+                    font_semibold(10.0),
+                    palette.muted,
+                );
+            }
+            ui.add_space(2.0);
+        }
+        let active = current == id;
+        let size = Vec2::new(ui.available_width(), 31.0);
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, label));
+        if ui.is_rect_visible(rect) {
+            let painter = ui.painter();
+            let hover = ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered() && !active, 0.14);
+            if hover > 0.01 {
+                let hover_target = if palette.glass {
+                    Color32::from_rgba_unmultiplied(186, 206, 232, 18)
+                } else {
+                    palette.hover
+                };
+                let fill = lerp_color(Color32::TRANSPARENT, hover_target, hover);
+                painter.rect_filled(rect, CornerRadius::same(R_NAV), fill);
+            }
+            let icon_col = if active {
+                palette.accent
+            } else if resp.hovered() {
+                palette.text
+            } else {
+                palette.muted
+            };
+            let icon_origin = Pos2::new(rect.left() + 18.0, rect.center().y);
+            draw_nav_icon_scaled(painter, icon_origin, icon, icon_col, active, 0.96);
+
+            let text_col = if active {
+                palette.accent_on_container
+            } else if resp.hovered() {
+                palette.text
+            } else {
+                palette.secondary
+            };
+            let text_font = if active {
+                font_medium(12.8)
+            } else {
+                egui::FontId::proportional(12.7)
+            };
+            let right_reserve = if live_dot { 22.0 } else { 10.0 };
+            let text_rect = Rect::from_min_max(
+                Pos2::new(rect.left() + 35.0, rect.top()),
+                Pos2::new((rect.right() - right_reserve).max(rect.left() + 38.0), rect.bottom()),
+            );
+            painter.with_clip_rect(text_rect).text(
+                Pos2::new(rect.left() + 35.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                label,
+                text_font,
+                text_col,
+            );
+            if live_dot {
+                let dot_pos = Pos2::new(rect.right() - 12.0, rect.center().y);
+                painter.circle_filled(dot_pos, 5.0, Color32::from_rgba_unmultiplied(STATUS_OK.r(), STATUS_OK.g(), STATUS_OK.b(), 36));
+                painter.circle_filled(dot_pos, 2.7, STATUS_OK);
+            }
+        }
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if active {
+            active_rect = Some(rect);
+        }
+        if resp.is_pointer_button_down_on() {
+            any_pressed = true;
+        }
+        if resp.clicked() && !active {
+            clicked = Some(id);
+        }
+        item_rects.push((id, rect));
+    }
+
+    if !use_gl_lens {
+        // Material 3 Expressive (or software glass fallback): smooth spring-gliding tonal stadium pill
+        if let Some(mut rect) = active_rect {
+            let target_y = rect.top() - origin_y;
+            let (anim_y, _) = step_spring(ui.ctx(), group_id.with("sy"), target_y, 340.0, 28.0);
+            let h = rect.height();
+            rect.min.y = origin_y + anim_y;
+            rect.max.y = rect.min.y + h;
+            let fill = if palette.glass {
+                Color32::from_rgba_premultiplied(36, 64, 102, 204)
+            } else {
+                palette.active
+            };
+            let shape = egui::Shape::rect_filled(rect, CornerRadius::same(R_NAV), fill);
+            if palette.glass {
+                ui.painter().set(rest_layer, egui::Shape::Vec(vec![shape, glass_surface(ui, rect, f32::from(R_NAV))]));
+            } else {
+                ui.painter().set(rest_layer, shape);
+            }
+        }
+        return clicked;
+    }
+
+    // Hold & drag vertically across sidebar items to scrub with the magnifying glass pill!
+    let scrub_id = group_id.with("scrub");
+    let was_scrubbing: bool = ui.ctx().data(|d| d.get_temp(scrub_id)).unwrap_or(false);
+    let primary_down = ui.input(|i| i.pointer.primary_down());
+    let pointer_pos = ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
+    let scrubbing = (was_scrubbing && primary_down) || (any_pressed && primary_down);
+    ui.ctx().data_mut(|d| d.insert_temp(scrub_id, scrubbing));
+
+    let mut target_rect = active_rect;
+    if (scrubbing || was_scrubbing) && !item_rects.is_empty() {
+        if let Some(pt) = pointer_pos {
+            let &(hover_id, hover_rect) = item_rects
+                .iter()
+                .min_by(|(_, a), (_, b)| {
+                    (pt.y - a.center().y).abs().total_cmp(&(pt.y - b.center().y).abs())
+                })
+                .unwrap();
+            if scrubbing {
+                let min_y = item_rects.iter().map(|(_, r)| r.top()).fold(f32::INFINITY, f32::min);
+                let max_y = item_rects.iter().map(|(_, r)| r.bottom()).fold(f32::NEG_INFINITY, f32::max);
+                let h = hover_rect.height();
+                let cy = pt.y.clamp(min_y + h * 0.5, (max_y - h * 0.5).max(min_y + h * 0.5));
+                target_rect = Some(Rect::from_center_size(
+                    Pos2::new(hover_rect.center().x, cy),
+                    hover_rect.size(),
+                ));
+                if hover_id != current {
+                    clicked = Some(hover_id);
+                }
+            } else if was_scrubbing && !primary_down && hover_id != current {
+                clicked = Some(hover_id);
+            }
+        }
+    }
+
+    if let Some(mut rect) = target_rect {
+        let target_y = rect.top() - origin_y;
+        let (stiff, damp) = if scrubbing { (620.0, 36.0) } else { (280.0, 22.0) };
+        let (anim_y, vel_y) = step_spring(ui.ctx(), group_id.with("sy"), target_y, stiff, damp);
+        let h = rect.height();
+        rect.min.y = origin_y + anim_y;
+        rect.max.y = rect.min.y + h;
+
+        let disp = (anim_y - target_y).abs();
+        let speed = (vel_y.abs() / 360.0).clamp(0.0, 1.0);
+        let moving = speed > 0.03 || disp > 1.2;
+        let lift_target = if scrubbing {
+            1.0
+        } else if any_pressed {
+            0.88
+        } else if moving {
+            (speed.max((disp / 18.0).clamp(0.0, 1.0))).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (lift, _) = step_spring_unit(ui.ctx(), group_id.with("lift"), lift_target, 420.0, 30.0);
+        let lift = lift.clamp(0.0, 1.0);
+
+        let stretch_y = (speed * 5.5).min(6.0) + lift * 2.8;
+        let expand_x = lift * 3.5 - speed * 1.2;
+        rect = rect.expand2(egui::vec2(expand_x, stretch_y));
+
+        // At rest (`lift == 0`): calm smoked-crystal stadium pill behind active tab (0% text warp!).
+        // While moving/dragging (`lift > 0`): melts into the live GLSL magnifying droplet over the tabs!
+        let rest_alpha = (1.0 - lift * 0.95).clamp(0.0, 1.0);
+        if rest_alpha > 0.02 {
+            let fill_col = Color32::from_rgba_unmultiplied(44, 78, 126, (206.0 * rest_alpha).round() as u8);
+            let fill = egui::Shape::rect_filled(rect, CornerRadius::same(R_NAV), fill_col);
+            if rest_alpha > 0.65 {
+                ui.painter().set(rest_layer, egui::Shape::Vec(vec![fill, glass_surface(ui, rect, f32::from(R_NAV))]));
+            } else {
+                ui.painter().set(rest_layer, fill);
+            }
+        }
+        if lift > 0.015 {
+            crate::ui_lens_gl::paint_lens(
+                ui,
+                crate::ui_lens_gl::GlassLensParams::pill(rect, f32::from(R_NAV) + lift * 4.0, lift, pointer_pos),
+            );
+        }
+    }
+
+    clicked
+}
+
+/// Standalone sidebar navigation item (kept for custom/test callers).
+#[allow(dead_code)]
+pub fn sidebar_nav_item(ui: &mut Ui, active: bool, live_dot: bool, label: &str, icon: NavIcon) -> Response {
+    let palette = ui_palette(ui);
+    let size = Vec2::new(ui.available_width(), 30.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, label));
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let hover = ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered() && !active, 0.14);
+        let fill = if active {
+            if palette.glass {
+                Color32::from_rgba_premultiplied(36, 64, 102, 204)
+            } else {
+                palette.active
+            }
+        } else if hover > 0.01 {
+            lerp_color(Color32::TRANSPARENT, palette.hover, hover)
+        } else {
+            Color32::TRANSPARENT
+        };
+        if fill.a() > 0 {
+            painter.rect_filled(rect, CornerRadius::same(R_NAV), fill);
+        }
+        if palette.glass && active {
+            painter.add(glass_surface(ui, rect, f32::from(R_NAV)));
+        }
+
+        let icon_col = if active {
+            palette.accent
+        } else if resp.hovered() {
+            palette.text
+        } else {
+            palette.muted
+        };
+        let icon_origin = Pos2::new(rect.left() + 18.0, rect.center().y);
+        draw_nav_icon_scaled(painter, icon_origin, icon, icon_col, active, 0.96);
+
+        let text_col = if active {
+            palette.accent_on_container
+        } else if resp.hovered() {
+            palette.text
+        } else {
+            palette.secondary
+        };
+        let text_font = if active {
+            font_medium(12.5)
+        } else {
+            egui::FontId::proportional(12.4)
+        };
+        let right_reserve = if live_dot { 22.0 } else { 10.0 };
+        let text_rect = Rect::from_min_max(
+            Pos2::new(rect.left() + 35.0, rect.top()),
+            Pos2::new((rect.right() - right_reserve).max(rect.left() + 38.0), rect.bottom()),
+        );
+        painter.with_clip_rect(text_rect).text(
+            Pos2::new(rect.left() + 35.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            text_font,
+            text_col,
+        );
+
+        if live_dot {
+            let dot_pos = Pos2::new(rect.right() - 12.0, rect.center().y);
+            painter.circle_filled(dot_pos, 5.0, Color32::from_rgba_unmultiplied(STATUS_OK.r(), STATUS_OK.g(), STATUS_OK.b(), 36));
+            painter.circle_filled(dot_pos, 2.7, STATUS_OK);
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[derive(Clone, Copy)]
+pub enum NavIcon {
+    Activity, Timer, Shield, Map, People, Flame, Network, Settings,
+}
+
+/// Custom brand emblem for DBD Overlay Suite: a tonal squircle enclosing a stylized DBD perk
+/// diamond with dual overlay-layer glint lines (pure crisp vector geometry, DPI-independent).
+pub fn draw_brand_emblem(p: &egui::Painter, center: Pos2, size: f32, palette: UiPalette) {
+    let half = size * 0.5;
+    let rect = Rect::from_center_size(center, Vec2::splat(size));
+    let bg = if palette.glass {
+        Color32::from_rgba_unmultiplied(154, 198, 255, 36)
+    } else {
+        palette.active
+    };
+    let border = Color32::from_rgba_unmultiplied(palette.accent.r(), palette.accent.g(), palette.accent.b(), 64);
+    p.rect(
+        rect,
+        CornerRadius::same((size * 0.30).round() as u8),
+        bg,
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
+    // Stylized DBD perk diamond rotated 45 deg
+    let d = half * 0.62;
+    let diamond = vec![
+        Pos2::new(center.x, center.y - d),
+        Pos2::new(center.x + d, center.y),
+        Pos2::new(center.x, center.y + d),
+        Pos2::new(center.x - d, center.y),
+    ];
+    let fill = Color32::from_rgba_unmultiplied(palette.accent.r(), palette.accent.g(), palette.accent.b(), 54);
+    p.add(egui::Shape::convex_polygon(diamond, fill, Stroke::new(1.45_f32, palette.accent)));
+    // Subtle inner crystalline dot + offset twin facet (represents live HUD overlay)
+    let inner = d * 0.36;
+    let core = vec![
+        Pos2::new(center.x, center.y - inner),
+        Pos2::new(center.x + inner, center.y),
+        Pos2::new(center.x, center.y + inner),
+        Pos2::new(center.x - inner, center.y),
+    ];
+    p.add(egui::Shape::convex_polygon(core, palette.accent_on_container, Stroke::NONE));
+}
+
+/// Bespoke two-tone custom vector icons crafted specifically for DBD Overlay Suite.
+/// Active icons fill with a soft duotone interior and thicker stroke (Material 3 / SF Symbols feel).
+pub fn draw_nav_icon_scaled(
+    p: &egui::Painter,
+    origin: Pos2,
+    icon: NavIcon,
+    color: Color32,
+    active: bool,
+    scale: f32,
+) {
+    let pt = |x: f32, y: f32| origin + egui::vec2(x, y) * scale;
+    let sw = if active { 1.55 } else { 1.35 } * scale.clamp(0.85, 1.5);
+    let stroke = Stroke::new(sw, color);
+    let soft_fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), if active { 62 } else { 22 });
+    let mid_fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), if active { 110 } else { 42 });
+    let poly = |pts: &[(f32, f32)], fill: Color32, st: Stroke| {
+        p.add(egui::Shape::convex_polygon(pts.iter().map(|&(x, y)| pt(x, y)).collect(), fill, st));
+    };
+    let line = |a: &[(f32, f32)], st: Stroke| {
+        p.add(egui::Shape::line(a.iter().map(|&(x, y)| pt(x, y)).collect(), st));
+    };
+
+    match icon {
+        // Auto Bloodweb: iconic central DBD diamond node wired to 3 glowing satellite nodes
+        NavIcon::Network => {
+            let spoke = Stroke::new(sw * 0.9, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 185));
+            line(&[(0.0, -2.5), (0.0, -4.4)], spoke);
+            line(&[(-2.2, 1.3), (-4.0, 2.7)], spoke);
+            line(&[(2.2, 1.3), (4.0, 2.7)], spoke);
+            // Central perk-diamond hub
+            poly(&[(0.0, -2.8), (2.8, 0.0), (0.0, 2.8), (-2.8, 0.0)], mid_fill, stroke);
+            // 3 Bloodweb peripheral orbs
+            for (cx, cy, r) in [(0.0, -5.8, 1.65), (-5.2, 3.8, 1.65), (5.2, 3.8, 1.65)] {
+                p.circle(pt(cx, cy), r * scale, if active { color } else { soft_fill }, stroke);
+            }
+        }
+
+        // 1v1 Timer: custom stopwatch with duotone dial face, crown pushers & live sweep hand
+        NavIcon::Timer => {
+            p.circle(pt(0.0, 1.1), 5.6 * scale, soft_fill, stroke);
+            // Top crown stem & bar
+            line(&[(-2.2, -6.5), (2.2, -6.5)], Stroke::new(sw * 1.05, color));
+            line(&[(0.0, -6.3), (0.0, -4.6)], Stroke::new(sw * 0.95, color));
+            // Diagonal side reset button
+            line(&[(4.2, -4.2), (5.5, -2.9)], Stroke::new(sw * 0.95, color));
+            // Clock hands + center jewel
+            line(&[(0.0, -2.0), (0.0, 1.1), (2.6, 2.1)], Stroke::new(sw, color));
+            p.circle_filled(pt(0.0, 1.1), 1.1 * scale, color);
+        }
+
+        // Map & Callouts: 3-panel trifold tactical map with highlighted center tile & callout pin
+        NavIcon::Map => {
+            // Left panel
+            poly(&[(-6.6, -4.2), (-2.1, -5.9), (-2.1, 4.1), (-6.6, 5.8)], soft_fill, stroke);
+            // Center panel (stronger duotone fill to emphasize folded depth)
+            poly(&[(-2.1, -5.9), (2.2, -4.1), (2.2, 5.9), (-2.1, 4.1)], mid_fill, stroke);
+            // Right panel
+            poly(&[(2.2, -4.1), (6.6, -5.8), (6.6, 4.2), (2.2, 5.9)], soft_fill, stroke);
+            // Callout locator dot inside center tile
+            p.circle_filled(pt(0.05, -0.3), if active { 1.45 } else { 1.15 } * scale, color);
+        }
+
+        // Decisive Strike: iconic DBD perk diamond frame with diagonal glass shard slash
+        NavIcon::Shield => {
+            poly(&[(0.0, -6.8), (6.4, 0.0), (0.0, 6.8), (-6.4, 0.0)], soft_fill, stroke);
+            // Diagonal glass shard crystal inside the perk diamond
+            poly(
+                &[(-2.6, 2.8), (-0.4, -2.9), (2.7, -2.8), (0.5, 2.9)],
+                if active { color } else { mid_fill },
+                if active { Stroke::NONE } else { Stroke::new(sw * 0.8, color) },
+            );
+        }
+
+        // Teammate Perks: survivor silhouette paired with a floating mini perk diamond badge
+        NavIcon::People => {
+            // Primary survivor head & rounded shoulders
+            p.circle(pt(-1.9, -2.7), 2.35 * scale, if active { mid_fill } else { soft_fill }, stroke);
+            // Convex trapezoid torso with soft curved top
+            poly(
+                &[(-6.2, 5.6), (-5.2, 2.2), (-3.5, 1.3), (-0.3, 1.3), (1.4, 2.2), (2.4, 5.6)],
+                soft_fill,
+                stroke,
+            );
+            // Floating teammate perk diamond badge on right
+            poly(
+                &[(4.5, -4.8), (7.1, -2.2), (4.5, 0.4), (1.9, -2.2)],
+                if active { color } else { mid_fill },
+                Stroke::new(sw * 0.85, color),
+            );
+        }
+
+        // Streak & Crosshair: crisp multi-layer streak diamond/flame + precision crosshair ring
+        NavIcon::Flame => {
+            // Outer organic teardrop flame built from convex lower body + upper peak
+            p.circle(pt(0.0, 1.9), 4.4 * scale, soft_fill, Stroke::NONE);
+            poly(&[(0.0, -6.7), (4.3, 1.6), (2.6, 5.3), (-2.6, 5.3), (-4.3, 1.6)], soft_fill, Stroke::NONE);
+            // Crisp flame contour (non-overlapping smooth polyline)
+            line(
+                &[
+                    (0.0, -6.7), (2.4, -3.2), (4.5, 0.7), (4.1, 3.8),
+                    (1.8, 6.0), (-1.8, 6.0), (-4.1, 3.8), (-4.5, 0.7),
+                    (-2.4, -3.2), (0.0, -6.7),
+                ],
+                stroke,
+            );
+            // Bright inner core ember
+            poly(
+                &[(0.0, -1.7), (2.1, 2.2), (0.0, 4.4), (-2.1, 2.2)],
+                if active { color } else { mid_fill },
+                Stroke::NONE,
+            );
+        }
+
+        // Pablo (Chase & Hex): rounded radar pill backdrop + energetic chase EKG spike + peak dot
+        NavIcon::Activity => {
+            let badge = Rect::from_center_size(origin, Vec2::splat(13.0 * scale));
+            p.rect_filled(badge, CornerRadius::same((4.2 * scale).round() as u8), soft_fill);
+            line(
+                &[(-6.6, 0.4), (-3.6, 0.4), (-1.7, -4.8), (1.2, 4.6), (3.1, 0.4), (6.6, 0.4)],
+                Stroke::new(sw * 1.05, color),
+            );
+            if active {
+                p.circle_filled(pt(-1.7, -4.8), 1.35 * scale, color);
+            }
+        }
+
+        // Settings & Binds: clean Material 3 two-track tune sliders with bold circular knobs
+        NavIcon::Settings => {
+            for (y, kx) in [(-3.0_f32, -2.2_f32), (3.0_f32, 2.2_f32)] {
+                let r = 2.25 * scale;
+                line(&[(-6.4, y), (kx - 2.35, y)], stroke);
+                line(&[(kx + 2.35, y), (6.4, y)], stroke);
+                p.circle(pt(kx, y), r, if active { color } else { soft_fill }, stroke);
+            }
+        }
+    }
+}
