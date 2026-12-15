@@ -1,0 +1,309 @@
+use super::super::*;
+use super::map_already_selected;
+
+pub(in crate::ui) enum OcrJob {
+    Map {
+        frame: Frame,
+        lang_mode: i32,
+        generation_before: u64,
+        match_epoch: u64,
+        vision_revision: u64,
+        force_ocr: bool,
+    },
+    Endgame {
+        frame: Frame,
+        lang_mode: i32,
+        match_epoch: u64,
+        #[allow(dead_code)]
+        vision_revision: u64,
+    },
+}
+
+pub(in crate::ui) fn queue_map_ocr(
+    tx: &std::sync::mpsc::SyncSender<OcrJob>,
+    frame: Frame,
+    lang_mode: i32,
+    generation_before: u64,
+    (match_epoch, vision_revision): (u64, u64),
+    manual_pending: &mut bool,
+) -> Result<bool, ()> {
+    let job = OcrJob::Map { frame, lang_mode, generation_before, match_epoch, vision_revision, force_ocr: *manual_pending };
+    match tx.try_send(job) {
+        Ok(()) => {
+            *manual_pending = false;
+            Ok(true)
+        }
+        Err(std::sync::mpsc::TrySendError::Full(_)) => Ok(false),
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+            *manual_pending = false;
+            return Err(());
+        }
+    }
+}
+
+pub(in crate::ui) fn should_hide_map_at_end(cfg: &Config, has_map_selection: bool) -> bool {
+    cfg.map_auto_hide_endgame && cfg.map.enabled && !cfg.map_hidden && has_map_selection
+}
+
+pub(in crate::ui) fn needs_endgame_ocr(hide_map: bool, clear_perks: bool, end_chase: bool) -> bool {
+    hide_map || clear_perks || end_chase
+}
+
+pub(in crate::ui) fn queue_endgame_sample(
+    tx: &std::sync::mpsc::SyncSender<OcrJob>,
+    frame: Frame,
+    lang_mode: i32,
+    (match_epoch, vision_revision): (u64, u64),
+) {
+    let _ = tx.try_send(OcrJob::Endgame {
+        frame,
+        lang_mode,
+        match_epoch,
+        vision_revision,
+    });
+}
+
+#[cfg(test)]
+pub(in crate::ui) fn queue_endgame_ocr(
+    tx: &std::sync::mpsc::SyncSender<OcrJob>,
+    shared: &Arc<RwLock<SharedRuntime>>,
+    frame: Frame,
+    lang_mode: i32,
+) {
+    let s = shared.read_or_recover();
+    queue_endgame_sample(tx, frame, lang_mode, (s.match_state.epoch, s.vision_revision));
+}
+
+pub(in crate::ui) fn spawn_ocr_worker(
+    shared: Arc<RwLock<SharedRuntime>>,
+    egui_ctx: egui::Context,
+) -> std::sync::mpsc::SyncSender<OcrJob> {
+    spawn_ocr_worker_with(shared, egui_ctx, |shared, egui_ctx| {
+        let win_ocr = WinOcr::new();
+        {
+            let mut s = shared.write_or_recover();
+            s.ocr_languages = win_ocr.installed_languages();
+            s.ocr_status = if s.ocr_languages.is_empty() {
+                "Внимание: не найдены языковые пакеты Windows OCR".into()
+            } else {
+                format!("Готов (WinRT OCR: {})", s.ocr_languages.join(", "))
+            };
+        }
+        egui_ctx.request_repaint();
+        move |frame: &Frame, lang_mode: i32| win_ocr.recognize_frame_with_mode(frame, lang_mode)
+    })
+}
+
+pub(in crate::ui) fn spawn_ocr_worker_with<Init, Rec>(
+    shared: Arc<RwLock<SharedRuntime>>,
+    egui_ctx: egui::Context,
+    init: Init,
+) -> std::sync::mpsc::SyncSender<OcrJob>
+where
+    Init: FnOnce(&Arc<RwLock<SharedRuntime>>, &egui::Context) -> Rec + Send + 'static,
+    Rec: Fn(&Frame, i32) -> Vec<String>,
+{
+    let (tx, rx) = std::sync::mpsc::sync_channel::<OcrJob>(8);
+    std::thread::spawn(move || {
+        let recognize = init(&shared, &egui_ctx);
+        // Bounded 3-slot coalescing queue: zero unbounded frame accumulation while keeping
+        // manual Ctrl+F8 top priority and alternating Endgame <-> Auto-Map so neither starves the other!
+        let mut pending_manual: Option<OcrJob> = None;
+        let mut pending_endgame: Option<OcrJob> = None;
+        let mut pending_auto_map: Option<OcrJob> = None;
+        let mut last_was_endgame = false;
+
+        let ingest = |job: OcrJob,
+                          pending_manual: &mut Option<OcrJob>,
+                          pending_endgame: &mut Option<OcrJob>,
+                          pending_auto_map: &mut Option<OcrJob>| match job {
+            OcrJob::Map { force_ocr: true, .. } => *pending_manual = Some(job),
+            OcrJob::Endgame { .. } => *pending_endgame = Some(job),
+            OcrJob::Map { force_ocr: false, .. } => *pending_auto_map = Some(job),
+        };
+
+        loop {
+            if pending_manual.is_none() && pending_endgame.is_none() && pending_auto_map.is_none() {
+                match rx.recv() {
+                    Ok(job) => ingest(job, &mut pending_manual, &mut pending_endgame, &mut pending_auto_map),
+                    Err(_) => break,
+                }
+            }
+            while let Ok(job) = rx.try_recv() {
+                ingest(job, &mut pending_manual, &mut pending_endgame, &mut pending_auto_map);
+            }
+            // Priority:
+            // 1. Manual Ctrl+F8 Map ALWAYS runs first.
+            // 2. When both Endgame and Auto-Map are queued, Endgame runs first (fast match-end cleanup),
+            //    and if the previous job was already Endgame, Auto-Map gets a fair turn so multi-language
+            //    Endgame OCR can NEVER starve a 3-second Map Intro banner!
+            let job = if let Some(j) = pending_manual.take() {
+                last_was_endgame = false;
+                j
+            } else if last_was_endgame && pending_auto_map.is_some() {
+                last_was_endgame = false;
+                pending_auto_map.take().unwrap()
+            } else if let Some(j) = pending_endgame.take() {
+                last_was_endgame = true;
+                j
+            } else if let Some(j) = pending_auto_map.take() {
+                last_was_endgame = false;
+                j
+            } else {
+                continue;
+            };
+            match job {
+                OcrJob::Map {
+                    frame,
+                    lang_mode,
+                    generation_before,
+                    match_epoch,
+                    vision_revision,
+                    force_ocr,
+                } => {
+                    let lines = recognize(&frame, lang_mode);
+                    let (pref, allowed, primary) = {
+                        let mut s = shared.write_or_recover();
+                        let wants_map = s.cfg.map.enabled && s.cfg.map_auto_detect;
+                        if generation_before != s.map_requests.generation {
+                            // Re-arm manual Ctrl+F8 if a map load/selection bumped generation mid-OCR
+                            // instead of silently dropping the user's manual detection request!
+                            s.force_ocr_now |= force_ocr;
+                            continue;
+                        }
+                        if (!force_ocr && s.dbd_running && !wants_map && !s.needs_intro_cleanup_probe())
+                            || (!force_ocr && s.match_state.map_observed_at.is_some_and(|at| frame.captured_at < at))
+                            || !s.accepts_map_capture(match_epoch, &frame, force_ocr) {
+                            s.force_ocr_now |= force_ocr;
+                            continue;
+                        }
+                        if vision_revision != s.vision_revision {
+                            s.force_ocr_now |= force_ocr;
+                            continue;
+                        }
+                        let pref = &s.cfg.map_creator;
+                        let allowed = &s.cfg.map_autodetect_creators;
+                        let primary = s.map_catalog.match_ocr_filtered(&lines, pref, allowed).cloned();
+                        (pref.clone(), allowed.clone(), primary)
+                    };
+                    let fallback_lines = if primary.is_none() {
+                        let intro = crate::map_overlay::dim_map_intro_frame(&frame);
+                        if intro.is_valid() { recognize(&intro, lang_mode) } else { Vec::new() }
+                    } else {
+                        Vec::new()
+                    };
+                    let mut s = shared.write_or_recover();
+                    let wants_map = s.cfg.map.enabled && s.cfg.map_auto_detect;
+                    let cleanup_only = !force_ocr && !wants_map;
+                    if generation_before != s.map_requests.generation {
+                        s.force_ocr_now |= force_ocr;
+                        continue;
+                    }
+                    if (!force_ocr && s.dbd_running && !wants_map && !s.needs_intro_cleanup_probe())
+                        || (!force_ocr && s.match_state.map_observed_at.is_some_and(|at| frame.captured_at < at))
+                        || !s.accepts_map_capture(match_epoch, &frame, force_ocr)
+                        || pref != s.cfg.map_creator || allowed != s.cfg.map_autodetect_creators
+                    {
+                        s.force_ocr_now |= force_ocr;
+                        continue;
+                    }
+                    if vision_revision != s.vision_revision {
+                        s.force_ocr_now |= force_ocr;
+                        continue;
+                    }
+                    let entry = primary.or_else(|| s.map_catalog.match_ocr_filtered(&fallback_lines, &pref, &allowed)
+                        .or_else(|| s.map_catalog.match_intro_realm(&fallback_lines, &pref, &allowed))
+                        .or_else(|| s.map_catalog.match_intro_realm(&lines, &pref, &allowed)).cloned());
+                    let entry_found = entry.is_some();
+                    if cleanup_only {
+                        let recognized_intro = entry.is_some()
+                            || s.map_catalog.match_ocr_name(&lines).is_some()
+                            || s.map_catalog.match_ocr_name(&fallback_lines).is_some();
+                        if recognized_intro && s.is_new_match_intro(frame.captured_at) {
+                            s.confirm_new_map_intro(frame.captured_at);
+                            s.overlays_dirty = true;
+                        }
+                    } else if let Some(e) = entry {
+                        s.ocr_status = format!("OCR: найдена карта {} ({})", e.display_title(), e.creator);
+                        let is_new = !map_already_selected(&s, &e);
+                        let next_after_end = s.match_state.hidden_by_endgame_at.is_some_and(|ended| frame.captured_at >= ended)
+                            || s.cfg.map_auto_hidden;
+                        let unhide_same = (force_ocr && (!s.cfg.map.enabled || s.cfg.map_hidden))
+                            || (s.cfg.map_hidden && s.cfg.map_auto_show_on_detect && next_after_end);
+                        if !force_ocr && s.is_new_match_intro(frame.captured_at) {
+                            s.confirm_new_map_intro(frame.captured_at);
+                        }
+                        s.match_state.map_observed_at = Some(frame.captured_at);
+                        s.match_state.map_read_for_match = true;
+                        if is_new {
+                            s.match_state.hidden_by_endgame_at = None;
+                            if s.cfg.map_auto_show_on_detect || force_ocr {
+                                s.cfg.map.enabled = true;
+                                s.cfg.map_hidden = false;
+                                s.cfg.map_auto_hidden = false;
+                            }
+                            // Preserve user's preferred `s.cfg.map_creator` even when fallback creator matched!
+                            request_map(&shared, &mut s, e);
+                            s.save_config();
+                        } else if unhide_same {
+                            s.match_state.hidden_by_endgame_at = None;
+                            s.cfg.map.enabled = true;
+                            s.cfg.map_hidden = false;
+                            s.cfg.map_auto_hidden = false;
+                            s.overlays_dirty = true;
+                            s.save_config();
+                        }
+                    } else if let Some(name) = s.map_catalog.match_ocr_name(&lines)
+                        .or_else(|| s.map_catalog.match_ocr_name(&fallback_lines)).map(str::to_owned) {
+                        if !force_ocr && s.is_new_match_intro(frame.captured_at) {
+                            s.confirm_new_map_intro(frame.captured_at);
+                        }
+                        s.match_state.map_observed_at = Some(frame.captured_at);
+                        s.show_map_unavailable(&name);
+                        s.match_state.map_read_for_match = true;
+                    } else if force_ocr {
+                        let preview_txt = if lines.is_empty() {
+                            "текст не распознан".to_string()
+                        } else {
+                            lines.iter().take(3).cloned().collect::<Vec<_>>().join(" | ")
+                        };
+                        s.ocr_status = format!("OCR: карта не найдена ({})", preview_txt);
+                    }
+                    let should_repaint = force_ocr || entry_found;
+                    drop(s);
+                    if should_repaint {
+                        crate::ui::request_ui_repaint_if_visible(&egui_ctx);
+                    }
+                }
+                OcrJob::Endgame {
+                    frame,
+                    lang_mode,
+                    match_epoch,
+                    vision_revision: _,
+                } => {
+                    let lines = recognize(&frame, lang_mode);
+                    if is_endgame_ocr(&lines) {
+                        let mut s = shared.write_or_recover();
+                        if !s.match_state.accepts_endgame_ocr(match_epoch, frame.captured_at) {
+                            continue;
+                        }
+                        let cleaned = s.enter_lobby_and_cleanup(
+                            frame.captured_at,
+                            LobbyReason::EndgameOcr,
+                            "Обнаружен конец матча",
+                        );
+                        drop(s);
+                        if cleaned {
+                            crate::ui::request_ui_repaint_if_visible(&egui_ctx);
+                        }
+                    } else {
+                        let mut s = shared.write_or_recover();
+                        s.match_state.note_lobby_ocr_clear(match_epoch, frame.captured_at);
+                    }
+                }
+            }
+        }
+    });
+    tx
+}
+
