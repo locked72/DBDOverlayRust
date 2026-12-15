@@ -1,330 +1,6 @@
-use super::*;
-
-#[derive(Debug, Clone)]
-pub struct BloodwebStatus {
-    pub running: bool,
-    pub paused: bool,
-    pub status_text: String,
-    pub nodes_bought: u32,
-    pub webs_completed: u32,
-    pub last_detected_nodes: usize,
-    pub last_available_nodes: usize,
-    pub last_preview: Option<BloodwebPreview>,
-}
-
-impl Default for BloodwebStatus {
-    fn default() -> Self {
-        Self {
-            running: false,
-            paused: false,
-            status_text: "Готов — откройте паутину крови в DBD".into(),
-            nodes_bought: 0,
-            webs_completed: 0,
-            last_detected_nodes: 0,
-            last_available_nodes: 0,
-            last_preview: None,
-        }
-    }
-}
-
-/// Explicit top-level phase of the Auto Bloodweb finite state machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum BloodwebPhase {
-    /// Waiting for a Bloodweb center (initial open, level-up fade, or returning to screen).
-    WaitingForWeb,
-    /// Fresh normal level detected; waiting for Ring 2/3 geometry & luma settle before matching icons.
-    SettlingNewLevel,
-    /// Active level settled & cached; buying priority nodes or executing Center Auto-Buy.
-    BuyingNodes,
-    /// Level 50 Prestige medallion detected; confirming & executing Prestige hold.
-    PrestigePending,
-    /// Prestige hold committed; dismissing P1-P9 reward modals & waiting for Level 1 web fade-in.
-    PostPrestigeWait,
-}
-
-/// Per-level transient state that is ALWAYS cleared atomically on level, Prestige, or character changes
-/// so stale counters (`center_confirm_misses`, `preferred_retry_node`, `blacklisted`, `cached_level`)
-/// can never bleed into the next Bloodweb level.
-#[derive(Debug, Default)]
-pub(super) struct LevelContext {
-    pub(super) cached_level: Option<BwScanSummary>,
-    pub(super) blacklisted: HashSet<(i32, i32)>,
-    pub(super) confirm_stall: u32,
-    pub(super) preferred_retry_node: Option<(i32, i32)>,
-    pub(super) consecutive_failed_passes: u32,
-    pub(super) center_confirm_misses: u32,
-    pub(super) center_autobuy_unavailable: bool,
-    pub(super) settled: bool,
-    pub(super) had_purchases: bool,
-    pub(super) pending_final_purchase: bool,
-}
-
-impl LevelContext {
-    pub(super) fn reset_for_new_level(&mut self, center_permanently_unavailable: bool) {
-        self.cached_level = None;
-        self.blacklisted.clear();
-        self.confirm_stall = 0;
-        self.preferred_retry_node = None;
-        self.consecutive_failed_passes = 0;
-        self.center_confirm_misses = 0;
-        self.center_autobuy_unavailable = center_permanently_unavailable;
-        self.settled = false;
-        self.had_purchases = false;
-        self.pending_final_purchase = false;
-    }
-
-    /// Clears transient miss/retry state when leaving an active web (e.g. >=2 missing center frames)
-    /// while preserving `had_purchases` / `pending_final_purchase` until the fresh web confirms level-up!
-    pub(super) fn invalidate_active_web(&mut self, center_permanently_unavailable: bool) {
-        self.cached_level = None;
-        self.blacklisted.clear();
-        self.confirm_stall = 0;
-        self.preferred_retry_node = None;
-        self.consecutive_failed_passes = 0;
-        self.center_confirm_misses = 0;
-        self.center_autobuy_unavailable = center_permanently_unavailable;
-        self.settled = false;
-    }
-
-    pub(super) fn record_confirmed_purchase(&mut self) {
-        self.had_purchases = true;
-        self.pending_final_purchase = false;
-        self.blacklisted.clear();
-        self.consecutive_failed_passes = 0;
-        self.preferred_retry_node = None;
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum LevelTransition {
-    Continue,
-    StopGoalReached(u32),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ClickErrorAction {
-    Retry,
-    StatusAndRetry(String),
-    Stop(String),
-}
-
-/// Pure, unit-testable state machine owning all Auto Bloodweb session & level state.
-#[derive(Debug)]
-pub(super) struct ControllerSession {
-    pub(super) phase: BloodwebPhase,
-    pub(super) level: LevelContext,
-    pub(super) watchdog: BwLoopWatchdog,
-    pub(super) last_char_key: String,
-    pub(super) center_hint: Option<(i32, i32, i32)>,
-    pub(super) center_layout: Option<WebLayout>,
-    pub(super) prestige_retries: u32,
-    pub(super) prestige_clicked_at: Option<Instant>,
-    pub(super) last_reward_ocr_at: Instant,
-    pub(super) miss_center_frames: u32,
-    pub(super) consecutive_input_errors: u32,
-    pub(super) center_autobuy_permanently_unavailable: bool,
-    pub(super) center_unavail_levels: u32,
-    pub(super) nodes_bought: u32,
-    pub(super) webs_completed: u32,
-}
-
-impl ControllerSession {
-    pub(super) fn new(now: Instant) -> Self {
-        Self {
-            phase: BloodwebPhase::WaitingForWeb,
-            level: LevelContext::default(),
-            watchdog: BwLoopWatchdog::default(),
-            last_char_key: String::new(),
-            center_hint: None,
-            center_layout: None,
-            prestige_retries: 0,
-            prestige_clicked_at: None,
-            last_reward_ocr_at: now - Duration::from_secs(5),
-            miss_center_frames: 0,
-            consecutive_input_errors: 0,
-            center_autobuy_permanently_unavailable: false,
-            center_unavail_levels: 0,
-            nodes_bought: 0,
-            webs_completed: 0,
-        }
-    }
-
-    pub(super) fn on_character_changed(&mut self, char_key: &str) -> bool {
-        if self.last_char_key == char_key {
-            return false;
-        }
-        self.last_char_key = char_key.to_string();
-        self.phase = BloodwebPhase::WaitingForWeb;
-        self.center_hint = None;
-        self.center_layout = None;
-        self.prestige_retries = 0;
-        self.prestige_clicked_at = None;
-        self.miss_center_frames = 0;
-        self.center_autobuy_permanently_unavailable = false;
-        self.center_unavail_levels = 0;
-        self.level.reset_for_new_level(false);
-        self.watchdog.reset_all();
-        true
-    }
-
-    #[inline]
-    pub(super) fn can_use_fast_cache(&self) -> bool {
-        self.level.settled
-            && self.level.preferred_retry_node.is_none()
-            && self.level.consecutive_failed_passes == 0
-    }
-
-    #[inline]
-    pub(super) fn can_use_center_autobuy(&self, cfg: &Config, avail_cnt: usize) -> bool {
-        avail_cnt > 0
-            && cfg.bw_use_center_node
-            && !self.level.center_autobuy_unavailable
-            && !self.center_autobuy_permanently_unavailable
-            && cfg.bw_priority_mode != 2
-    }
-
-    #[inline]
-    pub(super) fn is_post_prestige(&self) -> bool {
-        self.phase == BloodwebPhase::PostPrestigeWait
-    }
-
-    #[inline]
-    pub(super) fn no_avail_stall_limit(&self) -> u32 {
-        if self.is_post_prestige() { 40 } else { 28 }
-    }
-
-    /// Processes a detected normal (non-Prestige) Bloodweb center with `avail_cnt > 0`.
-    pub(super) fn on_normal_center_ready(
-        &mut self,
-        center: (i32, i32, i32),
-        purch_cnt: usize,
-        stop_after_levels: i32,
-    ) -> LevelTransition {
-        self.center_hint = Some(center);
-        self.prestige_retries = 0;
-        if self.phase == BloodwebPhase::PostPrestigeWait {
-            self.center_autobuy_permanently_unavailable = false;
-            self.center_unavail_levels = 0;
-            self.level.reset_for_new_level(false);
-            self.webs_completed += 1;
-            self.phase = BloodwebPhase::SettlingNewLevel;
-            if stop_after_levels > 0 && self.webs_completed >= stop_after_levels as u32 {
-                return LevelTransition::StopGoalReached(self.webs_completed);
-            }
-        } else if (self.level.had_purchases || self.level.pending_final_purchase) && purch_cnt == 0 {
-            // Fast level-up transition where the new web center appeared without >=2 missing frames!
-            self.nodes_bought += u32::from(self.level.pending_final_purchase);
-            self.webs_completed += 1;
-            self.level
-                .reset_for_new_level(self.center_autobuy_permanently_unavailable);
-            self.phase = BloodwebPhase::SettlingNewLevel;
-            if stop_after_levels > 0 && self.webs_completed >= stop_after_levels as u32 {
-                return LevelTransition::StopGoalReached(self.webs_completed);
-            }
-        }
-        self.level.pending_final_purchase = false;
-        if purch_cnt > 0 {
-            self.level.had_purchases = true;
-        }
-        self.phase = if self.level.settled {
-            BloodwebPhase::BuyingNodes
-        } else {
-            BloodwebPhase::SettlingNewLevel
-        };
-        LevelTransition::Continue
-    }
-
-    pub(super) fn on_prestige_committed(&mut self, now: Instant) {
-        self.prestige_retries += 1;
-        self.phase = BloodwebPhase::PostPrestigeWait;
-        self.prestige_clicked_at = Some(now);
-        self.center_autobuy_permanently_unavailable = false;
-        self.center_unavail_levels = 0;
-        self.level.reset_for_new_level(false);
-        self.watchdog.on_prestige_clicked(now);
-    }
-
-    pub(super) fn on_reward_ok_clicked(&mut self, now: Instant) {
-        // Keep `PostPrestigeWait` active until a normal Level 1 web center actually appears so
-        // multi-modal P1-P9 rewards and fade-in clicks all clear cleanly!
-        self.phase = BloodwebPhase::PostPrestigeWait;
-        self.prestige_clicked_at = Some(now);
-        self.prestige_retries = 0;
-        self.watchdog.on_reward_ok_clicked(now);
-    }
-
-    pub(super) fn should_probe_reward_modal(&self, auto_prestige: bool, now: Instant) -> bool {
-        auto_prestige
-            && now.saturating_duration_since(self.last_reward_ocr_at) >= Duration::from_millis(220)
-            && (self.phase == BloodwebPhase::PostPrestigeWait
-                || (self.miss_center_frames >= 6 && self.miss_center_frames % 4 == 2))
-    }
-
-    pub(super) fn allow_titleless_reward_ok(&self, now: Instant) -> bool {
-        self.phase == BloodwebPhase::PostPrestigeWait
-            && self
-                .prestige_clicked_at
-                .is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_secs(22))
-    }
-
-    /// Handles a frame where no Bloodweb center was detected. Returns `true` if the stall watchdog expired.
-    pub(super) fn on_missing_center(&mut self, now: Instant) -> bool {
-        self.level.cached_level = None;
-        self.miss_center_frames += 1;
-        // A missing center can also mean the player left the screen. Reset active-web transient flags
-        // after >=2 missing frames, but count the completed level only once a fresh web is recognized.
-        if self.level.settled && self.miss_center_frames >= 2 {
-            self.level
-                .invalidate_active_web(self.center_autobuy_permanently_unavailable);
-        }
-        if self.phase != BloodwebPhase::PostPrestigeWait {
-            self.phase = BloodwebPhase::WaitingForWeb;
-        }
-        self.watchdog.note_missing_center(now);
-        self.watchdog.missing_center_exceeded(now)
-    }
-
-    pub(super) fn record_center_autobuy_outcome(&mut self, changed: bool, center_gone: bool) {
-        self.level.cached_level = None;
-        if !changed {
-            // Center click had zero effect -> Center Auto-Buy not unlocked on this level/prestige yet!
-            self.level.center_autobuy_unavailable = true;
-            self.center_unavail_levels = self.center_unavail_levels.saturating_add(1);
-            if self.center_unavail_levels >= 2 {
-                // Prestige 0 character: stop wasting 2s per level until character switches or Prestige completes!
-                self.center_autobuy_permanently_unavailable = true;
-            }
-        } else {
-            self.center_unavail_levels = 0;
-            self.level.record_confirmed_purchase();
-            if center_gone {
-                self.level.settled = false;
-                self.phase = BloodwebPhase::WaitingForWeb;
-            }
-        }
-    }
-
-    pub(super) fn record_click_error(&mut self, err: &str) -> ClickErrorAction {
-        if err == "user moved mouse" {
-            return ClickErrorAction::Stop("Остановлено: обнаружено движение мыши пользователя".into());
-        }
-        if err == "cancelled" {
-            return ClickErrorAction::Retry;
-        }
-        self.consecutive_input_errors += 1;
-        let msg = format!("Ошибка клика: {err}");
-        if self.consecutive_input_errors >= 4 {
-            ClickErrorAction::Stop(msg)
-        } else {
-            ClickErrorAction::StatusAndRetry(msg)
-        }
-    }
-
-    #[inline]
-    pub(super) fn reset_input_errors(&mut self) {
-        self.consecutive_input_errors = 0;
-    }
-}
+use super::super::*;
+use super::fsm::{BloodwebPhase, ClickErrorAction, ControllerSession, LevelTransition};
+use super::BloodwebStatus;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ParkOutcome {
@@ -349,7 +25,7 @@ fn same_game_window(wr: WindowRect, dpi: u32) -> bool {
 /// visible (`center_visible == Some(true)`); only early-exits after 2 consecutive polls where BOTH
 /// the node's gold ring AND the Bloodweb center itself have disappeared (level-up transition!).
 #[inline]
-pub(super) fn should_abort_purchase_wait(
+pub(in crate::bloodweb) fn should_abort_purchase_wait(
     node_state: BwNodeState,
     center_visible: Option<bool>,
     probe_i: usize,
@@ -364,19 +40,19 @@ pub(super) fn should_abort_purchase_wait(
     }
 }
 
-struct BwWorkerCtx {
-    stop: Arc<AtomicBool>,
-    status: Arc<Mutex<BloodwebStatus>>,
-    catalog: Arc<IconCatalog>,
-    detector: Arc<BloodwebDetector>,
-    capturer: ScreenCapturer,
-    mouse: PhysicalMouse,
-    win_ocr: Option<WinOcr>,
-    session: ControllerSession,
+pub(super) struct BwWorkerCtx {
+    pub(super) stop: Arc<AtomicBool>,
+    pub(super) status: Arc<Mutex<BloodwebStatus>>,
+    pub(super) catalog: Arc<IconCatalog>,
+    pub(super) detector: Arc<BloodwebDetector>,
+    pub(super) capturer: ScreenCapturer,
+    pub(super) mouse: PhysicalMouse,
+    pub(super) win_ocr: Option<WinOcr>,
+    pub(super) session: ControllerSession,
 }
 
 impl BwWorkerCtx {
-    fn sleep_stop(&self, ms: u64) -> bool {
+    pub(super) fn sleep_stop(&self, ms: u64) -> bool {
         let deadline = Instant::now() + Duration::from_millis(ms);
         loop {
             if self.stop.load(Ordering::Relaxed) {
@@ -393,13 +69,13 @@ impl BwWorkerCtx {
         self.stop.load(Ordering::Relaxed)
     }
 
-    fn set_status(&self, text: impl Into<String>) {
+    pub(super) fn set_status(&self, text: impl Into<String>) {
         if let Ok(mut s) = self.status.lock() {
             s.status_text = text.into();
         }
     }
 
-    fn stop_with(&self, text: impl Into<String>) {
+    pub(super) fn stop_with(&self, text: impl Into<String>) {
         if let Ok(mut s) = self.status.lock() {
             s.running = false;
             s.status_text = text.into();
@@ -1342,7 +1018,7 @@ impl BwWorkerCtx {
         PhaseFlow::ContinueLoop
     }
 
-    fn run_loop(&mut self, cfg_provider: &Arc<dyn Fn() -> Config + Send + Sync>) {
+    pub(super) fn run_loop(&mut self, cfg_provider: &Arc<dyn Fn() -> Config + Send + Sync>) {
         while !self.stop.load(Ordering::Relaxed) {
             let cfg = cfg_provider();
             self.session.on_character_changed(&cfg.char_key());
@@ -1536,135 +1212,3 @@ impl BwWorkerCtx {
     }
 }
 
-pub struct BloodwebController {
-    pub(super) closing: bool,
-    pub(super) stop_flag: Arc<AtomicBool>,
-    pub status: Arc<Mutex<BloodwebStatus>>,
-    pub(super) worker: Option<std::thread::JoinHandle<()>>,
-}
-
-impl BloodwebController {
-    pub fn new() -> Self {
-        Self {
-            closing: false,
-            stop_flag: Arc::new(AtomicBool::new(false)),
-            status: Arc::new(Mutex::new(BloodwebStatus::default())),
-            worker: None,
-        }
-    }
-
-    pub fn is_running(&self) -> bool {
-        self.status.lock().map(|s| s.running).unwrap_or(false)
-    }
-
-    pub fn stop(&mut self, reason: &str) {
-        self.stop_flag.store(true, Ordering::SeqCst);
-        if let Ok(mut s) = self.status.lock() {
-            s.running = false;
-            s.paused = false;
-            s.status_text = reason.to_string();
-        }
-    }
-
-    pub fn shutdown(&mut self) {
-        self.closing = true;
-        self.stop("Завершение работы");
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-
-    pub fn start(
-        &mut self,
-        cfg_provider: Arc<dyn Fn() -> Config + Send + Sync>,
-        catalog: Arc<IconCatalog>,
-        detector: Arc<BloodwebDetector>,
-    ) {
-        if self.closing || self.is_running() {
-            return;
-        }
-        // Each run owns its cancellation flag and status while the previous run winds down.
-        let previous = self.worker.take();
-        self.stop_flag = Arc::new(AtomicBool::new(false));
-        self.status = Arc::new(Mutex::new(BloodwebStatus::default()));
-        let stop = self.stop_flag.clone();
-        let status = self.status.clone();
-
-        if let Ok(mut s) = status.lock() {
-            s.running = true;
-            s.paused = false;
-            s.nodes_bought = 0;
-            s.webs_completed = 0;
-            s.status_text = "Запуск Авто Бладвеба...".into();
-        }
-
-        self.worker = Some(std::thread::spawn(move || {
-            // Scoped 1ms Windows multimedia timer precision so sleep chunks aren't inflated by 15.6ms!
-            #[link(name = "winmm")]
-            extern "system" {
-                fn timeBeginPeriod(u_period: u32) -> u32;
-                fn timeEndPeriod(u_period: u32) -> u32;
-            }
-            struct HighResTimerGuard(bool);
-            impl Drop for HighResTimerGuard {
-                fn drop(&mut self) {
-                    if self.0 {
-                        unsafe {
-                            let _ = timeEndPeriod(1);
-                        }
-                    }
-                }
-            }
-            let _hi_res_timer = HighResTimerGuard(unsafe { timeBeginPeriod(1) == 0 });
-
-            if let Some(previous) = previous {
-                let _ = previous.join();
-            }
-            if stop.load(Ordering::Acquire) {
-                return;
-            }
-
-            let already_focused = is_dbd_foreground();
-            if !already_focused {
-                let _ = focus_dbd_window();
-            }
-            let init_cfg = cfg_provider();
-            let startup_ms = if already_focused { 80u64 } else { 220u64 };
-            let startup_deadline = Instant::now() + Duration::from_millis(startup_ms);
-
-            let mut ctx = BwWorkerCtx {
-                stop: stop.clone(),
-                status: status.clone(),
-                catalog,
-                detector,
-                capturer: ScreenCapturer::new(),
-                mouse: PhysicalMouse::new(),
-                win_ocr: None,
-                session: ControllerSession::new(Instant::now()),
-            };
-            ctx.set_status("Готовлю скан паутины (F9 = СТОП)...");
-
-            // Warm icon catalog features during the tiny focus-settle window so scan #1 has zero cold-load stall!
-            let _ = ctx
-                .catalog
-                .prepare_features(&init_cfg.bw_role, &init_cfg.bw_character);
-            if let Some(rem) = startup_deadline.checked_duration_since(Instant::now()) {
-                if !rem.is_zero() && ctx.sleep_stop(rem.as_millis() as u64) {
-                    ctx.stop_with("Остановлено");
-                    return;
-                }
-            }
-            if ctx.stop.load(Ordering::Relaxed) {
-                ctx.stop_with("Остановлено");
-                return;
-            }
-
-            ctx.run_loop(&cfg_provider);
-
-            let _ = ctx.mouse.release();
-            if let Ok(mut s) = status.lock() {
-                s.running = false;
-            }
-        }));
-    }
-}

@@ -204,6 +204,7 @@ mod catalog;
 mod controller;
 mod detector;
 mod heuristics;
+mod planner;
 mod preview;
 #[cfg(test)]
 mod controller_tests;
@@ -211,14 +212,16 @@ mod controller_tests;
 use self::catalog::*;
 use self::detector::*;
 use self::heuristics::*;
+#[cfg(not(test))]
+use self::planner::choose_next_node_ex;
 
 pub use catalog::IconCatalog;
 pub use controller::BloodwebController;
 pub use detector::BloodwebDetector;
 pub(crate) use detector::WebLayout;
-pub use heuristics::choose_next_node;
+pub use planner::choose_next_node;
 #[cfg(test)]
-pub use heuristics::choose_next_node_ex;
+pub use planner::choose_next_node_ex;
 pub use preview::render_bloodweb_preview_lang;
 #[cfg(test)]
 pub use preview::render_bloodweb_preview;
