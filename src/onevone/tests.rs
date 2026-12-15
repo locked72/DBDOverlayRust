@@ -1,0 +1,312 @@
+use std::time::{Duration, Instant};
+
+use crate::capture::Frame;
+
+use super::hud_checks::{is_lobby_play_button_bar, is_menu_esc_bar, killer_match_hud_visible};
+use super::logic::{AutoStartGate, OneVOneLogic, OneVOneState};
+
+mod auto_start_tests {
+    use super::*;
+
+    #[test]
+    fn killer_hud_from_the_recording_unblocks_the_armed_timer() {
+        use crate::ds_tracker::HudGlyphDetector;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let glyphs = HudGlyphDetector::load(&root.join("assets"));
+        let frame_from_image = |mut rgba: image::RgbaImage| {
+            for px in rgba.pixels_mut() { px.0.swap(0, 2); }
+            Frame::from_bgra(rgba.width(), rgba.height(), rgba.into_raw())
+        };
+        let make_frame = |name, hud_pct| {
+            let src = image::open(root.join(format!("tests/fixtures/1v1/{name}.png"))).unwrap().into_rgba8();
+            let scale = f64::from(hud_pct) / 100.0;
+            let w = (52.0 * scale).round() as u32;
+            let h = (60.0 * scale).round() as u32;
+            let x = (125.0 * scale).round() as i64 - i64::from(w / 2);
+            let y = (1075.0 - 247.0 * scale).round() as i64 - i64::from(h / 2);
+            let mut rgba = image::RgbaImage::from_pixel(460, 1080, image::Rgba([20, 20, 20, 255]));
+            let patch = image::imageops::resize(&src, w, h, image::imageops::FilterType::Triangle);
+            image::imageops::replace(&mut rgba, &patch, x, y);
+            frame_from_image(rgba)
+        };
+        let names = ["killer-idle", "killer-before-attack", "killer-after-attack"];
+        for hud_pct in [70, 85, 100] {
+            let base = Instant::now();
+            let mut gate = AutoStartGate::default();
+            let mut timer = OneVOneLogic::new();
+            timer.arm();
+            for (index, name) in names.into_iter().enumerate() {
+                let frame = make_frame(name, hud_pct);
+                let (_, _, generic_hud) = glyphs.scan_frame(&frame, hud_pct);
+                assert!(!generic_hud, "the hook counter cannot be treated as a portrait or nickname");
+                assert!(killer_match_hud_visible(&frame, hud_pct), "HUD missed on {name} ({hud_pct}%)");
+                if index == 2 {
+                    gate.queue(1, base + Duration::from_millis(300));
+                }
+                if let Some(pressed_at) = gate.observe(
+                    1,
+                    base + Duration::from_millis(index as u64 * 240),
+                    killer_match_hud_visible(&frame, hud_pct),
+                ) {
+                    assert!(timer.trigger_auto_start_at(pressed_at));
+                }
+            }
+            assert_eq!(timer.state, OneVOneState::Running);
+        }
+        for name in [
+            "tests/fixtures/bloodweb/10_3_0_level14.png",
+            "tests/fixtures/teammate-perks/live-tabslice.png",
+        ] {
+            let image = image::open(root.join(name)).unwrap().into_rgba8();
+            assert!(!killer_match_hud_visible(&frame_from_image(image), 100), "non-match HUD on {name}");
+        }
+    }
+
+    #[test]
+    fn match_input_waits_for_a_new_gameplay_frame_and_keeps_its_timestamp() {
+        let mut gate = AutoStartGate::default();
+        let base = Instant::now();
+        let at = |ms| base + Duration::from_millis(ms);
+
+        gate.queue(1, at(0)); // Lobby click.
+        assert_eq!(gate.observe(1, at(100), true), None);
+        assert_eq!(gate.observe(1, at(100), true), None); // Cached copy of the same frame.
+        assert!(!gate.can_queue(1, at(100)));
+        assert_eq!(gate.observe(1, at(340), true), None);
+        assert!(gate.can_queue(1, at(390)));
+        gate.queue(1, at(400));
+        assert_eq!(gate.observe(1, at(430), true), None);
+        assert_eq!(gate.observe(1, at(640), true), Some(at(400)));
+        assert_eq!(gate.observe(1, at(880), true), None);
+    }
+
+    #[test]
+    fn loss_of_playable_hud_and_match_change_discard_the_click() {
+        let base = Instant::now();
+        let at = |ms| base + Duration::from_millis(ms);
+        let mut gate = AutoStartGate::default();
+        for epoch in 1..=2 {
+            gate.observe(epoch, at(0), true);
+            gate.observe(epoch, at(240), true);
+            gate.queue(epoch, at(300));
+            if epoch == 1 {
+                assert_eq!(gate.observe(epoch, at(480), false), None); // Mori or exit.
+                assert_eq!(gate.observe(epoch, at(600), true), None);
+                assert_eq!(gate.observe(epoch, at(840), true), None);
+            } else {
+                assert_eq!(gate.observe(epoch + 1, at(480), true), None);
+                assert_eq!(gate.observe(epoch + 1, at(720), true), None);
+                assert!(!gate.can_queue(epoch + 1, at(1121)));
+            }
+        }
+    }
+
+    #[test]
+    fn menu_esc_bar_and_modern_split_play_bar_block_non_match_screens_but_reject_straw() {
+        // 1. Main Menu bottom-left `< QUIT [ESC]` pill on 460x1080 left strip -> detected!
+        let mut menu_left = Frame::from_bgra(460, 1080, vec![28; 460 * 1080 * 4]);
+        {
+            let raw = menu_left.bgra_mut();
+            // Crimson `<` chevron at x = 100..111, y = 992..1016
+            for y in 992..1016usize {
+                for x in 100..111usize {
+                    let off = (y * 460 + x) * 4;
+                    raw[off] = 28;
+                    raw[off + 1] = 24;
+                    raw[off + 2] = 175;
+                }
+            }
+            // Bright white `QUIT [ESC]` strokes inside dark pill to the right (x = 122..230)
+            for y in 996..1012usize {
+                for x in (122..230usize).step_by(4) {
+                    let off = (y * 460 + x) * 4;
+                    raw[off] = 235;
+                    raw[off + 1] = 235;
+                    raw[off + 2] = 235;
+                }
+            }
+        }
+        assert!(is_menu_esc_bar(&menu_left), "bottom-left < QUIT [ESC] pill must be detected");
+
+        // 2. Empty dark gameplay corner & solid red RPD floor -> rejected!
+        let dark_gameplay = Frame::from_bgra(460, 1080, vec![22; 460 * 1080 * 4]);
+        assert!(!is_menu_esc_bar(&dark_gameplay));
+        let mut red_floor = Frame::from_bgra(460, 1080, vec![0; 460 * 1080 * 4]);
+        for px in red_floor.bgra_mut().chunks_exact_mut(4) {
+            px[0] = 25;
+            px[1] = 20;
+            px[2] = 165;
+            px[3] = 255;
+        }
+        assert!(!is_menu_esc_bar(&red_floor));
+
+        // 3. Modern Survivor Lobby split PLAY bar (dark left with white text + crimson right smear)
+        let mut split_lobby = Frame::from_bgra(576, 194, vec![24; 576 * 194 * 4]);
+        {
+            let raw = split_lobby.bgra_mut();
+            // Dark bar + white PLAY text at x = 120..220, y = 78..112 (2px letter stems)
+            for y in 84..106usize {
+                for x in (130..210usize).step_by(6) {
+                    for dx in 0..2usize {
+                        let off = (y * 576 + x + dx) * 4;
+                        raw[off] = 235;
+                        raw[off + 1] = 235;
+                        raw[off + 2] = 235;
+                    }
+                }
+            }
+            // Crimson smear at x = 230..360, y = 78..112
+            for y in 78..112usize {
+                for x in 230..360usize {
+                    let off = (y * 576 + x) * 4;
+                    raw[off] = 22;
+                    raw[off + 1] = 18;
+                    raw[off + 2] = 148;
+                }
+            }
+        }
+        assert!(is_lobby_play_button_bar(&split_lobby), "modern dark-left + crimson-right PLAY bar must match");
+
+        // 4. Rotten Fields golden-orange straw + dark bottom taskbar must NOT falsely match PLAY bar!
+        let mut straw = Frame::from_bgra(576, 194, vec![0; 576 * 194 * 4]);
+        {
+            let raw = straw.bgra_mut();
+            for y in 0..154usize {
+                for x in 0..576usize {
+                    let off = (y * 576 + x) * 4;
+                    raw[off] = 48;
+                    raw[off + 1] = 104;
+                    raw[off + 2] = 152;
+                    raw[off + 3] = 255;
+                }
+            }
+            for y in 154..194usize {
+                for x in 0..576usize {
+                    let off = (y * 576 + x) * 4;
+                    raw[off..off + 3].fill(20);
+                    raw[off + 3] = 255;
+                }
+            }
+        }
+        assert!(!is_lobby_play_button_bar(&straw), "golden-orange Rotten Fields straw must NOT match PLAY bar");
+    }
+}
+
+
+mod round_lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn automatic_rounds_rearm_after_a_down_and_manual_stop() {
+        let t0 = Instant::now();
+        let mut timer = OneVOneLogic::new();
+        assert!(timer.auto_arm_if_ready(t0));
+        let started = t0 + Duration::from_secs(1);
+        assert!(timer.trigger_auto_start_at(started));
+        timer.arm();
+        assert!(!timer.stop_on_down(true, 3, t0));
+        let down = started + Duration::from_secs(5);
+        assert!(timer.stop_on_down(true, 3, down));
+        assert_eq!(timer.rounds[0].seconds, 5.0);
+        assert!(!timer.auto_arm_if_ready(down + Duration::from_secs(1)));
+        assert!(timer.auto_arm_if_ready(down + Duration::from_secs(2)));
+        assert!(timer.trigger_auto_start_at(down + Duration::from_secs(3)));
+        timer.stop_at(true, 3, "manual", down + Duration::from_secs(7));
+        assert_eq!(timer.rounds[1].seconds, 4.0);
+        assert!(timer.auto_arm_if_ready(down + Duration::from_secs(7)));
+        assert!(timer.cancel_auto_round_on_match_end());
+        assert_eq!(timer.state, OneVOneState::Idle);
+        assert_eq!(timer.rounds.len(), 2);
+    }
+}
+
+
+mod lobby_bar_tests {
+    use super::*;
+
+    fn fill_rect(buf: &mut [u8], w: usize, x0: usize, y0: usize, x1: usize, y1: usize, b: u8, g: u8, r: u8) {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = (y * w + x) * 4;
+                buf[i] = b;
+                buf[i + 1] = g;
+                buf[i + 2] = r;
+                buf[i + 3] = 255;
+            }
+        }
+    }
+
+    #[test]
+    fn lobby_play_button_bar_detects_crimson_button_and_rejects_gameplay_and_red_carpet() {
+        let (w, h) = (576usize, 194usize);
+
+        // 1. DBD 100% UI scale Killer/Survivor Lobby crimson PLAY bar with white letters + dark top/bottom margins
+        let mut play_100 = vec![22u8; w * h * 4];
+        fill_rect(&mut play_100, w, 90, 74, 510, 134, 26, 24, 165); // crimson bar
+        for gx in (240..360).step_by(24) {
+            fill_rect(&mut play_100, w, gx, 90, gx + 6, 118, 240, 240, 240); // white "PLAY" stems
+        }
+        assert!(
+            is_lobby_play_button_bar(&Frame::from_bgra(w as u32, h as u32, play_100)),
+            "100% UI scale crimson PLAY button must be detected"
+        );
+
+        // 2. DBD 70% UI scale narrower crimson READY bar (width 240px = 41.7% of crop)
+        let mut play_70 = vec![20u8; w * h * 4];
+        fill_rect(&mut play_70, w, 250, 96, 490, 142, 24, 22, 150);
+        for gx in (320..420).step_by(20) {
+            fill_rect(&mut play_70, w, gx, 108, gx + 5, 130, 235, 235, 235);
+        }
+        assert!(
+            is_lobby_play_button_bar(&Frame::from_bgra(w as u32, h as u32, play_70)),
+            "70% UI scale crimson READY button must be detected"
+        );
+
+        // 3. RPD red carpet extending to bottom screen edge + white perk icon -> MUST reject!
+        let mut rpd_carpet = vec![28u8; w * h * 4];
+        fill_rect(&mut rpd_carpet, w, 40, 82, 540, h, 24, 24, 140); // hits y = 93..100%!
+        fill_rect(&mut rpd_carpet, w, 410, 100, 445, 135, 230, 230, 230); // perk white icon
+        assert!(
+            !is_lobby_play_button_bar(&Frame::from_bgra(w as u32, h as u32, rpd_carpet)),
+            "Red floor/carpet reaching bottom screen edge must NOT falsely match Lobby PLAY bar"
+        );
+
+        // 4. Solid red wall / screen flash -> MUST reject!
+        let mut red_wall = vec![0u8; w * h * 4];
+        fill_rect(&mut red_wall, w, 0, 0, w, h, 20, 20, 160);
+        fill_rect(&mut red_wall, w, 250, 90, 320, 110, 240, 240, 240);
+        assert!(
+            !is_lobby_play_button_bar(&Frame::from_bgra(w as u32, h as u32, red_wall)),
+            "Solid red wall/flash must NOT falsely match Lobby PLAY bar"
+        );
+
+        // 5. In-match 4-perk diamond (including pink/red perk diamond, width ~76px << 36% of 576px) -> MUST reject!
+        let mut perks = vec![24u8; w * h * 4];
+        fill_rect(&mut perks, w, 390, 72, 466, 136, 30, 22, 155); // single narrow perk diamond
+        fill_rect(&mut perks, w, 418, 92, 438, 116, 235, 235, 235);
+        assert!(
+            !is_lobby_play_button_bar(&Frame::from_bgra(w as u32, h as u32, perks)),
+            "In-match perk diamond must NOT falsely match wide Lobby PLAY bar"
+        );
+
+        // 6. Dark blank frame -> MUST reject!
+        assert!(!is_lobby_play_button_bar(&Frame::from_bgra(
+            w as u32,
+            h as u32,
+            vec![12u8; w * h * 4]
+        )));
+
+        // 7. 32:9 ultrawide (`w = 1024, h = 194`) at 70% UI scale: button is still ~230px wide
+        //    (height-scaled, only ~22% of ultrawide crop width) -> MUST still be detected!
+        let uw_w = 1024usize;
+        let mut uw_play_70 = vec![20u8; uw_w * h * 4];
+        fill_rect(&mut uw_play_70, uw_w, 720, 96, 950, 142, 24, 22, 152);
+        for gx in (780..890).step_by(20) {
+            fill_rect(&mut uw_play_70, uw_w, gx, 108, gx + 5, 130, 235, 235, 235);
+        }
+        assert!(
+            is_lobby_play_button_bar(&Frame::from_bgra(uw_w as u32, h as u32, uw_play_70)),
+            "32:9 ultrawide 70% UI scale crimson PLAY bar must be detected"
+        );
+    }
+}
