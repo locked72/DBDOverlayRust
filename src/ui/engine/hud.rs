@@ -1,0 +1,671 @@
+use super::super::*;
+use super::{EngineState, TickInput};
+
+pub(super) struct HudScanContext {
+    pub(super) need_1v1: bool,
+    pub(super) in_confirmed_lobby: bool,
+    pub(super) auto_ocr: bool,
+    pub(super) force_ocr: bool,
+    pub(super) ocr_lang_mode: i32,
+    pub(super) map_recognized: bool,
+    pub(super) new_match_window: bool,
+    pub(super) do_ocr: bool,
+    pub(super) regular_ocr: bool,
+    pub(super) lobby_play_bar: bool,
+    pub(super) menu_esc_bar: bool,
+    pub(super) cached_end_roi: Option<Frame>,
+}
+
+impl EngineState {
+    pub(super) fn tick_hud_ocr_and_hex(&mut self, tick: &TickInput) -> bool {
+        let Some(wr) = tick.dbd_win else {
+            return false;
+        };
+        let mut hud_overlays_dirty = false;
+        let viewport = self.shared.read_or_recover().hud_window(Some(wr)).unwrap_or(wr);
+        // Sync live preview from BloodwebController while bot is actively running
+        if tick.bw_running && tick.bw_preview_on {
+            let prev = self
+                .bw_ctrl
+                .lock_or_recover()
+                .status
+                .lock_or_recover()
+                .last_preview
+                .clone()
+                .filter(|preview| (preview.0, preview.1, preview.2, preview.3) == (wr.x, wr.y, wr.width, wr.height));
+            let mut s = self.shared.write_or_recover();
+            let changed = match (&prev, &s.bw_preview) {
+                (Some(next), Some(old)) => !Arc::ptr_eq(next, old),
+                (None, None) => false,
+                _ => true,
+            };
+            if changed {
+                s.bw_preview = prev;
+                s.overlays_dirty = true;
+            }
+        } else if !tick.bw_preview_on && self.shared.read_or_recover().bw_preview.is_some() {
+            let mut s = self.shared.write_or_recover();
+            if s.bw_preview.take().is_some() {
+                s.overlays_dirty = true;
+            }
+        }
+
+        let mut paired_hex_right: Option<Frame> = None;
+        let hud_interval = if tick.fast_chase_scan && !tick.in_lobby_idle { 65 } else { 240 };
+        // Never contend with Auto Bloodweb over DXGI desktop duplication while the bot is running in lobby.
+        if !tick.bw_running && self.last_hud_scan.elapsed() >= Duration::from_millis(hud_interval) {
+            let mut ocr_ctx = self.run_hud_scan(
+                tick,
+                wr,
+                viewport,
+                &mut paired_hex_right,
+                &mut hud_overlays_dirty,
+            );
+            self.run_endgame_and_map_ocr(tick, viewport, &mut ocr_ctx);
+        }
+
+        self.run_hex_scan(tick, viewport, &mut paired_hex_right);
+        hud_overlays_dirty
+    }
+
+    fn run_hud_scan(
+        &mut self,
+        tick: &TickInput,
+        wr: WindowRect,
+        viewport: WindowRect,
+        paired_hex_right: &mut Option<Frame>,
+        hud_overlays_dirty: &mut bool,
+    ) -> HudScanContext {
+        self.last_hud_scan = Instant::now();
+        let now_ocr = Instant::now();
+        let (
+            need_ds,
+            need_1v1,
+            need_tp,
+            chase_detect_on,
+            mut hud_scale,
+            auto_ocr,
+            force_ocr,
+            ocr_lang_mode,
+            need_bw_prev,
+            map_recognized,
+            new_match_window,
+            should_probe_title,
+            in_confirmed_lobby,
+            need_endgame_hud,
+            hex_enabled,
+        ) = {
+            let s = self.shared.read_or_recover();
+            let chase_det = tick.dbd_fg && s.cfg.chase_timer.enabled && s.cfg.pablo_auto_timer;
+            let n1v1 = tick.dbd_fg && s.cfg.timer.enabled && s.cfg.timer_auto_mode;
+            let intro_cleanup = s.needs_intro_cleanup_probe();
+            let new_match_win =
+                s.match_state.hud_absent_since().is_some() || s.has_recent_new_match_gap(now_ocr);
+            // DBD Map Intro only appears in the first ~18s of a match; stop background lower-left
+            // probing once uninterrupted InMatch exceeds 25s (Tab and manual Ctrl+F8 stay active).
+            let past_intro_window = s.match_state.in_match_past_intro_window(now_ocr) && !new_match_win;
+            let map_probe = s.cfg.map.enabled
+                && s.cfg.map_auto_detect
+                && !past_intro_window
+                && (!s.match_state.map_read_for_match || new_match_win);
+            let end_hud = tick.dbd_fg
+                && ((s.cfg.map.enabled && s.cfg.map_auto_hide_endgame)
+                    || s.tp.has_any_match_state()
+                    || s.ds.has_any_match_state()
+                    || (s.cfg.ds.enabled && s.cfg.ds_always_show_slots)
+                    || s.hex.is_active()
+                    || s.timer.auto_round_in_progress()
+                    || n1v1
+                    || (s.cfg.chase_timer.enabled
+                        && s.chase_timer.has_recorded_data()
+                        && s.match_state.pablo_clear_due_at.is_none()));
+            (
+                tick.dbd_fg && s.cfg.ds.enabled && s.cfg.ds_auto_detect,
+                n1v1,
+                tick.dbd_fg && s.cfg.tp_enabled && !tick.tab_covering_hud,
+                chase_det,
+                s.effective_hud_scale(),
+                // Map auto-detect runs when map overlay is enabled, or silently to clean up stale match state when disabled.
+                tick.dbd_fg
+                    && !tick.tab_covering_hud
+                    && ((s.cfg.map.enabled && s.cfg.map_auto_detect) || intro_cleanup),
+                s.force_ocr_now,
+                s.cfg.map_ocr_lang_mode,
+                tick.dbd_fg
+                    && s.cfg.bw_preview_enabled
+                    && !tick.bw_running
+                    && !s.match_state.has_strong_match_hud(),
+                s.match_state.map_read_for_match,
+                new_match_win,
+                map_probe || intro_cleanup,
+                s.match_state.is_confirmed_lobby(),
+                end_hud,
+                tick.dbd_fg && s.cfg.pablo_hex_tracker,
+            )
+        };
+
+        let regular_ocr = self.last_ocr_scan.elapsed() >= Duration::from_millis(1200);
+        let probe_ms = if in_confirmed_lobby && !force_ocr { 1500 } else { 220 };
+        let fast_probe = self.last_title_probe.elapsed() >= Duration::from_millis(probe_ms);
+        let do_ocr = tick.dbd_fg
+            && !tick.tab_covering_hud
+            && (force_ocr || (auto_ocr && should_probe_title && (regular_ocr || fast_probe)));
+        let need_hud_strip =
+            need_ds || need_1v1 || need_tp || chase_detect_on || need_endgame_hud || hex_enabled || auto_ocr;
+
+        let bw_preview_interval = if self.bw_preview_had_center { 240 } else { 1100 };
+        if need_bw_prev
+            && !self.preview_pending
+            && self.last_bw_preview_scan.elapsed() >= Duration::from_millis(bw_preview_interval)
+        {
+            self.last_bw_preview_scan = Instant::now();
+            let frame = self.capturer.capture_rect(wr.x, wr.y, wr.width, wr.height);
+            if frame.is_valid() {
+                let cfg = self.shared.read_or_recover().cfg.clone();
+                self.preview_pending = self.preview_tx.try_send((self.preview_generation, frame, cfg)).is_ok();
+            }
+        }
+
+        let mut cached_end_roi: Option<Frame> = None;
+        let mut lobby_play_bar = false;
+        let mut menu_esc_bar = false;
+        if need_hud_strip && !tick.tab_covering_hud {
+            let capture_w = hud_capture_width(viewport.width, viewport.height);
+            let hex_due_now = hex_enabled
+                && !tick.bw_running
+                && !self.hex_busy.load(Ordering::Acquire)
+                && Instant::now() >= self.next_hex_scan;
+            let full_hud_due = !tick.fast_chase_scan
+                || self.last_full_hud_scan.elapsed() >= Duration::from_millis(220)
+                || !self.prev_hud_visible;
+            let endgame_due_soon = (need_1v1 || need_endgame_hud)
+                && self.last_endgame_scan.elapsed()
+                    >= if self.prev_1v1_match_hud {
+                        Duration::from_millis(2400)
+                    } else {
+                        Duration::from_millis(350)
+                    };
+            let pablo_only_tick = tick.fast_chase_scan
+                && chase_detect_on
+                && !full_hud_due
+                && !hex_due_now
+                && !in_confirmed_lobby
+                && !do_ocr
+                && !endgame_due_soon;
+            if pablo_only_tick {
+                // Intermediate 65ms Pablo chase tick: direct single-ROI DXGI copy (ZERO full-screen
+                // `CopyResource`) + live single-slot-0 glyph check (<0.1ms, zero stale status replay!),
+                // skipping full 4-slot DS/Obsession/nickname scans (~70% less load!).
+                let frame = self
+                    .capturer
+                    .capture_single_roi_poll(viewport.x, viewport.y, capture_w, viewport.height);
+                let frame_at = Instant::now();
+                if !frame.is_valid() {
+                    if !self.fast_retry_used {
+                        self.fast_retry_used = true;
+                        self.last_hud_scan = Instant::now() - Duration::from_millis(40);
+                    }
+                } else {
+                    self.fast_retry_used = false;
+                }
+                let fresh_pablo_frame =
+                    frame.is_valid() && frame.captured_at.elapsed() <= Duration::from_millis(300);
+                let (own_occluders, prev_hooked0) = if fresh_pablo_frame {
+                    let s = self.shared.read_or_recover();
+                    (s.own_hud_occluders_for(&frame), s.ds.hooked_slots()[0])
+                } else {
+                    (Vec::new(), false)
+                };
+                let slot0_status = if fresh_pablo_frame {
+                    self.hud_det
+                        .classify_slot0_masked(&frame, hud_scale, &own_occluders, prev_hooked0)
+                } else {
+                    SurvivorHudStatus::Other
+                };
+                let mut s = self.shared.write_or_recover();
+                if s.cfg.chase_timer.enabled
+                    && s.cfg.pablo_auto_timer
+                    && (!fresh_pablo_frame || self.last_pablo_frame_at.is_none_or(|at| frame.captured_at > at))
+                {
+                    if fresh_pablo_frame {
+                        self.last_pablo_frame_at = Some(frame.captured_at);
+                    }
+                    let empty = Frame::empty();
+                    let pablo_frame = if fresh_pablo_frame { &frame } else { &empty };
+                    let sample_at = if fresh_pablo_frame { frame.captured_at } else { frame_at };
+                    let (chase_ev, chase_diag) = s.chase_detector.update_with_health(
+                        pablo_frame,
+                        hud_scale,
+                        self.prev_hud_visible,
+                        slot0_status,
+                        sample_at,
+                    );
+                    let log_on = s.cfg.diag_log_enabled;
+                    let epoch = s.match_state.epoch;
+                    s.diag_log.record_pablo_throttled(log_on, frame_at, epoch, chase_diag);
+                    match chase_ev {
+                        ChaseEvent::Started => {
+                            s.flush_pending_pablo_clear_for_new_match();
+                            let started_at = s.chase_detector.chase_started_at.unwrap_or(frame_at);
+                            s.overlays_dirty |= s.chase_timer.on_chase_started_at(started_at);
+                        }
+                        ChaseEvent::Ended(result) => {
+                            s.overlays_dirty |= s.chase_timer.on_chase_ended_after(result);
+                        }
+                        ChaseEvent::None => {}
+                    }
+                }
+            } else {
+                self.last_full_hud_scan = Instant::now();
+                let frame = if hex_due_now {
+                    let hw = hex_strip_width(viewport.width, viewport.height);
+                    let (left, right) = self.capturer.capture_hud_strips_pair(
+                        (viewport.x, viewport.y, capture_w, viewport.height),
+                        (viewport.x + viewport.width - hw, viewport.y, hw, viewport.height),
+                    );
+                    if right.is_valid() {
+                        *paired_hex_right = Some(right.into_compact());
+                    }
+                    left
+                } else {
+                    self.capturer
+                        .capture_hud_strip(viewport.x, viewport.y, capture_w, viewport.height)
+                };
+                let frame_at = Instant::now();
+                let fresh_hud = frame.is_valid() && frame.captured_at.elapsed() <= Duration::from_millis(300);
+                let new_hud_sample = fresh_hud && self.last_status_frame_at.is_none_or(|at| frame.captured_at > at);
+                if new_hud_sample {
+                    self.last_status_frame_at = Some(frame.captured_at);
+                }
+                let (cfg_hud_scale, has_scale_override, own_occluders, prev_hooked, timer_needs_lobby_check) = {
+                    let s = self.shared.read_or_recover();
+                    (
+                        s.cfg.hud_scale_pct,
+                        s.detected_hud_scale_pct.is_some(),
+                        s.own_hud_occluders_for(&frame),
+                        s.ds.hooked_slots(),
+                        s.timer.state != OneVOneState::Running || s.timer.auto_round_in_progress(),
+                    )
+                };
+                // Instant (<0.05ms) check for DBD's bottom-left `< QUIT [ESC]` / `< BACK [ESC]` menu pill
+                // (Main Menu, Play Submenu, Lobby, Bloodweb, Store, Pause Menu — NEVER present in live gameplay!).
+                if new_hud_sample {
+                    menu_esc_bar = is_menu_esc_bar(&frame);
+                }
+                // Instant (<0.15ms VRAM shadow) check for DBD's crimson bottom-right Lobby PLAY/READY button
+                // run ahead of scale-probe so lobby PLAY/READY screens skip 7-scale probing!
+                if new_hud_sample && ((need_1v1 && timer_needs_lobby_check) || in_confirmed_lobby || menu_esc_bar) {
+                    let ex = viewport.x + (viewport.width as f32 * 0.70) as i32;
+                    let ey = viewport.y + (viewport.height as f32 * 0.82) as i32;
+                    let ew = (viewport.width - (ex - viewport.x)).max(1);
+                    let eh = (viewport.height - (ey - viewport.y)).max(1);
+                    let roi = self.capturer.read_last_shadow_roi(ex, ey, ew, eh);
+                    if roi.is_valid() && roi.captured_at.elapsed() <= Duration::from_millis(400) {
+                        lobby_play_bar = is_lobby_play_button_bar(&roi);
+                        cached_end_roi = Some(roi);
+                    }
+                }
+                let menu_or_lobby = menu_esc_bar || lobby_play_bar;
+                let (mut statuses, mut scores, mut slot_occluded, mut hud_vis, mut strong_hud, mut portrait_slots) =
+                    if new_hud_sample && !menu_or_lobby {
+                        self.hud_det
+                            .scan_frame_with_portraits_masked_ex(&frame, hud_scale, &own_occluders, prev_hooked)
+                    } else {
+                        ([SurvivorHudStatus::Other; 4], [0.0; 4], [false; 4], false, false, 0)
+                    };
+                let want_1v1_or_solo_hud = need_1v1 || hex_enabled || chase_detect_on;
+                let mut killer_hud_for_1v1 = new_hud_sample
+                    && !menu_or_lobby
+                    && want_1v1_or_solo_hud
+                    && !hud_vis
+                    && killer_match_hud_visible(&frame, hud_scale);
+                // 1v1 as Survivor has only 1 survivor portrait (bottom slot `REF_PORTRAIT_Y[3]` or slot 0)
+                // and no killer hook counter: confirm via portrait + nickname + bottom-left generator counter!
+                let mut one_surv_hud_for_1v1 = new_hud_sample
+                    && !menu_or_lobby
+                    && want_1v1_or_solo_hud
+                    && !strong_hud
+                    && !killer_hud_for_1v1
+                    && self.hud_det.has_single_survivor_hud(&frame, hud_scale, &own_occluders);
+                let mut auto_detected_scale: Option<i32> = None;
+                if new_hud_sample && !menu_or_lobby {
+                    if has_scale_override && self.last_pref_scale_recheck.elapsed() >= Duration::from_secs(5) {
+                        self.last_pref_scale_recheck = Instant::now();
+                        let (pref_st, pref_sc, pref_occ, pref_vis, pref_strong, pref_portraits) = self
+                            .hud_det
+                            .scan_frame_with_portraits_masked_ex(&frame, cfg_hud_scale, &own_occluders, prev_hooked);
+                        if pref_vis && pref_strong {
+                            hud_scale = cfg_hud_scale;
+                            statuses = pref_st;
+                            scores = pref_sc;
+                            slot_occluded = pref_occ;
+                            hud_vis = true;
+                            strong_hud = true;
+                            portrait_slots = pref_portraits;
+                            self.hud_miss_since = None;
+                            self.weak_hud_since = None;
+                            auto_detected_scale = Some(cfg_hud_scale);
+                        }
+                    }
+                    if (hud_vis && strong_hud) || one_surv_hud_for_1v1 || killer_hud_for_1v1 {
+                        self.hud_miss_since = None;
+                        self.weak_hud_since = None;
+                    } else {
+                        let probe_now = Instant::now();
+                        if hud_vis {
+                            self.hud_miss_since = None;
+                            self.weak_hud_since.get_or_insert(probe_now);
+                        } else {
+                            self.hud_miss_since.get_or_insert(probe_now);
+                            self.weak_hud_since = None;
+                        }
+                        // Use wall-clock 2.5s (not frame count!) so fast 65ms Pablo polling
+                        // on bright maps (Ormond snow) never flaps HUD scale every 650ms!
+                        let miss_ready = self
+                            .hud_miss_since
+                            .is_some_and(|t| probe_now.saturating_duration_since(t) >= Duration::from_millis(2500));
+                        let weak_ready = self
+                            .weak_hud_since
+                            .is_some_and(|t| probe_now.saturating_duration_since(t) >= Duration::from_millis(2500));
+                        let scale_probe_cd = if in_confirmed_lobby {
+                            Duration::from_secs(10)
+                        } else {
+                            Duration::from_secs(4)
+                        };
+                        if (miss_ready || weak_ready) && self.last_scale_probe.elapsed() >= scale_probe_cd {
+                            self.last_scale_probe = probe_now;
+                            if let Some((alt_scale, alt_st, alt_sc, alt_occ, alt_strong)) = self
+                                .hud_det
+                                .probe_alternate_hud_scale_masked(&frame, hud_scale, &own_occluders)
+                            {
+                                hud_scale = alt_scale;
+                                statuses = alt_st;
+                                scores = alt_sc;
+                                slot_occluded = alt_occ;
+                                hud_vis = true;
+                                strong_hud = alt_strong;
+                                self.hud_miss_since = None;
+                                self.weak_hud_since = None;
+                                auto_detected_scale = Some(alt_scale);
+                                killer_hud_for_1v1 = false;
+                                one_surv_hud_for_1v1 = false;
+                            }
+                        }
+                    }
+                }
+                let match_hud = hud_vis || killer_hud_for_1v1 || one_surv_hud_for_1v1;
+                let tp_needs_obs = need_tp && self.shared.read_or_recover().tp.has_unresolved_ambiguous_rows();
+                // Full HUD scan is already decoupled to 220-240ms (~4 Hz), so run live Obsession
+                // detection directly on each full HUD sample (never replay stale cached reads into `STABLE_READS = 2`!).
+                let obsession_slot = if new_hud_sample && match_hud && (need_ds || tp_needs_obs) {
+                    self.hud_det.detect_obsession_slot_masked(&frame, hud_scale, &own_occluders)
+                } else {
+                    None
+                };
+                let mut s = self.shared.write_or_recover();
+                if let Some(alt_scale) = auto_detected_scale {
+                    let next_det = (alt_scale != s.cfg.hud_scale_pct).then_some(alt_scale);
+                    if s.detected_hud_scale_pct != next_det {
+                        s.detected_hud_scale_pct = next_det;
+                        // Clear cached HUD portraits from the wrong scale so slot matching starts clean!
+                        s.tp.clear_hud_portraits();
+                        s.latest_tp_hud = None;
+                        s.overlays_dirty = true;
+                    }
+                }
+                if new_hud_sample {
+                    self.last_verified_hex_hud = (!menu_or_lobby
+                        && (strong_hud || one_surv_hud_for_1v1 || killer_hud_for_1v1))
+                        .then_some(frame.captured_at);
+                    // Always scan HUD glyph slots whenever any HUD-dependent overlay is active
+                    // so `hud_vis` & `occluded_slots()` stay accurate for DS, 1v1, teammate perks and chase detection.
+                    // A short key press can leave the game menu open. Wait for the HUD itself.
+                    if match_hud && frame.captured_at.elapsed() <= Duration::from_millis(300) {
+                        self.tab_hides_perks = false;
+                    }
+                    if !self.tab_hides_perks {
+                        let obs = match_hud.then_some(HudObservation {
+                            strong_4v1: strong_hud,
+                            generic_4v1: hud_vis,
+                            generic_4v1_portraits: portrait_slots >= 2,
+                            killer_1v1: killer_hud_for_1v1,
+                            single_surv_1v1: one_surv_hud_for_1v1,
+                        });
+                        let tr = s.match_state.observe_hud(obs, lobby_play_bar, frame.captured_at);
+                        if tr.flush_pablo {
+                            s.flush_pending_pablo_clear_for_new_match();
+                        }
+                        // Sustained HUD-absence fallback cleanup: if gameplay HUD has been gone >= 9.0s
+                        // (longer than Esc menu visits / brief animations, while still cleaning up
+                        // Main Menu / Loadout / missed Endgame OCR without persisting `map_hidden`!).
+                        if tr.sustained_absence_due && !s.chase_detector.in_chase {
+                            if s.enter_lobby_and_cleanup(
+                                frame.captured_at,
+                                LobbyReason::SustainedHudAbsence,
+                                "Матч завершён (HUD скрыт)",
+                            ) {
+                                *hud_overlays_dirty = true;
+                            }
+                        }
+                    }
+                    let strict_match_hud = s.match_state.has_strong_match_hud();
+                    let prev_ds_sig = s.ds.state_signature();
+                    let ds_dur = s.cfg.ds_duration_sec;
+                    let ds_hud_vis = match_hud && !s.match_state.is_confirmed_lobby();
+                    s.ds.set_duration_sec(ds_dur);
+                    s.ds.update_full(statuses, scores, slot_occluded, ds_hud_vis, need_ds, obsession_slot);
+                    if s.ds.state_signature() != prev_ds_sig || hud_vis != self.prev_hud_visible {
+                        *hud_overlays_dirty = true;
+                    }
+
+                    if need_1v1 && s.cfg.timer.enabled && s.cfg.timer_auto_mode {
+                        if lobby_play_bar || menu_esc_bar {
+                            s.match_state.invalidate_lobby_ocr_clear();
+                            if s.timer.state == OneVOneState::Armed
+                                || (lobby_play_bar && s.timer.auto_round_in_progress())
+                            {
+                                s.timer.cancel_auto_round_on_match_end();
+                                s.overlays_dirty = true;
+                            }
+                        }
+                        // 4-layer Menu/Lobby protection: require confirmed strong in-match HUD,
+                        // NO bottom-left `< QUIT/BACK [ESC]` menu pill, NO bottom-right crimson
+                        // Lobby PLAY/READY button, AND fresh WinRT OCR confirmation before 1v1 can arm or fire!
+                        let lobby_ocr_verified_clear = s.is_lobby_ocr_clear_for_1v1();
+                        let ready = tick.auto_start_on
+                            && strict_match_hud
+                            && !lobby_play_bar
+                            && !menu_esc_bar
+                            && lobby_ocr_verified_clear
+                            && !s.match_state.is_confirmed_lobby()
+                            && !s.ds.any_down_for_1v1
+                            && !statuses.iter().any(|status| status.is_down_for_1v1())
+                            && frame.captured_at.elapsed() <= Duration::from_millis(300);
+                        let ep = s.match_state.epoch;
+                        let start_at = self.auto_start_gate.observe(ep, frame.captured_at, ready);
+                        if self.auto_start_gate.can_queue(ep, frame_at)
+                            && s.timer.auto_arm_if_ready(frame.captured_at)
+                        {
+                            s.overlays_dirty = true;
+                        }
+                        if let Some(input_at) = start_at {
+                            if s.timer.trigger_auto_start_at(input_at) {
+                                s.overlays_dirty = true;
+                            }
+                        }
+                        // Stop ONLY on a fresh rising-edge down/carry/hook (never on already-dead teammates!)
+                        if s.timer.state == OneVOneState::Running && s.ds.any_new_down_for_1v1 {
+                            let auto_sc = s.cfg.auto_score_enabled;
+                            let min_sc = s.cfg.auto_score_threshold_sec;
+                            s.overlays_dirty |= s.timer.stop_on_down(auto_sc, min_sc, frame.captured_at);
+                        }
+                    }
+
+                    if need_tp {
+                        // Never extract HUD portraits or cache HUD frames while `MatchPhase` is confirmed Lobby:
+                        // prevents Lobby/campfire pixels from polluting `hud_portraits`, triggering Lobby cleanup
+                        // epoch storms, and breaking first-Tab portrait matching!
+                        if hud_vis && !s.match_state.is_confirmed_lobby() {
+                            if !s.tp.all_teammates_assigned()
+                                && frame.captured_at.elapsed() <= Duration::from_millis(300)
+                                && (s.latest_tp_hud.is_none() || self.last_tp_hud_copy.elapsed() >= Duration::from_millis(350))
+                            {
+                                let rev = s.tab_revision();
+                                let h_scale = (frame.height as f32 / 1080.0)
+                                    * (hud_scale as f32 / 100.0).clamp(0.65, 1.15);
+                                let name_band_x0 = (180.0 * h_scale).round() as i32;
+                                let name_band_x1 = (404.0 * h_scale).round() as i32;
+                                let new_occludes_names = own_occluders
+                                    .iter()
+                                    .any(|&(rx, _, rw, _)| rx < name_band_x1 && rx + rw > name_band_x0);
+                                let keep_existing_clean = new_occludes_names
+                                    && s.latest_tp_hud.as_ref().is_some_and(|(old_rev, _, old_scale, old_occ)| {
+                                        *old_rev == rev && *old_scale == hud_scale && old_occ.is_empty()
+                                    });
+                                if !keep_existing_clean {
+                                    self.last_tp_hud_copy = Instant::now();
+                                    let compact = frame.clone().into_compact();
+                                    s.latest_tp_hud = Some((rev, compact, hud_scale, own_occluders.clone()));
+                                }
+                            }
+                            let mut occluded = s.ds.occluded_slots();
+                            if !own_occluders.is_empty() {
+                                let res_k = frame.height as f32 / 1080.0;
+                                let hud_s = (hud_scale as f32 / 100.0).clamp(0.65, 1.15);
+                                let h_scale = res_k * hud_s;
+                                let px = (128.0 * h_scale).round() as i32;
+                                let pr = (28.0 * h_scale).round() as i32;
+                                const REF_Y: [f32; 4] = [454.0, 543.0, 630.0, 719.0];
+                                for slot in 0..4 {
+                                    let py = ((1075.0 - hud_s * (1075.0 - REF_Y[slot])) * res_k).round() as i32;
+                                    if own_occluders.iter().any(|&(rx, ry, rw, rh)| {
+                                        px - pr < rx + rw && px + pr > rx && py - pr < ry + rh && py + pr > ry
+                                    }) {
+                                        occluded[slot] = true;
+                                    }
+                                }
+                            }
+                            // Throttle pre-Tab portrait caching to 400ms once portraits are already warm
+                            // (zero slowdown once Tab is pressed or portraits are warming up!).
+                            let portrait_scan_due = s.tp.has_match_perks()
+                                || !s.tp.has_warm_hud_portraits()
+                                || self.last_tp_portrait_scan.elapsed() >= Duration::from_millis(400);
+                            let tp_portrait_changed = if portrait_scan_due {
+                                self.last_tp_portrait_scan = Instant::now();
+                                s.tp.update_hud_portraits(&frame, hud_scale, occluded)
+                            } else {
+                                false
+                            };
+                            let tp_changed = tp_portrait_changed | s.tp.update_hud_obsession(obsession_slot);
+                            if tp_changed {
+                                *hud_overlays_dirty = true;
+                                let (assigned_perks, assigned_teammates, hud_known_slots) = s.tp.hud_summary();
+                                let log_on = s.cfg.diag_log_enabled;
+                                let epoch = s.match_state.epoch;
+                                let ui_pct = s.cfg.ui_scale_pct;
+                                s.diag_log.record_tab(
+                                    log_on,
+                                    TabDiagEntry {
+                                        match_epoch: epoch,
+                                        since_press_ms: 0,
+                                        read_ms: 0,
+                                        frame_w: frame.width,
+                                        frame_h: frame.height,
+                                        ui_scale_pct: ui_pct,
+                                        fitted_scale: None,
+                                        read_perks: 0,
+                                        assigned_perks,
+                                        assigned_teammates,
+                                        hud_known_slots,
+                                        outcome: TabOutcome::Assigned,
+                                    },
+                                );
+                            }
+                            // Lazy HUD nickname OCR retry every ~1.2s if duplicate-portrait rows remain
+                            // unbound (e.g. initial HUD snapshot was unreadable over blinding snow!).
+                            if self.last_lazy_tp_ocr.elapsed() >= Duration::from_millis(1200) {
+                                if let Some((tab_names, row_mask, taken_hud_slots)) =
+                                    s.tp.pending_lazy_name_ocr_spec()
+                                {
+                                    self.last_lazy_tp_ocr = Instant::now();
+                                    let compact = frame.clone().into_compact();
+                                    self.tab_worker.submit_lazy_hud_names(LazyHudNameJob {
+                                        revision: s.tab_revision(),
+                                        hud: compact,
+                                        hud_scale,
+                                        tab_names,
+                                        row_mask,
+                                        taken_hud_slots,
+                                        excluded_rects: own_occluders.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    self.prev_hud_visible = hud_vis;
+                    self.prev_1v1_match_hud = strict_match_hud && !lobby_play_bar;
+                }
+                if tick.fast_chase_scan && !frame.is_valid() {
+                    // Single-shot quick retry after a transient DXGI timeout (never spin at 40 Hz on static/wedged frames).
+                    if !self.fast_retry_used {
+                        self.fast_retry_used = true;
+                        self.last_hud_scan = Instant::now() - Duration::from_millis(40);
+                    }
+                } else {
+                    self.fast_retry_used = false;
+                }
+                let fresh_pablo_frame = fresh_hud;
+                if chase_detect_on
+                    && s.cfg.chase_timer.enabled
+                    && s.cfg.pablo_auto_timer
+                    && (!s.match_state.is_confirmed_lobby() || s.chase_detector.in_chase)
+                    && (!fresh_pablo_frame || self.last_pablo_frame_at.is_none_or(|at| frame.captured_at > at))
+                {
+                    if fresh_pablo_frame {
+                        self.last_pablo_frame_at = Some(frame.captured_at);
+                    }
+                    let empty = Frame::empty();
+                    let pablo_frame = if fresh_pablo_frame { &frame } else { &empty };
+                    let sample_at = if fresh_pablo_frame { frame.captured_at } else { frame_at };
+                    let (chase_ev, chase_diag) = s.chase_detector.update_with_health(
+                        pablo_frame,
+                        hud_scale,
+                        hud_vis,
+                        statuses[0],
+                        sample_at,
+                    );
+                    let log_on = s.cfg.diag_log_enabled;
+                    let epoch = s.match_state.epoch;
+                    s.diag_log.record_pablo_throttled(log_on, frame_at, epoch, chase_diag);
+                    match chase_ev {
+                        ChaseEvent::Started => {
+                            s.flush_pending_pablo_clear_for_new_match();
+                            let started_at = s.chase_detector.chase_started_at.unwrap_or(frame_at);
+                            s.overlays_dirty |= s.chase_timer.on_chase_started_at(started_at);
+                        }
+                        ChaseEvent::Ended(result) => {
+                            s.overlays_dirty |= s.chase_timer.on_chase_ended_after(result);
+                        }
+                        ChaseEvent::None => {}
+                    }
+                }
+            }
+        }
+
+        HudScanContext {
+            need_1v1,
+            in_confirmed_lobby,
+            auto_ocr,
+            force_ocr,
+            ocr_lang_mode,
+            map_recognized,
+            new_match_window,
+            do_ocr,
+            regular_ocr,
+            lobby_play_bar,
+            menu_esc_bar,
+            cached_end_roi,
+        }
+    }
+}

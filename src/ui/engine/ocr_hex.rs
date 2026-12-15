@@ -1,0 +1,277 @@
+use super::super::*;
+use super::hud::HudScanContext;
+use super::{roi_diff_signature, EngineState, TickInput};
+
+impl EngineState {
+    pub(super) fn run_endgame_and_map_ocr(
+        &mut self,
+        tick: &TickInput,
+        viewport: WindowRect,
+        ctx: &mut HudScanContext,
+    ) {
+        // Detect match end / lobby FIRST when full in-match HUD is absent, AND also
+        // proactively verify bottom-right is NOT a Lobby screen whenever 1v1 auto-start is Idle/Armed!
+        let mut endgame_queued = false;
+        let (want_1v1_lobby_check, want_endgame_cleanup, lobby_clear_fresh, has_strong_match_hud) = {
+            let s = self.shared.read_or_recover();
+            let pablo_needs_post_match_clear = s.cfg.chase_timer.enabled
+                && s.chase_timer.has_recorded_data()
+                && s.match_state.pablo_clear_due_at.is_none();
+            let cleanup = needs_endgame_ocr(
+                should_hide_map_at_end(&s.cfg, s.loaded_map.is_some() || s.map_requests.pending),
+                s.tp.has_any_match_state(),
+                s.chase_detector.in_chase,
+            ) || s.ds.has_any_match_state()
+                || s.timer.auto_round_in_progress()
+                || (ctx.need_1v1 && s.timer.state == OneVOneState::Armed)
+                || pablo_needs_post_match_clear
+                || s.hex.is_active();
+            let v1_check = ctx.need_1v1
+                && s.cfg.timer.enabled
+                && s.cfg.timer_auto_mode
+                && (s.timer.state != OneVOneState::Running || s.timer.auto_round_in_progress());
+            (
+                v1_check,
+                cleanup,
+                s.is_lobby_ocr_clear_for_1v1(),
+                s.match_state.has_strong_match_hud(),
+            )
+        };
+        // Keep steady 1v1 lobby-clear refresh (2600ms) strictly below `LOBBY_OCR_CLEAR_TTL` (4000ms)
+        // so 1v1 auto-start NEVER suffers periodic expiry blackouts!
+        let endgame_interval = if self.prev_1v1_match_hud && lobby_clear_fresh && !ctx.lobby_play_bar {
+            Duration::from_millis(2600)
+        } else {
+            Duration::from_millis(380)
+        };
+        let skip_confirmed_lobby_bar = ctx.in_confirmed_lobby && !want_endgame_cleanup && ctx.lobby_play_bar;
+        let check_endgame = tick.dbd_fg
+            && !tick.tab_covering_hud
+            && !skip_confirmed_lobby_bar
+            && self.last_endgame_scan.elapsed() >= endgame_interval
+            && (want_1v1_lobby_check || (!has_strong_match_hud && want_endgame_cleanup));
+        if check_endgame {
+            let epoch = {
+                let s = self.shared.read_or_recover();
+                (s.match_state.epoch, s.vision_revision)
+            };
+            let end_roi = match ctx.cached_end_roi.take() {
+                Some(roi) => roi,
+                None => {
+                    let ex = viewport.x + (viewport.width as f32 * 0.70) as i32;
+                    let ey = viewport.y + (viewport.height as f32 * 0.82) as i32;
+                    let ew = (viewport.width - (ex - viewport.x)).max(1);
+                    let eh = (viewport.height - (ey - viewport.y)).max(1);
+                    self.capturer.read_last_shadow_roi(ex, ey, ew, eh)
+                }
+            };
+            if end_roi.is_valid() && end_roi.captured_at.elapsed() <= Duration::from_millis(400) {
+                self.last_endgame_scan = Instant::now();
+                let end_sig = roi_diff_signature(&end_roi);
+                // Never dedup away a 1v1 lobby-clear heartbeat that is close to expiring (`2200ms`).
+                let dedup_window = if want_1v1_lobby_check {
+                    Duration::from_millis(2200)
+                } else {
+                    Duration::from_millis(2500)
+                };
+                let end_unchanged = self.last_endgame_sig.is_some_and(|(ep, rev, sig, at)| {
+                    ep == epoch.0 && rev == epoch.1 && sig == end_sig && at.elapsed() < dedup_window
+                });
+                if !end_unchanged {
+                    let total_px = (end_roi.width * end_roi.height).max(1);
+                    let mut bright_white = 0u32;
+                    for row in end_roi.rows() {
+                        for px in row.chunks_exact(4).step_by(2) {
+                            let min_c = px[0].min(px[1]).min(px[2]);
+                            let max_c = px[0].max(px[1]).max(px[2]);
+                            // Widened chroma tolerance keeps warm/cool tinted
+                            // CONTINUE / PLAY / READY / ГОТОВО buttons detected!
+                            if min_c >= 115 && (max_c - min_c) <= 85 {
+                                bright_white += 1;
+                            }
+                        }
+                    }
+                    let white_frac = (bright_white as f32 * 2.0) / total_px as f32;
+                    // 0.001..=0.85 supports 70-80% UI scale, ultrawide, dimmed tally CONTINUE, and bright lobbies.
+                    // Always pass `lang_mode = 0` (all installed languages) so EN-only map OCR never blocks RU UI or vice versa!
+                    if (0.001..=0.85).contains(&white_frac) {
+                        self.last_endgame_sig = Some((epoch.0, epoch.1, end_sig, Instant::now()));
+                        queue_endgame_sample(&self.ocr_tx, end_roi, 0, epoch);
+                        endgame_queued = true;
+                    } else if ctx.menu_esc_bar {
+                        // Main Menu has an empty bottom-right corner (`QUIT [ESC]` sits bottom-left):
+                        // verify bottom-left via Endgame OCR so Main Menu immediately transitions to Lobby!
+                        let lx = viewport.x + (viewport.width as f32 * 0.025) as i32;
+                        let ly = viewport.y + (viewport.height as f32 * 0.89) as i32;
+                        let lw = (viewport.width as f32 * 0.19).round().max(80.0) as i32;
+                        let lh = (viewport.height - (ly - viewport.y)).max(1);
+                        let esc_roi = self.capturer.read_last_shadow_roi(lx, ly, lw, lh);
+                        if esc_roi.is_valid() && esc_roi.captured_at.elapsed() <= Duration::from_millis(400) {
+                            let esc_sig = roi_diff_signature(&esc_roi);
+                            self.last_endgame_sig = Some((epoch.0, epoch.1, esc_sig, Instant::now()));
+                            queue_endgame_sample(&self.ocr_tx, esc_roi, 0, epoch);
+                            endgame_queued = true;
+                        }
+                    } else if !ctx.lobby_play_bar && !is_lobby_play_button_bar(&end_roi) {
+                        // Do NOT stamp `last_endgame_sig` on a blank/black transition frame so a
+                        // fading `"CONTINUE"` button is caught immediately on the next tick!
+                        let mut s = self.shared.write_or_recover();
+                        s.match_state.note_lobby_ocr_clear(epoch.0, end_roi.captured_at);
+                    }
+                }
+            }
+        }
+
+        let mut map_queued = false;
+        if !endgame_queued {
+            if let Some((frame, mode, selection, epoch)) = self.deferred_title.take() {
+                let mut s = self.shared.write_or_recover();
+                if ctx.auto_ocr
+                    && !ctx.force_ocr
+                    && ((s.cfg.map.enabled && s.cfg.map_auto_detect) || s.needs_intro_cleanup_probe())
+                    && s.map_requests.generation == selection
+                    && s.vision_revision == epoch.1
+                    && s.cfg.map_ocr_lang_mode == mode
+                    && s.accepts_map_capture(epoch.0, &frame, false)
+                    && frame.captured_at.elapsed() <= Duration::from_secs(2)
+                {
+                    let mut deferred_manual = false;
+                    match queue_map_ocr(&self.ocr_tx, frame.clone(), mode, selection, epoch, &mut deferred_manual) {
+                        Ok(true) => {
+                            self.last_title_frame = Some(frame.captured_at);
+                            self.last_ocr_scan = Instant::now();
+                            map_queued = true;
+                        }
+                        Ok(false) => self.deferred_title = Some((frame, mode, selection, epoch)),
+                        Err(()) => s.ocr_status = "Поток распознавания остановлен".into(),
+                    }
+                }
+            }
+        }
+        if ctx.do_ocr && (ctx.force_ocr || !endgame_queued) && !map_queued && self.deferred_title.is_none() {
+            self.last_title_probe = Instant::now();
+            let (generation_before, epoch) = {
+                let s = self.shared.read_or_recover();
+                (s.map_requests.generation, (s.match_state.epoch, s.vision_revision))
+            };
+            let (x, y, w, h) = crate::map_overlay::map_intro_region(viewport.width, viewport.height);
+            let roi = if ctx.force_ocr {
+                // Manual Ctrl+F8 must bypass the cached shadow frame so the live screen is always scanned.
+                self.capturer.capture_rect_fresh(viewport.x + x, viewport.y + y, w, h)
+            } else {
+                self.capturer.read_last_shadow_roi(viewport.x + x, viewport.y + y, w, h)
+            };
+            let fresh = roi.is_valid()
+                && roi.captured_at.elapsed() <= Duration::from_millis(400)
+                && (ctx.force_ocr || self.last_title_frame != Some(roi.captured_at));
+            let intro_sig = if fresh { roi_diff_signature(&roi) } else { 0 };
+            let intro_unchanged = !ctx.force_ocr
+                && self.last_intro_sig.is_some_and(|(ep, rev, sig, at)| {
+                    ep == epoch.0
+                        && rev == epoch.1
+                        && sig == intro_sig
+                        && at.elapsed() < Duration::from_millis(1800)
+                });
+            let has_title = fresh && !intro_unchanged && crate::map_overlay::may_contain_intro_title(&roi);
+            let allow_regular_fallback =
+                !ctx.in_confirmed_lobby && !intro_unchanged && (!ctx.map_recognized || ctx.new_match_window) && ctx.regular_ocr;
+            if fresh && (ctx.force_ocr || allow_regular_fallback || has_title) {
+                let mut s = self.shared.write_or_recover();
+                let captured_at = roi.captured_at;
+                if ctx.force_ocr == s.force_ocr_now
+                    && s.cfg.map_ocr_lang_mode == ctx.ocr_lang_mode
+                    && (ctx.force_ocr || (s.cfg.map.enabled && s.cfg.map_auto_detect) || s.needs_intro_cleanup_probe())
+                {
+                    match queue_map_ocr(
+                        &self.ocr_tx,
+                        roi.clone(),
+                        ctx.ocr_lang_mode,
+                        generation_before,
+                        epoch,
+                        &mut s.force_ocr_now,
+                    ) {
+                        Ok(true) => {
+                            self.last_title_frame = Some(captured_at);
+                            // Only stamp `last_intro_sig` when a real title candidate was present so
+                            // dark pre-fade loading frames never suppress an incoming Map Intro fade-in!
+                            if has_title {
+                                self.last_intro_sig = Some((epoch.0, epoch.1, intro_sig, Instant::now()));
+                            }
+                            self.last_ocr_scan = Instant::now();
+                        }
+                        Ok(false) => {
+                            if has_title && !s.force_ocr_now {
+                                self.deferred_title = Some((roi, ctx.ocr_lang_mode, generation_before, epoch));
+                            }
+                        }
+                        Err(()) => s.ocr_status = "Поток распознавания остановлен".into(),
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn run_hex_scan(
+        &mut self,
+        tick: &TickInput,
+        viewport: WindowRect,
+        paired_hex_right: &mut Option<Frame>,
+    ) {
+        // Keep scanning the right side if the left HUD detector briefly loses the team.
+        // Skip right-strip capture completely while Hex worker is busy running WinRT OCR.
+        let now = Instant::now();
+        if tick.dbd_fg
+            && !tick.tab_covering_hud
+            && !tick.bw_running
+            && now >= self.next_hex_scan
+            && !self.hex_busy.load(Ordering::Acquire)
+        {
+            let hex_job = {
+                let s = self.shared.read_or_recover();
+                s.cfg.pablo_hex_tracker.then(|| {
+                    let recent = s.match_state.hex_match_hud_recent(now);
+                    (
+                        (s.match_state.epoch, s.vision_revision, s.hex_revision),
+                        s.effective_hud_scale(),
+                        recent,
+                        s.hex.is_active(),
+                        s.hex.needs_name(),
+                        s.hex_overlay_rect,
+                    )
+                })
+            };
+            if let Some((revision, scale, recent, active, needs_name, own_hex_rect)) = hex_job {
+                let right = paired_hex_right.take().unwrap_or_else(|| {
+                    let width = hex_strip_width(viewport.width, viewport.height);
+                    self.capturer
+                        .capture_hud_strip(viewport.x + viewport.width - width, viewport.y, width, viewport.height)
+                });
+                let verified_hud = self.last_verified_hex_hud.is_some_and(|at| {
+                    right.captured_at.max(at).duration_since(right.captured_at.min(at)) <= Duration::from_millis(300)
+                });
+                let queued = if usable_hex_strip(&right) && !self.hex_busy.swap(true, Ordering::AcqRel) {
+                    if self
+                        .hex_tx
+                        .try_send((revision, right, scale, recent, verified_hud, needs_name, own_hex_rect))
+                        .is_ok()
+                    {
+                        true
+                    } else {
+                        self.hex_busy.store(false, Ordering::Release);
+                        false
+                    }
+                } else {
+                    false
+                };
+                let delay = if queued {
+                    if needs_name { 200 } else if recent || active { 250 } else { 750 }
+                } else {
+                    75
+                };
+                self.next_hex_scan = now + Duration::from_millis(delay);
+            } else {
+                self.next_hex_scan = now + Duration::from_millis(250);
+            }
+        }
+    }
+}

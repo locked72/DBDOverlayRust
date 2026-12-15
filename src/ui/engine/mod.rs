@@ -1,0 +1,309 @@
+use super::*;
+use bg_workers::{spawn_bw_preview_worker, spawn_hex_worker, BwPreviewJob, BwPreviewResult, HexJob};
+
+mod bg_workers;
+mod hud;
+mod input;
+mod ocr_hex;
+mod push;
+
+/// Fast (<10µs) dense strided signature + horizontal bright-band histogram for deduplicating
+/// static ROI frames before dispatching slow multi-language WinRT OCR (Endgame / Map Intro).
+/// Dense `8×4` pixel strides guarantee any appearing >=16px text line (`"THE GAME"`, `"CONTINUE"`)
+/// immediately changes the signature without falling between sparse grid points.
+pub(super) fn roi_diff_signature(frame: &Frame) -> u64 {
+    if !frame.is_valid() {
+        return 0;
+    }
+    let w = frame.width;
+    let h = frame.height;
+    let mut h_val: u64 = 0xcbf29ce484222325 ^ ((w as u64) << 16) ^ (h as u64);
+    let mut bright_bands = [0u32; 8];
+    let step_y = (h / 48).clamp(2, 4);
+    let step_x = (w / 96).clamp(4, 8);
+    let mut y = 0u32;
+    while y < h {
+        let band = ((y * 8) / h.max(1)).min(7) as usize;
+        let row = frame.row_bytes(y);
+        let mut x = 0u32;
+        while x < w {
+            let off = (x as usize) * 4;
+            let b = row[off];
+            let g = row[off + 1];
+            let r = row[off + 2];
+            let min_c = b.min(g).min(r);
+            let max_c = b.max(g).max(r);
+            if min_c >= 110 && (max_c - min_c) <= 85 {
+                bright_bands[band] += 1;
+            }
+            if (x % (step_x * 4) == 0) && (y % (step_y * 4) == 0) {
+                let q = ((u64::from(r >> 4)) << 8) | ((u64::from(g >> 4)) << 4) | u64::from(b >> 4);
+                h_val ^= q;
+                h_val = h_val.wrapping_mul(0x100000001b3);
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    for count in bright_bands {
+        // Bucket bright counts by /4 so minor 1-2px AA jitter doesn't defeat static dedup,
+        // while any fading title/button adds dozens of bright pixels and flips the hash immediately.
+        h_val ^= u64::from(count / 4);
+        h_val = h_val.wrapping_mul(0x100000001b3);
+    }
+    h_val
+}
+
+pub(super) struct TickInput {
+    pub(super) dbd_win: Option<WindowRect>,
+    pub(super) dbd_fg: bool,
+    pub(super) dbd_fg_for_overlays: bool,
+    pub(super) auto_start_on: bool,
+    pub(super) perks_were_hidden: bool,
+    pub(super) tab_covering_hud: bool,
+    pub(super) bw_running: bool,
+    pub(super) bw_preview_on: bool,
+    pub(super) fast_chase_scan: bool,
+    pub(super) in_lobby_idle: bool,
+}
+
+pub(super) struct EngineState {
+    // External handles & background workers
+    pub(super) host: OverlayHost,
+    pub(super) shared: Arc<RwLock<SharedRuntime>>,
+    pub(super) bw_catalog: Arc<IconCatalog>,
+    pub(super) bw_detector: Arc<BloodwebDetector>,
+    pub(super) bw_ctrl: Arc<Mutex<BloodwebController>>,
+    pub(super) egui_ctx: egui::Context,
+    pub(super) capturer: ScreenCapturer,
+    pub(super) hud_det: HudGlyphDetector,
+    pub(super) ocr_tx: std::sync::mpsc::SyncSender<crate::ui::workers::OcrJob>,
+    pub(super) tab_worker: TabWorker,
+    pub(super) hex_tx: std::sync::mpsc::SyncSender<HexJob>,
+    pub(super) hex_busy: Arc<AtomicBool>,
+    pub(super) preview_tx: std::sync::mpsc::SyncSender<BwPreviewJob>,
+    pub(super) preview_rx: std::sync::mpsc::Receiver<BwPreviewResult>,
+
+    // Focus, hotkeys, 1v1 auto-start input & Tab capture
+    pub(super) hotkeys: HotkeyPoller,
+    pub(super) cached_hotkeys: HashMap<String, String>,
+    pub(super) last_alt_down_at: Option<Instant>,
+    pub(super) last_cross_inputs: Option<(Option<WindowRect>, isize)>,
+    pub(super) no_dbd_since: Option<Instant>,
+    pub(super) idle_capture_released: bool,
+    pub(super) dbd_fg_lost_at: Option<Instant>,
+    pub(super) prev_dbd_fg: bool,
+    pub(super) prev_dbd_fg_for_overlays: bool,
+    pub(super) prev_ui_visible: bool,
+    pub(super) prev_game_rect: Option<(WindowRect, u32, i32, i32, i32)>,
+    pub(super) previous_game: Option<WindowRect>,
+    pub(super) prev_cross_bounds: (i32, i32, i32, i32),
+    pub(super) unfocused_since: Option<Instant>,
+    pub(super) post_unfocus_dxgi_verify_at: Option<Instant>,
+    pub(super) prev_lmb: bool,
+    pub(super) prev_ctrl: bool,
+    pub(super) ctrl_down_since: Option<Instant>,
+    pub(super) ctrl_press_epoch: Option<u64>,
+    pub(super) ctrl_chord_tainted: bool,
+    pub(super) ctrl_armed_fired: bool,
+    pub(super) auto_start_gate: AutoStartGate,
+    pub(super) last_tab_held: Option<Instant>,
+    pub(super) tab_hides_perks: bool,
+    pub(super) tab_capture: TabCapture,
+    pub(super) seen_tab_revision: Option<TabRevision>,
+    pub(super) next_view_probe: Instant,
+    pub(super) view_probe_stable: u8,
+
+    // Bloodweb preview coordination
+    pub(super) preview_pending: bool,
+    pub(super) preview_generation: u64,
+    pub(super) preview_client: Option<(WindowRect, u64)>,
+    pub(super) last_bw_preview_scan: Instant,
+    pub(super) bw_preview_had_center: bool,
+    pub(super) prev_bw_preview_had_center: bool,
+    pub(super) prev_bw_running: bool,
+
+    // Periodic HUD / Pablo / DS / Teammate Perks state
+    pub(super) last_hud_scan: Instant,
+    pub(super) last_full_hud_scan: Instant,
+    pub(super) fast_retry_used: bool,
+    pub(super) last_pablo_frame_at: Option<Instant>,
+    pub(super) last_status_frame_at: Option<Instant>,
+    pub(super) last_verified_hex_hud: Option<Instant>,
+    pub(super) hud_miss_since: Option<Instant>,
+    pub(super) weak_hud_since: Option<Instant>,
+    pub(super) last_scale_probe: Instant,
+    pub(super) last_pref_scale_recheck: Instant,
+    pub(super) last_tp_hud_copy: Instant,
+    pub(super) last_tp_portrait_scan: Instant,
+    pub(super) last_lazy_tp_ocr: Instant,
+    pub(super) prev_hud_visible: bool,
+    pub(super) prev_1v1_match_hud: bool,
+
+    // OCR, Hex & Map refresh timers
+    pub(super) last_map_index_refresh: Instant,
+    pub(super) last_ocr_scan: Instant,
+    pub(super) last_title_probe: Instant,
+    pub(super) last_title_frame: Option<Instant>,
+    pub(super) deferred_title: Option<(Frame, i32, u64, (u64, u64))>,
+    pub(super) last_endgame_scan: Instant,
+    pub(super) last_endgame_sig: Option<(u64, u64, u64, Instant)>,
+    pub(super) last_intro_sig: Option<(u64, u64, u64, Instant)>,
+    pub(super) next_hex_scan: Instant,
+
+    // Overlay render caches & dirty/timer cadences
+    pub(super) overlay_caches: OverlayRenderCaches,
+    pub(super) prev_ds_hud_grace_expired: bool,
+    pub(super) prev_ds_any_active: bool,
+    pub(super) prev_tp_hud_grace_expired: bool,
+    pub(super) last_1v1_sec: Option<u64>,
+    pub(super) last_pablo_sec: Option<u64>,
+    pub(super) last_timer_push: Instant,
+    pub(super) last_chase_timer_push: Instant,
+    pub(super) last_ds_push: Instant,
+}
+
+impl EngineState {
+    fn new(
+        host: OverlayHost,
+        shared: Arc<RwLock<SharedRuntime>>,
+        root: PathBuf,
+        bw_catalog: Arc<IconCatalog>,
+        bw_detector: Arc<BloodwebDetector>,
+        bw_ctrl: Arc<Mutex<BloodwebController>>,
+        egui_ctx: egui::Context,
+    ) -> Self {
+        let capturer = ScreenCapturer::new();
+        let hud_det = HudGlyphDetector::load(&root.join("assets"));
+        // Pre-warm Bloodweb icon catalog features on startup so the first Bloodweb scan starts instantly!
+        {
+            let (role, ch) = {
+                let s = shared.read_or_recover();
+                (s.cfg.bw_role.clone(), s.cfg.bw_character.clone())
+            };
+            bw_catalog.prewarm_features(role, ch);
+        }
+        // Run WinRT OCR on a dedicated worker thread so OCR NEVER blocks the 16ms hotkey/timer/Tab loop!
+        let ocr_tx = spawn_ocr_worker(shared.clone(), egui_ctx.clone());
+        let tab_worker = TabWorker::spawn(shared.clone(), egui_ctx.clone());
+        let (hex_tx, hex_busy) = spawn_hex_worker(shared.clone(), egui_ctx.clone());
+        let (preview_tx, preview_rx) = spawn_bw_preview_worker(bw_detector.clone(), bw_catalog.clone());
+
+        let now = Instant::now();
+        let past = now - Duration::from_secs(5);
+        Self {
+            host,
+            shared,
+            bw_catalog,
+            bw_detector,
+            bw_ctrl,
+            egui_ctx,
+            capturer,
+            hud_det,
+            ocr_tx,
+            tab_worker,
+            hex_tx,
+            hex_busy,
+            preview_tx,
+            preview_rx,
+            hotkeys: HotkeyPoller::new(),
+            cached_hotkeys: HashMap::new(),
+            last_alt_down_at: None,
+            last_cross_inputs: None,
+            no_dbd_since: Some(now),
+            idle_capture_released: false,
+            dbd_fg_lost_at: None,
+            prev_dbd_fg: false,
+            prev_dbd_fg_for_overlays: false,
+            prev_ui_visible: true,
+            prev_game_rect: None,
+            previous_game: None,
+            prev_cross_bounds: (0, 0, 0, 0),
+            unfocused_since: None,
+            post_unfocus_dxgi_verify_at: None,
+            prev_lmb: false,
+            prev_ctrl: false,
+            ctrl_down_since: None,
+            ctrl_press_epoch: None,
+            ctrl_chord_tainted: false,
+            ctrl_armed_fired: false,
+            auto_start_gate: AutoStartGate::default(),
+            last_tab_held: None,
+            tab_hides_perks: false,
+            tab_capture: TabCapture::default(),
+            seen_tab_revision: None,
+            next_view_probe: now,
+            view_probe_stable: 0,
+            preview_pending: false,
+            preview_generation: 0,
+            preview_client: None,
+            last_bw_preview_scan: past,
+            bw_preview_had_center: false,
+            prev_bw_preview_had_center: false,
+            prev_bw_running: false,
+            last_hud_scan: past,
+            last_full_hud_scan: past,
+            fast_retry_used: false,
+            last_pablo_frame_at: None,
+            last_status_frame_at: None,
+            last_verified_hex_hud: None,
+            hud_miss_since: None,
+            weak_hud_since: None,
+            last_scale_probe: past,
+            last_pref_scale_recheck: past,
+            last_tp_hud_copy: past,
+            last_tp_portrait_scan: past,
+            last_lazy_tp_ocr: past,
+            prev_hud_visible: false,
+            prev_1v1_match_hud: false,
+            last_map_index_refresh: now,
+            last_ocr_scan: past,
+            last_title_probe: past,
+            last_title_frame: None,
+            deferred_title: None,
+            last_endgame_scan: past,
+            last_endgame_sig: None,
+            last_intro_sig: None,
+            next_hex_scan: now,
+            overlay_caches: OverlayRenderCaches::default(),
+            prev_ds_hud_grace_expired: false,
+            prev_ds_any_active: false,
+            prev_tp_hud_grace_expired: false,
+            last_1v1_sec: None,
+            last_pablo_sec: None,
+            last_timer_push: past,
+            last_chase_timer_push: past,
+            last_ds_push: past,
+        }
+    }
+
+    fn step(&mut self) {
+        self.tick_edit_mode_and_map_refresh();
+        let tick = self.tick_focus_hotkeys_and_tab();
+        let hud_overlays_dirty = self.tick_hud_ocr_and_hex(&tick);
+        self.tick_push_overlays_and_sleep(&tick, hud_overlays_dirty);
+    }
+}
+
+pub(in crate::ui) fn run_engine_loop(
+    host: OverlayHost,
+    shared: Arc<RwLock<SharedRuntime>>,
+    root: PathBuf,
+    bw_catalog: Arc<IconCatalog>,
+    bw_detector: Arc<BloodwebDetector>,
+    bw_ctrl: Arc<Mutex<BloodwebController>>,
+    egui_ctx: egui::Context,
+) {
+    let mut state = EngineState::new(
+        host,
+        shared,
+        root,
+        bw_catalog,
+        bw_detector,
+        bw_ctrl,
+        egui_ctx,
+    );
+    loop {
+        state.step();
+    }
+}
