@@ -518,7 +518,21 @@ impl MatchState {
     /// Confirms a missed-endgame Match B map intro, bumping `epoch` while preserving live Match B
     /// HUD state and granting an in-flight early-spawn Tab OCR grace window!
     pub fn confirm_new_map_intro(&mut self, intro_at: Instant) -> IntroTransition {
-        let preserve_tp = self.tp_last_tab_at.is_some_and(|tab_at| tab_at >= intro_at);
+        // Any Tab press captured after the pre-match HUD gap (`since + MIN_HUD_GAP`) already
+        // belongs to Match B even when the player opened Tab 1-3s before the Map Intro banner faded in.
+        let match_b_tab_floor = match self.phase {
+            MatchPhase::InMatch {
+                recent_gap: Some((since, _)),
+                ..
+            } => (since + Self::MIN_HUD_GAP).min(intro_at),
+            MatchPhase::HudAbsent { absent_since, .. } => {
+                (absent_since + Self::MIN_HUD_GAP).min(intro_at)
+            }
+            _ => intro_at,
+        };
+        let preserve_tp = self
+            .tp_last_tab_at
+            .is_some_and(|tab_at| tab_at >= match_b_tab_floor);
         let preserved_live_hud = matches!(self.phase, MatchPhase::InMatch { .. });
 
         self.epoch = self.epoch.wrapping_add(1);
@@ -530,7 +544,7 @@ impl MatchState {
         if !preserve_tp {
             self.tp_last_tab_at = None;
         }
-        self.tab_intro_grace = Some((self.epoch, intro_at));
+        self.tab_intro_grace = Some((self.epoch, match_b_tab_floor));
 
         self.phase = match self.phase {
             MatchPhase::InMatch {
@@ -553,8 +567,10 @@ impl MatchState {
 
     /// Confirms active match state when Tab scoreboard OCR reads real teammate perks while
     /// `MatchPhase` was still lingering in `Lobby` or `HudAbsent` (e.g. bright map / Wesker HUD).
-    pub fn note_tab_match_confirmed(&mut self, now: Instant) {
+    /// Returns `true` when this call exited `Lobby` or `HudAbsent` into `InMatch`.
+    pub fn note_tab_match_confirmed(&mut self, now: Instant) -> bool {
         self.tp_last_tab_at = Some(now);
+        let exited_hidden = matches!(self.phase, MatchPhase::Lobby { .. } | MatchPhase::HudAbsent { .. });
         if matches!(self.phase, MatchPhase::Lobby { .. } | MatchPhase::HudAbsent { .. } | MatchPhase::Unknown) {
             self.post_unfocus_probe_until = None;
             self.phase = MatchPhase::InMatch {
@@ -563,6 +579,7 @@ impl MatchState {
                 recent_gap: None,
             };
         }
+        exited_hidden
     }
 
     /// Accepts a map OCR frame from the current epoch, OR a Match B intro captured right after
@@ -776,12 +793,42 @@ mod tests {
         assert!(ms.in_match_hud_visible(), "5 sustained non-lobby generic HUD frames must exit Lobby");
         assert!(!ms.has_strong_match_hud(), "generic recovery must NOT falsely enable strict 1v1 strong HUD");
 
-        // Tab perk read immediately confirms InMatch from Lobby too
+        // Tab perk read immediately confirms InMatch from Lobby too and reports phase exit
         ms.enter_lobby(t0 + Duration::from_secs(20), LobbyReason::EndgameOcr, false);
         assert!(ms.is_confirmed_lobby());
-        ms.note_tab_match_confirmed(t0 + Duration::from_secs(25));
+        assert!(ms.note_tab_match_confirmed(t0 + Duration::from_secs(25)));
         assert!(ms.in_match_hud_visible());
         assert!(!ms.is_confirmed_lobby());
+        assert!(!ms.note_tab_match_confirmed(t0 + Duration::from_secs(26)));
+    }
+
+    #[test]
+    fn early_match_b_tab_before_map_intro_is_preserved_while_match_a_is_wiped() {
+        let t0 = Instant::now();
+        // 1. Match A perks pressed BEFORE HUD gap must be wiped by Match B intro.
+        let mut ms_a = MatchState::new(None);
+        ms_a.observe_hud(Some(HudObservation::strong_4v1()), false, t0);
+        ms_a.tp_last_tab_at = Some(t0 + Duration::from_secs(5));
+        ms_a.observe_hud(None, false, t0 + Duration::from_secs(100));
+        ms_a.observe_hud(Some(HudObservation::strong_4v1()), false, t0 + Duration::from_secs(130));
+        let tr_a = ms_a.confirm_new_map_intro(t0 + Duration::from_secs(133));
+        assert!(!tr_a.preserve_tp, "Match A perks from before the HUD gap must be wiped");
+
+        // 2. Match B Tab #1 pressed right on spawn (2s BEFORE Map Intro banner fades in)
+        //    must be preserved AND in-flight Tab #1 jobs from spawn must commit across the epoch bump!
+        let mut ms_b = MatchState::new(None);
+        ms_b.observe_hud(Some(HudObservation::strong_4v1()), false, t0);
+        ms_b.observe_hud(None, false, t0 + Duration::from_secs(100));
+        ms_b.observe_hud(Some(HudObservation::strong_4v1()), false, t0 + Duration::from_secs(130));
+        let pre_epoch = ms_b.epoch;
+        let spawn_tab_at = t0 + Duration::from_secs(131);
+        ms_b.tp_last_tab_at = Some(spawn_tab_at);
+        let tr_b = ms_b.confirm_new_map_intro(t0 + Duration::from_secs(133));
+        assert!(tr_b.preserve_tp, "Match B Tab #1 pressed right on spawn must NOT be wiped by delayed intro OCR");
+        assert!(
+            ms_b.accepts_tab_epoch(pre_epoch, spawn_tab_at),
+            "in-flight Match B Tab #1 captured before delayed intro banner must commit across epoch bump"
+        );
     }
 
     #[test]

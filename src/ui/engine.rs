@@ -773,21 +773,28 @@ pub(in crate::ui) fn run_engine_loop(
                     tab_capture.poll_elapsed(now_tab, tab_held)
                 };
                 if let Some(since_press_ms) = probed_ms {
-                    // Bypass DXGI's 25ms frame cache so Tab NEVER reads a stale pre-Tab frame!
-                    let frame = capturer.capture_rect_fresh(wr.x, wr.y, wr.width, wr.height).into_game_view();
-                    tab_worker.submit(
-                        TabJob {
-                            revision,
-                            map_generation,
-                            map_ocr_lang_mode,
-                            press_seq: tab_capture.press_seq,
-                            since_press_ms,
-                            ui_scale_pct,
-                            frame,
-                        },
-                        tab_held,
-                    );
-                    tab_worker.sync_completed(&mut tab_capture);
+                    // Bypass DXGI's 25ms frame cache AND reject pre-Tab `gpu_shadow` frames
+                    // captured before `VK_TAB` was pressed so Tab #1 NEVER scans a stale gameplay frame!
+                    let frame = capturer
+                        .capture_rect_fresh_after(wr.x, wr.y, wr.width, wr.height, tab_capture.pending_since)
+                        .into_game_view();
+                    let valid = frame.is_valid();
+                    tab_capture.note_probe_result(now_tab, valid, tab_held);
+                    if valid || since_press_ms >= 200 {
+                        tab_worker.submit(
+                            TabJob {
+                                revision,
+                                map_generation,
+                                map_ocr_lang_mode,
+                                press_seq: tab_capture.press_seq,
+                                since_press_ms,
+                                ui_scale_pct,
+                                frame,
+                            },
+                            tab_held,
+                        );
+                        tab_worker.sync_completed(&mut tab_capture);
+                    }
                 }
             }
         } else {
@@ -1281,7 +1288,10 @@ pub(in crate::ui) fn run_engine_loop(
                         }
 
                         if need_tp {
-                            if hud_vis {
+                            // Never extract HUD portraits or cache HUD frames while `MatchPhase` is confirmed Lobby:
+                            // prevents Lobby/campfire pixels from polluting `hud_portraits`, triggering Lobby cleanup
+                            // epoch storms, and breaking first-Tab portrait matching!
+                            if hud_vis && !s.match_state.is_confirmed_lobby() {
                                 if !s.tp.all_teammates_assigned()
                                     && frame.captured_at.elapsed() <= Duration::from_millis(300)
                                     && (s.latest_tp_hud.is_none() || last_tp_hud_copy.elapsed() >= Duration::from_millis(350))
@@ -1687,13 +1697,15 @@ pub(in crate::ui) fn run_engine_loop(
                 } else {
                     cur_pablo != last_pablo_sec
                 };
-            // Track 1.5s `!hud_visible` hide grace transitions so Hooked DS badges and Teammate Perks
-            // re-push and hide right at 1.5s even when `!ds.any_active()`!
+            // Track confirmed-Lobby AND 1.5s `!hud_visible` hide grace transitions so Hooked DS
+            // badges and Teammate Perks refresh immediately on `Lobby -> InMatch` AND hide right at 1.5s!
+            let in_lobby_now = s.match_state.is_confirmed_lobby();
             let ds_grace_expired = s.ds.has_visible_state()
-                && (s.match_state.hud_absent_for(MatchState::ESC_HUD_GRACE, now_tick)
+                && (in_lobby_now
+                    || s.match_state.hud_absent_for(MatchState::ESC_HUD_GRACE, now_tick)
                     || s.ds.hud_hidden_for(MatchState::ESC_HUD_GRACE));
             let tp_grace_expired = s.tp.has_match_perks()
-                && s.match_state.hud_absent_for(MatchState::ESC_HUD_GRACE, now_tick);
+                && (in_lobby_now || s.match_state.hud_absent_for(MatchState::ESC_HUD_GRACE, now_tick));
             if ds_grace_expired != prev_ds_hud_grace_expired || tp_grace_expired != prev_tp_hud_grace_expired {
                 prev_ds_hud_grace_expired = ds_grace_expired;
                 prev_tp_hud_grace_expired = tp_grace_expired;

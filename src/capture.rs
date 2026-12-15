@@ -1325,6 +1325,21 @@ impl ScreenCapturer {
     /// if the duplication session silently wedged beyond 2.5s, this resets DXGI and re-acquires
     /// immediately so Tab & Bloodweb NEVER receive a frozen old lobby frame!
     pub fn capture_rect_fresh(&mut self, x: i32, y: i32, w: i32, h: i32) -> Frame {
+        self.capture_rect_fresh_after(x, y, w, h, None)
+    }
+
+    /// Variant of `capture_rect_fresh` that refuses to serve a cached `gpu_shadow` frame
+    /// captured strictly before `min_fresh_after` (e.g. a pre-Tab gameplay frame when `VK_TAB`
+    /// was just pressed). Retries DXGI once and returns `Frame::empty()` if no post-press frame
+    /// has been presented yet so callers can retry cleanly instead of OCR'ing a stale frame.
+    pub fn capture_rect_fresh_after(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        min_fresh_after: Option<Instant>,
+    ) -> Frame {
         if w <= 0 || h <= 0 {
             return Frame::empty();
         }
@@ -1338,10 +1353,13 @@ impl ScreenCapturer {
         if self.dupl.is_some() {
             let mut acquired = self.acquire_into_gpu_shadow(16);
             // Skip redundant 2nd 16ms wait on static Bloodweb screens if shadow was verified <120ms ago;
-            // still retry once on pointer-exhausted or >120ms shadow to catch 30fps UE5 hitches.
+            // still retry once on pointer-exhausted, >120ms shadow, or when shadow predates `min_fresh_after`!
+            let shadow_before_min = min_fresh_after
+                .is_some_and(|since| self.gpu_shadow_at.is_none_or(|at| at < since));
             let needs_retry = matches!(acquired, Ok(AcquireOutcome::Exhausted))
                 || (matches!(acquired, Ok(AcquireOutcome::NoChangeTimeout))
-                    && self.gpu_shadow_at.is_none_or(|at| at.elapsed() > Duration::from_millis(120)));
+                    && (shadow_before_min
+                        || self.gpu_shadow_at.is_none_or(|at| at.elapsed() > Duration::from_millis(120))));
             if needs_retry {
                 acquired = self.acquire_into_gpu_shadow(16);
             }
@@ -1372,7 +1390,9 @@ impl ScreenCapturer {
                     }
                 }
                 Ok(AcquireOutcome::NoChangeTimeout) => {
-                    if self.shadow_is_fresh() {
+                    let shadow_ok = self.shadow_is_fresh()
+                        && min_fresh_after.is_none_or(|since| self.gpu_shadow_at.is_some_and(|at| at >= since));
+                    if shadow_ok {
                         let roi = ((x - bounds.left) as u32, (y - bounds.top) as u32, w as u32, h as u32);
                         match self.readback_shadow_region(Some(roi), true) {
                             Ok(f) => return f,

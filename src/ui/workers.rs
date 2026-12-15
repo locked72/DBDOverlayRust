@@ -339,6 +339,7 @@ pub(in crate::ui) struct TabCapture {
     pub(in crate::ui) next_probe: Option<Instant>,
     pub(in crate::ui) released_at: Option<Instant>,
     pub(in crate::ui) probed_while_held: bool,
+    pub(in crate::ui) valid_probes_while_held: u32,
 }
 
 impl TabCapture {
@@ -367,6 +368,7 @@ impl TabCapture {
             self.next_probe = Some(now + Duration::from_millis(35));
             self.released_at = None;
             self.probed_while_held = false;
+            self.valid_probes_while_held = 0;
         }
         if self
             .released_at
@@ -380,13 +382,36 @@ impl TabCapture {
             if down {
                 self.probed_while_held = true;
             }
-            // Keep waiting for evidence while Tab is held, with less frequent
-            // full-client captures during a long loading screen.
-            let interval = if down && since >= Duration::from_millis(1500) { 300 } else { 100 };
+            // Probe tightly during the first 220ms (35 -> 90 -> 145 -> 200ms) so quick ~95-130ms
+            // first Tab checks ALWAYS capture a post-fade full-opacity scoreboard before release,
+            // then back off to 100ms (and 300ms during long loading screens).
+            let interval = if down && since >= Duration::from_millis(1500) {
+                300
+            } else if down && since < Duration::from_millis(220) {
+                55
+            } else {
+                100
+            };
             self.next_probe = Some(now + Duration::from_millis(interval));
             return Some(since.as_millis() as u64);
         }
         None
+    }
+
+    /// Records whether a triggered Tab probe actually captured a fresh post-Tab frame.
+    /// If DXGI returned an empty frame because DBD hasn't presented the Tab scoreboard yet,
+    /// clears `probed_while_held` (until at least 1 valid post-Tab frame is seen) and retries in 25ms.
+    pub(in crate::ui) fn note_probe_result(&mut self, now: Instant, valid: bool, down: bool) {
+        if valid {
+            if down {
+                self.valid_probes_while_held = self.valid_probes_while_held.saturating_add(1);
+            }
+        } else if self.pending_since.is_some() {
+            if self.valid_probes_while_held == 0 {
+                self.probed_while_held = false;
+            }
+            self.next_probe = Some(now + Duration::from_millis(25));
+        }
     }
 
     pub(in crate::ui) fn cancel(&mut self, key_down: bool) {
@@ -399,6 +424,7 @@ impl TabCapture {
         self.next_probe = None;
         self.released_at = None;
         self.probed_while_held = false;
+        self.valid_probes_while_held = 0;
     }
 
     pub(in crate::ui) fn change_context(&mut self, previous: Option<TabRevision>, next: TabRevision, down: bool) {
@@ -578,6 +604,7 @@ impl TabWorker {
             let mut map_press_seq = None;
             let mut map_attempt_at = 0;
             let mut map_done = false;
+            let mut map_bonus_used = false;
             let mut perks_press_seq = None;
             let mut perks_done_seq = false;
             loop {
@@ -672,6 +699,7 @@ impl TabWorker {
                     map_press_seq = Some(job.press_seq);
                     map_attempt_at = 0;
                     map_done = false;
+                    map_bonus_used = false;
                 }
                 if perks_press_seq != Some(job.press_seq) {
                     perks_press_seq = Some(job.press_seq);
@@ -691,9 +719,11 @@ impl TabWorker {
                 };
                 let mut perks_done = !read_perks || perks_done_seq || already_complete_match;
                 let mut pending_name_ocr: Option<TabReadAnalysis> = None;
+                let mut read_perks_this_job = 0usize;
 
                 if read_perks && !perks_done {
                     let analysis = recognize(&job.frame, job.ui_scale_pct);
+                    read_perks_this_job = analysis.read_perks;
                     let needs_name_ocr = {
                         let s = shared_bg.read_or_recover();
                         s.cfg.tp_enabled
@@ -708,12 +738,15 @@ impl TabWorker {
                             let mut s = shared_bg.write_or_recover();
                             if s.cfg.tp_enabled && s.accepts_tab_revision(job.revision, job.frame.captured_at) {
                                 let preview_summary = s.tp.apply_tab_analysis(analysis.clone());
-                                if preview_summary.read_perks >= 4 {
-                                    s.match_state.note_tab_match_confirmed(job.frame.captured_at);
-                                } else if preview_summary.changed {
-                                    s.match_state.tp_last_tab_at = Some(job.frame.captured_at);
-                                }
-                                if preview_summary.changed {
+                                let exited_hidden = if preview_summary.read_perks >= 4 {
+                                    s.match_state.note_tab_match_confirmed(job.frame.captured_at)
+                                } else {
+                                    if preview_summary.changed {
+                                        s.match_state.tp_last_tab_at = Some(job.frame.captured_at);
+                                    }
+                                    false
+                                };
+                                if preview_summary.changed || (exited_hidden && s.tp.has_match_perks()) {
                                     s.overlays_dirty = true;
                                     preview_changed = true;
                                 }
@@ -749,16 +782,21 @@ impl TabWorker {
                             );
                         } else {
                             let summary = s.tp.apply_tab_analysis(analysis);
-                            if summary.read_perks >= 4 {
-                                s.match_state.note_tab_match_confirmed(job.frame.captured_at);
-                            } else if summary.changed {
-                                s.match_state.tp_last_tab_at = Some(job.frame.captured_at);
-                            }
-                            if summary.changed {
+                            let exited_hidden = if summary.read_perks >= 4 {
+                                s.match_state.note_tab_match_confirmed(job.frame.captured_at)
+                            } else {
+                                if summary.changed {
+                                    s.match_state.tp_last_tab_at = Some(job.frame.captured_at);
+                                }
+                                false
+                            };
+                            if summary.changed || (exited_hidden && s.tp.has_match_perks()) {
                                 s.overlays_dirty = true;
                                 repaint = true;
                             }
-                            if s.tp.scoreboard_read_complete() || s.tp.has_all_twelve_perks() {
+                            if s.tp.has_all_twelve_perks()
+                                || (s.tp.scoreboard_read_complete() && job.since_press_ms >= 150)
+                            {
                                 perks_done = true;
                                 perks_done_seq = true;
                             }
@@ -792,11 +830,15 @@ impl TabWorker {
 
                 // 2. Run Tab Map footer OCR IMMEDIATELY after fast visual perks (~120-180ms total)
                 //    so Map callouts NEVER wait 1.5-3s behind slow duplicate/occluded nickname OCR!
+                let map_bonus = !map_bonus_used && map_attempt_at > 0 && read_perks_this_job >= 4;
                 if job.map_generation.is_some()
                     && !map_done
-                    && job.since_press_ms >= map_attempt_at
+                    && (job.since_press_ms >= map_attempt_at || map_bonus)
                     && job.frame.captured_at.elapsed() <= Duration::from_millis(3500)
                 {
+                    if map_bonus && job.since_press_ms < map_attempt_at {
+                        map_bonus_used = true;
+                    }
                     map_attempt_at = job.since_press_ms + if job.since_press_ms < 600 { 120 } else { 300 };
                     let footer = crate::map_overlay::tab_map_footer_frame(&job.frame);
                     let ocr = ocr.get_or_insert_with(WinOcr::new);
@@ -880,16 +922,21 @@ impl TabWorker {
                             );
                         } else {
                             let summary = s.tp.apply_tab_analysis(analysis);
-                            if summary.read_perks >= 4 {
-                                s.match_state.note_tab_match_confirmed(job.frame.captured_at);
-                            } else if summary.changed {
-                                s.match_state.tp_last_tab_at = Some(job.frame.captured_at);
-                            }
-                            if summary.changed {
+                            let exited_hidden = if summary.read_perks >= 4 {
+                                s.match_state.note_tab_match_confirmed(job.frame.captured_at)
+                            } else {
+                                if summary.changed {
+                                    s.match_state.tp_last_tab_at = Some(job.frame.captured_at);
+                                }
+                                false
+                            };
+                            if summary.changed || (exited_hidden && s.tp.has_match_perks()) {
                                 s.overlays_dirty = true;
                                 repaint = true;
                             }
-                            if s.tp.scoreboard_read_complete() || s.tp.has_all_twelve_perks() {
+                            if s.tp.has_all_twelve_perks()
+                                || (s.tp.scoreboard_read_complete() && job.since_press_ms >= 150)
+                            {
                                 perks_done = true;
                                 perks_done_seq = true;
                             }

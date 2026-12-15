@@ -1380,3 +1380,139 @@ fn center_autobuy_safe_match_tolerates_single_outer_locked_filler_flicker_only()
     plus_avail.nodes.push(mk(3, 760, 500, 1, BwNodeState::Available, Some("filler_c"), false, false));
     assert!(!center_autobuy_safe_match(&base, &plus_avail, &cfg));
 }
+
+#[test]
+fn outlined_shrunk_purchased_bridge_nodes_preserve_ring3_available_reachability() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let catalog = IconCatalog::load(root);
+    let detector = BloodwebDetector::load(root);
+
+    // Load the real 10.3.0 Outlined center medallion from `10_3_0_level45.png` so `find_center`
+    // detects `WebLayout::Outlined` organically, then paint a clean web with shrunk r = 24px
+    // (0.60 * base_r) Ring-1 & Ring-2 Purchased nodes bridging to a lone Ring-3 Available gold node.
+    let mut ref_img = image::open(root.join("tests/fixtures/bloodweb/10_3_0_level45.png"))
+        .unwrap()
+        .into_rgba8();
+    let (w, h) = ref_img.dimensions();
+    for px in ref_img.pixels_mut() {
+        px.0.swap(0, 2);
+    }
+    let ref_frame = Frame::from_bgra(w, h, ref_img.into_raw());
+    let (ref_scan, ref_layout) =
+        detector.scan_with_layout_hint(&ref_frame, &catalog, "survivor", "blight", None, None, 100);
+    let (cx, cy, base_r) = ref_scan
+        .center
+        .expect("reference 10.3.0 fixture must have a valid center");
+    assert_eq!(ref_layout, Some(WebLayout::Outlined));
+    assert!(base_r >= 36, "expected 1080p base_r ~40, got {base_r}");
+
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    for px in bgra.chunks_exact_mut(4) {
+        px[0] = 32;
+        px[1] = 28;
+        px[2] = 26;
+        px[3] = 255;
+    }
+    let set_px = |buf: &mut [u8], x: i32, y: i32, b: u8, g: u8, r: u8| {
+        if x >= 0 && y >= 0 && (x as u32) < w && (y as u32) < h {
+            let i = ((y as u32 * w + x as u32) * 4) as usize;
+            buf[i] = b;
+            buf[i + 1] = g;
+            buf[i + 2] = r;
+            buf[i + 3] = 255;
+        }
+    };
+    let draw_line = |buf: &mut [u8], (x0, y0): (i32, i32), (x1, y1): (i32, i32), b: u8, g: u8, r: u8| {
+        let steps = ((x1 - x0).abs().max((y1 - y0).abs()) * 2).max(1);
+        for s in 0..=steps {
+            let t = s as f32 / steps as f32;
+            let x = (x0 as f32 + (x1 - x0) as f32 * t).round() as i32;
+            let y = (y0 as f32 + (y1 - y0) as f32 * t).round() as i32;
+            for dy in -2..=2 {
+                for dx in -2..=2 {
+                    set_px(buf, x + dx, y + dy, b, g, r);
+                }
+            }
+        }
+    };
+    let draw_circle = |buf: &mut [u8], px_cx: i32, px_cy: i32, rad: i32, fill: (u8, u8, u8), rim: (u8, u8, u8)| {
+        for dy in -(rad + 4)..=(rad + 4) {
+            for dx in -(rad + 4)..=(rad + 4) {
+                let d = ((dx * dx + dy * dy) as f32).sqrt();
+                if (d - rad as f32).abs() <= 2.4 {
+                    set_px(buf, px_cx + dx, px_cy + dy, rim.0, rim.1, rim.2);
+                } else if d < rad as f32 - 2.4 {
+                    let glyph = (dx.abs() < 6 && dy.abs() < rad / 2) || (dy.abs() < 6 && dx.abs() < rad / 2);
+                    if glyph {
+                        set_px(buf, px_cx + dx, px_cy + dy, 235, 235, 235);
+                    } else {
+                        set_px(buf, px_cx + dx, px_cy + dy, fill.0, fill.1, fill.2);
+                    }
+                }
+            }
+        }
+    };
+
+    let center = (cx, cy);
+    let r1 = (cx - (base_r as f32 * 2.25).round() as i32, cy + (base_r as f32 * 1.30).round() as i32);
+    let r2 = (cx - (base_r as f32 * 4.00).round() as i32, cy + (base_r as f32 * 3.95).round() as i32);
+    let r3 = (cx - (base_r as f32 * 7.25).round() as i32, cy + (base_r as f32 * 4.95).round() as i32);
+    let shrunk_r = (base_r as f32 * 0.60).round() as i32;
+    let avail_r = (base_r as f32 * 0.78).round() as i32;
+    // Red purchased branches & gold available branch
+    draw_line(&mut bgra, center, r1, 20, 22, 195);
+    draw_line(&mut bgra, r1, r2, 20, 22, 195);
+    draw_line(&mut bgra, r2, r3, 120, 200, 235);
+    // Copy exact Outlined center medallion from reference frame
+    let copy_r = base_r + 14;
+    for dy in -copy_r..=copy_r {
+        for dx in -copy_r..=copy_r {
+            if dx * dx + dy * dy <= copy_r * copy_r {
+                let (x, y) = (cx + dx, cy + dy);
+                if x >= 0 && y >= 0 && (x as u32) < w && (y as u32) < h {
+                    let (b, g, r) = ref_frame.pixel_bgr(x as u32, y as u32);
+                    set_px(&mut bgra, x, y, b, g, r);
+                }
+            }
+        }
+    }
+    // Shrunk Ring-1 & Ring-2 Purchased nodes (r = 0.60 * base_r)
+    draw_circle(&mut bgra, r1.0, r1.1, shrunk_r, (24, 22, 48), (18, 22, 215));
+    draw_circle(&mut bgra, r2.0, r2.1, shrunk_r, (24, 22, 48), (18, 22, 215));
+    // Ring-3 Available gold node
+    draw_circle(&mut bgra, r3.0, r3.1, avail_r, (82, 44, 118), (160, 225, 248));
+
+    let frame = Frame::from_bgra(w, h, bgra);
+    let (scan, layout) = detector.scan_with_layout_hint(
+        &frame,
+        &catalog,
+        "survivor",
+        "blight",
+        None,
+        None,
+        100,
+    );
+    assert_eq!(layout, Some(WebLayout::Outlined));
+    let has_r2_bridge = scan.nodes.iter().any(|n| {
+        n.state == BwNodeState::Purchased && (n.x - r2.0).abs() <= 10 && (n.y - r2.1).abs() <= 10
+    });
+    assert!(
+        has_r2_bridge,
+        "shrunk r=24px Ring-2 Purchased bridge node must be detected on Outlined webs; got {:?}",
+        scan.nodes.iter().map(|n| (n.x, n.y, n.radius, n.state)).collect::<Vec<_>>()
+    );
+    let avail = scan.nodes.iter().find(|n| {
+        n.state == BwNodeState::Available && (n.x - r3.0).abs() <= 10 && (n.y - r3.1).abs() <= 10
+    });
+    assert!(
+        avail.is_some(),
+        "Ring-3 Available node behind shrunk Ring-2 Purchased bridge must be detected and kept!"
+    );
+    let cfg = Config::default();
+    let pick = choose_next_node_ex(&scan, &cfg, &HashSet::new(), false);
+    assert_eq!(
+        pick.map(|(id, _, _)| id),
+        avail.map(|n| n.id),
+        "planner must pick the Ring-3 Available node instead of stalling with avail_cnt=0"
+    );
+}

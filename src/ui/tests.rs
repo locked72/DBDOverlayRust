@@ -2879,3 +2879,75 @@
             "manual Pablo stop must reset ChaseDetector so it cannot later record a duplicate auto-stop"
         );
     }
+
+    #[test]
+    fn tab_capture_quick_first_press_gets_second_probe_and_retries_empty_pre_tab_frame() {
+        let t0 = Instant::now();
+        // 1. Quick 95ms first Tab hold gets BOTH 35ms and 90ms probes BEFORE release!
+        let mut cap = TabCapture::default();
+        assert_eq!(cap.poll_elapsed(t0, true), None);
+        assert_eq!(cap.poll_elapsed(t0 + Duration::from_millis(35), true), Some(35));
+        cap.note_probe_result(t0 + Duration::from_millis(35), true, true);
+        assert_eq!(
+            cap.poll_elapsed(t0 + Duration::from_millis(90), true),
+            Some(90),
+            "2nd probe must fire at 90ms (55ms cadence) so quick ~95-130ms first Tab presses read a post-fade scoreboard"
+        );
+        cap.note_probe_result(t0 + Duration::from_millis(90), true, true);
+        assert_eq!(cap.poll_elapsed(t0 + Duration::from_millis(95), false), None);
+
+        // 2. If probe #1 at 35ms returns Frame::empty() because DXGI hadn't seen a post-Tab frame yet,
+        //    note_probe_result clears probed_while_held and retries 25ms later (even if released shortly after)!
+        let mut cap2 = TabCapture::default();
+        assert_eq!(cap2.poll_elapsed(t0, true), None);
+        assert_eq!(cap2.poll_elapsed(t0 + Duration::from_millis(35), true), Some(35));
+        cap2.note_probe_result(t0 + Duration::from_millis(35), false, true);
+        assert!(
+            !cap2.probed_while_held,
+            "empty pre-Tab capture must NOT mark probed_while_held and abort on release"
+        );
+        assert_eq!(
+            cap2.poll_elapsed(t0 + Duration::from_millis(60), false),
+            Some(60),
+            "25ms retry after empty pre-Tab capture must still fire on quick release"
+        );
+    }
+
+    #[test]
+    fn first_tab_exiting_lobby_marks_overlays_dirty_even_when_perks_were_already_pending() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let image = image::open(root.join("tests/fixtures/teammate-perks/pair02.png"))
+            .unwrap()
+            .to_rgba8();
+        let (w, h) = image.dimensions();
+        let mut bgra = image.into_raw();
+        for px in bgra.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        let frame = Frame::from_bgra(w, h, bgra);
+
+        let mut cfg = Config::default();
+        cfg.tp_enabled = true;
+        let mut s = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
+        let t0 = Instant::now();
+        s.tp.update_hud_portraits(&frame, 100, [false; 4]);
+        assert!(s.tp.try_read_tab_scoreboard(&frame, 100));
+        // Simulate lingering Confirmed Lobby phase right when perks exist and Tab confirms InMatch:
+        s.match_state.enter_lobby(t0, LobbyReason::EndgameOcr, false);
+        assert!(s.match_state.is_confirmed_lobby());
+        s.overlays_dirty = false;
+        let shared = Arc::new(RwLock::new(s));
+
+        let worker = TabWorker::spawn_with(shared.clone(), egui::Context::default(), |f, scale| {
+            crate::teammate_perks::analyze_tab_for_overlay(f, scale)
+        });
+        worker.submit_test_frame(frame, 100, 90, 1, true);
+        assert!(worker.wait_until_idle(Duration::from_secs(10)));
+
+        let s = shared.read_or_recover();
+        assert!(!s.match_state.is_confirmed_lobby(), "Tab read must exit Lobby");
+        assert!(
+            s.overlays_dirty,
+            "exiting Lobby via Tab must set overlays_dirty even when perks were unchanged"
+        );
+    }

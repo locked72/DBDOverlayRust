@@ -1632,6 +1632,13 @@ impl BloodwebDetector {
         let w = frame.width as i32;
         let h = frame.height as i32;
         let r_min = ((base_r as f32 * 0.68).round() as i32).max(10);
+        // Shrunk Purchased (red) nodes on DBD 10.3.0 Outlined webs shrink to ~0.60 * base_r
+        // (e.g. r = 24px at base_r = 40). Keep r_min = 0.68 * base_r for normal Available/Locked
+        // nodes so full-size icons never shrink-crop, and allow `shrunk_red_r` ONLY for vivid red rings!
+        let shrunk_red_r = (layout == WebLayout::Outlined)
+            .then(|| ((base_r as f32 * 0.60).round() as i32).max(12))
+            .filter(|&sr| sr < r_min);
+        let shrunk_red_min = ((base_r as f32 * 0.56).round() as i32).max(10);
         let r_max = ((base_r as f32 * 1.10).round() as i32).max(r_min + 4);
         // Real Ring-1 nodes sit at ~3.05*base_r (Classic) and >=2.17*base_r (10.3.0 Outlined);
         // rejecting peaks inside 2.30*base_r (Classic) / 1.88*base_r (Outlined) kills phantom nodes
@@ -1700,7 +1707,8 @@ impl BloodwebDetector {
                     let (b, g, rr) = frame.pixel_bgr(x as u32, y as u32);
                     // Only boost saturated red/gold ring pixels in Hough so bright white snow/fog
                     // gradients stay weight=1 and never crowd out dark Locked Ring-2/3 nodes!
-                    let is_ring_color = is_red_ring_bgr(b, g, rr) || is_vivid_gold_ring_bgr(b, g, rr);
+                    let is_red_ring = is_red_ring_bgr(b, g, rr);
+                    let is_ring_color = is_red_ring || is_vivid_gold_ring_bgr(b, g, rr);
                     let wt = if is_ring_color { 3u32 } else { 1u32 };
 
                     let xf = x as f32;
@@ -1716,6 +1724,29 @@ impl BloodwebDetector {
                                 let ay = (vy >> 1) as usize;
                                 if ax < acc_w && ay < acc_h {
                                     acc[ay * acc_w + ax] += wt;
+                                }
+                            }
+                        }
+                    }
+                    if is_red_ring || (rr >= 70 && rr.saturating_sub(g.max(b)) >= 28) {
+                        if let Some(sr) = shrunk_red_r {
+                            for rad_i in [sr - 2, sr, sr + 2] {
+                                if rad_i < shrunk_red_min || rad_i >= r_min {
+                                    continue;
+                                }
+                                let rad = rad_i as f32;
+                                let rx_step = nx * rad;
+                                let ry_step = ny * rad;
+                                for (vx_f, vy_f) in [(xf - rx_step, yf - ry_step), (xf + rx_step, yf + ry_step)] {
+                                    let vx = vx_f.round() as i32 - roi_x0;
+                                    let vy = vy_f.round() as i32 - roi_y0;
+                                    if vx >= 0 && vy >= 0 {
+                                        let ax = (vx >> 1) as usize;
+                                        let ay = (vy >> 1) as usize;
+                                        if ax < acc_w && ay < acc_h {
+                                            acc[ay * acc_w + ax] += wt;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1890,6 +1921,28 @@ impl BloodwebDetector {
                     best_fr = fr;
                 }
             }
+            // Outlined webs shrink Purchased (red) nodes to ~0.60 * base_r (e.g. 24px at 1080p);
+            // probe `shrunk_red_r` ONLY when a vivid red ring is present so normal Locked/Available icons
+            // never shrink-crop their inner artwork!
+            if let Some(sr) = shrunk_red_r {
+                if best_gold < 0.35 {
+                    let (tr_red, tr_gold) = Self::ring_fractions_fast(frame, px, py, sr);
+                    if tr_red >= 0.30 && tr_red > best_red + 0.08 {
+                        let fr = framing_metrics_fast(&gray, px, py, sr);
+                        let sc = tr_red.max(tr_gold) * 1.8
+                            + fr.valley * 0.9
+                            + fr.dark_ring * 0.7
+                            + fr.regular * 0.4;
+                        if sc > best_sc {
+                            best_sc = sc;
+                            best_r = sr;
+                            best_red = tr_red;
+                            best_gold = tr_gold;
+                            best_fr = fr;
+                        }
+                    }
+                }
+            }
             // Early-reject clearly flat/empty non-seed Hough background peaks before 10x fine refinement;
             // canonical polar seeds ALWAYS run ±3px fine refinement so slightly offset Ring-3 slots are never missed!
             if !is_seed
@@ -1934,9 +1987,10 @@ impl BloodwebDetector {
             }
 
             // Final radius tweak ±2px (fast 16-angle ring + 16-angle framing)
+            let cand_r_min = if best_r < r_min { shrunk_red_min } else { r_min };
             let mut rr = best_r;
             for dr in [-2, 2] {
-                let nr = (best_r + dr).clamp(r_min, r_max);
+                let nr = (best_r + dr).clamp(cand_r_min, r_max);
                 let (tr_red, tr_gold) = Self::ring_fractions_fast(frame, rx, ry, nr);
                 let tfr = framing_metrics_fast(&gray, rx, ry, nr);
                 if tr_red.max(tr_gold) > br.max(bg) + 0.04
@@ -1980,6 +2034,10 @@ impl BloodwebDetector {
                 }
             }
             let (br, bg) = Self::ring_fractions(frame, rx, ry, rr);
+            // Shrunk radius (< r_min) is strictly reserved for Purchased (vivid red) nodes.
+            if rr < r_min && br < 0.55 {
+                continue;
+            }
             let has_ring = br > 0.42 || bg > 0.42;
             if !is_seed && !has_ring && fr.regular < 0.28 && fr.valley < 0.16 && fr.dark_ring < 0.16 {
                 continue;
@@ -2112,7 +2170,10 @@ impl BloodwebDetector {
         for i in 1..prov_nodes.len() {
             let c = &unique[i - 1];
             let strong_ring = c.gold > 0.55 || c.red > 0.55;
-            if connected[i] || (layout == WebLayout::Classic && strong_ring && c.strong_frame) {
+            if connected[i]
+                || (layout == WebLayout::Classic && strong_ring && c.strong_frame)
+                || (layout == WebLayout::Outlined && c.gold >= 0.65 && c.strong_frame)
+            {
                 keep[i] = true;
             }
         }
