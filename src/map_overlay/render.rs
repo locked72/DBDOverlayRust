@@ -1,0 +1,266 @@
+use image::{AnimationDecoder, ImageDecoder, ImageFormat, RgbaImage};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tiny_skia::Pixmap;
+
+use crate::config::Config;
+use crate::overlay::{draw_text, fill_round_rect, fonts, stroke_round_rect, TextAlign};
+
+fn map_decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    limits
+}
+
+pub(crate) fn decode_map(bytes: &[u8]) -> Result<MapPicture, String> {
+    use image::codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder};
+    use std::io::Cursor;
+
+    let decode = || -> image::ImageResult<MapPicture> {
+        let format = image::guess_format(bytes)?;
+        match format {
+            ImageFormat::Gif => {
+                let mut decoder = GifDecoder::new(Cursor::new(bytes))?;
+                decoder.set_limits(map_decode_limits())?;
+                return MapPicture::from_animation(decoder);
+            }
+            ImageFormat::WebP => {
+                let mut decoder = WebPDecoder::new(Cursor::new(bytes))?;
+                decoder.set_limits(map_decode_limits())?;
+                if decoder.has_animation() {
+                    return MapPicture::from_animation(decoder);
+                }
+                return Ok(image::DynamicImage::from_decoder(decoder)?.into_rgba8().into());
+            }
+            ImageFormat::Png => {
+                let decoder = PngDecoder::with_limits(Cursor::new(bytes), map_decode_limits())?;
+                if decoder.is_apng()? {
+                    return MapPicture::from_animation(decoder.apng()?);
+                }
+                return Ok(image::DynamicImage::from_decoder(decoder)?.into_rgba8().into());
+            }
+            _ => {}
+        }
+        let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+        reader.limits(map_decode_limits());
+        Ok(reader.decode()?.into_rgba8().into())
+    };
+    decode().map_err(|e| format!("Ошибка декодирования схемы: {e}"))
+}
+
+#[derive(Clone)]
+pub struct MapPicture {
+    pub(super) frames: Arc<[(u64, RgbaImage)]>,
+    loop_count: image::metadata::LoopCount,
+    started: Instant,
+}
+
+impl From<RgbaImage> for MapPicture {
+    fn from(image: RgbaImage) -> Self {
+        Self {
+            frames: Arc::new([(0, image)]),
+            loop_count: image::metadata::LoopCount::Infinite,
+            started: Instant::now(),
+        }
+    }
+}
+
+impl MapPicture {
+    fn from_animation<'a>(decoder: impl AnimationDecoder<'a>) -> image::ImageResult<Self> {
+        let loop_count = decoder.loop_count();
+        let mut frames = Vec::new();
+        let mut end_ms = 0;
+        let mut retained_bytes = 0;
+        for frame in decoder.into_frames() {
+            let frame = frame?;
+            let (num, den) = frame.delay().numer_denom_ms();
+            end_ms += u64::from(num.div_ceil(den).max(16));
+            let rgba = frame.into_buffer();
+            // The overlay can draw at most 780 px. Keep only the resolution it can use.
+            let rgba = if rgba.width().max(rgba.height()) > 780 {
+                image::DynamicImage::ImageRgba8(rgba).resize(780, 780, image::imageops::FilterType::Triangle).into_rgba8()
+            } else {
+                rgba
+            };
+            retained_bytes += rgba.as_raw().len();
+            if frames.len() >= 512 || retained_bytes > 96 * 1024 * 1024 {
+                return Err(image::ImageError::Limits(image::error::LimitError::from_kind(
+                    image::error::LimitErrorKind::InsufficientMemory,
+                )));
+            }
+            frames.push((end_ms, rgba));
+        }
+        if frames.is_empty() {
+            return Err(image::ImageError::Parameter(image::error::ParameterError::from_kind(
+                image::error::ParameterErrorKind::NoMoreData,
+            )));
+        }
+        Ok(Self { frames: frames.into(), loop_count, started: Instant::now() })
+    }
+
+    pub fn playback(&self, now: Instant) -> (usize, Option<Duration>) {
+        self.playback_at(now.saturating_duration_since(self.started).as_millis() as u64)
+    }
+
+    pub(super) fn playback_at(&self, elapsed: u64) -> (usize, Option<Duration>) {
+        let last = self.frames.len() - 1;
+        if last == 0 { return (0, None); }
+        let period = self.frames[last].0;
+        if matches!(self.loop_count, image::metadata::LoopCount::Finite(n)
+            if elapsed >= period.saturating_mul(u64::from(n.get()))) {
+            return (last, None);
+        }
+        let phase = elapsed % period;
+        let frame = self.frames.partition_point(|(end, _)| *end <= phase);
+        (frame, Some(Duration::from_millis(self.frames[frame].0 - phase)))
+    }
+
+    pub fn frame(&self, index: usize) -> &RgbaImage {
+        &self.frames[index].1
+    }
+}
+
+#[derive(Clone)]
+pub struct LoadedMapImage {
+    pub file_path: String,
+    pub md5: Option<String>,
+    pub creator: String,
+    pub title: String,
+    pub picture: MapPicture,
+}
+
+/// Renders the Map Callout overlay with exact 90°/180°/270° rotation and corner-hugging alignment
+pub fn render_map_overlay(cfg: &Config, loaded: Option<&LoadedMapImage>, game: Option<crate::capture::WindowRect>, frame: usize) -> (Pixmap, i32, i32) {
+    let (gx, gy, sw, sh) = crate::capture::game_bounds(game);
+    let (fit_w, fit_h) = (sw.max(16) as u32, sh.max(16) as u32);
+    let scale = (cfg.map.scale as f32 / 100.0).clamp(0.4, 2.0).min(fit_w as f32 / 220.0);
+    let max_side = (390.0 * scale).round() as u32;
+    let title_h = if cfg.map_show_title && fit_h >= 45 {
+        ((28.0 * scale).round().max(22.0) as u32).min(fit_h - 16)
+    } else { 0 };
+    let image_h = fit_h - title_h;
+
+    let (rot_img_opt, rw, rh) = if let Some(img) = loaded {
+        let rgba = img.picture.frame(frame);
+        let rotated = match cfg.map_rotation {
+            90 => std::borrow::Cow::Owned(image::imageops::rotate90(rgba)),
+            180 => std::borrow::Cow::Owned(image::imageops::rotate180(rgba)),
+            270 => std::borrow::Cow::Owned(image::imageops::rotate270(rgba)),
+            _ => std::borrow::Cow::Borrowed(rgba),
+        };
+        let k = (max_side.min(fit_w) as f32 / rotated.width() as f32)
+            .min(max_side.min(image_h) as f32 / rotated.height() as f32);
+        let dw = ((rotated.width() as f32 * k).round() as u32).clamp(1, fit_w);
+        let dh = ((rotated.height() as f32 * k).round() as u32).clamp(1, image_h);
+        let resized = image::imageops::resize(rotated.as_ref(), dw, dh, image::imageops::FilterType::Triangle);
+        (Some(resized), dw, dh)
+    } else {
+        let s = ((320.0 * scale).round() as u32).clamp(1, fit_w.min(image_h));
+        (None, s, s)
+    };
+
+    let w = rw.max((220.0 * scale).round() as u32);
+    let h = rh + title_h;
+    let mut pm = Pixmap::new(w.max(16), h.max(16)).unwrap();
+    let fb = fonts();
+
+    if let Some(ref img) = rot_img_opt {
+        let ox = ((w - img.width()) / 2) as usize;
+        let iw = img.width() as usize;
+        let ih = img.height() as usize;
+        let src_raw = img.as_raw();
+        let dst = pm.data_mut();
+        for y in 0..ih {
+            let srow = &src_raw[y * iw * 4..(y + 1) * iw * 4];
+            let drow = &mut dst[(y * w as usize + ox) * 4..(y * w as usize + ox + iw) * 4];
+            for (s, d) in srow.chunks_exact(4).zip(drow.chunks_exact_mut(4)) {
+                let a = u16::from(s[3]);
+                d[0] = ((u16::from(s[0]) * a + 127) / 255) as u8;
+                d[1] = ((u16::from(s[1]) * a + 127) / 255) as u8;
+                d[2] = ((u16::from(s[2]) * a + 127) / 255) as u8;
+                d[3] = s[3];
+            }
+        }
+    } else {
+        if cfg.ui_theme.is_glass() {
+            crate::overlay::glass_plate(&mut pm, 1.0, 1.0, w as f32 - 2.0, rh as f32 - 2.0, 12.0);
+        } else {
+            fill_round_rect(&mut pm, 1.0, 1.0, w as f32 - 2.0, rh as f32 - 2.0, 8.0, [14, 16, 22, 225]);
+            stroke_round_rect(&mut pm, 1.0, 1.0, w as f32 - 2.0, rh as f32 - 2.0, 8.0, 1.2, [44, 50, 66, 255]);
+        }
+        let hk = cfg.hotkey("map_detect_now").unwrap_or("Ctrl+F8");
+        let hint = if cfg.ui_lang.is_en() {
+            format!("Select a map or press {hk}")
+        } else {
+            format!("Выберите карту в списке или {hk}")
+        };
+        draw_text(
+            &mut pm,
+            &fb.ui_bold,
+            &hint,
+            12.0,
+            rh as f32 * 0.45,
+            w as f32 - 24.0,
+            13.0 * scale,
+            [210, 216, 230, 255],
+            TextAlign::Center,
+            false,
+        );
+    }
+
+    if title_h > 0 {
+        let bar_y = rh as f32 + 2.0;
+        let bar_h = (title_h as f32 - 3.0).max(18.0);
+        if cfg.ui_theme.is_glass() {
+            crate::overlay::glass_plate(&mut pm, 0.0, bar_y, w as f32, bar_h, 8.0);
+        } else {
+            fill_round_rect(&mut pm, 0.0, bar_y, w as f32, bar_h, 6.0, [14, 16, 22, 238]);
+            stroke_round_rect(&mut pm, 0.5, bar_y, w as f32 - 1.0, bar_h, 6.0, 1.0, [44, 50, 66, 255]);
+        }
+        let title = if let Some(img) = loaded {
+            if cfg.map_rotation != 0 {
+                format!("{}  •  {}  •  {}°", img.title, img.creator, cfg.map_rotation)
+            } else {
+                format!("{}  •  {}", img.title, img.creator)
+            }
+        } else {
+            cfg.ui_lang.t("ОВЕРЛЕЙ КАРТЫ", "MAP OVERLAY").into()
+        };
+        draw_text(
+            &mut pm,
+            &fb.ui_bold,
+            &title,
+            6.0,
+            bar_y + 4.0 * scale,
+            w as f32 - 12.0,
+            12.5 * scale,
+            [236, 240, 248, 255],
+            TextAlign::Center,
+            false,
+        );
+    }
+
+    if cfg.edit_mode {
+        stroke_round_rect(&mut pm, 1.0, 1.0, w as f32 - 2.0, h as f32 - 2.0, 6.0, 2.0, [245, 158, 11, 255]);
+    }
+
+    let (vx, vy, vw, vh) = crate::capture::virtual_screen_bounds();
+    let right = gx + (sw - w as i32).max(0);
+    let bottom = gy + (sh - h as i32).max(0);
+    let (ox, oy) = match cfg.map_corner_preset {
+        1 => (gx, gy),
+        2 => (right, gy),
+        3 => (gx, bottom),
+        4 => (right, bottom),
+        _ if cfg.map.x == -1 && cfg.map.y == -1 => (gx, gy),
+        _ => (
+            cfg.map.x.clamp(vx, (vx + vw - w as i32).max(vx)),
+            cfg.map.y.clamp(vy, (vy + vh - h as i32).max(vy)),
+        ),
+    };
+
+    (pm, ox, oy)
+}
+
