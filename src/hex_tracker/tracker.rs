@@ -1,0 +1,360 @@
+use std::time::{Duration, Instant};
+
+use tiny_skia::Pixmap;
+
+use crate::config::{HexFontStyle, UiLang, UiTheme};
+
+use super::aliases::{adjacent_ocr_line, display_for_lang, is_cursed, known_title, parse_reveal};
+use super::render::render_hex_overlay;
+
+/// A negative icon match counts only when the gameplay HUD is independently visible.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HexSignal {
+    Present,
+    AbsentWithHud,
+    Unavailable,
+}
+
+#[derive(Default)]
+pub struct HexTracker {
+    pub(super) names: Vec<&'static str>,
+    last_notice: Vec<&'static str>,
+    active: bool,
+    seen_icon: bool,
+    present_streak: Option<(Instant, Instant, u8)>,
+    missing: Option<(Instant, Instant, u8)>,
+    last_sample: Option<Instant>,
+}
+
+impl HexTracker {
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn needs_name(&self) -> bool {
+        self.active && self.names.is_empty()
+    }
+
+    pub fn clear(&mut self) -> bool {
+        let changed = self.active;
+        *self = Self::default();
+        changed
+    }
+
+    pub fn interrupt_observation(&mut self) {
+        self.missing = None;
+    }
+
+    pub fn render_signature(&self) -> u64 {
+        let mut h = 0xcbf29ce484222325u64 ^ u64::from(self.active);
+        for name in &self.names {
+            h ^= name.len() as u64;
+            h = h.wrapping_mul(0x100000001b3);
+            for &b in name.as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        h
+    }
+
+    fn extract_positioned_page(
+        signal: HexSignal,
+        page: &[crate::vision::OcrLine],
+        result: &mut Vec<&'static str>,
+    ) {
+        for (i, line) in page.iter().enumerate() {
+            // Find nearest adjacent line below (doesn't assume strictly `i + 1` in case
+            // OCR sorted a side badge between the two toast lines).
+            let next = page
+                .iter()
+                .enumerate()
+                .filter(|&(j, cand)| j != i && adjacent_ocr_line(line, cand))
+                .min_by(|(_, a), (_, b)| {
+                    a.bounds.1.partial_cmp(&b.bounds.1).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(_, cand)| cand.text.as_str());
+
+            if let Some(name) = parse_reveal(&line.text, next) {
+                if !result.contains(&name) {
+                    result.push(name);
+                }
+            } else if is_cursed(&line.text) && signal == HexSignal::Present {
+                if !result.contains(&"") {
+                    result.push("");
+                }
+            } else if signal == HexSignal::Present {
+                // Only match unprefixed catalog Hex names when the Cursed status icon is
+                // actually present (non-Hex EXPOSED/OBLIVIOUS/BLINDNESS headers are handled
+                // strictly on the immediately adjacent line via `parse_reveal` above!).
+                if let Some(name) = known_title(&line.text) {
+                    if !result.contains(&name) {
+                        result.push(name);
+                    }
+                } else if let Some(n) = next {
+                    let combined = format!("{} {}", line.text.trim(), n.trim());
+                    if let Some(name) = known_title(&combined) {
+                        if !result.contains(&name) {
+                            result.push(name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn extract_positioned_notices(
+        signal: HexSignal,
+        pages: &[Vec<crate::vision::OcrLine>],
+    ) -> Vec<&'static str> {
+        let mut result = Vec::new();
+        for page in pages {
+            Self::extract_positioned_page(signal, page, &mut result);
+        }
+        result
+    }
+
+    /// Stateless early-exit predicate for `WinOcr::recognize_positioned_until`: returns `true`
+    /// as soon as a single OCR language page resolves at least one concrete Hex perk name!
+    pub fn page_resolves_hex_name(signal: HexSignal, page: &[crate::vision::OcrLine]) -> bool {
+        let mut names = Vec::new();
+        Self::extract_positioned_page(signal, page, &mut names);
+        names.iter().any(|name| !name.is_empty())
+    }
+
+    pub fn observe_positioned(
+        &mut self,
+        now: Instant,
+        signal: HexSignal,
+        pages: Option<&[Vec<crate::vision::OcrLine>]>,
+    ) -> bool {
+        let notice = pages.map(|p| Self::extract_positioned_notices(signal, p));
+        self.observe_notice(now, signal, notice)
+    }
+
+    #[cfg(test)]
+    pub(super) fn observe(&mut self, now: Instant, signal: HexSignal, lines: Option<&[String]>) -> bool {
+        let notice = lines.map(|lines| {
+            lines
+                .iter()
+                .enumerate()
+                .filter_map(|(i, line)| {
+                    parse_reveal(line, lines.get(i + 1).map(String::as_str))
+                        .or_else(|| is_cursed(line).then_some(""))
+                })
+                .collect()
+        });
+        self.observe_notice(now, signal, notice)
+    }
+
+    fn observe_notice(
+        &mut self,
+        now: Instant,
+        signal: HexSignal,
+        notice: Option<Vec<&'static str>>,
+    ) -> bool {
+        if self.last_sample.is_some_and(|at| now <= at) {
+            return false;
+        }
+        self.last_sample = Some(now);
+
+        let mut changed = false;
+        let mut fresh_named_notice = false;
+        if let Some(notice) = notice {
+            for &name in &notice {
+                let fresh = !self.last_notice.contains(&name);
+                if !name.is_empty() {
+                    fresh_named_notice |= fresh;
+                }
+                if !name.is_empty()
+                    && (fresh || signal == HexSignal::Present || self.active)
+                    && self.names.len() < 8
+                    && !self.names.contains(&name)
+                {
+                    self.names.push(name);
+                    changed = true;
+                }
+            }
+            self.last_notice = notice;
+        }
+
+        // Track consecutive icon-only confirmation (>= 3 frames spanning >= 500ms) so a 1-frame
+        // red world/UI flicker NEVER pops up a false Hex overlay!
+        let confirmed_icon = if signal == HexSignal::Present {
+            let (start, count) = self
+                .present_streak
+                .filter(|&(_, last, _)| now.saturating_duration_since(last) <= Duration::from_millis(850))
+                .map_or((now, 1), |(start, _, count)| (start, count.saturating_add(1)));
+            self.present_streak = Some((start, now, count));
+            self.active || (count >= 3 && now.saturating_duration_since(start) >= Duration::from_millis(500))
+        } else {
+            if signal == HexSignal::AbsentWithHud {
+                self.present_streak = None;
+            }
+            false
+        };
+
+        if fresh_named_notice || confirmed_icon {
+            changed |= !self.active;
+            self.active = true;
+            self.missing = None;
+            self.seen_icon |= signal == HexSignal::Present;
+        } else if signal == HexSignal::AbsentWithHud
+            && self.active
+            && (self.seen_icon || self.last_notice.is_empty())
+        {
+            // Confirm the loss of the shared Cursed status with consecutive fresh HUD frames.
+            // If the Cursed icon was confirmed (`seen_icon`), clear after 3s (8 frames).
+            // If revealed by OCR toast without ever seeing the icon AND the toast has faded,
+            // allow a longer 8s (24 frames) grace so a cleansed/missed-icon Hex never stays stuck forever!
+            let (start, count) = self
+                .missing
+                .filter(|&(_, last, _)| now.saturating_duration_since(last) <= Duration::from_millis(700))
+                .map_or((now, 1), |(start, _, count)| (start, count.saturating_add(1)));
+            self.missing = Some((start, now, count));
+            let (min_frames, min_dur) = if self.seen_icon {
+                (8u8, Duration::from_secs(3))
+            } else {
+                (24u8, Duration::from_secs(8))
+            };
+            if count >= min_frames && now.saturating_duration_since(start) >= min_dur {
+                self.names.clear();
+                self.last_notice.clear();
+                self.active = false;
+                self.seen_icon = false;
+                self.missing = None;
+                changed = true;
+            }
+        } else {
+            self.interrupt_observation();
+        }
+        changed
+    }
+
+    /// Applies delayed multi-language OCR notice lines for an already-observed frame WITHOUT
+    /// re-incrementing `present_streak` or `missing` counters, so slow WinRT OCR on `rising_edge`
+    /// never stalls icon presence past the 850ms streak gap!
+    pub fn apply_ocr_lines(
+        &mut self,
+        signal: HexSignal,
+        pages: &[Vec<crate::vision::OcrLine>],
+    ) -> bool {
+        let notice = Self::extract_positioned_notices(signal, pages);
+        let mut changed = false;
+        let mut fresh_named_notice = false;
+        for &name in &notice {
+            let fresh = !self.last_notice.contains(&name);
+            if !name.is_empty() {
+                fresh_named_notice |= fresh;
+            }
+            if !name.is_empty()
+                && (fresh || signal == HexSignal::Present || self.active)
+                && self.names.len() < 8
+                && !self.names.contains(&name)
+            {
+                self.names.push(name);
+                changed = true;
+            }
+        }
+        self.last_notice = notice;
+        if fresh_named_notice {
+            changed |= !self.active;
+            self.active = true;
+            self.missing = None;
+            self.seen_icon |= signal == HexSignal::Present;
+        }
+        changed
+    }
+
+    #[cfg(test)]
+    pub fn render(&self, theme: UiTheme) -> Option<Pixmap> {
+        self.render_in(theme, 304, 232)
+    }
+
+    #[allow(dead_code)]
+    pub fn render_in(&self, theme: UiTheme, max_width: u32, max_height: u32) -> Option<Pixmap> {
+        self.render_in_lang(theme, UiLang::Ru, max_width, max_height)
+    }
+
+    #[allow(dead_code)]
+    pub fn render_in_lang(
+        &self,
+        theme: UiTheme,
+        lang: UiLang,
+        max_width: u32,
+        max_height: u32,
+    ) -> Option<Pixmap> {
+        self.render_in_lang_styled(theme, lang, HexFontStyle::default(), max_width, max_height)
+    }
+
+    pub fn render_in_lang_styled(
+        &self,
+        theme: UiTheme,
+        lang: UiLang,
+        font_style: HexFontStyle,
+        max_width: u32,
+        max_height: u32,
+    ) -> Option<Pixmap> {
+        if !self.active || max_width < 48 || max_height < 64 {
+            return None;
+        }
+        let max_rows = (max_height.saturating_sub(42) / 26) as usize;
+        let unrecognized = self.names.is_empty();
+        let rows: Vec<String> = if unrecognized {
+            vec![lang.t("Название не распознано", "Name not recognized").to_string()]
+        } else {
+            self.names
+                .iter()
+                .take(max_rows)
+                .map(|n| display_for_lang(n, lang))
+                .collect()
+        };
+        let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+        render_hex_overlay(&refs, !unrecognized, theme, lang, font_style, max_width.min(328))
+    }
+
+    /// Renders either the active hex list or a realistic sample preview for Edit / Free Layout mode.
+    #[allow(dead_code)]
+    pub fn render_preview_in(
+        &self,
+        theme: UiTheme,
+        max_width: u32,
+        max_height: u32,
+    ) -> Option<Pixmap> {
+        self.render_preview_in_lang_styled(theme, UiLang::Ru, HexFontStyle::default(), max_width, max_height)
+    }
+
+    #[allow(dead_code)]
+    pub fn render_preview_in_lang(
+        &self,
+        theme: UiTheme,
+        lang: UiLang,
+        max_width: u32,
+        max_height: u32,
+    ) -> Option<Pixmap> {
+        self.render_preview_in_lang_styled(theme, lang, HexFontStyle::default(), max_width, max_height)
+    }
+
+    pub fn render_preview_in_lang_styled(
+        &self,
+        theme: UiTheme,
+        lang: UiLang,
+        font_style: HexFontStyle,
+        max_width: u32,
+        max_height: u32,
+    ) -> Option<Pixmap> {
+        if self.active {
+            return self.render_in_lang_styled(theme, lang, font_style, max_width, max_height);
+        }
+        if max_width < 48 || max_height < 64 {
+            return None;
+        }
+        let sample = if lang.is_en() {
+            ["Hex: Ruin", "Hex: Undying", "Hex: Blood Favour"]
+        } else {
+            ["Погибель (Ruin)", "Не-смерть (Undying)", "Благоволение крови"]
+        };
+        render_hex_overlay(&sample, true, theme, lang, font_style, max_width.min(328))
+    }
+}
+
