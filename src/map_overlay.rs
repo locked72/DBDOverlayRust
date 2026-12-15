@@ -1587,6 +1587,20 @@ pub fn is_endgame_ocr(lines: &[String]) -> bool {
         // "НАБЛЮДАТЬ ПРОДОЛЖИТЬ", "[ESC] LEAVE MATCH") WITHOUT matching gameplay tips/sentences
         // like "Continue repairing the generator"!
         let words: Vec<&str> = f.split_whitespace().collect();
+        // Main Menu bottom-left button (`QUIT [ESC]` / `ВЫХОД [ESC]` — never appears in mid-match Esc menu,
+        // where bottom-left says `BACK [ESC]` and bottom-right says bare `QUIT`).
+        if words.len() == 2 {
+            let w0 = words[0];
+            let w1 = words[1];
+            let is_esc_tag = w1 == "esc" || w1 == "escl" || w1 == "esci" || w1 == "esc1";
+            let is_quit_word = matches!(
+                w0,
+                "quit" | "qult" | "выход" | "beenden" | "quitter" | "salir" | "esci" | "sair" | "wyjdz"
+            );
+            if is_quit_word && is_esc_tag {
+                return true;
+            }
+        }
         if (2..=4).contains(&words.len()) {
             let is_key_hint = |w: &str| {
                 w.chars().count() == 1
@@ -2438,6 +2452,12 @@ mod tests {
         assert!(is_endgame_ocr(&["[ESC] CONTINUE".into()]));
         assert!(is_endgame_ocr(&["SPECTATE CONTINUE".into()]));
         assert!(is_endgame_ocr(&["НАБЛЮДАТЬ ПРОДОЛЖИТЬ".into()]));
+        // Main Menu bottom-left `QUIT [ESC]` / `ВЫХОД [ESC]` confirms Lobby, while mid-match `BACK [ESC]` / bare `QUIT` do not!
+        assert!(is_endgame_ocr(&["QUIT [ESC]".into()]));
+        assert!(is_endgame_ocr(&["QUlT [Escl".into()]));
+        assert!(is_endgame_ocr(&["ВЫХОД [ESC]".into()]));
+        assert!(!is_endgame_ocr(&["BACK [ESC]".into()]));
+        assert!(!is_endgame_ocr(&["QUIT".into()]));
     }
 
     #[test]

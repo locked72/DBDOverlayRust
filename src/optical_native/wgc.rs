@@ -426,9 +426,10 @@ impl WgcCapture {
             return Err("WGC item size is zero".into());
         }
 
-        // Strictly 1-buffer free-threaded WGC pool: zero queued stale frames inside WGC,
-        // and immediate Close() right after the 0.01 ms GPU strip copy frees the slot at once.
-        let pool_buffers = 1;
+        // 2-buffer free-threaded WGC pool: DWM can always deliver the next VBlank into buffer 2
+        // while our GPU finishes copying buffer 1 (zero dropped VBlanks under 99% game GPU load!),
+        // while `acquire_latest` drains to the single newest frame for 0 extra queue depth.
+        let pool_buffers = 2;
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             winrt_device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
@@ -476,11 +477,11 @@ impl WgcCapture {
         };
         // Suppress the yellow WGC capture border on Windows 11 (safely ignored on Win10),
         // keep cursor capture enabled so the pointer visibly refracts through glass, and
-        // let WGC pace natively to DWM VBlank up to ~180 Hz (5.5ms floor so 60/120/144/165 Hz
-        // monitors never skip a VBlank on minor DWM jitter while blocking >200 Hz storms).
+        // let WGC deliver every native DWM VBlank immediately (Duration = 0: zero skipped VBlanks
+        // on 120/144/165/240 Hz monitors or variable-FPS GPU-bound gameplay!).
         let _ = session.SetIsBorderRequired(false);
         let _ = session.SetIsCursorCaptureEnabled(true);
-        let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 55_000 });
+        let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 0 });
         if let Err(e) = session.StartCapture() {
             let _ = pool.RemoveFrameArrived(frame_token);
             let _ = item.RemoveClosed(closed_token);
@@ -500,7 +501,7 @@ impl WgcCapture {
             frame_ready,
             closed,
             cursor_enabled: true,
-            min_interval_100ns: 55_000,
+            min_interval_100ns: 0,
         })
     }
 

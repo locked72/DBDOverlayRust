@@ -84,10 +84,20 @@ pub fn is_lobby_play_button_bar(bottom_right: &Frame) -> bool {
     let h = bottom_right.height as usize;
 
     let is_crimson = |b: u8, g: u8, r: u8| -> bool {
-        r >= 78 && r >= g.saturating_add(32) && r >= b.saturating_add(32)
+        let rg = r.saturating_sub(g);
+        let gb = g.saturating_sub(b);
+        // Reject warm golden/orange straw & wood (`G >> B`, e.g. Rotten Fields) while keeping
+        // genuine DBD crimson-red lobby buttons (`PLAY` / `READY` / `CANCEL`).
+        r >= 68
+            && rg >= 26
+            && r >= b.saturating_add(26)
+            && u32::from(gb) * 3 <= u32::from(rg)
     };
     let is_bright_label = |b: u8, g: u8, r: u8| -> bool {
         b >= 150 && g >= 150 && r >= 150 && r.abs_diff(b) <= 45 && r.abs_diff(g) <= 45
+    };
+    let is_dark_button = |b: u8, g: u8, r: u8| -> bool {
+        b.max(g).max(r) <= 62
     };
 
     // 1. Reject solid red walls / red flashes above the button (`y = 0..22%`).
@@ -136,7 +146,8 @@ pub fn is_lobby_play_button_bar(bottom_right: &Frame) -> bool {
     let y_start = (h * 28) / 100;
     let y_end = ((h * 86) / 100).saturating_sub(bar_h);
     let ref_w = ((h * 576) / 194).min(w);
-    let min_run = ((ref_w * 30) / 100).max(26);
+    let min_run_classic = ((ref_w * 30) / 100).max(26);
+    let min_run_split = ((ref_w * 15) / 100).max(20);
     let y_step = (bar_h / 3).max(4);
     let col_step = (ref_w / 140).max(1);
 
@@ -188,9 +199,8 @@ pub fn is_lobby_play_button_bar(bottom_right: &Frame) -> bool {
             }
             x += col_step;
         }
-        if best_run >= min_run {
-            // Confirm crisp white button label letters sit INSIDE `[best_start, best_end]`
-            // and the bar itself is predominantly crimson (not snow/white sky).
+        if best_run >= min_run_split {
+            // Confirm crimson body inside `[best_start, best_end]`
             let mut inner_red = 0u32;
             let mut inner_white = 0u32;
             let mut inner_tot = 0u32;
@@ -212,17 +222,193 @@ pub fn is_lobby_play_button_bar(bottom_right: &Frame) -> bool {
                 }
                 ix += col_step;
             }
-            if inner_tot >= 40
+            // Path A: Classic full-crimson Lobby button (white `PLAY`/`READY` letters inside crimson)
+            if best_run >= min_run_classic
+                && inner_tot >= 40
                 && inner_red * 100 >= inner_tot * 42
                 && inner_white >= 4
                 && inner_white * 100 <= inner_tot * 38
             {
                 return true;
             }
+            // Path B: Modern DBD Lobby button (`PLAY` / `READY` / `CANCEL` white text over a dark
+            // button box immediately to the left of the crimson brush stroke, cleanly bordered above & below).
+            if inner_tot >= 28 && inner_red * 100 >= inner_tot * 40 {
+                let box_x0 = best_start.saturating_sub(bar_h * 5).max(x0);
+                let box_x1 = best_end;
+                let mut box_dark = 0u32;
+                let mut box_red = 0u32;
+                let mut box_white = 0u32;
+                let mut box_tot = 0u32;
+                let mut bx = box_x0;
+                while bx < box_x1 {
+                    let mut by = y0;
+                    while by < y0 + bar_h {
+                        let (b, g, r) = bottom_right.pixel_bgr(bx as u32, by as u32);
+                        if is_crimson(b, g, r) {
+                            box_red += 1;
+                        } else if is_bright_label(b, g, r) {
+                            box_white += 1;
+                        } else if is_dark_button(b, g, r) {
+                            box_dark += 1;
+                        }
+                        box_tot += 1;
+                        by += 2;
+                    }
+                    bx += col_step;
+                }
+                // Verify clean non-crimson margins above and below the bar so random red surfaces fail.
+                let margin_red_low = |my: usize| -> bool {
+                    if my >= h {
+                        return true;
+                    }
+                    let mut mr = 0u32;
+                    let mut mt = 0u32;
+                    let mut mx = box_x0;
+                    while mx < box_x1 {
+                        let (b, g, r) = bottom_right.pixel_bgr(mx as u32, my as u32);
+                        if is_crimson(b, g, r) {
+                            mr += 1;
+                        }
+                        mt += 1;
+                        mx += col_step;
+                    }
+                    mt == 0 || mr * 100 < mt * 15
+                };
+                let above_y = y0.saturating_sub((bar_h / 2).max(6));
+                let below_y = (y0 + bar_h + (bar_h / 2).max(6)).min(h.saturating_sub(1));
+                if box_tot >= 60
+                    && box_dark * 100 >= box_tot * 28
+                    && (box_dark + box_red) * 100 >= box_tot * 56
+                    && box_white >= 6
+                    && box_white * 100 <= box_tot * 32
+                    && margin_red_low(above_y)
+                    && margin_red_low(below_y)
+                {
+                    return true;
+                }
+            }
         }
         y0 += y_step;
     }
     false
+}
+
+/// Instant (< 0.05 ms) zero-OCR detector for DBD's unmistakable bottom-left `< QUIT [ESC]` /
+/// `< BACK [ESC]` menu navigation pill present in the Main Menu, Play Submenu, Killer/Survivor
+/// Lobbies, Custom Game, Bloodweb, Loadout, Store, and Pause Menu — NEVER in live gameplay!
+/// Runs directly on the already-captured left HUD strip (works across all languages and 70..115% UI scales).
+pub fn is_menu_esc_bar(left_hud: &Frame) -> bool {
+    if !left_hud.is_valid() || left_hud.width < 120 || left_hud.height < 360 {
+        return false;
+    }
+    let res_k = left_hud.height as f32 / 1080.0;
+    let rx0 = (48.0 * res_k).round() as i32;
+    let ry0 = (955.0 * res_k).round() as i32;
+    let rw = (260.0 * res_k).round().max(40.0) as i32;
+    let rh = (96.0 * res_k).round().max(24.0) as i32;
+    let roi = left_hud.crop(rx0, ry0, rw, rh);
+    if !roi.is_valid() || roi.width < 40 || roi.height < 20 {
+        return false;
+    }
+    let w = roi.width as usize;
+    let h = roi.height as usize;
+
+    let is_chevron_red = |b: u8, g: u8, r: u8| -> bool {
+        let rg = r.saturating_sub(g);
+        let gb = g.saturating_sub(b);
+        r >= 88 && rg >= 35 && r >= b.saturating_add(35) && u32::from(gb) * 3 <= u32::from(rg)
+    };
+    let is_bright_text = |b: u8, g: u8, r: u8| -> bool {
+        let min_c = b.min(g).min(r);
+        let max_c = b.max(g).max(r);
+        min_c >= 160 && max_c - min_c <= 48
+    };
+
+    // 1. Reject red-flooded scenes (e.g. RPD red carpet / bright flames covering bottom-left).
+    let mut total_red = 0u32;
+    let mut chev_cnt = 0u32;
+    let mut chev_x0 = w;
+    let mut chev_x1 = 0usize;
+    let mut chev_y0 = h;
+    let mut chev_y1 = 0usize;
+    let left_limit = (w * 42) / 100;
+    for y in 0..h {
+        let row = roi.row_bytes(y as u32);
+        for x in 0..w {
+            let off = x * 4;
+            if is_chevron_red(row[off], row[off + 1], row[off + 2]) {
+                total_red += 1;
+                if x < left_limit {
+                    chev_cnt += 1;
+                    chev_x0 = chev_x0.min(x);
+                    chev_x1 = chev_x1.max(x);
+                    chev_y0 = chev_y0.min(y);
+                    chev_y1 = chev_y1.max(y);
+                }
+            }
+        }
+    }
+    let total_px = (w * h).max(1) as u32;
+    if total_red * 100 > total_px * 14 {
+        return false;
+    }
+
+    // 2. Verify a compact crimson `<` chevron cluster exists on the left side of the pill.
+    let min_chev_px = (28.0 * res_k * res_k).round().max(10.0) as u32;
+    let max_chev_w = (30.0 * res_k).round().max(10.0) as usize;
+    let min_chev_h = (10.0 * res_k).round().max(5.0) as usize;
+    let max_chev_h = (42.0 * res_k).round().max(16.0) as usize;
+    if chev_cnt < min_chev_px || chev_x1 < chev_x0 || chev_y1 < chev_y0 {
+        return false;
+    }
+    let cw = chev_x1 - chev_x0 + 1;
+    let ch = chev_y1 - chev_y0 + 1;
+    if cw < 3 || cw > max_chev_w || ch < min_chev_h || ch > max_chev_h {
+        return false;
+    }
+
+    // 3. Immediately right of the `<` chevron (`QUIT [ESC]` / `BACK [ESC]` / `ВЫХОД [ESC]` / `НАЗАД [ESC]`):
+    //    require BOTH a dark translucent pill backdrop AND crisp white UI text strokes!
+    let pad_y = (5.0 * res_k).round().max(2.0) as usize;
+    let pill_y0 = chev_y0.saturating_sub(pad_y);
+    let pill_y1 = (chev_y1 + pad_y + 1).min(h);
+    let pill_x0 = (chev_x1 + 2).min(w);
+    let pill_x1 = (chev_x1 + (165.0 * res_k).round().max(48.0) as usize).min(w);
+    if pill_x1 <= pill_x0 + 20 || pill_y1 <= pill_y0 + 8 {
+        return false;
+    }
+
+    let mut pill_dark = 0u32;
+    let mut pill_white = 0u32;
+    let mut pill_tot = 0u32;
+    let mut white_transitions = 0u32;
+    for y in pill_y0..pill_y1 {
+        let row = roi.row_bytes(y as u32);
+        let mut prev_w = false;
+        for x in pill_x0..pill_x1 {
+            let off = x * 4;
+            let (b, g, r) = (row[off], row[off + 1], row[off + 2]);
+            let is_w = is_bright_text(b, g, r);
+            if is_w {
+                pill_white += 1;
+                if !prev_w {
+                    white_transitions += 1;
+                }
+            } else if b.max(g).max(r) <= 72 {
+                pill_dark += 1;
+            }
+            prev_w = is_w;
+            pill_tot += 1;
+        }
+    }
+    if pill_tot < 120 {
+        return false;
+    }
+    pill_dark * 100 >= pill_tot * 38
+        && pill_white * 1000 >= pill_tot * 35
+        && pill_white * 100 <= pill_tot * 42
+        && white_transitions >= 18
 }
 
 /// Accept input only between fresh gameplay frames in the same match.
@@ -369,6 +555,96 @@ mod auto_start_tests {
                 assert!(!gate.can_queue(epoch + 1, at(1121)));
             }
         }
+    }
+
+    #[test]
+    fn menu_esc_bar_and_modern_split_play_bar_block_non_match_screens_but_reject_straw() {
+        // 1. Main Menu bottom-left `< QUIT [ESC]` pill on 460x1080 left strip -> detected!
+        let mut menu_left = Frame::from_bgra(460, 1080, vec![28; 460 * 1080 * 4]);
+        {
+            let raw = menu_left.bgra_mut();
+            // Crimson `<` chevron at x = 100..111, y = 992..1016
+            for y in 992..1016usize {
+                for x in 100..111usize {
+                    let off = (y * 460 + x) * 4;
+                    raw[off] = 28;
+                    raw[off + 1] = 24;
+                    raw[off + 2] = 175;
+                }
+            }
+            // Bright white `QUIT [ESC]` strokes inside dark pill to the right (x = 122..230)
+            for y in 996..1012usize {
+                for x in (122..230usize).step_by(4) {
+                    let off = (y * 460 + x) * 4;
+                    raw[off] = 235;
+                    raw[off + 1] = 235;
+                    raw[off + 2] = 235;
+                }
+            }
+        }
+        assert!(is_menu_esc_bar(&menu_left), "bottom-left < QUIT [ESC] pill must be detected");
+
+        // 2. Empty dark gameplay corner & solid red RPD floor -> rejected!
+        let dark_gameplay = Frame::from_bgra(460, 1080, vec![22; 460 * 1080 * 4]);
+        assert!(!is_menu_esc_bar(&dark_gameplay));
+        let mut red_floor = Frame::from_bgra(460, 1080, vec![0; 460 * 1080 * 4]);
+        for px in red_floor.bgra_mut().chunks_exact_mut(4) {
+            px[0] = 25;
+            px[1] = 20;
+            px[2] = 165;
+            px[3] = 255;
+        }
+        assert!(!is_menu_esc_bar(&red_floor));
+
+        // 3. Modern Survivor Lobby split PLAY bar (dark left with white text + crimson right smear)
+        let mut split_lobby = Frame::from_bgra(576, 194, vec![24; 576 * 194 * 4]);
+        {
+            let raw = split_lobby.bgra_mut();
+            // Dark bar + white PLAY text at x = 120..220, y = 78..112 (2px letter stems)
+            for y in 84..106usize {
+                for x in (130..210usize).step_by(6) {
+                    for dx in 0..2usize {
+                        let off = (y * 576 + x + dx) * 4;
+                        raw[off] = 235;
+                        raw[off + 1] = 235;
+                        raw[off + 2] = 235;
+                    }
+                }
+            }
+            // Crimson smear at x = 230..360, y = 78..112
+            for y in 78..112usize {
+                for x in 230..360usize {
+                    let off = (y * 576 + x) * 4;
+                    raw[off] = 22;
+                    raw[off + 1] = 18;
+                    raw[off + 2] = 148;
+                }
+            }
+        }
+        assert!(is_lobby_play_button_bar(&split_lobby), "modern dark-left + crimson-right PLAY bar must match");
+
+        // 4. Rotten Fields golden-orange straw + dark bottom taskbar must NOT falsely match PLAY bar!
+        let mut straw = Frame::from_bgra(576, 194, vec![0; 576 * 194 * 4]);
+        {
+            let raw = straw.bgra_mut();
+            for y in 0..154usize {
+                for x in 0..576usize {
+                    let off = (y * 576 + x) * 4;
+                    raw[off] = 48;
+                    raw[off + 1] = 104;
+                    raw[off + 2] = 152;
+                    raw[off + 3] = 255;
+                }
+            }
+            for y in 154..194usize {
+                for x in 0..576usize {
+                    let off = (y * 576 + x) * 4;
+                    raw[off..off + 3].fill(20);
+                    raw[off + 3] = 255;
+                }
+            }
+        }
+        assert!(!is_lobby_play_button_bar(&straw), "golden-orange Rotten Fields straw must NOT match PLAY bar");
     }
 }
 

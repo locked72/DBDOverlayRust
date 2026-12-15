@@ -493,7 +493,7 @@ pub(in crate::ui) fn push_all_overlays(
     {
         shared.write_or_recover().overlays_dirty = false;
     }
-    let (ds_rects_upd, ds_expired_mask, tp_rects_upd, cross_bounds_upd) = {
+    let (ds_rects_upd, ds_expired_mask, tp_rects_upd, hex_rect_upd, cross_bounds_upd) = {
         let s = shared.read_or_recover();
         let studio = s.layout_studio_mode;
         let edit = s.any_edit_mode();
@@ -505,8 +505,8 @@ pub(in crate::ui) fn push_all_overlays(
         let desktop = virtual_screen_bounds();
         let (vx, vy, vw, vh) = desktop;
         let hex_preview = studio || (s.cfg.edit_mode && s.cfg.pablo_hex_tracker);
-        let hex_want = hex_preview || (dbd_fg && s.cfg.pablo_hex_tracker);
-        if hex_want {
+        let hex_want = hex_preview || (allow_vis && s.cfg.pablo_hex_tracker);
+        let hex_rect_now = if hex_want {
             let hex_key = HexRenderKey {
                 theme: s.cfg.ui_theme,
                 lang: s.cfg.ui_lang,
@@ -565,6 +565,9 @@ pub(in crate::ui) fn push_all_overlays(
                 caches.hex_render_cache = Some((hex_key, hex.map(Arc::new), hx, hy, surfaces));
             }
             let (_, hex_pm, hx, hy, surfaces) = caches.hex_render_cache.as_ref().unwrap();
+            let rect = (!excl)
+                .then(|| hex_pm.as_ref().map(|pm| (*hx, *hy, pm.width() as i32, pm.height() as i32)))
+                .flatten();
             host.push(OverlayUpdate {
                 id: OverlayId::HexTracker,
                 visible: hex_pm.is_some(),
@@ -576,6 +579,7 @@ pub(in crate::ui) fn push_all_overlays(
                 surfaces: surfaces.clone(),
                 pixmap: hex_pm.as_ref().map(Arc::clone),
             });
+            rect
         } else {
             caches.hex_render_cache = None;
             host.push(OverlayUpdate {
@@ -589,7 +593,9 @@ pub(in crate::ui) fn push_all_overlays(
                 surfaces: Vec::new(),
                 pixmap: None,
             });
-        }
+            None
+        };
+        let hex_rect_upd = (hex_rect_now != s.hex_overlay_rect).then_some(hex_rect_now);
 
         if allow_vis && (s.cfg.timer.enabled || studio) {
             host.push(timer_overlay_update(&s, game));
@@ -732,9 +738,9 @@ pub(in crate::ui) fn push_all_overlays(
         } else {
             host.push(OverlayUpdate { id: OverlayId::BloodwebPreview, visible: false, x: 0, y: 0, opacity: 255, edit_mode: false, exclude_from_capture: true, surfaces: Vec::new(), pixmap: None });
         }
-        (ds_rects_upd, ds_expired_mask, tp_rects_upd, cross_bounds_upd)
+        (ds_rects_upd, ds_expired_mask, tp_rects_upd, hex_rect_upd, cross_bounds_upd)
     };
-    if ds_rects_upd.is_some() || ds_expired_mask != 0 || tp_rects_upd.is_some() || cross_bounds_upd.is_some() {
+    if ds_rects_upd.is_some() || ds_expired_mask != 0 || tp_rects_upd.is_some() || hex_rect_upd.is_some() || cross_bounds_upd.is_some() {
         let mut s = shared.write_or_recover();
         if let Some(rects) = ds_rects_upd {
             s.ds_overlay_rects = rects;
@@ -744,6 +750,9 @@ pub(in crate::ui) fn push_all_overlays(
         }
         if let Some(rects) = tp_rects_upd {
             s.tp_overlay_rects = rects;
+        }
+        if let Some(rect) = hex_rect_upd {
+            s.hex_overlay_rect = rect;
         }
         if let Some(bounds) = cross_bounds_upd {
             s.crosshair_bounds = bounds;

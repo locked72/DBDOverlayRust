@@ -54,8 +54,10 @@ pub struct NativeOpticalRenderer {
     pub(super) excluded_failed: bool,
     pub(super) last_layer_rects: Vec<(String, [i32; 4])>,
     pub(super) scratch_instances: Vec<SurfaceInstance>,
+    pub(super) scratch_clusters: Vec<[f32; 4]>,
     pub(super) scratch_draw_list: Vec<(ID3D11ShaderResourceView, [i32; 4], [f32; 4], bool)>,
     pub(super) has_rendered: bool,
+    pub(super) dcomp_dirty: bool,
     pub(super) pending_present: bool,
     pub(super) pending_present_interval_ms: u32,
     pub(super) last_present_at: Option<Instant>,
@@ -120,10 +122,10 @@ impl NativeOpticalRenderer {
         }
 
         let dxgi_device: IDXGIDevice = device.cast().map_err(|e| format!("IDXGIDevice: {e}"))?;
-        // Keep Liquid Glass STRICTLY BELOW DBD's DX12 GPU queue priority (0) so Kawase blur
-        // NEVER preempts game rendering or introduces frame-pacing input lag!
+        // Keep normal GPU queue priority (0) + max frame latency 1: with scissor-clipped Kawase
+        // covering only actual glass surfaces (<0.1ms GPU), priority 0 adds zero game input lag
+        // while preventing WDDM from starving Liquid Glass by 5-15 frames under 95-99% DBD GPU load!
         unsafe {
-            let _ = dxgi_device.SetGPUThreadPriority(-1);
             if let Ok(dxgi1) = dxgi_device.cast::<IDXGIDevice1>() {
                 let _ = dxgi1.SetMaximumFrameLatency(1);
             }
@@ -291,6 +293,7 @@ impl NativeOpticalRenderer {
             FillMode: D3D11_FILL_SOLID,
             CullMode: D3D11_CULL_NONE,
             DepthClipEnable: false.into(),
+            ScissorEnable: true.into(),
             ..Default::default()
         };
         let mut rasterizer = None;
@@ -377,10 +380,12 @@ impl NativeOpticalRenderer {
             excluded_failed: false,
             last_layer_rects: Vec::new(),
             scratch_instances: Vec::with_capacity(16),
+            scratch_clusters: Vec::with_capacity(8),
             scratch_draw_list: Vec::with_capacity(8),
             has_rendered: false,
+            dcomp_dirty: true,
             pending_present: false,
-            pending_present_interval_ms: 5,
+            pending_present_interval_ms: 4,
             last_present_at: None,
             last_z_check_at: None,
             last_bounds_check_at: None,
@@ -443,6 +448,7 @@ impl NativeOpticalRenderer {
         .map_err(|e| format!("ResizeBuffers({w}x{h}): {e}"))?;
         self.swap_w = w;
         self.swap_h = h;
+        self.dcomp_dirty = true;
         self.rebuild_backbuffer_rtv()?;
         Ok(())
     }
@@ -589,6 +595,7 @@ impl NativeOpticalRenderer {
         self.blur_crop_h = 0;
         self.composite_target = None;
         self.has_rendered = false;
+        self.dcomp_dirty = true;
         if self.visible {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -659,6 +666,8 @@ impl NativeOpticalRenderer {
             self.ctx.OMSetRenderTargets(Some(&[Some(comp_rtv.clone())]), None);
             self.ctx.ClearRenderTargetView(&comp_rtv, &clear);
             self.ctx.RSSetViewports(Some(&[vp]));
+            let comp_scissor = RECT { left: 0, top: 0, right: cw_u as i32, bottom: ch_u as i32 };
+            self.ctx.RSSetScissorRects(Some(&[comp_scissor]));
             self.ctx.RSSetState(&self.rasterizer);
             self.ctx.OMSetDepthStencilState(&self.depth_state, 0);
             self.ctx.OMSetBlendState(&self.blend_premul, None, 0xFFFF_FFFF);
@@ -949,9 +958,9 @@ impl NativeOpticalRenderer {
                 entry.last_used = now;
                 if let Some(wgc) = entry.wgc.as_mut() {
                     wgc.set_cursor_enabled(cursor_owner_idx == Some(idx));
-                    // Track DWM VBlank 1:1 up to 165 Hz (5.5ms floor) so Liquid Glass never trails
-                    // fast camera turns on 120/144/165 Hz monitors; GPU priority -1 protects game input lag.
-                    wgc.set_min_interval_100ns(55_000);
+                    // Native DWM VBlank cadence (Duration = 0): zero skipped frames on 120/144/165/240 Hz
+                    // or variable-FPS gameplay, while 2-buffer pool + acquire_latest drain keeps latency minimal.
+                    wgc.set_min_interval_100ns(0);
                     match wgc.acquire_latest(
                         &self.device,
                         &self.ctx,
@@ -1052,11 +1061,12 @@ impl NativeOpticalRenderer {
         if !new_frame && !self.pending_present && !bounds_changed && !rects_changed && !force_redraw && self.has_rendered {
             return (None, uncapturable_hwnd, false);
         }
-        // Present every fresh WGC frame immediately on arrival (0 ms artificial hold at 60/120/144/165 Hz),
-        // keeping only a 5 ms storm guard when multiple desktop WGC layers fire back-to-back.
-        // GPU priority -1 + 2-buffer FLIP_DISCARD + Present(0, 0) guarantees zero game input lag!
-        if !bounds_changed && !rects_changed && !force_redraw && self.has_rendered {
-            let min_interval_ms = 5u32;
+        // In single-layer gameplay mode (`ready_layers.len() == 1`), WGC `FrameArrived` is already
+        // strictly paced to DWM VBlank — present IMMEDIATELY with 0 ms artificial sleep (avoiding
+        // Windows' 15.6 ms timer quantization and unflushed `CopySubresourceRegion` stalls!).
+        // Keep a 4 ms storm guard ONLY when 2+ desktop WGC windows fire back-to-back in Composite mode.
+        if ready_layers.len() > 1 && !bounds_changed && !rects_changed && !force_redraw && self.has_rendered {
+            let min_interval_ms = 4u32;
             let min_interval = Duration::from_millis(u64::from(min_interval_ms));
             if self.last_present_at.is_some_and(|t| now.saturating_duration_since(t) < min_interval) {
                 if new_frame {
@@ -1168,8 +1178,9 @@ impl NativeOpticalRenderer {
         let dpi_raw = unsafe { GetDpiForWindow(self.hwnd) };
         let dpi = if dpi_raw >= 96 { dpi_raw as f32 / 96.0 } else { 1.0 };
 
-        // Build per-surface instance array & tight physical crop box for Kawase blur (zero allocs).
+        // Build per-surface instance array, per-cluster Kawase scissor rects, and outer crop box (zero allocs).
         self.scratch_instances.clear();
+        self.scratch_clusters.clear();
         let mut bx0 = w_f;
         let mut by0 = h_f;
         let mut bx1 = 0.0_f32;
@@ -1191,10 +1202,15 @@ impl NativeOpticalRenderer {
             let radius_px = (s.r as f32) * (mat.radius / 15.0);
             let pad = bevel_px * 2.0 + 8.0 * dpi.min(1.5);
 
-            bx0 = bx0.min(lx - pad);
-            by0 = by0.min(ly - pad);
-            bx1 = bx1.max(lx + lw + pad);
-            by1 = by1.max(ly + lh + pad);
+            let rx0 = lx - pad;
+            let ry0 = ly - pad;
+            let rx1 = lx + lw + pad;
+            let ry1 = ly + lh + pad;
+            bx0 = bx0.min(rx0);
+            by0 = by0.min(ry0);
+            bx1 = bx1.max(rx1);
+            by1 = by1.max(ry1);
+            self.scratch_clusters.push([rx0, ry0, rx1, ry1]);
 
             self.scratch_instances.push(SurfaceInstance {
                 rect: [lx, ly, lw, lh],
@@ -1210,6 +1226,10 @@ impl NativeOpticalRenderer {
         if self.scratch_instances.is_empty() {
             return Ok(());
         }
+        // Merge overlapping/adjacent glass surface boxes into tight clusters (e.g. 3 Teammate Perks
+        // cards become 1 tight cluster; distant top-center + far-right overlays stay separate so
+        // Kawase pixel shaders skip 90%+ of empty middle-screen pixels!).
+        merge_blur_clusters_in_place(&mut self.scratch_clusters, 48.0);
 
         // Expand the Kawase blur crop box into the available sharpTex margin (up to 64 px) so
         // refracted bevel rays sample real blurred pixels beyond overlay edges without edge smearing.
@@ -1288,12 +1308,20 @@ impl NativeOpticalRenderer {
         }
 
         let blur_step = 1.15_f32 + 2.75_f32 * mat.blur_strength.clamp(0.0, 1.0);
+        // Exact per-pass Kawase halo margins in target pixels so scissor-clipped blur inside every
+        // glass surface + bevel refraction ring is bit-for-bit identical to full-box blur:
+        // Pass 0 (div2) feeds Pass 1 (+4px) & Pass 2 (+16px) -> +22px; Pass 1 (div4) feeds Pass 2 (+8px) -> +12px;
+        // Pass 2 (div2) feeds Lens bilinear filter -> +4px.
+        const PASS_HALO_PX: [f32; 3] = [22.0, 12.0, 4.0];
         for pass_idx in 0..3 {
             let target_idx = if pass_idx == 1 { 1 } else { 0 };
             let target_rtv = self.blur_targets[target_idx].rtv.clone();
             let target_srv = self.blur_targets[target_idx].srv.clone();
-            let tw = self.blur_targets[target_idx].w as f32;
-            let th = self.blur_targets[target_idx].h as f32;
+            let tw_i = self.blur_targets[target_idx].w as i32;
+            let th_i = self.blur_targets[target_idx].h as i32;
+            let tw = tw_i as f32;
+            let th = th_i as f32;
+            let halo = PASS_HALO_PX[pass_idx];
 
             let crop = if pass_idx == 0 {
                 [
@@ -1323,13 +1351,24 @@ impl NativeOpticalRenderer {
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             };
+            let sx = tw / cw.max(1.0);
+            let sy = th / ch.max(1.0);
             unsafe {
                 // Unbind SRVs first so D3D11 never sees RTV/SRV hazard across ping-pong targets.
                 self.ctx.PSSetShaderResources(0, Some(&[None, None]));
                 self.ctx.OMSetRenderTargets(Some(&[Some(target_rtv)]), None);
                 self.ctx.RSSetViewports(Some(&[vp]));
                 self.ctx.PSSetShaderResources(0, Some(&[Some(input_srv.clone())]));
-                self.ctx.Draw(3, 0);
+                for &[rx0, ry0, rx1, ry1] in &self.scratch_clusters {
+                    let left = (((rx0 - cx) * sx - halo).floor() as i32).clamp(0, tw_i);
+                    let top = (((ry0 - cy) * sy - halo).floor() as i32).clamp(0, th_i);
+                    let right = (((rx1 - cx) * sx + halo).ceil() as i32).clamp(left, tw_i);
+                    let bottom = (((ry1 - cy) * sy + halo).ceil() as i32).clamp(top, th_i);
+                    if right > left && bottom > top {
+                        self.ctx.RSSetScissorRects(Some(&[RECT { left, top, right, bottom }]));
+                        self.ctx.Draw(3, 0);
+                    }
+                }
             }
             input_srv = target_srv;
             input_w = tw;
@@ -1366,6 +1405,8 @@ impl NativeOpticalRenderer {
             self.ctx.OMSetRenderTargets(Some(&[Some(back_rtv.clone())]), None);
             self.ctx.ClearRenderTargetView(&back_rtv, &clear);
             self.ctx.RSSetViewports(Some(&[main_vp]));
+            let main_scissor = RECT { left: 0, top: 0, right: self.swap_w as i32, bottom: self.swap_h as i32 };
+            self.ctx.RSSetScissorRects(Some(&[main_scissor]));
             self.ctx.IASetInputLayout(&self.input_layout);
             self.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
             self.ctx.IASetVertexBuffers(
@@ -1385,16 +1426,52 @@ impl NativeOpticalRenderer {
             self.ctx.PSSetShaderResources(0, Some(&[None, None]));
         }
 
-        // Uncapped 0-wait FLIP_DISCARD Present + immediate DirectComposition Commit (no redundant Flush).
+        // Uncapped 0-wait FLIP_DISCARD Present. Once `visual.SetContent(&swap_chain)` is committed,
+        // DWM automatically picks up every `Present(0, 0)` without needing a redundant synchronous
+        // `dcomp.Commit()` RPC on steady-state frames (commit only after create / resize / hide).
         let hr = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
         if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || self.is_device_lost() {
             crate::log_step(&format!("Native optical D3D11 device lost ({hr:?}), recreating"));
             return Err(true);
         }
-        if unsafe { self.dcomp.Commit() }.is_err() && self.is_device_lost() {
-            return Err(true);
+        if self.dcomp_dirty {
+            if unsafe { self.dcomp.Commit() }.is_err() && self.is_device_lost() {
+                return Err(true);
+            }
+            self.dcomp_dirty = false;
         }
         Ok(())
+    }
+}
+
+/// Merges overlapping or nearby `[x0, y0, x1, y1]` blur surface rects into tight disjoint clusters
+/// so Kawase blur scissor passes skip empty gaps between distant overlays (e.g. far-left Perks +
+/// top-center Pablo + far-right Hex) while keeping nearby cards (like 3 stacked Perks cards) in 1 draw.
+pub(super) fn merge_blur_clusters_in_place(clusters: &mut Vec<[f32; 4]>, merge_gap: f32) {
+    let mut changed = true;
+    while changed && clusters.len() > 1 {
+        changed = false;
+        'outer: for i in 0..clusters.len() {
+            for j in (i + 1)..clusters.len() {
+                let a = clusters[i];
+                let b = clusters[j];
+                if a[0] - merge_gap <= b[2]
+                    && a[2] + merge_gap >= b[0]
+                    && a[1] - merge_gap <= b[3]
+                    && a[3] + merge_gap >= b[1]
+                {
+                    clusters[i] = [
+                        a[0].min(b[0]),
+                        a[1].min(b[1]),
+                        a[2].max(b[2]),
+                        a[3].max(b[3]),
+                    ];
+                    clusters.swap_remove(j);
+                    changed = true;
+                    break 'outer;
+                }
+            }
+        }
     }
 }
 

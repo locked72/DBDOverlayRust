@@ -189,6 +189,34 @@ impl Frame {
         Cow::Owned(out)
     }
 
+    /// Zeroes out a screen-space rectangle inside this frame (only cloning/compacting if the rect
+    /// actually overlaps this frame). Used to mask our own visible overlay before OCR/icon scanning.
+    pub fn zero_screen_rect(&mut self, rx: i32, ry: i32, rw: i32, rh: i32) {
+        if !self.is_valid() || rw <= 0 || rh <= 0 {
+            return;
+        }
+        let lx0 = (rx - self.origin_x).max(0) as u32;
+        let ly0 = (ry - self.origin_y).max(0) as u32;
+        let lx1 = (rx + rw - self.origin_x).min(self.width as i32).max(0) as u32;
+        let ly1 = (ry + rh - self.origin_y).min(self.height as i32).max(0) as u32;
+        if lx0 >= lx1 || ly0 >= ly1 {
+            return;
+        }
+        let row_bytes = (self.width as usize) * 4;
+        if self.offset_bytes != 0 || self.stride_bytes != row_bytes {
+            let owned = self.contiguous_bgra().into_owned();
+            self.bgra = Arc::new(owned);
+            self.stride_bytes = row_bytes;
+            self.offset_bytes = 0;
+        }
+        let buf = Arc::make_mut(&mut self.bgra).as_mut_slice();
+        for y in ly0..ly1 {
+            let base = (y as usize) * row_bytes + (lx0 as usize) * 4;
+            let end = (y as usize) * row_bytes + (lx1 as usize) * 4;
+            buf[base..end].fill(0);
+        }
+    }
+
     #[cfg(test)]
     pub fn bgra_mut(&mut self) -> &mut [u8] {
         let row_bytes = (self.width as usize) * 4;

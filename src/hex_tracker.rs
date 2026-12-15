@@ -29,10 +29,121 @@ pub fn usable_hex_strip(strip: &Frame) -> bool {
 }
 
 pub fn hex_notice_region(strip: &Frame) -> Frame {
-    // Covers stacked right-side notifications (CURSED below EXPOSED/OBLIVIOUS/Bloodpoints)
-    // across 70%..105% HUD scales while skipping the bottom-right perk diamond cluster.
+    // Covers up to 6 stacked right-side notifications (`CURSED` / `EXPOSED` / `OBLIVIOUS` / BP toasts)
+    // across 70%..115% HUD scales while staying cleanly above our default `HexTracker` overlay (`y >= 56%`)
+    // and the bottom-right perk diamond cluster!
     let h = strip.height as i32;
-    strip.crop(0, h * 3 / 100, strip.width as i32, h * 65 / 100)
+    strip.crop(0, h * 3 / 100, strip.width as i32, h * 46 / 100)
+}
+
+/// Zeroes out an opaque screen-space rectangle (e.g. our own visible `HexTracker` overlay when
+/// capture exclusion is OFF) inside `frame` so we never self-read our own overlay text!
+pub fn mask_screen_rect_in_frame(frame: &mut Frame, rect: (i32, i32, i32, i32)) {
+    frame.zero_screen_rect(rect.0, rect.1, rect.2, rect.3);
+}
+
+/// Builds a chroma-suppressed, locally stretched grayscale image upscaled by `scale`× so muted
+/// silver-grey DBD Hex subtitles (`HEX: RUIN`, `HEX: BLOOD FAVOUR`, `HEX: PENTIMENTO`) over bright
+/// sunlit straw/corn/snow pop out cleanly for WinRT OCR.
+fn enhance_hex_toast_for_ocr(crop: &Frame, scale: u32) -> Frame {
+    if !crop.is_valid() || crop.width < 8 || crop.height < 8 {
+        return Frame::empty();
+    }
+    let up = if scale > 1 {
+        resize_bgra(crop, crop.width.saturating_mul(scale), crop.height.saturating_mul(scale))
+    } else {
+        crop.clone()
+    };
+    let n = (up.width * up.height) as usize;
+    let mut scores = vec![0u8; n];
+    let mut hist = [0u32; 256];
+    for (i, px) in up.rows().flat_map(|r| r.chunks_exact(4)).enumerate() {
+        let (b, g, r) = (px[0], px[1], px[2]);
+        let min_c = b.min(g).min(r);
+        let max_c = b.max(g).max(r);
+        let chroma = (max_c - min_c) as i32;
+        let luma = ((u16::from(b) * 29 + u16::from(g) * 150 + u16::from(r) * 77) >> 8) as i32;
+        // Suppress colorful warm straw/corn (`chroma = 60..110`) while preserving desaturated
+        // bright & muted silver-white toast glyphs (`chroma <= 35`).
+        let s = (luma - (chroma * 85) / 100).clamp(0, 255) as u8;
+        scores[i] = s;
+        hist[s as usize] += 1;
+    }
+    let total = n.max(1) as u32;
+    let low_target = total * 15 / 100;
+    let high_target = total * 995 / 1000;
+    let mut acc = 0u32;
+    let mut lo = 0u8;
+    let mut hi = 255u8;
+    for (v, &c) in hist.iter().enumerate() {
+        let prev = acc;
+        acc += c;
+        if prev < low_target && acc >= low_target {
+            lo = v as u8;
+        }
+        if prev < high_target && acc >= high_target {
+            hi = v as u8;
+            break;
+        }
+    }
+    let span = i32::from(hi.saturating_sub(lo)).max(24);
+    // Render dark letters on a clean white background (WinRT OCR is markedly more accurate
+    // on black-on-white text for muted silver-grey subtitles over sunlit straw/corn!).
+    let mut bgra = vec![255u8; n * 4];
+    for (i, &s) in scores.iter().enumerate() {
+        let norm = ((i32::from(s) - i32::from(lo)).max(0) * 255 / span).min(255) as u8;
+        let v = 255u8.saturating_sub(norm);
+        let off = i * 4;
+        bgra[off] = v;
+        bgra[off + 1] = v;
+        bgra[off + 2] = v;
+        bgra[off + 3] = 255;
+    }
+    Frame::from_bgra_at(up.width, up.height, bgra, up.origin_x, up.origin_y, up.captured_at)
+}
+
+/// Produces targeted high-contrast upscaled fallback crops ONLY when raw WinRT OCR saw a Hex status
+/// header without resolving its perk subtitle (or when the Cursed icon is active and still unnamed).
+pub fn hex_toast_fallback_crops(
+    roi: &Frame,
+    pages: &[Vec<crate::vision::OcrLine>],
+    needs_name: bool,
+) -> Vec<Frame> {
+    if !roi.is_valid() || roi.width < 32 || roi.height < 32 {
+        return Vec::new();
+    }
+    let mut header_bands: Vec<(f32, f32, f32)> = Vec::new();
+    for page in pages {
+        for line in page {
+            if is_hex_status_header(&line.text) {
+                let (x1, y1, x2, y2) = line.bounds;
+                let h = (y2 - y1).max(14.0);
+                // Deduplicate the same header across multi-language OCR pages.
+                if !header_bands.iter().any(|&(_, py, _)| (py - y1).abs() <= h * 0.8) {
+                    header_bands.push((x2.max(x1 + 60.0), y1, h));
+                }
+            }
+        }
+    }
+    let mut crops = Vec::new();
+    for &(x2, y1, h) in header_bands.iter().take(2) {
+        let cy0 = (y1 - h * 0.4).floor().max(0.0) as i32;
+        let cy1 = (y1 + h * 3.4).ceil().min(roi.height as f32) as i32;
+        let cw = (x2 + 28.0).ceil().min(roi.width as f32).max(64.0) as i32;
+        let sub = roi.crop(0, cy0, cw, (cy1 - cy0).max(16));
+        let enh = enhance_hex_toast_for_ocr(&sub, 3);
+        if enh.is_valid() {
+            crops.push(enh);
+        }
+    }
+    if crops.is_empty() && needs_name {
+        let sub = roi.crop(0, 0, roi.width as i32, ((roi.height as i32) * 65 / 100).max(32));
+        let enh = enhance_hex_toast_for_ocr(&sub, 2);
+        if enh.is_valid() {
+            crops.push(enh);
+        }
+    }
+    crops
 }
 
 pub fn hex_overlay_position(
@@ -135,6 +246,8 @@ impl HexDetector {
         let mut gray_min = GrayImage::new(scaled.width, scaled.height);
         let mut gray_luma = GrayImage::new(scaled.width, scaled.height);
         let mut red_std = vec![0u8; n_px];
+        let mut red_crimson = vec![0u8; n_px];
+        let mut red_burgundy = vec![0u8; n_px];
         let mut red_strict = vec![0u8; n_px];
         for (i, pixel) in scaled
             .rows()
@@ -147,9 +260,27 @@ impl HexDetector {
                 ((u16::from(b) * 29 + u16::from(g) * 150 + u16::from(r) * 77) >> 8) as u8;
             let gb = g.max(b);
             let diff = r.saturating_sub(gb);
+            let rg = r.saturating_sub(g);
+            let g_over_b = g.saturating_sub(b);
             // Require genuine crimson red saturation (>=28% for std, >=35% for strict) so
             // pinkish Ormond snow (`R=225,G=212,B=213` = 5% sat) and warm white AA edges never match!
             red_std[i] = u8::from(r >= 30 && diff >= 13 && u32::from(diff) * 100 >= u32::from(r) * 28);
+            // Orange-free crimson mask: excludes warm golden hay/straw/wood (`G >> B`, e.g. Rotten Fields)
+            // so the Cursed ring never merges into surrounding background blobs!
+            red_crimson[i] = u8::from(
+                r >= 42
+                    && diff >= 18
+                    && u32::from(diff) * 100 >= u32::from(r) * 28
+                    && u32::from(g_over_b) * 3 <= u32::from(rg),
+            );
+            // Pure burgundy-magenta mask (`G <= B + 10`): isolates the Cursed ring even directly on top
+            // of bright red barrels, pallets, or Borgo walls!
+            red_burgundy[i] = u8::from(
+                r >= 42
+                    && diff >= 22
+                    && u32::from(diff) * 100 >= u32::from(r) * 32
+                    && g <= b.saturating_add(10),
+            );
             red_strict[i] = u8::from(r >= 38 && diff >= 24 && u32::from(diff) * 100 >= u32::from(r) * 35);
         }
 
@@ -242,9 +373,17 @@ impl HexDetector {
         if check_mask(&red_std, &gray_min, glyph_white, 0.76) {
             return true;
         }
-        // Pass 2: ReShade warm-LUT / tinted-white fallback (strict red ring isolates circle,
+        // Pass 2 & 3: orange-free crimson & pure burgundy-magenta rings (isolates the Cursed ring
+        // cleanly over sunlit golden hay bales, wooden walls, red barrels, and Borgo/Coldwind!)
+        if check_mask(&red_crimson, &gray_min, glyph_white, 0.76)
+            || check_mask(&red_burgundy, &gray_min, glyph_white, 0.76)
+        {
+            return true;
+        }
+        // Pass 4: ReShade warm-LUT / tinted-white fallback (strict/crimson red ring isolates circle,
         // luma channel keeps warm/cool tinted skull white visible)
         check_mask(&red_strict, &gray_luma, glyph_white.saturating_sub(6), 0.78)
+            || check_mask(&red_crimson, &gray_luma, glyph_white.saturating_sub(6), 0.78)
     }
 
     /// Scan the right HUD strip. Red rings delimit the status slots to search.
@@ -694,8 +833,11 @@ fn is_cursed(text: &str) -> bool {
         return true;
     }
     let lat = cyrillic_to_latin_homoglyphs(&k);
-    // Exact "cursed" only (rejects "CURED" from Plague/Wesker/Nemesis HUD, "CURSE", "CAUSED", "CURVED"!).
-    lat == "cursed" || (lat.chars().count() == 6 && lat.starts_with("curs") && levenshtein_small(&lat, "cursed") <= 1)
+    // Exact "cursed" or leading-noise OCR like "iCURSED"/"SCURSED" (strictly rejects "CURED" from
+    // Plague/Wesker/Nemesis HUD, "CURSE", "CAUSED", "CURVED"!).
+    lat == "cursed"
+        || (lat.chars().count() <= 8 && lat.contains("cursed"))
+        || (lat.chars().count() == 6 && lat.starts_with("curs") && levenshtein_small(&lat, "cursed") <= 1)
 }
 
 /// Secondary DBD status headers that frequently accompany Hex perk activation toasts
@@ -763,11 +905,29 @@ fn strip_hex_prefix(text: &str) -> Option<&str> {
             }));
         }
     }
-    let sep = |c: char| matches!(c, ':' | '：' | '-' | '–' | '—' | '·' | '|' | '/') || c.is_whitespace();
+    let sep = |c: char| matches!(c, ':' | '：' | '.' | '-' | '–' | '—' | '·' | '|' | '/') || c.is_whitespace();
     let idx = trimmed.find(sep).unwrap_or(trimmed.len());
     let (prefix, suffix) = trimmed.split_at(idx);
     if is_hex_prefix_token(prefix) {
         Some(suffix.trim_start_matches(sep))
+    } else {
+        None
+    }
+}
+
+/// Strips either a normal Hex prefix OR a leading-letter-clipped `"EX:"` / `"ЕХ:"` OCR artifact
+/// ONLY when accompanied by a confirmed status header (`CURSED` / `EXPOSED` / `OBLIVIOUS` / `BLINDNESS`).
+fn strip_hex_prefix_after_status(text: &str) -> Option<&str> {
+    if let Some(s) = strip_hex_prefix(text) {
+        return Some(s);
+    }
+    let trimmed = text.trim();
+    let sep = |c: char| matches!(c, ':' | '：' | '.' | '-' | '–' | '—' | '·' | '|' | '/');
+    let idx = trimmed.find(sep)?;
+    let (prefix, suffix) = trimmed.split_at(idx);
+    let lat = cyrillic_to_latin_homoglyphs(&hex_fold(prefix));
+    if lat == "ex" {
+        Some(suffix.trim_start_matches(|c: char| sep(c) || c.is_whitespace()))
     } else {
         None
     }
@@ -791,6 +951,7 @@ fn known_title(title: &str) -> Option<&'static str> {
 struct FoldedHexAlias {
     folded: String,
     padded: String,
+    compact: String,
     char_len: usize,
     is_cjk: bool,
     canonical: &'static str,
@@ -814,9 +975,11 @@ fn folded_hex_aliases() -> &'static [FoldedHexAlias] {
                         && !('\u{00C0}'..='\u{024F}').contains(&c)
                 });
                 let padded = format!(" {folded} ");
+                let compact = folded.replace(' ', "");
                 out.push(FoldedHexAlias {
                     folded,
                     padded,
+                    compact,
                     char_len,
                     is_cjk,
                     canonical,
@@ -843,18 +1006,28 @@ fn known_title_raw(cleaned: &str) -> Option<&'static str> {
         }
     }
 
-    // Pass 2: Whole-phrase containment inside a noisy OCR line OR tight fuzzy match on >= 5 char names.
+    // Pass 2: Whole-phrase containment inside a noisy OCR line, space-merged long multi-word names
+    // (e.g. `"HAUNTEDGROUNDi"`), OR tight fuzzy match on >= 5 char names.
     let key_padded = format!(" {key} ");
     let lat_padded = format!(" {key_lat} ");
     let cyr_padded = format!(" {key_cyr} ");
+    let key_compact = key.replace(' ', "");
+    let lat_compact = key_lat.replace(' ', "");
+    let cyr_compact = key_cyr.replace(' ', "");
     let mut best: Option<(usize, usize, &'static str)> = None; // (dist, neg_len, canonical)
 
     for entry in table {
+        let compact_hit = !entry.is_cjk
+            && entry.compact.chars().count() >= 8
+            && (key_compact.contains(&entry.compact)
+                || lat_compact.contains(&entry.compact)
+                || cyr_compact.contains(&entry.compact));
         if (entry.is_cjk && entry.char_len >= 2 && key.contains(&entry.folded))
             || (entry.char_len >= 4
                 && (key_padded.contains(&entry.padded)
                     || lat_padded.contains(&entry.padded)
                     || cyr_padded.contains(&entry.padded)))
+            || compact_hit
         {
             let cand = (0usize, usize::MAX - entry.char_len, entry.canonical);
             if best.is_none_or(|b| cand < b) {
@@ -877,6 +1050,43 @@ fn known_title_raw(cleaned: &str) -> Option<&'static str> {
     }
 
     best.map(|(_, _, name)| name)
+}
+
+/// Unique prefix fallback ONLY when a line already has a confirmed `HEX:` / `ПОРЧА:` prefix
+/// (and optional status header) but part of the right side of the Hex name was occluded by bright
+/// corn/grass or the perk icon (e.g. `"HEX: PEN T"` -> `Pentimento`, `"HEX: HAUNTED $"` -> `Haunted Ground`).
+/// Matches ONLY if `prefix` uniquely identifies 1 single perk out of all 21 Hex perks!
+fn unique_hex_prefix_match(cleaned: &str) -> Option<&'static str> {
+    let key = hex_fold(cleaned);
+    let compact = cyrillic_to_latin_homoglyphs(&key).replace(' ', "");
+    if compact.chars().count() < 4 {
+        return None;
+    }
+    let mut found: Option<&'static str> = None;
+    for entry in folded_hex_aliases() {
+        if entry.is_cjk || entry.compact.chars().count() < 6 {
+            continue;
+        }
+        // Check exact prefix match (e.g. `"pent"` -> `"pentimento"`, `"haunted"` -> `"hauntedground"`)
+        let prefix_len = compact.chars().count().min(entry.compact.chars().count());
+        if prefix_len < 4 {
+            continue;
+        }
+        let target_prefix: String = entry.compact.chars().take(prefix_len).collect();
+        let ok = if prefix_len >= 5 {
+            compact == target_prefix || levenshtein_small(&compact, &target_prefix) <= 1
+        } else {
+            compact == target_prefix
+        };
+        if ok {
+            match found {
+                None => found = Some(entry.canonical),
+                Some(prev) if prev == entry.canonical => {}
+                Some(_) => return None, // Ambiguous across >= 2 perks -> reject!
+            }
+        }
+    }
+    found
 }
 
 fn parse_reveal(line: &str, next: Option<&str>) -> Option<&'static str> {
@@ -914,12 +1124,27 @@ fn parse_reveal(line: &str, next: Option<&str>) -> Option<&'static str> {
                 return Some(found);
             }
         }
+        if has_prefix {
+            if let Some(found) = unique_hex_prefix_match(name) {
+                return Some(found);
+            }
+        }
     }
-    // 3. Two-line toast (`"CURSED"` + `"HEX: RUIN"`, `"ПРОКЛЯТИЕ"` + `"ПОРЧА: ПОГИБЕЛЬ"`, or `"ПОРЧА:"` + `"Игрушка"`).
+    // 3. Two-line toast (`"CURSED"` + `"HEX: RUIN"`, `"EXPOSED"` + `"ЕХ: HAUNTEDGROUNDi."`, `"ПОРЧА:"` + `"Игрушка"`).
     if let Some(n) = next {
-        let next_clean = strip_hex_prefix(n).unwrap_or(n).trim();
+        let next_prefixed = if has_status {
+            strip_hex_prefix_after_status(n)
+        } else {
+            strip_hex_prefix(n)
+        };
+        let next_clean = next_prefixed.unwrap_or(n).trim();
         if let Some(found) = known_title(next_clean) {
             return Some(found);
+        }
+        if next_prefixed.is_some() {
+            if let Some(found) = unique_hex_prefix_match(next_clean) {
+                return Some(found);
+            }
         }
     }
     None
@@ -1229,15 +1454,25 @@ impl HexTracker {
             self.active = true;
             self.missing = None;
             self.seen_icon |= signal == HexSignal::Present;
-        } else if signal == HexSignal::AbsentWithHud && self.active && self.seen_icon {
+        } else if signal == HexSignal::AbsentWithHud
+            && self.active
+            && (self.seen_icon || self.last_notice.is_empty())
+        {
             // Confirm the loss of the shared Cursed status with consecutive fresh HUD frames.
-            // A capture/OCR gap breaks the sequence, even if the next frame is also negative.
+            // If the Cursed icon was confirmed (`seen_icon`), clear after 3s (8 frames).
+            // If revealed by OCR toast without ever seeing the icon AND the toast has faded,
+            // allow a longer 8s (24 frames) grace so a cleansed/missed-icon Hex never stays stuck forever!
             let (start, count) = self
                 .missing
                 .filter(|&(_, last, _)| now.saturating_duration_since(last) <= Duration::from_millis(700))
                 .map_or((now, 1), |(start, _, count)| (start, count.saturating_add(1)));
             self.missing = Some((start, now, count));
-            if count >= 8 && now.saturating_duration_since(start) >= Duration::from_secs(3) {
+            let (min_frames, min_dur) = if self.seen_icon {
+                (8u8, Duration::from_secs(3))
+            } else {
+                (24u8, Duration::from_secs(8))
+            };
+            if count >= min_frames && now.saturating_duration_since(start) >= min_dur {
                 self.names.clear();
                 self.last_notice.clear();
                 self.active = false;
@@ -1856,5 +2091,69 @@ mod tests {
                 "18px secondary Hex toast at y={y0} must flip hex_notice_signature"
             );
         }
+    }
+
+    #[test]
+    fn hex_detector_isolates_cursed_ring_over_warm_golden_hay_and_clears_when_unseen_toast_fades() {
+        // 1. Real Cursed icon composited over Rotten Fields golden-orange hay (`RGB(150, 102, 50)`),
+        //    which previously merged with `red_std` into one giant 36,000px background blob!
+        let screenshot = image::load_from_memory(include_bytes!(
+            "../tests/fixtures/pablo/cursed-and-other-statuses.png"
+        ))
+        .unwrap()
+        .into_rgba8();
+        let mut strip = image::RgbaImage::from_pixel(324, 1080, image::Rgba([150, 102, 50, 255]));
+        for y in 12..58u32 {
+            for x in 42..90u32 {
+                let p = *screenshot.get_pixel(x, y);
+                let dx = x as i32 - 66;
+                let dy = y as i32 - 35;
+                if dx * dx + dy * dy <= 24 * 24 {
+                    strip.put_pixel(215 + x, 296 + y, p);
+                }
+            }
+        }
+        let mut bgra = strip.into_raw();
+        for px in bgra.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        let frame = Frame::from_bgra(324, 1080, bgra);
+        let det = HexDetector::new();
+        assert!(
+            det.visible(&frame, 100),
+            "Cursed ring over warm golden Rotten Fields hay must still be detected"
+        );
+
+        // 2. Occluded / noisy bright-background Hex OCR lines resolve cleanly without false positives.
+        assert_eq!(parse_reveal("iCURSED", Some("HEX: RUIN")), Some("Погибель (Ruin)"));
+        assert_eq!(parse_reveal("SCURSED", Some("HEX: BLOOD FAVOUR")), Some("Blood Favour"));
+        assert_eq!(parse_reveal("EXPOSED", Some("ЕХ: HAUNTEDGROUNDi.")), Some("Haunted Ground"));
+        assert_eq!(parse_reveal("CURSED", Some("HEX: PEN T")), Some("Pentimento"));
+        assert_eq!(parse_reveal("CURSED", Some("HEX: HAUNTED $")), Some("Haunted Ground"));
+        assert_eq!(parse_reveal("CURED", Some("HEX: PEN T")), None);
+
+        // 3. Masking our own HexTracker overlay rect zeroes out only the overlapping region.
+        let mut own = Frame::from_bgra(200, 200, vec![220; 200 * 200 * 4]);
+        own.origin_x = 1500;
+        own.origin_y = 500;
+        mask_screen_rect_in_frame(&mut own, (1520, 560, 100, 60));
+        assert_eq!(own.pixel_bgr(10, 10), (220, 220, 220));
+        assert_eq!(own.pixel_bgr(50, 80), (0, 0, 0));
+
+        // 4. Reveal without ever seeing the Cursed icon MUST expire cleanly once the toast fades
+        //    and >= 8s (24 frames) of continuous AbsentWithHud pass (never stuck permanently!).
+        let t0 = Instant::now();
+        let mut tracker = HexTracker::default();
+        assert!(tracker.observe(t0, AbsentWithHud, Some(&["CURSED".into(), "HEX: FORTUNES FOOL".into()])));
+        assert!(tracker.is_active());
+        // Toast fades (`Some(&[])`) -> after 25 AbsentWithHud frames over 8.5s it clears!
+        for n in 1..=26u64 {
+            let _ = tracker.observe(
+                t0 + Duration::from_millis(n * 350),
+                AbsentWithHud,
+                Some(&[]),
+            );
+        }
+        assert!(!tracker.is_active(), "Hex revealed without icon must clear after 8s once toast fades");
     }
 }

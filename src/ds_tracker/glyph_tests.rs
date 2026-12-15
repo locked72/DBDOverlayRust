@@ -210,4 +210,43 @@ fn bright_dead_sands_never_falsely_latches_alternate_hud_scale() {
         !masked_vis && !masked_strong,
         "own right-of-avatar teammate perks overlay must never spoof live HUD in lobby"
     );
+
+    // 4. 1v1 Custom Match Survivor HUD: lone survivor portrait sits at the BOTTOM slot (`REF_PORTRAIT_Y[3]`)
+    //    right above the bottom-left generator counter (`y = 828`), with slots 0..2 empty!
+    let mut solo_1v1 = Frame::from_bgra(460, 1080, vec![35u8; 460 * 1080 * 4]);
+    {
+        let sraw = solo_1v1.bgra_mut();
+        let py = REF_PORTRAIT_Y[3] as i32;
+        for dy in -28..=28 {
+            for dx in -28..=28 {
+                let r2 = dx * dx + dy * dy;
+                if r2 <= 28 * 28 {
+                    let x = (REF_PORTRAIT_X as i32 + dx) as usize;
+                    let y = (py + dy) as usize;
+                    let off = (y * 460 + x) * 4;
+                    let v = if r2 >= 24 * 24 { 28 } else if dx > 0 { 170 } else { 76 };
+                    sraw[off..off + 3].fill(v);
+                }
+            }
+        }
+        let ny = py + 13;
+        for x in (188..258).step_by(3) {
+            for dy in -2i32..=2 {
+                let off = ((ny + dy) as usize * 460 + x as usize) * 4;
+                let v = if dy == 0 { 238 } else { 30 };
+                sraw[off..off + 3].fill(v);
+            }
+        }
+        // Bottom-left generator objective counter strokes around y = 828, x = 80..175
+        for y in (812..844usize).step_by(6) {
+            for x in (80..170usize).step_by(3) {
+                let off = (y * 460 + x) * 4;
+                sraw[off..off + 3].fill(215);
+            }
+        }
+    }
+    assert!(
+        detector.has_single_survivor_hud(&solo_1v1, 100, &[]),
+        "1v1 single survivor anchored at bottom slot REF_PORTRAIT_Y[3] must be detected"
+    );
 }

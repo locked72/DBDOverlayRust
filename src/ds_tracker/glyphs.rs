@@ -190,9 +190,10 @@ impl HudGlyphDetector {
         select_obsession_slot(scores)
     }
 
-    /// Detects a live 1-survivor match HUD (1v1 as Survivor, where only slot 0 exists so the
-    /// 3-slot public-match quorum never triggers): requires slot-0 portrait contrast + slot-0
-    /// nickname text strokes AND bottom-left generator/objective counter strokes, rejecting Lobby/Bloodweb!
+    /// Detects a live 1-survivor match HUD (1v1 as Survivor, where only 1 survivor portrait exists so the
+    /// 3-slot public-match quorum never triggers): DBD anchors a lone survivor at the bottom HUD slot
+    /// (`REF_PORTRAIT_Y[3]`, right above the generator counter), with fallback to `REF_PORTRAIT_Y[0]`.
+    /// Requires balanced portrait contrast + nickname text strokes AND bottom-left generator/objective counter strokes.
     pub fn has_single_survivor_hud(
         &self,
         frame: &Frame,
@@ -211,120 +212,119 @@ impl HudGlyphDetector {
         let hud_s = (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15);
         let h_scale = res_k * hud_s;
         let anchor_y = 1075.0f32;
-
-        // 1. Slot 0 portrait contrast check
         let half = (PATCH_HALF as f32 * h_scale).round().max(10.0) as i32;
         let px = (REF_PORTRAIT_X * h_scale).round() as i32;
-        let py_1080 = anchor_y - hud_s * (anchor_y - REF_PORTRAIT_Y[0]);
-        let py = (py_1080 * res_k).round() as i32;
-        let patch_raw = frame.crop(px - half, py - half, half * 2, half * 2);
-        if !patch_raw.is_valid() {
-            return false;
-        }
-        let patch = if patch_raw.width != PATCH_SIZE || patch_raw.height != PATCH_SIZE {
-            resize_bgra(&patch_raw, PATCH_SIZE, PATCH_SIZE)
-        } else {
-            patch_raw
-        };
-        let (mut p_sum, mut p_sq, mut p_cnt, mut p_min, mut p_max) = (0.0f64, 0.0f64, 0u32, 255u8, 0u8);
-        let (mut l_sum, mut l_sq, mut l_cnt) = (0.0f64, 0.0f64, 0u32);
-        let (mut r_sum, mut r_sq, mut r_cnt) = (0.0f64, 0.0f64, 0u32);
-        for sy in (8..PATCH_SIZE.saturating_sub(8)).step_by(4) {
-            for sx in (8..PATCH_SIZE.saturating_sub(8)).step_by(4) {
-                let (b, g, r) = patch.pixel_bgr(sx, sy);
-                let luma = ((u16::from(b) * 29 + u16::from(g) * 150 + u16::from(r) * 77) >> 8) as u8;
-                p_min = p_min.min(luma);
-                p_max = p_max.max(luma);
-                let lf = f64::from(luma);
-                p_sum += lf;
-                p_sq += lf * lf;
-                p_cnt += 1;
-                if sx < PATCH_SIZE / 2 {
-                    l_sum += lf;
-                    l_sq += lf * lf;
-                    l_cnt += 1;
-                } else {
-                    r_sum += lf;
-                    r_sq += lf * lf;
-                    r_cnt += 1;
-                }
-            }
-        }
-        if p_cnt < 16 || l_cnt < 8 || r_cnt < 8 {
-            return false;
-        }
-        let p_mean = p_sum / f64::from(p_cnt);
-        let p_std = (p_sq / f64::from(p_cnt) - p_mean * p_mean).max(0.0).sqrt();
-        let l_mean = l_sum / f64::from(l_cnt);
-        let l_std = (l_sq / f64::from(l_cnt) - l_mean * l_mean).max(0.0).sqrt();
-        let r_mean = r_sum / f64::from(r_cnt);
-        let r_std = (r_sq / f64::from(r_cnt) - r_mean * r_mean).max(0.0).sqrt();
-        // Real portraits are centered at `x = 128` (both left & right halves carry facial/ring contrast),
-        // rejecting off-center DBD Lobby sidebar icons (`x = 55..112`) overlapping only the left edge!
-        if !(p_std >= 18.0 && l_std >= 13.0 && r_std >= 13.0 && p_min <= 145 && p_max >= 90) {
-            return false;
-        }
-
-        // 2. Slot 0 nickname strip check (bright/stroke text + vertical text edges)
         let v_step = (3.0 * h_scale).round().clamp(2.0, 5.0) as u32;
-        let nx0 = (178.0 * h_scale).round() as i32;
-        let nw = (108.0 * h_scale).round().max(24.0) as i32;
-        let ny = ((py_1080 + 13.0 * hud_s) * res_k).round() as i32;
-        let nh = (26.0 * h_scale).round().max(8.0) as i32;
-        let strip = frame.crop(nx0, ny - nh / 2, nw, nh);
-        if !strip.is_valid() {
-            return false;
-        }
-        let s_x0 = strip.origin_x - frame.origin_x;
-        let s_y0 = strip.origin_y - frame.origin_y;
-        let (mut bright_px, mut gray_px, mut dark_px, mut edge_px, mut unmasked_px) = (0u32, 0u32, 0u32, 0u32, 0u32);
-        for (y, row) in strip.rows().enumerate() {
-            let y_u = y as u32;
-            let fy = s_y0 + y as i32;
-            let can_v = y_u >= v_step && y_u + v_step < strip.height;
-            for (x, p) in row.chunks_exact(4).enumerate() {
-                let fx = s_x0 + x as i32;
-                if is_excluded(fx, fy) {
-                    continue;
-                }
-                unmasked_px += 1;
-                let min_c = p[0].min(p[1]).min(p[2]);
-                let max_c = p[0].max(p[1]).max(p[2]);
-                let luma = ((u16::from(p[0]) * 29 + u16::from(p[1]) * 150 + u16::from(p[2]) * 77) >> 8) as u8;
-                let chroma = max_c - min_c;
-                if min_c > 175 || (luma >= 188 && chroma <= 78) {
-                    bright_px += 1;
-                } else if (min_c >= 125 && chroma <= 48) || (luma >= 136 && chroma <= 72) {
-                    gray_px += 1;
-                } else if max_c < 125 || luma < 118 {
-                    dark_px += 1;
-                }
-                if can_v {
-                    let (ub, ug, ur) = strip.pixel_bgr(x as u32, y_u - v_step);
-                    let (db, dg, dr) = strip.pixel_bgr(x as u32, y_u + v_step);
-                    let up = ((u16::from(ub) * 29 + u16::from(ug) * 150 + u16::from(ur) * 77) >> 8) as u8;
-                    let dn = ((u16::from(db) * 29 + u16::from(dg) * 150 + u16::from(dr) * 77) >> 8) as u8;
-                    let bright_tone = (min_c >= 96 && chroma <= 65) || (luma >= 104 && chroma <= 82);
-                    if (bright_tone && luma >= up.saturating_add(24) && luma >= dn.saturating_add(24))
-                        || (luma <= 155 && up >= luma.saturating_add(22) && dn >= luma.saturating_add(22))
-                    {
-                        edge_px += 1;
+
+        // 1 + 2. Check bottom-anchored lone-survivor slot (`REF_PORTRAIT_Y[3]`) first, then `REF_PORTRAIT_Y[0]`.
+        let slot_matched = [3usize, 0usize].into_iter().any(|slot| {
+            let py_1080 = anchor_y - hud_s * (anchor_y - REF_PORTRAIT_Y[slot]);
+            let py = (py_1080 * res_k).round() as i32;
+            let patch_raw = frame.crop(px - half, py - half, half * 2, half * 2);
+            if !patch_raw.is_valid() {
+                return false;
+            }
+            let patch = if patch_raw.width != PATCH_SIZE || patch_raw.height != PATCH_SIZE {
+                resize_bgra(&patch_raw, PATCH_SIZE, PATCH_SIZE)
+            } else {
+                patch_raw
+            };
+            let (mut p_sum, mut p_sq, mut p_cnt, mut p_min, mut p_max) = (0.0f64, 0.0f64, 0u32, 255u8, 0u8);
+            let (mut l_sum, mut l_sq, mut l_cnt) = (0.0f64, 0.0f64, 0u32);
+            let (mut r_sum, mut r_sq, mut r_cnt) = (0.0f64, 0.0f64, 0u32);
+            for sy in (8..PATCH_SIZE.saturating_sub(8)).step_by(4) {
+                for sx in (8..PATCH_SIZE.saturating_sub(8)).step_by(4) {
+                    let (b, g, r) = patch.pixel_bgr(sx, sy);
+                    let luma = ((u16::from(b) * 29 + u16::from(g) * 150 + u16::from(r) * 77) >> 8) as u8;
+                    p_min = p_min.min(luma);
+                    p_max = p_max.max(luma);
+                    let lf = f64::from(luma);
+                    p_sum += lf;
+                    p_sq += lf * lf;
+                    p_cnt += 1;
+                    if sx < PATCH_SIZE / 2 {
+                        l_sum += lf;
+                        l_sq += lf * lf;
+                        l_cnt += 1;
+                    } else {
+                        r_sum += lf;
+                        r_sq += lf * lf;
+                        r_cnt += 1;
                     }
                 }
             }
-        }
-        if unmasked_px < 40 {
-            return false;
-        }
-        let denom = unmasked_px as f32;
-        let b_frac = bright_px as f32 / denom;
-        let g_frac = (bright_px + gray_px) as f32 / denom;
-        let d_frac = dark_px as f32 / denom;
-        let e_frac = edge_px as f32 / denom;
-        let has_slot0_name = (0.003..=0.38).contains(&e_frac)
-            && (((0.004..=0.65).contains(&b_frac) && (d_frac >= 0.06 || e_frac >= 0.005))
-                || ((0.008..=0.55).contains(&g_frac) && (0.14..=0.98).contains(&d_frac)));
-        if !has_slot0_name {
+            if p_cnt < 16 || l_cnt < 8 || r_cnt < 8 {
+                return false;
+            }
+            let p_mean = p_sum / f64::from(p_cnt);
+            let p_std = (p_sq / f64::from(p_cnt) - p_mean * p_mean).max(0.0).sqrt();
+            let l_mean = l_sum / f64::from(l_cnt);
+            let l_std = (l_sq / f64::from(l_cnt) - l_mean * l_mean).max(0.0).sqrt();
+            let r_mean = r_sum / f64::from(r_cnt);
+            let r_std = (r_sq / f64::from(r_cnt) - r_mean * r_mean).max(0.0).sqrt();
+            if !(p_std >= 18.0 && l_std >= 13.0 && r_std >= 13.0 && p_min <= 145 && p_max >= 90) {
+                return false;
+            }
+
+            let nx0 = (178.0 * h_scale).round() as i32;
+            let nw = (108.0 * h_scale).round().max(24.0) as i32;
+            let ny = ((py_1080 + 13.0 * hud_s) * res_k).round() as i32;
+            let nh = (26.0 * h_scale).round().max(8.0) as i32;
+            let strip = frame.crop(nx0, ny - nh / 2, nw, nh);
+            if !strip.is_valid() {
+                return false;
+            }
+            let s_x0 = strip.origin_x - frame.origin_x;
+            let s_y0 = strip.origin_y - frame.origin_y;
+            let (mut bright_px, mut gray_px, mut dark_px, mut edge_px, mut unmasked_px) = (0u32, 0u32, 0u32, 0u32, 0u32);
+            for (y, row) in strip.rows().enumerate() {
+                let y_u = y as u32;
+                let fy = s_y0 + y as i32;
+                let can_v = y_u >= v_step && y_u + v_step < strip.height;
+                for (x, p) in row.chunks_exact(4).enumerate() {
+                    let fx = s_x0 + x as i32;
+                    if is_excluded(fx, fy) {
+                        continue;
+                    }
+                    unmasked_px += 1;
+                    let min_c = p[0].min(p[1]).min(p[2]);
+                    let max_c = p[0].max(p[1]).max(p[2]);
+                    let luma = ((u16::from(p[0]) * 29 + u16::from(p[1]) * 150 + u16::from(p[2]) * 77) >> 8) as u8;
+                    let chroma = max_c - min_c;
+                    if min_c > 175 || (luma >= 188 && chroma <= 78) {
+                        bright_px += 1;
+                    } else if (min_c >= 125 && chroma <= 48) || (luma >= 136 && chroma <= 72) {
+                        gray_px += 1;
+                    } else if max_c < 125 || luma < 118 {
+                        dark_px += 1;
+                    }
+                    if can_v {
+                        let (ub, ug, ur) = strip.pixel_bgr(x as u32, y_u - v_step);
+                        let (db, dg, dr) = strip.pixel_bgr(x as u32, y_u + v_step);
+                        let up = ((u16::from(ub) * 29 + u16::from(ug) * 150 + u16::from(ur) * 77) >> 8) as u8;
+                        let dn = ((u16::from(db) * 29 + u16::from(dg) * 150 + u16::from(dr) * 77) >> 8) as u8;
+                        let bright_tone = (min_c >= 96 && chroma <= 65) || (luma >= 104 && chroma <= 82);
+                        if (bright_tone && luma >= up.saturating_add(24) && luma >= dn.saturating_add(24))
+                            || (luma <= 155 && up >= luma.saturating_add(22) && dn >= luma.saturating_add(22))
+                        {
+                            edge_px += 1;
+                        }
+                    }
+                }
+            }
+            if unmasked_px < 40 {
+                return false;
+            }
+            let denom = unmasked_px as f32;
+            let b_frac = bright_px as f32 / denom;
+            let g_frac = (bright_px + gray_px) as f32 / denom;
+            let d_frac = dark_px as f32 / denom;
+            let e_frac = edge_px as f32 / denom;
+            (0.003..=0.38).contains(&e_frac)
+                && (((0.004..=0.65).contains(&b_frac) && (d_frac >= 0.06 || e_frac >= 0.005))
+                    || ((0.008..=0.55).contains(&g_frac) && (0.14..=0.98).contains(&d_frac)))
+        });
+        if !slot_matched {
             return false;
         }
 
@@ -798,7 +798,7 @@ impl HudGlyphDetector {
             || occluded_names_hud;
         let strong_in_match_hud = any_glyph
             || (portrait_slots >= 3 && edge_names >= 2 && (bright_names >= 2 || gray_names >= 2 || stroke_names >= 2))
-            || (edge_names >= 3 && stroke_names >= 2)
+            || ((portrait_slots >= 2 || occluded_name_strips >= 2) && edge_names >= 3 && stroke_names >= 2)
             || (occluded_name_strips >= 3 && portrait_slots >= 4);
         (statuses, scores, slot_occluded, hud_visible, strong_in_match_hud, edge_names, portrait_slots)
     }

@@ -69,7 +69,7 @@ pub(in crate::ui) fn run_engine_loop(
     // Run WinRT OCR on a dedicated worker thread so OCR NEVER blocks the 16ms hotkey/timer/Tab loop!
     let ocr_tx = spawn_ocr_worker(shared.clone(), egui_ctx.clone());
     let tab_worker = TabWorker::spawn(shared.clone(), egui_ctx.clone());
-    let (hex_tx, hex_rx) = std::sync::mpsc::sync_channel::<((u64, u64, u64), Frame, i32, bool, bool, bool)>(1);
+    let (hex_tx, hex_rx) = std::sync::mpsc::sync_channel::<((u64, u64, u64), Frame, i32, bool, bool, bool, Option<(i32, i32, i32, i32)>)>(1);
     let hex_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let hex_busy_bg = Arc::clone(&hex_busy);
     let hex_shared = Arc::clone(&shared);
@@ -90,7 +90,7 @@ pub(in crate::ui) fn run_engine_loop(
         let mut last_notice_sig: Option<u64> = None;
         let mut last_revision = None;
         let mut prev_visible = false;
-        for (revision, frame, scale, match_hud_recent, verified_hud, needs_name) in hex_rx {
+        for (revision, mut frame, scale, match_hud_recent, verified_hud, needs_name, own_hex_rect) in hex_rx {
             hex_busy_bg.store(true, Ordering::Release);
             let _guard = BusyGuard(&hex_busy_bg);
             if last_frame == Some((revision, frame.captured_at)) || frame.captured_at.elapsed() > Duration::from_millis(500) {
@@ -102,6 +102,11 @@ pub(in crate::ui) fn run_engine_loop(
                 last_notice_sig = None;
             }
             last_frame = Some((revision, frame.captured_at));
+            // Mask out our own visible `HexTracker` overlay (OBS-visible mode) so we never self-read
+            // our own rendered Hex list or trigger false toast signatures on our own UI!
+            if let Some(rect) = own_hex_rect {
+                crate::hex_tracker::mask_screen_rect_in_frame(&mut frame, rect);
+            }
             let visible = (verified_hud || match_hud_recent) && detector.visible(&frame, scale);
             let rising_edge = visible && !prev_visible;
             prev_visible = visible;
@@ -164,13 +169,39 @@ pub(in crate::ui) fn run_engine_loop(
                     last_notice_read = Some((revision, frame.captured_at));
                     last_notice_sig = notice_sig;
                     // `ru_en = false` enables ALL installed Windows OCR languages (DE/FR/ES/IT/PT/PL/TR/UK/JA/KO/ZH/TH + RU/EN)!
-                    let lines = ocr.get_or_insert_with(WinOcr::new).recognize_positioned(roi, false);
-                    let mut s = hex_shared.write_or_recover();
-                    if current(&s) && frame.captured_at.elapsed() <= Duration::from_millis(2400)
-                        && s.hex.apply_ocr_lines(signal, &lines)
-                    {
-                        s.overlays_dirty = true;
-                        drop(s);
+                    let ocr_eng = ocr.get_or_insert_with(WinOcr::new);
+                    let mut lines = ocr_eng.recognize_positioned(roi, false);
+                    let mut applied = {
+                        let mut s = hex_shared.write_or_recover();
+                        if current(&s) && frame.captured_at.elapsed() <= Duration::from_millis(2400) {
+                            s.hex.apply_ocr_lines(signal, &lines)
+                        } else {
+                            false
+                        }
+                    };
+                    // Stage 2 bright-background fallback (Rotten Fields hay, sunlit grass, Ormond snow):
+                    // ONLY runs if Stage 1 did not add a Hex name AND either a status header was seen
+                    // or the Cursed icon is active while unnamed!
+                    if !applied && frame.captured_at.elapsed() <= Duration::from_millis(2000) {
+                        let still_needs = needs_name || visible;
+                        let crops = crate::hex_tracker::hex_toast_fallback_crops(roi, &lines, still_needs);
+                        for crop in crops {
+                            if frame.captured_at.elapsed() > Duration::from_millis(2300) {
+                                break;
+                            }
+                            lines = ocr_eng.recognize_positioned(&crop, false);
+                            let mut s = hex_shared.write_or_recover();
+                            if current(&s) && s.hex.apply_ocr_lines(signal, &lines) {
+                                applied = true;
+                                break;
+                            }
+                        }
+                    }
+                    if applied {
+                        {
+                            let mut s = hex_shared.write_or_recover();
+                            s.overlays_dirty = true;
+                        }
                         request_ui_repaint_if_visible(&hex_ctx);
                     }
                 }
@@ -921,6 +952,7 @@ pub(in crate::ui) fn run_engine_loop(
 
                 let mut cached_end_roi: Option<Frame> = None;
                 let mut lobby_play_bar = false;
+                let mut menu_esc_bar = false;
                 if need_hud_strip && !tab_covering_hud {
                     let capture_w = hud_capture_width(viewport.width, viewport.height);
                     let hex_due_now = hex_enabled
@@ -1025,19 +1057,24 @@ pub(in crate::ui) fn run_engine_loop(
                     if new_hud_sample {
                         last_status_frame_at = Some(frame.captured_at);
                     }
-                    let (cfg_hud_scale, has_scale_override, own_occluders, prev_hooked, timer_not_running) = {
+                    let (cfg_hud_scale, has_scale_override, own_occluders, prev_hooked, timer_needs_lobby_check) = {
                         let s = shared.read_or_recover();
                         (
                             s.cfg.hud_scale_pct,
                             s.detected_hud_scale_pct.is_some(),
                             s.own_hud_occluders_for(&frame),
                             s.ds.hooked_slots(),
-                            s.timer.state != OneVOneState::Running,
+                            s.timer.state != OneVOneState::Running || s.timer.auto_round_in_progress(),
                         )
                     };
+                    // Instant (<0.05ms) check for DBD's bottom-left `< QUIT [ESC]` / `< BACK [ESC]` menu pill
+                    // (Main Menu, Play Submenu, Lobby, Bloodweb, Store, Pause Menu — NEVER present in live gameplay!).
+                    if new_hud_sample {
+                        menu_esc_bar = is_menu_esc_bar(&frame);
+                    }
                     // Instant (<0.15ms VRAM shadow) check for DBD's crimson bottom-right Lobby PLAY/READY button
                     // run ahead of scale-probe so lobby PLAY/READY screens skip 7-scale probing!
-                    if new_hud_sample && (need_1v1 && timer_not_running || in_confirmed_lobby) {
+                    if new_hud_sample && ((need_1v1 && timer_needs_lobby_check) || in_confirmed_lobby || menu_esc_bar) {
                         let ex = viewport.x + (viewport.width as f32 * 0.70) as i32;
                         let ey = viewport.y + (viewport.height as f32 * 0.82) as i32;
                         let ew = (viewport.width - (ex - viewport.x)).max(1);
@@ -1048,13 +1085,28 @@ pub(in crate::ui) fn run_engine_loop(
                             cached_end_roi = Some(roi);
                         }
                     }
-                    let (mut statuses, mut scores, mut slot_occluded, mut hud_vis, mut strong_hud, mut portrait_slots) = if new_hud_sample {
+                    let menu_or_lobby = menu_esc_bar || lobby_play_bar;
+                    let (mut statuses, mut scores, mut slot_occluded, mut hud_vis, mut strong_hud, mut portrait_slots) = if new_hud_sample && !menu_or_lobby {
                         hud_det.scan_frame_with_portraits_masked_ex(&frame, hud_scale, &own_occluders, prev_hooked)
                     } else {
                         ([SurvivorHudStatus::Other; 4], [0.0; 4], [false; 4], false, false, 0)
                     };
+                    let want_1v1_or_solo_hud = need_1v1 || hex_enabled || chase_detect_on;
+                    let mut killer_hud_for_1v1 = new_hud_sample
+                        && !menu_or_lobby
+                        && want_1v1_or_solo_hud
+                        && !hud_vis
+                        && killer_match_hud_visible(&frame, hud_scale);
+                    // 1v1 as Survivor has only 1 survivor portrait (bottom slot `REF_PORTRAIT_Y[3]` or slot 0)
+                    // and no killer hook counter: confirm via portrait + nickname + bottom-left generator counter!
+                    let mut one_surv_hud_for_1v1 = new_hud_sample
+                        && !menu_or_lobby
+                        && want_1v1_or_solo_hud
+                        && !strong_hud
+                        && !killer_hud_for_1v1
+                        && hud_det.has_single_survivor_hud(&frame, hud_scale, &own_occluders);
                     let mut auto_detected_scale: Option<i32> = None;
-                    if new_hud_sample {
+                    if new_hud_sample && !menu_or_lobby {
                         if has_scale_override && last_pref_scale_recheck.elapsed() >= Duration::from_secs(5) {
                             last_pref_scale_recheck = Instant::now();
                             let (pref_st, pref_sc, pref_occ, pref_vis, pref_strong, pref_portraits) =
@@ -1072,7 +1124,7 @@ pub(in crate::ui) fn run_engine_loop(
                                 auto_detected_scale = Some(cfg_hud_scale);
                             }
                         }
-                        if hud_vis && strong_hud {
+                        if (hud_vis && strong_hud) || one_surv_hud_for_1v1 || killer_hud_for_1v1 {
                             hud_miss_since = None;
                             weak_hud_since = None;
                         } else {
@@ -1095,10 +1147,7 @@ pub(in crate::ui) fn run_engine_loop(
                             } else {
                                 Duration::from_secs(4)
                             };
-                            if !lobby_play_bar
-                                && (miss_ready || weak_ready)
-                                && last_scale_probe.elapsed() >= scale_probe_cd
-                            {
+                            if (miss_ready || weak_ready) && last_scale_probe.elapsed() >= scale_probe_cd {
                                 last_scale_probe = probe_now;
                                 if let Some((alt_scale, alt_st, alt_sc, alt_occ, alt_strong)) =
                                     hud_det.probe_alternate_hud_scale_masked(&frame, hud_scale, &own_occluders)
@@ -1112,16 +1161,12 @@ pub(in crate::ui) fn run_engine_loop(
                                     hud_miss_since = None;
                                     weak_hud_since = None;
                                     auto_detected_scale = Some(alt_scale);
+                                    killer_hud_for_1v1 = false;
+                                    one_surv_hud_for_1v1 = false;
                                 }
                             }
                         }
                     }
-                    let killer_hud_for_1v1 = new_hud_sample && need_1v1 && !hud_vis
-                        && killer_match_hud_visible(&frame, hud_scale);
-                    // 1v1 as Survivor has only 1 survivor portrait (slot 0) and no killer hook counter:
-                    // confirm via slot-0 portrait + nickname + bottom-left generator counter strokes!
-                    let one_surv_hud_for_1v1 = new_hud_sample && need_1v1 && !strong_hud && !killer_hud_for_1v1
-                        && hud_det.has_single_survivor_hud(&frame, hud_scale, &own_occluders);
                     let match_hud = hud_vis || killer_hud_for_1v1 || one_surv_hud_for_1v1;
                     let tp_needs_obs = need_tp && shared.read_or_recover().tp.has_unresolved_ambiguous_rows();
                     // Full HUD scan is already decoupled to 220-240ms (~4 Hz), so run live Obsession
@@ -1143,7 +1188,9 @@ pub(in crate::ui) fn run_engine_loop(
                         }
                     }
                     if new_hud_sample {
-                        last_verified_hex_hud = strong_hud.then_some(frame.captured_at);
+                        last_verified_hex_hud = (!menu_or_lobby
+                            && (strong_hud || one_surv_hud_for_1v1 || killer_hud_for_1v1))
+                            .then_some(frame.captured_at);
                         // Always scan HUD glyph slots whenever any HUD-dependent overlay is active
                         // so `hud_vis` & `occluded_slots()` stay accurate for DS, 1v1, teammate perks and chase detection.
                         // A short key press can leave the game menu open. Wait for the HUD itself.
@@ -1186,20 +1233,23 @@ pub(in crate::ui) fn run_engine_loop(
                         }
 
                         if need_1v1 && s.cfg.timer.enabled && s.cfg.timer_auto_mode {
-                            if lobby_play_bar {
+                            if lobby_play_bar || menu_esc_bar {
                                 s.match_state.invalidate_lobby_ocr_clear();
-                                if s.timer.state == OneVOneState::Armed {
+                                if s.timer.state == OneVOneState::Armed
+                                    || (lobby_play_bar && s.timer.auto_round_in_progress())
+                                {
                                     s.timer.cancel_auto_round_on_match_end();
                                     s.overlays_dirty = true;
                                 }
                             }
-                            // 3-layer Lobby protection: require confirmed strong in-match HUD, NO bottom-right
-                            // crimson Lobby PLAY/READY button, AND fresh WinRT OCR confirmation that
-                            // bottom-right is NOT a Lobby/Endgame screen before 1v1 can arm or fire!
+                            // 4-layer Menu/Lobby protection: require confirmed strong in-match HUD,
+                            // NO bottom-left `< QUIT/BACK [ESC]` menu pill, NO bottom-right crimson
+                            // Lobby PLAY/READY button, AND fresh WinRT OCR confirmation before 1v1 can arm or fire!
                             let lobby_ocr_verified_clear = s.is_lobby_ocr_clear_for_1v1();
                             let ready = auto_start_on
                                 && strict_match_hud
                                 && !lobby_play_bar
+                                && !menu_esc_bar
                                 && lobby_ocr_verified_clear
                                 && !s.match_state.is_confirmed_lobby()
                                 && !s.ds.any_down_for_1v1
@@ -1390,7 +1440,7 @@ pub(in crate::ui) fn run_engine_loop(
                     let v1_check = need_1v1
                         && s.cfg.timer.enabled
                         && s.cfg.timer_auto_mode
-                        && s.timer.state != OneVOneState::Running;
+                        && (s.timer.state != OneVOneState::Running || s.timer.auto_round_in_progress());
                     (
                         v1_check,
                         cleanup,
@@ -1462,7 +1512,21 @@ pub(in crate::ui) fn run_engine_loop(
                                 last_endgame_sig = Some((epoch.0, epoch.1, end_sig, Instant::now()));
                                 queue_endgame_sample(&ocr_tx, end_roi, 0, epoch);
                                 endgame_queued = true;
-                            } else if !is_lobby_play_button_bar(&end_roi) {
+                            } else if menu_esc_bar {
+                                // Main Menu has an empty bottom-right corner (`QUIT [ESC]` sits bottom-left):
+                                // verify bottom-left via Endgame OCR so Main Menu immediately transitions to Lobby!
+                                let lx = viewport.x + (viewport.width as f32 * 0.025) as i32;
+                                let ly = viewport.y + (viewport.height as f32 * 0.89) as i32;
+                                let lw = (viewport.width as f32 * 0.19).round().max(80.0) as i32;
+                                let lh = (viewport.height - (ly - viewport.y)).max(1);
+                                let esc_roi = capturer.read_last_shadow_roi(lx, ly, lw, lh);
+                                if esc_roi.is_valid() && esc_roi.captured_at.elapsed() <= Duration::from_millis(400) {
+                                    let esc_sig = roi_diff_signature(&esc_roi);
+                                    last_endgame_sig = Some((epoch.0, epoch.1, esc_sig, Instant::now()));
+                                    queue_endgame_sample(&ocr_tx, esc_roi, 0, epoch);
+                                    endgame_queued = true;
+                                }
+                            } else if !lobby_play_bar && !is_lobby_play_button_bar(&end_roi) {
                                 // Do NOT stamp `last_endgame_sig` on a blank/black transition frame so a
                                 // fading `"CONTINUE"` button is caught immediately on the next tick!
                                 let mut s = shared.write_or_recover();
@@ -1562,10 +1626,11 @@ pub(in crate::ui) fn run_engine_loop(
                             recent,
                             s.hex.is_active(),
                             s.hex.needs_name(),
+                            s.hex_overlay_rect,
                         )
                     })
                 };
-                if let Some((revision, scale, recent, active, needs_name)) = hex_job {
+                if let Some((revision, scale, recent, active, needs_name, own_hex_rect)) = hex_job {
                     let right = paired_hex_right.take().unwrap_or_else(|| {
                         let width = hex_strip_width(viewport.width, viewport.height);
                         capturer.capture_hud_strip(
@@ -1575,7 +1640,7 @@ pub(in crate::ui) fn run_engine_loop(
                         right.captured_at.max(at).duration_since(right.captured_at.min(at)) <= Duration::from_millis(300)
                     });
                     let queued = if usable_hex_strip(&right) && !hex_busy.swap(true, Ordering::AcqRel) {
-                        if hex_tx.try_send((revision, right, scale, recent, verified_hud, needs_name)).is_ok() {
+                        if hex_tx.try_send((revision, right, scale, recent, verified_hud, needs_name, own_hex_rect)).is_ok() {
                             true
                         } else {
                             hex_busy.store(false, Ordering::Release);

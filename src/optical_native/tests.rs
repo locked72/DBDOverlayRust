@@ -440,3 +440,25 @@ fn external_object_36px_below_card_does_not_ghost_clone_into_bevel() {
         renderer.ctx.Unmap(&staging, 0);
     }
 }
+
+#[test]
+fn blur_cluster_merging_keeps_distant_overlays_separate_and_merges_adjacent_cards() {
+    // Realistic 1080p layout matching gameplay with far-left Teammate Perks (3 stacked cards),
+    // top-center Pablo Chase Timer, and far-right Hex Tracker:
+    // Full outer bbox is ~1900x728 (~1.38M px), whereas merged clusters cover < 15% of that area!
+    let mut clusters = vec![
+        [0.0, 460.0, 120.0, 560.0],   // Perks slot 1
+        [0.0, 550.0, 120.0, 650.0],   // Perks slot 2
+        [0.0, 640.0, 120.0, 740.0],   // Perks slot 3
+        [710.0, 0.0, 1210.0, 180.0],  // Pablo top-center
+        [1540.0, 540.0, 1920.0, 690.0], // Hex Tracker far-right
+    ];
+    renderer::merge_blur_clusters_in_place(&mut clusters, 48.0);
+    assert_eq!(clusters.len(), 3, "3 stacked perk cards should merge into 1 cluster while distant overlays stay separate");
+    let cluster_area: f32 = clusters.iter().map(|r| (r[2] - r[0]) * (r[3] - r[1])).sum();
+    let full_area = 1920.0 * 740.0;
+    assert!(
+        cluster_area < full_area * 0.20,
+        "clustered Kawase area ({cluster_area:.0}) must skip >80% of empty full-bbox pixels ({full_area:.0})"
+    );
+}
