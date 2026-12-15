@@ -160,7 +160,17 @@ pub fn hex_overlay_position(
     )
 }
 
-pub struct HexDetector(Vec<NccTemplate>);
+#[derive(Default)]
+struct HexScratch {
+    gray_min: GrayImage,
+    gray_luma: GrayImage,
+    mask: Vec<u8>,
+}
+
+pub struct HexDetector {
+    templates: Vec<NccTemplate>,
+    scratch: std::cell::RefCell<HexScratch>,
+}
 
 impl HexDetector {
     pub fn new() -> Self {
@@ -170,29 +180,31 @@ impl HexDetector {
             .expect("embedded Cursed reference")
             .into_rgba8();
         let glyph = image::imageops::crop_imm(&rgba, 15, 12, 93, 95).to_image();
-        Self(
-            [12, 14, 16, 18, 21, 24, 27, 30]
-                .into_iter()
-                .filter_map(|size| {
-                    let resized = image::imageops::resize(
-                        &glyph,
-                        size,
-                        size,
-                        image::imageops::FilterType::Triangle,
-                    );
-                    NccTemplate::from_gray(&GrayImage {
-                        width: size,
-                        height: size,
-                        data: resized
-                            .pixels()
-                            .map(|p| {
-                                (u16::from(p[0].min(p[1]).min(p[2])) * u16::from(p[3]) / 255) as u8
-                            })
-                            .collect(),
-                    })
+        let templates = [12, 14, 16, 18, 21, 24, 27, 30]
+            .into_iter()
+            .filter_map(|size| {
+                let resized = image::imageops::resize(
+                    &glyph,
+                    size,
+                    size,
+                    image::imageops::FilterType::Triangle,
+                );
+                NccTemplate::from_gray(&GrayImage {
+                    width: size,
+                    height: size,
+                    data: resized
+                        .pixels()
+                        .map(|p| {
+                            (u16::from(p[0].min(p[1]).min(p[2])) * u16::from(p[3]) / 255) as u8
+                        })
+                        .collect(),
                 })
-                .collect(),
-        )
+            })
+            .collect();
+        Self {
+            templates,
+            scratch: std::cell::RefCell::new(HexScratch::default()),
+        }
     }
 
     fn visible_at_scale(&self, strip: &Frame, hud_scale: i32) -> bool {
@@ -208,7 +220,7 @@ impl HexDetector {
         if !area.is_valid() {
             return false;
         }
-        // Fast crimson prescan before `resize_bgra` + 4 allocations + 2x connected_components:
+        // Fast crimson prescan before `resize_bgra` + connected_components:
         // skips ~90%+ of match frames where no red Hex/status diamond exists on the right edge!
         let mut quick_crimson = 0u32;
         for y in (0..area.height).step_by(2) {
@@ -242,49 +254,40 @@ impl HexDetector {
             );
             &scaled_owned
         };
-        let n_px = (scaled.width * scaled.height) as usize;
-        let mut gray_min = GrayImage::new(scaled.width, scaled.height);
-        let mut gray_luma = GrayImage::new(scaled.width, scaled.height);
-        let mut red_std = vec![0u8; n_px];
-        let mut red_crimson = vec![0u8; n_px];
-        let mut red_burgundy = vec![0u8; n_px];
-        let mut red_strict = vec![0u8; n_px];
+        let sw = scaled.width;
+        let sh = scaled.height;
+        let n_px = (sw * sh) as usize;
+        let mut scratch = self.scratch.borrow_mut();
+        scratch.gray_min.width = sw;
+        scratch.gray_min.height = sh;
+        scratch.gray_min.data.resize(n_px, 0);
+        scratch.gray_luma.width = sw;
+        scratch.gray_luma.height = sh;
+        scratch.gray_luma.data.resize(n_px, 0);
+        scratch.mask.resize(n_px, 0);
+        let HexScratch { gray_min, gray_luma, mask } = &mut *scratch;
+
+        // Pass 1 prep: fill reusable gray_min + gray_luma + standard red mask in one pass (0 heap allocs!).
+        let mut std_hits = 0u32;
         for (i, pixel) in scaled
             .rows()
             .flat_map(|row| row.chunks_exact(4))
             .enumerate()
         {
-            let [b, g, r, _] = [pixel[0], pixel[1], pixel[2], pixel[3]];
+            let (b, g, r) = (pixel[0], pixel[1], pixel[2]);
             gray_min.data[i] = r.min(g).min(b);
             gray_luma.data[i] =
                 ((u16::from(b) * 29 + u16::from(g) * 150 + u16::from(r) * 77) >> 8) as u8;
             let gb = g.max(b);
             let diff = r.saturating_sub(gb);
-            let rg = r.saturating_sub(g);
-            let g_over_b = g.saturating_sub(b);
-            // Require genuine crimson red saturation (>=28% for std, >=35% for strict) so
-            // pinkish Ormond snow (`R=225,G=212,B=213` = 5% sat) and warm white AA edges never match!
-            red_std[i] = u8::from(r >= 30 && diff >= 13 && u32::from(diff) * 100 >= u32::from(r) * 28);
-            // Orange-free crimson mask: excludes warm golden hay/straw/wood (`G >> B`, e.g. Rotten Fields)
-            // so the Cursed ring never merges into surrounding background blobs!
-            red_crimson[i] = u8::from(
-                r >= 42
-                    && diff >= 18
-                    && u32::from(diff) * 100 >= u32::from(r) * 28
-                    && u32::from(g_over_b) * 3 <= u32::from(rg),
-            );
-            // Pure burgundy-magenta mask (`G <= B + 10`): isolates the Cursed ring even directly on top
-            // of bright red barrels, pallets, or Borgo walls!
-            red_burgundy[i] = u8::from(
-                r >= 42
-                    && diff >= 22
-                    && u32::from(diff) * 100 >= u32::from(r) * 32
-                    && g <= b.saturating_add(10),
-            );
-            red_strict[i] = u8::from(r >= 38 && diff >= 24 && u32::from(diff) * 100 >= u32::from(r) * 35);
+            // Require genuine crimson red saturation (>=28%) so pinkish Ormond snow (`5% sat`) never matches!
+            let hit = r >= 30 && diff >= 13 && u32::from(diff) * 100 >= u32::from(r) * 28;
+            mask[i] = u8::from(hit);
+            std_hits += u32::from(hit);
         }
 
-        let check_mask = |mask: &[u8], gray: &GrayImage, white_cut: u8, ncc_cut: f32| -> bool {
+        let templates = &self.templates;
+        let check_mask = |mask: &[u8], gray: &GrayImage, luma: &GrayImage, white_cut: u8, ncc_cut: f32| -> bool {
             let sw = gray.width as usize;
             connected_components(mask, gray.width, gray.height)
                 .into_iter()
@@ -342,7 +345,7 @@ impl HexDetector {
 
                     let size = (cw + ch) / 2;
                     let tolerance = (size / 8).clamp(2, 4);
-                    self.0.iter().any(|tpl| {
+                    templates.iter().any(|tpl| {
                         let glyph = tpl.width as i32;
                         if glyph * 20 < size * 9 || glyph * 4 > size * 3 {
                             return false;
@@ -352,7 +355,7 @@ impl HexDetector {
                         let pw = glyph + 2 * tolerance;
                         let ph = glyph + 2 * tolerance;
                         let patch = gray.crop(px0, py0, pw, ph);
-                        let luma_patch = gray_luma.crop(px0, py0, pw, ph);
+                        let luma_patch = luma.crop(px0, py0, pw, ph);
                         if patch.data.is_empty() || luma_patch.data.is_empty() {
                             return false;
                         }
@@ -369,21 +372,75 @@ impl HexDetector {
                 })
         };
 
-        // Pass 1: exact standard red-ring + min-channel skull match (fastest & cleanest)
-        if check_mask(&red_std, &gray_min, glyph_white, 0.76) {
+        // Pass 1: exact standard red-ring + min-channel skull match (fastest & cleanest — skips all fallback masks!)
+        if std_hits >= 20 && check_mask(mask, gray_min, gray_luma, glyph_white, 0.76) {
             return true;
         }
-        // Pass 2 & 3: orange-free crimson & pure burgundy-magenta rings (isolates the Cursed ring
-        // cleanly over sunlit golden hay bales, wooden walls, red barrels, and Borgo/Coldwind!)
-        if check_mask(&red_crimson, &gray_min, glyph_white, 0.76)
-            || check_mask(&red_burgundy, &gray_min, glyph_white, 0.76)
+
+        // Pass 2 (lazy): orange-free crimson mask — isolates the Cursed ring cleanly over sunlit
+        // golden hay bales, wooden walls, and Coldwind/Borgo; checked on BOTH min-channel & luma (ReShade)!
+        let mut crimson_hits = 0u32;
+        for (i, pixel) in scaled
+            .rows()
+            .flat_map(|row| row.chunks_exact(4))
+            .enumerate()
+        {
+            let (b, g, r) = (pixel[0], pixel[1], pixel[2]);
+            let gb = g.max(b);
+            let diff = r.saturating_sub(gb);
+            let rg = r.saturating_sub(g);
+            let g_over_b = g.saturating_sub(b);
+            let hit = r >= 42
+                && diff >= 18
+                && u32::from(diff) * 100 >= u32::from(r) * 28
+                && u32::from(g_over_b) * 3 <= u32::from(rg);
+            mask[i] = u8::from(hit);
+            crimson_hits += u32::from(hit);
+        }
+        if crimson_hits >= 20
+            && (check_mask(mask, gray_min, gray_luma, glyph_white, 0.76)
+                || check_mask(mask, gray_luma, gray_luma, glyph_white.saturating_sub(6), 0.78))
         {
             return true;
         }
-        // Pass 4: ReShade warm-LUT / tinted-white fallback (strict/crimson red ring isolates circle,
-        // luma channel keeps warm/cool tinted skull white visible)
-        check_mask(&red_strict, &gray_luma, glyph_white.saturating_sub(6), 0.78)
-            || check_mask(&red_crimson, &gray_luma, glyph_white.saturating_sub(6), 0.78)
+
+        // Pass 3 (lazy): pure burgundy-magenta mask (`G <= B + 10`) — isolates the Cursed ring
+        // even directly on top of bright red barrels, pallets, or Borgo walls!
+        let mut burgundy_hits = 0u32;
+        for (i, pixel) in scaled
+            .rows()
+            .flat_map(|row| row.chunks_exact(4))
+            .enumerate()
+        {
+            let (b, g, r) = (pixel[0], pixel[1], pixel[2]);
+            let gb = g.max(b);
+            let diff = r.saturating_sub(gb);
+            let hit = r >= 42
+                && diff >= 22
+                && u32::from(diff) * 100 >= u32::from(r) * 32
+                && g <= b.saturating_add(10);
+            mask[i] = u8::from(hit);
+            burgundy_hits += u32::from(hit);
+        }
+        if burgundy_hits >= 20 && check_mask(mask, gray_min, gray_luma, glyph_white, 0.76) {
+            return true;
+        }
+
+        // Pass 4 (lazy): ReShade warm-LUT / tinted-white fallback with strict crimson ring (>=35% sat).
+        let mut strict_hits = 0u32;
+        for (i, pixel) in scaled
+            .rows()
+            .flat_map(|row| row.chunks_exact(4))
+            .enumerate()
+        {
+            let (b, g, r) = (pixel[0], pixel[1], pixel[2]);
+            let gb = g.max(b);
+            let diff = r.saturating_sub(gb);
+            let hit = r >= 38 && diff >= 24 && u32::from(diff) * 100 >= u32::from(r) * 35;
+            mask[i] = u8::from(hit);
+            strict_hits += u32::from(hit);
+        }
+        strict_hits >= 20 && check_mask(mask, gray_luma, gray_luma, glyph_white.saturating_sub(6), 0.78)
     }
 
     /// Scan the right HUD strip. Red rings delimit the status slots to search.
@@ -1329,52 +1386,68 @@ impl HexTracker {
         h
     }
 
+    fn extract_positioned_page(
+        signal: HexSignal,
+        page: &[crate::vision::OcrLine],
+        result: &mut Vec<&'static str>,
+    ) {
+        for (i, line) in page.iter().enumerate() {
+            // Find nearest adjacent line below (doesn't assume strictly `i + 1` in case
+            // OCR sorted a side badge between the two toast lines).
+            let next = page
+                .iter()
+                .enumerate()
+                .filter(|&(j, cand)| j != i && adjacent_ocr_line(line, cand))
+                .min_by(|(_, a), (_, b)| {
+                    a.bounds.1.partial_cmp(&b.bounds.1).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(_, cand)| cand.text.as_str());
+
+            if let Some(name) = parse_reveal(&line.text, next) {
+                if !result.contains(&name) {
+                    result.push(name);
+                }
+            } else if is_cursed(&line.text) && signal == HexSignal::Present {
+                if !result.contains(&"") {
+                    result.push("");
+                }
+            } else if signal == HexSignal::Present {
+                // Only match unprefixed catalog Hex names when the Cursed status icon is
+                // actually present (non-Hex EXPOSED/OBLIVIOUS/BLINDNESS headers are handled
+                // strictly on the immediately adjacent line via `parse_reveal` above!).
+                if let Some(name) = known_title(&line.text) {
+                    if !result.contains(&name) {
+                        result.push(name);
+                    }
+                } else if let Some(n) = next {
+                    let combined = format!("{} {}", line.text.trim(), n.trim());
+                    if let Some(name) = known_title(&combined) {
+                        if !result.contains(&name) {
+                            result.push(name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn extract_positioned_notices(
         signal: HexSignal,
         pages: &[Vec<crate::vision::OcrLine>],
     ) -> Vec<&'static str> {
         let mut result = Vec::new();
         for page in pages {
-            for (i, line) in page.iter().enumerate() {
-                // Find nearest adjacent line below (doesn't assume strictly `i + 1` in case
-                // OCR sorted a side badge between the two toast lines).
-                let next = page
-                    .iter()
-                    .enumerate()
-                    .filter(|&(j, cand)| j != i && adjacent_ocr_line(line, cand))
-                    .min_by(|(_, a), (_, b)| {
-                        a.bounds.1.partial_cmp(&b.bounds.1).unwrap_or(std::cmp::Ordering::Equal)
-                    })
-                    .map(|(_, cand)| cand.text.as_str());
-
-                if let Some(name) = parse_reveal(&line.text, next) {
-                    if !result.contains(&name) {
-                        result.push(name);
-                    }
-                } else if is_cursed(&line.text) && signal == HexSignal::Present {
-                    if !result.contains(&"") {
-                        result.push("");
-                    }
-                } else if signal == HexSignal::Present {
-                    // Only match unprefixed catalog Hex names when the Cursed status icon is
-                    // actually present (non-Hex EXPOSED/OBLIVIOUS/BLINDNESS headers are handled
-                    // strictly on the immediately adjacent line via `parse_reveal` above!).
-                    if let Some(name) = known_title(&line.text) {
-                        if !result.contains(&name) {
-                            result.push(name);
-                        }
-                    } else if let Some(n) = next {
-                        let combined = format!("{} {}", line.text.trim(), n.trim());
-                        if let Some(name) = known_title(&combined) {
-                            if !result.contains(&name) {
-                                result.push(name);
-                            }
-                        }
-                    }
-                }
-            }
+            Self::extract_positioned_page(signal, page, &mut result);
         }
         result
+    }
+
+    /// Stateless early-exit predicate for `WinOcr::recognize_positioned_until`: returns `true`
+    /// as soon as a single OCR language page resolves at least one concrete Hex perk name!
+    pub fn page_resolves_hex_name(signal: HexSignal, page: &[crate::vision::OcrLine]) -> bool {
+        let mut names = Vec::new();
+        Self::extract_positioned_page(signal, page, &mut names);
+        names.iter().any(|name| !name.is_empty())
     }
 
     pub fn observe_positioned(
@@ -2155,5 +2228,28 @@ mod tests {
             );
         }
         assert!(!tracker.is_active(), "Hex revealed without icon must clear after 8s once toast fades");
+
+        // 5. Early-exit WinRT OCR predicate stops immediately once a concrete Hex name resolves,
+        //    while returning `false` on header-only `"CURSED"` or unrelated UI text!
+        let mk_line = |text: &str, y: f32| crate::vision::OcrLine {
+            text: text.to_string(),
+            bounds: (100.0, y, 260.0, y + 22.0),
+        };
+        assert!(HexTracker::page_resolves_hex_name(
+            Present,
+            &[mk_line("CURSED", 40.0), mk_line("HEX: RUIN", 66.0)]
+        ));
+        assert!(HexTracker::page_resolves_hex_name(
+            AbsentWithHud,
+            &[mk_line("ПРОКЛЯТИЕ", 40.0), mk_line("ПОРЧА: ПОГИБЕЛЬ", 66.0)]
+        ));
+        assert!(!HexTracker::page_resolves_hex_name(
+            Present,
+            &[mk_line("CURSED", 40.0)]
+        ));
+        assert!(!HexTracker::page_resolves_hex_name(
+            AbsentWithHud,
+            &[mk_line("REPAIRS +407", 40.0)]
+        ));
     }
 }

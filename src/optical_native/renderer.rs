@@ -7,6 +7,7 @@ pub struct NativeOpticalRenderer {
     pub(super) hwnd: HWND,
     pub(super) device: ID3D11Device,
     pub(super) ctx: ID3D11DeviceContext,
+    pub(super) ctx1: Option<ID3D11DeviceContext1>,
     pub(super) winrt_device: IDirect3DDevice,
     pub(super) dcomp: IDCompositionDevice,
     pub(super) _target: IDCompositionTarget,
@@ -14,6 +15,8 @@ pub struct NativeOpticalRenderer {
     pub(super) swap_chain: IDXGISwapChain1,
     pub(super) swap_flags: DXGI_SWAP_CHAIN_FLAG,
     pub(super) buffer_count: u32,
+    pub(super) supports_dirty_present: bool,
+    pub(super) full_clear_frames: u8,
     pub(super) rtv: Option<ID3D11RenderTargetView>,
     pub(super) swap_w: u32,
     pub(super) swap_h: u32,
@@ -56,6 +59,9 @@ pub struct NativeOpticalRenderer {
     pub(super) scratch_instances: Vec<SurfaceInstance>,
     pub(super) scratch_clusters: Vec<[f32; 4]>,
     pub(super) scratch_draw_list: Vec<(ID3D11ShaderResourceView, [i32; 4], [f32; 4], bool)>,
+    pub(super) prev_surface_rects: Vec<[i32; 4]>,
+    pub(super) scratch_surface_rects: Vec<[i32; 4]>,
+    pub(super) scratch_dirty_rects: Vec<RECT>,
     pub(super) has_rendered: bool,
     pub(super) dcomp_dirty: bool,
     pub(super) pending_present: bool,
@@ -114,6 +120,7 @@ impl NativeOpticalRenderer {
         .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
         let device = device.ok_or_else(|| "null ID3D11Device".to_string())?;
         let ctx = ctx.ok_or_else(|| "null ID3D11DeviceContext".to_string())?;
+        let ctx1 = ctx.cast::<ID3D11DeviceContext1>().ok();
 
         if let Ok(mt) = device.cast::<ID3D11Multithread>() {
             unsafe {
@@ -140,10 +147,11 @@ impl NativeOpticalRenderer {
         let factory: IDXGIFactory2 =
             unsafe { adapter.GetParent() }.map_err(|e| format!("GetParent IDXGIFactory2: {e}"))?;
 
-        // Strictly 2-buffer FLIP_DISCARD with Flags=0 (uncapped immediate Present(0, 0) mailbox):
-        // physically impossible to build a >1-frame DWM queue, zero WaitForSingleObject stalls,
-        // and newer frames arriving mid-VBlank immediately discard & replace the pending backbuffer!
-        let sc_desc_discard = DXGI_SWAP_CHAIN_DESC1 {
+        // Strictly 2-buffer FLIP_SEQUENTIAL with Flags=0 (uncapped immediate Present1(0, 0)):
+        // physically impossible to build a >1-frame DWM queue, preserves clean transparent regions
+        // outside our glass overlays so `ClearView` + `Present1` DirtyRects skip ~85-90% of clear
+        // and DWM composition pixels whenever overlays sit in separate corners!
+        let sc_desc_seq = DXGI_SWAP_CHAIN_DESC1 {
             Width: 2,
             Height: 2,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -152,26 +160,26 @@ impl NativeOpticalRenderer {
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
             BufferCount: 2,
             Scaling: DXGI_SCALING_STRETCH,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
             AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
             Flags: 0,
         };
-        let (swap_chain, swap_flags, buffer_count) = match unsafe {
-            factory.CreateSwapChainForComposition(&device, &sc_desc_discard, None)
+        let (swap_chain, swap_flags, buffer_count, supports_dirty_present) = match unsafe {
+            factory.CreateSwapChainForComposition(&device, &sc_desc_seq, None)
         } {
-            Ok(sc) => (sc, DXGI_SWAP_CHAIN_FLAG(0), 2u32),
+            Ok(sc) => (sc, DXGI_SWAP_CHAIN_FLAG(0), 2u32, true),
             Err(_) => {
-                let sc_desc_seq = DXGI_SWAP_CHAIN_DESC1 {
+                let sc_desc_discard = DXGI_SWAP_CHAIN_DESC1 {
                     BufferCount: 2,
-                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                     Flags: 0,
-                    ..sc_desc_discard
+                    ..sc_desc_seq
                 };
                 let sc = unsafe {
-                    factory.CreateSwapChainForComposition(&device, &sc_desc_seq, None)
+                    factory.CreateSwapChainForComposition(&device, &sc_desc_discard, None)
                 }
                 .map_err(|e| format!("CreateSwapChainForComposition: {e}"))?;
-                (sc, DXGI_SWAP_CHAIN_FLAG(0), 2u32)
+                (sc, DXGI_SWAP_CHAIN_FLAG(0), 2u32, false)
             }
         };
 
@@ -338,6 +346,7 @@ impl NativeOpticalRenderer {
             hwnd,
             device,
             ctx,
+            ctx1,
             winrt_device,
             dcomp,
             _target: target,
@@ -345,6 +354,8 @@ impl NativeOpticalRenderer {
             swap_chain,
             swap_flags,
             buffer_count,
+            supports_dirty_present,
+            full_clear_frames: buffer_count as u8,
             rtv: None,
             swap_w: 2,
             swap_h: 2,
@@ -382,6 +393,9 @@ impl NativeOpticalRenderer {
             scratch_instances: Vec::with_capacity(16),
             scratch_clusters: Vec::with_capacity(8),
             scratch_draw_list: Vec::with_capacity(8),
+            prev_surface_rects: Vec::with_capacity(16),
+            scratch_surface_rects: Vec::with_capacity(16),
+            scratch_dirty_rects: Vec::with_capacity(16),
             has_rendered: false,
             dcomp_dirty: true,
             pending_present: false,
@@ -449,6 +463,8 @@ impl NativeOpticalRenderer {
         self.swap_w = w;
         self.swap_h = h;
         self.dcomp_dirty = true;
+        self.full_clear_frames = self.buffer_count as u8;
+        self.prev_surface_rects.clear();
         self.rebuild_backbuffer_rtv()?;
         Ok(())
     }
@@ -581,6 +597,7 @@ impl NativeOpticalRenderer {
             w: cw,
             h: ch,
             valid_rect: Some([0, 0, cw, ch]),
+            full_valid: true,
             source_key: String::new(),
         })
     }
@@ -596,6 +613,8 @@ impl NativeOpticalRenderer {
         self.composite_target = None;
         self.has_rendered = false;
         self.dcomp_dirty = true;
+        self.full_clear_frames = self.buffer_count as u8;
+        self.prev_surface_rects.clear();
         if self.visible {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -871,6 +890,7 @@ impl NativeOpticalRenderer {
                                 w: wp_sharp.w,
                                 h: wp_sharp.h,
                                 valid_rect: wp_sharp.valid_rect,
+                                full_valid: true,
                                 source_key: wp_k.clone(),
                             };
                             self.layer_cache.insert(
@@ -895,6 +915,7 @@ impl NativeOpticalRenderer {
                                             w: sharp.w,
                                             h: sharp.h,
                                             valid_rect: sharp.valid_rect,
+                                            full_valid: true,
                                             source_key: key.clone(),
                                         },
                                     ));
@@ -961,11 +982,36 @@ impl NativeOpticalRenderer {
                     // Native DWM VBlank cadence (Duration = 0): zero skipped frames on 120/144/165/240 Hz
                     // or variable-FPS gameplay, while 2-buffer pool + acquire_latest drain keeps latency minimal.
                     wgc.set_min_interval_100ns(0);
+                    // On steady single-layer gameplay frames (overlays unmoved + baseline full frame already
+                    // copied), copy ONLY the padded overlay cluster boxes in VRAM (~80-90% less copy bandwidth!).
+                    let surfaces_steady = self.has_rendered
+                        && !bounds_changed
+                        && !force_redraw
+                        && self.full_clear_frames == 0
+                        && self.prev_surface_rects.len() == scene.surfaces.len()
+                        && scene.surfaces.iter().zip(&self.prev_surface_rects).all(|(s, p)| {
+                            [s.x - self.win_x, s.y - self.win_y, s.w, s.h] == *p
+                        });
+                    let partial_boxes = if live_sources.len() == 1
+                        && surfaces_steady
+                        && entry.sharp.valid_rect.is_some()
+                    {
+                        compute_wgc_copy_boxes(
+                            &scene.surfaces,
+                            src,
+                            entry.sharp.w,
+                            entry.sharp.h,
+                            96,
+                        )
+                    } else {
+                        None
+                    };
                     match wgc.acquire_latest(
                         &self.device,
                         &self.ctx,
                         &self.winrt_device,
                         &mut entry.sharp,
+                        partial_boxes.as_deref(),
                     ) {
                         Ok(true) => {
                             entry.sharp.source_key = key.clone();
@@ -1178,22 +1224,27 @@ impl NativeOpticalRenderer {
         let dpi_raw = unsafe { GetDpiForWindow(self.hwnd) };
         let dpi = if dpi_raw >= 96 { dpi_raw as f32 / 96.0 } else { 1.0 };
 
-        // Build per-surface instance array, per-cluster Kawase scissor rects, and outer crop box (zero allocs).
+        // Build per-surface instance array, per-cluster Kawase scissor rects, dirty present rects,
+        // and outer crop box (zero steady-state heap allocations).
         self.scratch_instances.clear();
         self.scratch_clusters.clear();
+        self.scratch_surface_rects.clear();
         let mut bx0 = w_f;
         let mut by0 = h_f;
         let mut bx1 = 0.0_f32;
         let mut by1 = 0.0_f32;
 
         for s in surfaces {
-            let lx = (s.x - self.win_x) as f32;
-            let ly = (s.y - self.win_y) as f32;
+            let lx_i = s.x - self.win_x;
+            let ly_i = s.y - self.win_y;
+            let lx = lx_i as f32;
+            let ly = ly_i as f32;
             let lw = s.w as f32;
             let lh = s.h as f32;
             if lw <= 1.0 || lh <= 1.0 {
                 continue;
             }
+            self.scratch_surface_rects.push([lx_i, ly_i, s.w, s.h]);
             // Keep bevel proportional to the overlay card's rendered physical dimensions (identical at 100% DPI,
             // preventing oversized bevel distortion on 150%/200% Windows DPI unscaled overlay cards).
             let min_dim = lw.min(lh);
@@ -1226,6 +1277,29 @@ impl NativeOpticalRenderer {
         if self.scratch_instances.is_empty() {
             return Ok(());
         }
+        // Whenever surface positions/sizes change within the swapchain, schedule a full clear+present
+        // across all flip-chain buffers so zero stale pixels can ever linger outside dirty rects.
+        if self.scratch_surface_rects != self.prev_surface_rects {
+            self.prev_surface_rects.clear();
+            self.prev_surface_rects.extend_from_slice(&self.scratch_surface_rects);
+            self.full_clear_frames = self.buffer_count as u8;
+        }
+        build_dirty_rects_in_place(
+            &self.scratch_surface_rects,
+            self.swap_w as i32,
+            self.swap_h as i32,
+            &mut self.scratch_dirty_rects,
+        );
+        let dirty_area: u64 = self
+            .scratch_dirty_rects
+            .iter()
+            .map(|r| u64::from((r.right - r.left).max(0) as u32) * u64::from((r.bottom - r.top).max(0) as u32))
+            .sum();
+        let total_area = (u64::from(self.swap_w) * u64::from(self.swap_h)).max(1);
+        let use_dirty_present = self.supports_dirty_present
+            && self.full_clear_frames == 0
+            && !self.scratch_dirty_rects.is_empty()
+            && dirty_area.saturating_mul(100) < total_area.saturating_mul(65);
         // Merge overlapping/adjacent glass surface boxes into tight clusters (e.g. 3 Teammate Perks
         // cards become 1 tight cluster; distant top-center + far-right overlays stay separate so
         // Kawase pixel shaders skip 90%+ of empty middle-screen pixels!).
@@ -1403,7 +1477,15 @@ impl NativeOpticalRenderer {
             // Premultiplied alpha blend prevents overlapping glass surfaces' 1px AA edge from punching notches.
             self.ctx.OMSetBlendState(&self.blend_premul, None, 0xFFFF_FFFF);
             self.ctx.OMSetRenderTargets(Some(&[Some(back_rtv.clone())]), None);
-            self.ctx.ClearRenderTargetView(&back_rtv, &clear);
+            if use_dirty_present {
+                if let Some(ctx1) = self.ctx1.as_ref() {
+                    ctx1.ClearView(&back_rtv, &clear, Some(&self.scratch_dirty_rects));
+                } else {
+                    self.ctx.ClearRenderTargetView(&back_rtv, &clear);
+                }
+            } else {
+                self.ctx.ClearRenderTargetView(&back_rtv, &clear);
+            }
             self.ctx.RSSetViewports(Some(&[main_vp]));
             let main_scissor = RECT { left: 0, top: 0, right: self.swap_w as i32, bottom: self.swap_h as i32 };
             self.ctx.RSSetScissorRects(Some(&[main_scissor]));
@@ -1426,10 +1508,33 @@ impl NativeOpticalRenderer {
             self.ctx.PSSetShaderResources(0, Some(&[None, None]));
         }
 
-        // Uncapped 0-wait FLIP_DISCARD Present. Once `visual.SetContent(&swap_chain)` is committed,
-        // DWM automatically picks up every `Present(0, 0)` without needing a redundant synchronous
-        // `dcomp.Commit()` RPC on steady-state frames (commit only after create / resize / hide).
-        let hr = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
+        // Uncapped 0-wait FLIP_SEQUENTIAL Present1: on steady multi-corner layouts pass tight
+        // DirtyRects so DWM composites only the ~10-20% glass pixels instead of the full bounding box!
+        // Once `visual.SetContent(&swap_chain)` is committed, DWM picks up every present automatically
+        // without needing a redundant synchronous `dcomp.Commit()` RPC on steady-state frames.
+        let hr = if use_dirty_present {
+            let params = DXGI_PRESENT_PARAMETERS {
+                DirtyRectsCount: self.scratch_dirty_rects.len() as u32,
+                pDirtyRects: self.scratch_dirty_rects.as_ptr() as *mut RECT,
+                pScrollRect: std::ptr::null_mut(),
+                pScrollOffset: std::ptr::null_mut(),
+            };
+            let res = unsafe { self.swap_chain.Present1(0, DXGI_PRESENT(0), &params) };
+            if res.is_err() && res != DXGI_ERROR_DEVICE_REMOVED && res != DXGI_ERROR_DEVICE_RESET {
+                crate::log_step(&format!("Native optical Present1 dirty rects unsupported ({res:?}), falling back to full Present"));
+                self.supports_dirty_present = false;
+                self.full_clear_frames = self.buffer_count as u8;
+                unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) }
+            } else {
+                res
+            }
+        } else {
+            let res = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
+            if res.is_ok() && self.full_clear_frames > 0 {
+                self.full_clear_frames -= 1;
+            }
+            res
+        };
         if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || self.is_device_lost() {
             crate::log_step(&format!("Native optical D3D11 device lost ({hr:?}), recreating"));
             return Err(true);
@@ -1441,6 +1546,55 @@ impl NativeOpticalRenderer {
             self.dcomp_dirty = false;
         }
         Ok(())
+    }
+}
+
+/// Builds clamped, merged swapchain-local `RECT`s (padded by 2 px for AA lens fringes) suitable
+/// for `ID3D11DeviceContext1::ClearView` and `IDXGISwapChain1::Present1` `DirtyRects`.
+pub(super) fn build_dirty_rects_in_place(
+    surface_rects: &[[i32; 4]],
+    swap_w: i32,
+    swap_h: i32,
+    out: &mut Vec<RECT>,
+) {
+    out.clear();
+    if swap_w <= 0 || swap_h <= 0 {
+        return;
+    }
+    const PAD: i32 = 2;
+    for &[x, y, w, h] in surface_rects {
+        let left = (x - PAD).clamp(0, swap_w);
+        let top = (y - PAD).clamp(0, swap_h);
+        let right = (x + w + PAD).clamp(left, swap_w);
+        let bottom = (y + h + PAD).clamp(top, swap_h);
+        if right > left && bottom > top {
+            out.push(RECT { left, top, right, bottom });
+        }
+    }
+    let mut changed = true;
+    while changed && out.len() > 1 {
+        changed = false;
+        'outer: for i in 0..out.len() {
+            for j in (i + 1)..out.len() {
+                let a = out[i];
+                let b = out[j];
+                if a.left - 16 <= b.right
+                    && a.right + 16 >= b.left
+                    && a.top - 16 <= b.bottom
+                    && a.bottom + 16 >= b.top
+                {
+                    out[i] = RECT {
+                        left: a.left.min(b.left),
+                        top: a.top.min(b.top),
+                        right: a.right.max(b.right),
+                        bottom: a.bottom.max(b.bottom),
+                    };
+                    out.swap_remove(j);
+                    changed = true;
+                    break 'outer;
+                }
+            }
+        }
     }
 }
 

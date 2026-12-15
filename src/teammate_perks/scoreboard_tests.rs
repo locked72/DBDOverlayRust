@@ -961,3 +961,96 @@ fn fuzzy_suffix_similarity_never_panics_on_multibyte_utf8_and_blocks_digit_misma
     let _ = fuzzy_suffix_similarity("игрокя12", "игрокю12");
     let _ = fuzzy_suffix_similarity("é01", "è02");
 }
+
+#[test]
+fn distinct_teammates_with_occluded_dying_slot_skip_ocr_and_preserve_red_nick_ink() {
+    // 1. Bright crimson Dying/Hooked HUD nickname strokes (`R=230, G=45, B=45`) over dark
+    //    background MUST survive `enhance_hud_name_for_ocr` as crisp black ink!
+    let (w, h) = (140u32, 24u32);
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    for px in bgra.chunks_exact_mut(4) {
+        px.copy_from_slice(&[26, 26, 28, 255]);
+    }
+    for y in 7..17u32 {
+        for x in 20..90u32 {
+            if (x / 6) % 2 == 0 {
+                let off = ((y * w + x) * 4) as usize;
+                bgra[off] = 45;      // B
+                bgra[off + 1] = 45;  // G
+                bgra[off + 2] = 230; // R (bright crimson dying nickname)
+                bgra[off + 3] = 255;
+            }
+        }
+    }
+    let strip = Frame::from_bgra(w, h, bgra);
+    let enhanced = enhance_hud_name_for_ocr(&strip, 16);
+    assert!(enhanced.is_valid());
+    let ink_px = enhanced
+        .rows()
+        .flat_map(|r| r.chunks_exact(4))
+        .filter(|px| px[0] == 0 && px[1] == 0 && px[2] == 0)
+        .count();
+    assert!(
+        ink_px >= 200,
+        "bright crimson Dying/Hooked HUD nickname strokes must be extracted as black ink (got {ink_px})"
+    );
+
+    // 2. Non-ambiguous 2-of-3 pigeonhole: when all 3 teammates have distinct portraits, 2 match
+    //    cleanly by portrait, and the 3rd HUD slot is occluded (Dying/Hooked), `unresolved_row_mask_and_taken`
+    //    MUST return all-false so TabWorker skips 2-3s of WinRT nickname OCR completely!
+    let pair = sample("pair02");
+    let analysis = analyze_tab_for_overlay(&pair, 100);
+    assert_eq!(analysis.rows.len(), 3);
+    assert!(analysis.rows.iter().all(|r| !r.portrait_ambiguous));
+    let mut tp = TeammatePerksState::new();
+    // Simulate Slot 3 being Dying/occluded (never cached a portrait for Slot 3, only Slots 1 & 2!)
+    tp.update_hud_portraits(&pair, 100, [false, false, false, true]);
+    let (mask, taken) = tp.unresolved_row_mask_and_taken(&analysis);
+    assert!(
+        !mask.iter().any(|&b| b),
+        "3 distinct teammates with 1 occluded Dying slot must resolve via 0ms pigeonhole without OCR: mask={mask:?}, taken={taken:#b}"
+    );
+    let summary = tp.apply_tab_analysis(analysis);
+    assert_eq!(summary.assigned_teammates, 3, "all 3 teammates must be bound immediately");
+    assert_eq!(summary.assigned_perks, 12, "all 12 perks must be bound immediately");
+
+    // 3. Real video regression (`2026-12-15_19-41-55.mp4`, Dying Laurie `x_killa` in Slot 3):
+    let tab_dir = std::path::Path::new(
+        r"C:\Users\Professional\.gemini\antigravity\brain\ab3ae201-49ef-4577-804f-8df11c70dd12\scratch\vid_audit\frames_tab",
+    );
+    let hud_vid = tab_dir.join("tab_1200ms.jpg");
+    let tab_vid = tab_dir.join("tab_2500ms.jpg");
+    if hud_vid.exists() && tab_vid.exists() {
+        let load_frame = |p: &std::path::Path| -> Frame {
+            let img = image::open(p).unwrap().to_rgba8();
+            let (iw, ih) = img.dimensions();
+            let mut raw = img.into_raw();
+            for px in raw.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            Frame::from_bgra(iw, ih, raw)
+        };
+        let hframe = load_frame(&hud_vid);
+        let tframe = load_frame(&tab_vid);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let glyphs = crate::ds_tracker::HudGlyphDetector::load(&root.join("assets"));
+        let (statuses, _, hud_vis, strong_hud) = glyphs.scan_frame_with_strength(&hframe, 100);
+        assert!(hud_vis && strong_hud, "live Borgo HUD in tab_1200ms must detect cleanly");
+        let occ = statuses.map(|s| s != crate::ds_tracker::SurvivorHudStatus::Other);
+        let mut tp_vid = TeammatePerksState::new();
+        tp_vid.update_hud_portraits(&hframe, 100, occ);
+        let ana_vid = analyze_tab_for_overlay(&tframe, 100);
+        assert_eq!(ana_vid.rows.len(), 3);
+        let (mask_vid, taken_vid) = tp_vid.unresolved_row_mask_and_taken(&ana_vid);
+        assert!(
+            !mask_vid.iter().any(|&b| b),
+            "2026-12-15 Borgo Dying-Laurie Tab must skip slow nickname OCR via 0ms pigeonhole: mask={mask_vid:?} taken={taken_vid:#b} statuses={statuses:?} occ={occ:?} ambig={:?} hud_occ={:?} hud_len={:?}",
+            ana_vid.rows.iter().map(|r| r.portrait_ambiguous).collect::<Vec<_>>(),
+            tp_vid.hud_occluded,
+            tp_vid.hud_portraits.iter().map(|v| v.len()).collect::<Vec<_>>(),
+        );
+        let sum_vid = tp_vid.apply_tab_analysis(ana_vid);
+        assert_eq!(sum_vid.assigned_teammates, 3);
+        assert!(sum_vid.assigned_perks >= 11, "expected >=11 perks assigned, got {}", sum_vid.assigned_perks);
+    }
+}

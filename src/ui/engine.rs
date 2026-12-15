@@ -168,9 +168,12 @@ pub(in crate::ui) fn run_engine_loop(
                 if let Some(ref roi) = notice_roi {
                     last_notice_read = Some((revision, frame.captured_at));
                     last_notice_sig = notice_sig;
-                    // `ru_en = false` enables ALL installed Windows OCR languages (DE/FR/ES/IT/PT/PL/TR/UK/JA/KO/ZH/TH + RU/EN)!
+                    // `ru_en = false` enables ALL installed Windows OCR languages (RU & EN checked first
+                    // with immediate early-exit once a Hex name resolves, falling back to DE/FR/ES/JA/KO/ZH/TH!).
                     let ocr_eng = ocr.get_or_insert_with(WinOcr::new);
-                    let mut lines = ocr_eng.recognize_positioned(roi, false);
+                    let mut lines = ocr_eng.recognize_positioned_until(roi, false, |page| {
+                        crate::hex_tracker::HexTracker::page_resolves_hex_name(signal, page)
+                    });
                     let mut applied = {
                         let mut s = hex_shared.write_or_recover();
                         if current(&s) && frame.captured_at.elapsed() <= Duration::from_millis(2400) {
@@ -189,7 +192,9 @@ pub(in crate::ui) fn run_engine_loop(
                             if frame.captured_at.elapsed() > Duration::from_millis(2300) {
                                 break;
                             }
-                            lines = ocr_eng.recognize_positioned(&crop, false);
+                            lines = ocr_eng.recognize_positioned_until(&crop, false, |page| {
+                                crate::hex_tracker::HexTracker::page_resolves_hex_name(signal, page)
+                            });
                             let mut s = hex_shared.write_or_recover();
                             if current(&s) && s.hex.apply_ocr_lines(signal, &lines) {
                                 applied = true;

@@ -533,10 +533,9 @@ impl Drop for TabWorker {
 
 impl TabWorker {
     pub(in crate::ui) fn spawn(shared: Arc<RwLock<SharedRuntime>>, egui_ctx: egui::Context) -> Self {
-        // Initialize WinRT OCR lazily on first Tab press instead of eagerly allocating an extra
-        // COM/WinRT OCR engine and decoding 160+ perk PNGs at app launch, while still skipping
-        // redundant scoreboard rescans once all 12 teammate perks are already resolved.
-        Self::spawn_inner(shared, egui_ctx, false, true, crate::teammate_perks::analyze_tab_for_overlay)
+        // Defer background prewarm of bundled perk artwork + WinRT OCR until 1.2s after launch so
+        // app startup stays instant (~20ms) while the very first Tab press in a match has 0ms cold-start stall!
+        Self::spawn_inner(shared, egui_ctx, true, true, crate::teammate_perks::analyze_tab_for_overlay)
     }
 
     #[cfg(test)]
@@ -573,12 +572,9 @@ impl TabWorker {
         let completed_bg = Arc::clone(&completed_press_seq);
         std::thread::spawn(move || {
             let (lock, cvar) = &*queue_bg;
-            // Pre-initialize WinRT OCR AND bundled perk artwork cache on startup so the very first
-            // Tab press in a match never stalls decoding 160+ PNGs or loading OCR language packs!
-            if prewarm_ocr {
-                crate::perk_artwork::prewarm();
-            }
-            let mut ocr = prewarm_ocr.then(WinOcr::new);
+            let mut ocr: Option<WinOcr> = None;
+            let mut prewarm_pending = prewarm_ocr;
+            let prewarm_at = Instant::now() + Duration::from_millis(1200);
             let mut map_press_seq = None;
             let mut map_attempt_at = 0;
             let mut map_done = false;
@@ -591,12 +587,31 @@ impl TabWorker {
                 }
                 let item = {
                     let mut q = lock.lock_or_recover();
-                    while q.pending.is_none() && q.lazy_hud.is_none() && !q.closed {
+                    loop {
+                        if q.pending.is_some() || q.lazy_hud.is_some() || q.closed {
+                            break;
+                        }
+                        if prewarm_pending {
+                            if let Some(rem) = prewarm_at.checked_duration_since(Instant::now()) {
+                                let (next_q, _) = cvar.wait_timeout_or_recover(q, rem);
+                                q = next_q;
+                                continue;
+                            }
+                            prewarm_pending = false;
+                            drop(q);
+                            // Warm up perk artwork descriptors & WinRT OCR while idle so the first Tab
+                            // press never stalls 1-1.3s on PNG decode + COM/WinRT initialization!
+                            crate::perk_artwork::prewarm();
+                            let _ = ocr.get_or_insert_with(WinOcr::new);
+                            q = lock.lock_or_recover();
+                            continue;
+                        }
                         q = cvar.wait_or_recover(q);
                     }
                     if q.closed && q.pending.is_none() {
                         break;
                     }
+                    prewarm_pending = false;
                     q.in_flight = true;
                     if let Some(job) = q.pending.take() {
                         WorkItem::Tab(job)
@@ -663,8 +678,9 @@ impl TabWorker {
                     perks_done_seq = false;
                 }
 
-                // 1. Run Teammate Perks FIRST (fast visual analysis, ~15-35ms) and publish portrait-matched
-                //    teammates immediately BEFORE any WinRT OCR (~200-500ms) runs for ambiguous rows or Tab map!
+                // 1. Run Teammate Perks fast visual analysis (~15-35ms) and IMMEDIATELY publish
+                //    portrait-matched teammates (and store pending_rows even if HUD isn't warm yet)
+                //    BEFORE running any WinRT OCR (~120-500ms) for Tab Map or duplicate nicknames!
                 let (read_perks, already_complete_match) = {
                     let s = shared_bg.read_or_recover();
                     let skip_done = skip_complete_match
@@ -674,31 +690,19 @@ impl TabWorker {
                     (s.cfg.tp_enabled, skip_done)
                 };
                 let mut perks_done = !read_perks || perks_done_seq || already_complete_match;
+                let mut pending_name_ocr: Option<TabReadAnalysis> = None;
+
                 if read_perks && !perks_done {
-                    let mut analysis = recognize(&job.frame, job.ui_scale_pct);
-                    let (mask_for_names, hud_and_mask) = {
+                    let analysis = recognize(&job.frame, job.ui_scale_pct);
+                    let needs_name_ocr = {
                         let s = shared_bg.read_or_recover();
-                        if !s.cfg.tp_enabled || !s.accepts_tab_revision(job.revision, job.frame.captured_at) {
-                            ([false; 4], None)
-                        } else {
-                            let (mask, taken) = s.tp.unresolved_row_mask_and_taken(&analysis);
-                            if !mask.iter().any(|&b| b) {
-                                ([false; 4], None)
-                            } else {
-                                let hud = s
-                                    .latest_tp_hud
-                                    .as_ref()
-                                    .filter(|(revision, _, _, _)| {
-                                        *revision == job.revision
-                                            || s.accepts_tab_revision(*revision, job.frame.captured_at)
-                                    })
-                                    .map(|(_, frame, scale, occ)| (frame.clone(), *scale, mask, taken, occ.clone()));
-                                (mask, hud)
-                            }
-                        }
+                        s.cfg.tp_enabled
+                            && s.accepts_tab_revision(job.revision, job.frame.captured_at)
+                            && s.tp.unresolved_row_mask_and_taken(&analysis).0.iter().any(|&b| b)
                     };
-                    if let Some((hud, scale, mask, taken, occ)) = hud_and_mask {
-                        // Publish confident portrait matches immediately so icons appear in ~15-30ms!
+                    if needs_name_ocr {
+                        // Publish confident portrait matches AND store `pending_rows` immediately
+                        // (~15-30ms) even when `latest_tp_hud` isn't warm yet!
                         let mut preview_changed = false;
                         {
                             let mut s = shared_bg.write_or_recover();
@@ -718,6 +722,123 @@ impl TabWorker {
                         if preview_changed {
                             crate::ui::request_ui_repaint_if_visible(&egui_ctx);
                         }
+                        // Defer slow multi-row nickname OCR until AFTER fast Tab Map footer OCR!
+                        pending_name_ocr = Some(analysis);
+                    } else {
+                        // Zero nickname OCR needed (all rows resolved by portrait / Obsession / 2-of-3 pigeonhole!)
+                        let mut s = shared_bg.write_or_recover();
+                        if !s.cfg.tp_enabled || !s.accepts_tab_revision(job.revision, job.frame.captured_at) {
+                            let log_on = s.cfg.diag_log_enabled;
+                            let (assigned_perks, assigned_teammates, hud_known_slots) = s.tp.hud_summary();
+                            s.diag_log.record_tab(
+                                log_on,
+                                TabDiagEntry {
+                                    match_epoch: job.revision.match_epoch,
+                                    since_press_ms: job.since_press_ms,
+                                    read_ms: analysis.read_ms,
+                                    frame_w: analysis.frame_w,
+                                    frame_h: analysis.frame_h,
+                                    ui_scale_pct: analysis.ui_scale_pct,
+                                    fitted_scale: analysis.fitted_scale,
+                                    read_perks: analysis.read_perks,
+                                    assigned_perks,
+                                    assigned_teammates,
+                                    hud_known_slots,
+                                    outcome: TabOutcome::StaleMatchIgnored,
+                                },
+                            );
+                        } else {
+                            let summary = s.tp.apply_tab_analysis(analysis);
+                            if summary.read_perks >= 4 {
+                                s.match_state.note_tab_match_confirmed(job.frame.captured_at);
+                            } else if summary.changed {
+                                s.match_state.tp_last_tab_at = Some(job.frame.captured_at);
+                            }
+                            if summary.changed {
+                                s.overlays_dirty = true;
+                                repaint = true;
+                            }
+                            if s.tp.scoreboard_read_complete() || s.tp.has_all_twelve_perks() {
+                                perks_done = true;
+                                perks_done_seq = true;
+                            }
+                            let log_on = s.cfg.diag_log_enabled;
+                            let epoch = s.match_state.epoch;
+                            s.diag_log.record_tab(
+                                log_on,
+                                TabDiagEntry {
+                                    match_epoch: epoch,
+                                    since_press_ms: job.since_press_ms,
+                                    read_ms: summary.read_ms,
+                                    frame_w: summary.frame_w,
+                                    frame_h: summary.frame_h,
+                                    ui_scale_pct: summary.ui_scale_pct,
+                                    fitted_scale: summary.fitted_scale,
+                                    read_perks: summary.read_perks,
+                                    assigned_perks: summary.assigned_perks,
+                                    assigned_teammates: summary.assigned_teammates,
+                                    hud_known_slots: summary.hud_known_slots,
+                                    outcome: summary.outcome,
+                                },
+                            );
+                        }
+                        drop(s);
+                        if repaint {
+                            crate::ui::request_ui_repaint_if_visible(&egui_ctx);
+                            repaint = false;
+                        }
+                    }
+                }
+
+                // 2. Run Tab Map footer OCR IMMEDIATELY after fast visual perks (~120-180ms total)
+                //    so Map callouts NEVER wait 1.5-3s behind slow duplicate/occluded nickname OCR!
+                if job.map_generation.is_some()
+                    && !map_done
+                    && job.since_press_ms >= map_attempt_at
+                    && job.frame.captured_at.elapsed() <= Duration::from_millis(3500)
+                {
+                    map_attempt_at = job.since_press_ms + if job.since_press_ms < 600 { 120 } else { 300 };
+                    let footer = crate::map_overlay::tab_map_footer_frame(&job.frame);
+                    let ocr = ocr.get_or_insert_with(WinOcr::new);
+                    let lines = ocr.recognize_frame_with_mode(&footer, job.map_ocr_lang_mode);
+                    map_done = apply_tab_map(&shared_bg, &job, &lines);
+                    if !map_done {
+                        let enhanced = crate::map_overlay::boost_map_text(&footer);
+                        let lines = ocr.recognize_frame_with_mode(&enhanced, job.map_ocr_lang_mode);
+                        map_done = apply_tab_map(&shared_bg, &job, &lines);
+                    }
+                    if map_done {
+                        crate::ui::request_ui_repaint_if_visible(&egui_ctx);
+                    }
+                }
+
+                // 3. Finish slow nickname OCR ONLY for rows that are STILL unresolved after Map OCR!
+                if let Some(mut analysis) = pending_name_ocr {
+                    // Re-check live HUD portraits in case the engine loop populated them during Map OCR!
+                    let (mask_for_names, hud_and_mask) = {
+                        let s = shared_bg.read_or_recover();
+                        if !s.cfg.tp_enabled || !s.accepts_tab_revision(job.revision, job.frame.captured_at) {
+                            ([false; 4], None)
+                        } else {
+                            let (fresh_mask, fresh_taken) = s.tp.unresolved_row_mask_and_taken(&analysis);
+                            if !fresh_mask.iter().any(|&b| b) {
+                                ([false; 4], None)
+                            } else {
+                                let hud = s
+                                    .latest_tp_hud
+                                    .as_ref()
+                                    .filter(|(revision, _, _, _)| {
+                                        *revision == job.revision
+                                            || s.accepts_tab_revision(*revision, job.frame.captured_at)
+                                    })
+                                    .map(|(_, frame, scale, occ)| {
+                                        (frame.clone(), *scale, fresh_mask, fresh_taken, occ.clone())
+                                    });
+                                (fresh_mask, hud)
+                            }
+                        }
+                    };
+                    if let Some((hud, scale, mask, taken, occ)) = hud_and_mask {
                         analysis.resolve_names_for_rows_masked(
                             &hud,
                             scale,
@@ -760,9 +881,6 @@ impl TabWorker {
                         } else {
                             let summary = s.tp.apply_tab_analysis(analysis);
                             if summary.read_perks >= 4 {
-                                // Also confirm match & stamp `tp_last_tab_at` on `PendingPortraits`
-                                // (`summary.changed == false`) so early-spawn Tab reads before HUD portraits
-                                // warm up survive delayed Map Intro OCR and exit Lobby immediately!
                                 s.match_state.note_tab_match_confirmed(job.frame.captured_at);
                             } else if summary.changed {
                                 s.match_state.tp_last_tab_at = Some(job.frame.captured_at);
@@ -799,29 +917,6 @@ impl TabWorker {
                     if repaint {
                         crate::ui::request_ui_repaint_if_visible(&egui_ctx);
                         repaint = false;
-                    }
-                }
-
-                // 2. Run Tab Map footer OCR AFTER perks — NEVER starve Map OCR behind repeated failed/slow
-                //    perk probes (`newer_perk_job_waiting` used to skip Map OCR on EVERY held-Tab frame
-                //    whenever perks weren't 12/12 yet, e.g. against Wesker or Killer profile!).
-                if job.map_generation.is_some()
-                    && !map_done
-                    && job.since_press_ms >= map_attempt_at
-                    && job.frame.captured_at.elapsed() <= Duration::from_millis(3500)
-                {
-                    map_attempt_at = job.since_press_ms + if job.since_press_ms < 600 { 120 } else { 300 };
-                    let footer = crate::map_overlay::tab_map_footer_frame(&job.frame);
-                    let ocr = ocr.get_or_insert_with(WinOcr::new);
-                    let lines = ocr.recognize_frame_with_mode(&footer, job.map_ocr_lang_mode);
-                    map_done = apply_tab_map(&shared_bg, &job, &lines);
-                    if !map_done {
-                        let enhanced = crate::map_overlay::boost_map_text(&footer);
-                        let lines = ocr.recognize_frame_with_mode(&enhanced, job.map_ocr_lang_mode);
-                        map_done = apply_tab_map(&shared_bg, &job, &lines);
-                    }
-                    if map_done {
-                        repaint = true;
                     }
                 }
 

@@ -1,10 +1,7 @@
 //! Poison-safe synchronization helpers so a panic in any auxiliary worker thread
 //! can never trigger a cascading `.lock().unwrap()` crash in the UI or engine loop.
 
-use std::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
-#[cfg(test)]
-use std::sync::WaitTimeoutResult;
-#[cfg(test)]
+use std::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, WaitTimeoutResult};
 use std::time::Duration;
 
 pub(crate) trait MutexExt<T> {
@@ -38,7 +35,6 @@ impl<T> RwLockExt<T> for RwLock<T> {
 
 pub(crate) trait CondvarExt {
     fn wait_or_recover<'a, T>(&self, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T>;
-    #[cfg(test)]
     fn wait_timeout_or_recover<'a, T>(
         &self,
         guard: MutexGuard<'a, T>,
@@ -52,7 +48,6 @@ impl CondvarExt for Condvar {
         self.wait(guard).unwrap_or_else(|e| e.into_inner())
     }
 
-    #[cfg(test)]
     #[inline]
     fn wait_timeout_or_recover<'a, T>(
         &self,

@@ -334,12 +334,12 @@ fn native_d3d11_dcomp_pipeline_initializes_and_renders_wallpaper() {
         renderer.ctx.Unmap(&staging, 0);
     }
 
-    // Verify uncapped 2-buffer zero-wait FLIP_DISCARD swapchain is active on Win10/11.
+    // Verify uncapped 2-buffer zero-wait FLIP_SEQUENTIAL swapchain (required for Present1 DirtyRects) is active.
     let desc = unsafe { renderer.swap_chain.GetDesc1() }.expect("GetDesc1");
     assert_eq!(desc.BufferCount, 2, "expected strictly 2-buffer swapchain");
     assert_eq!(
-        desc.SwapEffect, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-        "expected FLIP_DISCARD immediate mailbox swapchain"
+        desc.SwapEffect, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        "expected FLIP_SEQUENTIAL swapchain for Present1 dirty rects"
     );
     assert_eq!(desc.Flags, 0, "expected zero-wait swapchain flags");
 }
@@ -461,4 +461,151 @@ fn blur_cluster_merging_keeps_distant_overlays_separate_and_merges_adjacent_card
         cluster_area < full_area * 0.20,
         "clustered Kawase area ({cluster_area:.0}) must skip >80% of empty full-bbox pixels ({full_area:.0})"
     );
+}
+
+#[test]
+fn dirty_present_and_wgc_copy_boxes_render_cleanly_without_ghost_pixels() {
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_USAGE_STAGING,
+    };
+    // 1. Verify per-cluster WGC copy boxes skip >65% of full 1080p VRAM copy bandwidth on typical layouts.
+    let dbd = Source {
+        kind: SourceKind::Window,
+        id: "1".into(),
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1080,
+        client: [0, 0, 1920, 1080],
+        win_rect: [0, 0, 1920, 1080],
+        wallpaper: None,
+    };
+    let gameplay_surfaces = vec![
+        Surface { x: 20, y: 490, w: 96, h: 72, r: 12 },
+        Surface { x: 20, y: 576, w: 96, h: 72, r: 12 },
+        Surface { x: 20, y: 662, w: 96, h: 72, r: 12 },
+        Surface { x: 760, y: 24, w: 400, h: 96, r: 16 },
+        Surface { x: 1620, y: 590, w: 220, h: 96, r: 14 },
+    ];
+    let boxes = compute_wgc_copy_boxes(&gameplay_surfaces, &dbd, 1920, 1080, 96)
+        .expect("distant overlays must produce partial WGC copy boxes");
+    assert_eq!(boxes.len(), 3, "3 stacked perk cards merge into 1 cluster + Pablo + Hex = 3 boxes");
+    let copied: u64 = boxes
+        .iter()
+        .map(|b| u64::from(b.right - b.left) * u64::from(b.bottom - b.top))
+        .sum();
+    assert!(
+        copied * 100 < 1920 * 1080 * 40,
+        "partial WGC boxes ({copied} px) must copy <40% of 1080p frame"
+    );
+    // Large overlay covering >=45% of screen falls back cleanly to single full copy (`None`).
+    let huge = vec![Surface { x: 200, y: 100, w: 1500, h: 860, r: 16 }];
+    assert!(compute_wgc_copy_boxes(&huge, &dbd, 1920, 1080, 96).is_none());
+
+    // 2. Real D3D11 + DirectComposition GPU verification of ClearView + Present1 DirtyRects
+    //    followed by surface movement (zero stale ghost pixels left in old position!).
+    let _com = ComGuard::init_mta();
+    let mut renderer = NativeOpticalRenderer::create().expect("init D3D11");
+    assert!(
+        renderer.supports_dirty_present,
+        "FLIP_SEQUENTIAL composition swapchain must enable Present1 dirty rects"
+    );
+    let (bw, bh) = (560u32, 280u32);
+    let mut bgra = vec![0u8; (bw * bh * 4) as usize];
+    for px in bgra.chunks_exact_mut(4) {
+        px.copy_from_slice(&[200, 140, 80, 255]);
+    }
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: bw,
+        Height: bh,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let init = D3D11_SUBRESOURCE_DATA {
+        pSysMem: bgra.as_ptr().cast(),
+        SysMemPitch: bw * 4,
+        SysMemSlicePitch: 0,
+    };
+    let mut tex = None;
+    unsafe { renderer.device.CreateTexture2D(&desc, Some(&init), Some(&mut tex)) }.unwrap();
+    let tex = tex.unwrap();
+    let mut srv = None;
+    unsafe { renderer.device.CreateShaderResourceView(&tex, None, Some(&mut srv)) }.unwrap();
+    let srv = srv.unwrap();
+
+    renderer.win_x = 0;
+    renderer.win_y = 0;
+    renderer.win_w = bw as i32;
+    renderer.win_h = bh as i32;
+    renderer.ensure_swapchain_size(bw, bh).unwrap();
+    let uv = [0.0, 0.0, 1.0, 1.0];
+
+    let initial = [
+        Surface { x: 10, y: 10, w: 120, h: 60, r: 12 },
+        Surface { x: 420, y: 200, w: 120, h: 60, r: 12 },
+    ];
+    // Render buffer_count + 2 frames: first 2 do full clear, next 2 exercise live ClearView + Present1 DirtyRects!
+    for _ in 0..(renderer.buffer_count + 2) {
+        renderer
+            .render_frame(srv.clone(), bw, bh, &initial, uv, OpticalMaterial::default())
+            .expect("initial & dirty-rect Present1 frames succeed");
+    }
+    assert_eq!(renderer.full_clear_frames, 0);
+    assert!(renderer.supports_dirty_present, "Present1 dirty rects must succeed on FLIP_SEQUENTIAL");
+
+    // Move surface #2 to a brand-new position and render across both flip buffers.
+    let moved = [
+        Surface { x: 10, y: 10, w: 120, h: 60, r: 12 },
+        Surface { x: 240, y: 20, w: 120, h: 60, r: 12 },
+    ];
+    for _ in 0..(renderer.buffer_count + 1) {
+        renderer
+            .render_frame(srv.clone(), bw, bh, &moved, uv, OpticalMaterial::default())
+            .expect("post-move frames succeed");
+    }
+
+    let back: ID3D11Texture2D = unsafe { renderer.swap_chain.GetBuffer(0) }.unwrap();
+    let st_desc = D3D11_TEXTURE2D_DESC {
+        Width: bw,
+        Height: bh,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+    };
+    let mut staging = None;
+    unsafe { renderer.device.CreateTexture2D(&st_desc, None, Some(&mut staging)) }.unwrap();
+    let staging = staging.unwrap();
+    unsafe {
+        renderer.ctx.CopyResource(&staging, &back);
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        renderer.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+        let pitch = m.RowPitch as usize;
+        let ptr = m.pData.cast::<u8>();
+        let px_at = |x: usize, y: usize| -> [u8; 4] {
+            let p = ptr.add(y * pitch + x * 4);
+            [*p, *p.add(1), *p.add(2), *p.add(3)]
+        };
+        // New position of surface #2 (center at x=300, y=50) must be opaque glass.
+        assert!(px_at(300, 50)[3] > 200, "moved surface must render cleanly: {:?}", px_at(300, 50));
+        // Old position of surface #2 (center at x=480, y=230) must be 100% cleared transparent!
+        assert_eq!(
+            px_at(480, 230),
+            [0, 0, 0, 0],
+            "old surface position must have ZERO stale ghost pixels after move"
+        );
+        // Untouched middle gap (x=280, y=150) must remain 100% transparent!
+        assert_eq!(px_at(280, 150), [0, 0, 0, 0]);
+        renderer.ctx.Unmap(&staging, 0);
+    }
 }

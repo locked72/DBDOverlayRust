@@ -131,9 +131,19 @@ pub(super) fn enhance_hud_name_for_ocr(region: &Frame, thresh_delta: u8) -> Fram
             let bg_u = row_up[i].max(row_up[i + 1]).max(row_up[i + 2]);
             let bg_d = row_dn[i].max(row_dn[i + 1]).max(row_dn[i + 2]);
             let bg_ref = bg_u.min(bg_d);
-            let is_ink = max_c.saturating_sub(min_c) <= 78
+            let bg_u_r = row_up[i + 2];
+            let bg_d_r = row_dn[i + 2];
+            let bg_r_ref = bg_u_r.min(bg_d_r);
+            let is_white_ink = max_c.saturating_sub(min_c) <= 78
                 && ((min_c >= 122 && min_c >= bg_ref.saturating_add(thresh_delta / 2))
                     || (min_c >= 90 && min_c >= bg_u.saturating_add(thresh_delta) && min_c >= bg_d.saturating_add(thresh_delta)));
+            // Also preserve bright crimson Dying/Hooked HUD nicknames (e.g. red `x_killa` when downed)
+            // so WinRT OCR reads them on the first pass instead of falling through 5+ slow fallbacks!
+            let is_red_ink = r >= 135
+                && r.saturating_sub(g.max(b)) >= 45
+                && ((r >= 165 && r >= bg_r_ref.saturating_add(thresh_delta / 2))
+                    || (r >= bg_u_r.saturating_add(thresh_delta) && r >= bg_d_r.saturating_add(thresh_delta)));
+            let is_ink = is_white_ink || is_red_ink;
             if is_ink {
                 let di = ((y + pad_y) * out_w + (x + pad_x)) * 4;
                 out[di] = 0;
@@ -377,16 +387,22 @@ pub(super) fn read_hud_nick_lines(region: &Frame, ocr: &WinOcr) -> Vec<String> {
     let has_usable = |lines: &[String]| {
         lines.iter().any(|l| normalize_ocr_nick(l).chars().count() >= 3)
     };
-    // Compute strip mean luma to decide whether bright snow/sky enhancer should run early!
+    // Compute strip mean luma & red-text density to choose the fastest winning enhancer first!
     let mut luma_sum = 0u64;
     let mut luma_cnt = 0u64;
+    let mut red_text_px = 0u32;
     for row in region.rows().step_by(2) {
         for px in row.chunks_exact(4).step_by(2) {
-            luma_sum += (u64::from(px[0]) * 29 + u64::from(px[1]) * 150 + u64::from(px[2]) * 77) >> 8;
+            let (b, g, r) = (px[0], px[1], px[2]);
+            luma_sum += (u64::from(b) * 29 + u64::from(g) * 150 + u64::from(r) * 77) >> 8;
             luma_cnt += 1;
+            if r >= 145 && r.saturating_sub(g.max(b)) >= 55 {
+                red_text_px += 1;
+            }
         }
     }
     let mean_luma = (luma_sum / luma_cnt.max(1)) as u8;
+    let likely_red_nick = red_text_px >= 12;
 
     let mut out = Vec::new();
     let push_unique = |dst: &mut Vec<String>, src: Vec<String>| {
@@ -396,6 +412,18 @@ pub(super) fn read_hud_nick_lines(region: &Frame, ocr: &WinOcr) -> Vec<String> {
             }
         }
     };
+
+    if likely_red_nick {
+        // Dying/Hooked bright crimson nickname: isolated black-on-white mask reads on pass 1 (~60ms)
+        // instead of wasting 1.5-2.5s falling through white-only text masks!
+        let enhanced = enhance_hud_name_for_ocr(region, 16);
+        if enhanced.is_valid() {
+            push_unique(&mut out, ocr.recognize_prepared_with_mode(&enhanced, 1));
+            if has_usable(&out) {
+                return out;
+            }
+        }
+    }
 
     if mean_luma >= 125 {
         // Bright background (Ormond snow / sunlit sand): snow-shadow enhancer first (single-pass OCR!).
@@ -413,7 +441,8 @@ pub(super) fn read_hud_nick_lines(region: &Frame, ocr: &WinOcr) -> Vec<String> {
     let scaled = resize_bgra(region, region.width.saturating_mul(2), region.height.saturating_mul(2));
     push_unique(&mut out, ocr.recognize_frame_with_mode(&scaled, 1));
     if !has_usable(&out) {
-        for delta in [16u8, 24u8] {
+        let deltas: &[u8] = if likely_red_nick { &[24u8] } else { &[16u8, 24u8] };
+        for &delta in deltas {
             let enhanced = enhance_hud_name_for_ocr(region, delta);
             if enhanced.is_valid() {
                 push_unique(&mut out, ocr.recognize_prepared_with_mode(&enhanced, 1));
@@ -1248,9 +1277,11 @@ impl TeammatePerksState {
     /// Pure shared slot-assignment solver used identically by both `assign_pending_rows` and
     /// `unresolved_row_mask_and_taken` so portrait matching, Obsession anchoring, injured fallback,
     /// and 2-of-3 pigeonhole resolution can never drift!
-    /// When `allow_unanchored_pigeonhole == false` (OCR pre-masking), 2-of-3 pigeonhole only fires
-    /// if an explicit anchor (Obsession or Name OCR) disambiguated the duplicate pair — ensuring
-    /// unanchored ambiguous rows still request OCR confirmation.
+    /// When `allow_unanchored_pigeonhole == false` (OCR pre-masking), 2-of-3 pigeonhole fires
+    /// whenever all 3 teammates have distinct portraits (`!any_ambiguous`, e.g. 1 occluded/Dying
+    /// HUD slot with 2 unique portraits already matched -> 0 ms OCR!) OR when an explicit anchor
+    /// (Obsession or Name OCR) disambiguated a duplicate pair — ensuring unanchored duplicate
+    /// pairs still request OCR confirmation.
     pub(super) fn solve_row_assignments(
         &self,
         rows: &[TabRow],
@@ -1378,13 +1409,14 @@ impl TeammatePerksState {
         }
         // With the local player identified and two distinct owners confirmed (via unique/injured
         // portrait, nickname OCR, or Obsession claws), the 3rd remaining teammate is uniquely determined!
-        if (allow_unanchored_pigeonhole || has_explicit_anchor)
+        let any_ambiguous = rows.iter().any(|r| r.portrait_ambiguous);
+        if (allow_unanchored_pigeonhole || has_explicit_anchor || !any_ambiguous)
             && rows.len() == 3
             && slots[..3].iter().flatten().count() == 2
         {
             let row = slots[..3].iter().position(Option::is_none).unwrap();
             let hud = (1..=3).find(|&j| !slots.contains(&Some(j))).unwrap();
-            if (self.hud_occluded[hud] || raw_scores[row][hud] >= 0.30)
+            if (self.hud_occluded[hud] || !self.hud_portraits[hud].is_empty() || raw_scores[row][hud] >= 0.30)
                 && rows.iter().enumerate().all(|(i, r)| {
                     i == row
                         || ((r.name_slot.is_some() || obsession_anchor[i].is_some() || !still_ambiguous[i])
