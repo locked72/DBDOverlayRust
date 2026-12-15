@@ -1,0 +1,381 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::*;
+
+
+#[test]
+fn game_detection_excludes_utilities_whose_names_contain_the_game_title() {
+    for game in ["DeadByDaylight.exe", "DeadByDaylight-Win64-Shipping.exe",
+                 "DEADBYDAYLIGHT-EGS-SHIPPING.EXE", "DeadByDaylight-WinGDK-Shipping.exe"] {
+        assert!(is_dbd_process_name(game));
+    }
+    for other in ["MyDeadByDaylightOverlay.exe", "DeadByDaylightHelper.exe",
+                  "DeadByDaylight-Settings.exe", "DeadByDaylight-Win64-Shipping.exe.bak"] {
+        assert!(!is_dbd_process_name(other));
+    }
+}
+
+fn make_patterned_frame(width: u32, height: u32) -> Frame {
+    let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
+    for y in 0..height {
+        let row = (y as usize) * (width as usize) * 4;
+        for x in 0..width {
+            let i = row + (x as usize) * 4;
+            bgra[i] = (x & 0xFF) as u8;
+            bgra[i + 1] = (y & 0xFF) as u8;
+            bgra[i + 2] = ((x.wrapping_mul(3) ^ y.wrapping_mul(7)) & 0xFF) as u8;
+            bgra[i + 3] = 255;
+        }
+    }
+    Frame::from_bgra(width, height, bgra)
+}
+
+#[test]
+fn viewport_removes_confirmed_bars_and_preserves_negative_desktop_origin() {
+    let raster = |w, h, left, top, width, height| {
+        let mut f = Frame::from_bgra_at(w, h, vec![0; (w * h * 4) as usize], -3440, 120, Instant::now());
+        for y in top..top + height {
+            for x in left..left + width {
+                f.bgra_mut()[((y * w + x) * 4) as usize] = 48;
+            }
+        }
+        f
+    };
+    let pillarbox = raster(344, 144, 44, 0, 256, 144).into_game_view();
+    assert_eq!((pillarbox.origin_x, pillarbox.origin_y, pillarbox.width, pillarbox.height),
+        (-3396, 120, 256, 144));
+    let letterbox = raster(160, 120, 0, 15, 160, 90).into_game_view();
+    assert_eq!((letterbox.origin_x, letterbox.origin_y, letterbox.width, letterbox.height),
+        (-3440, 135, 160, 90));
+    let wide_hud = raster(344, 144, 0, 0, 344, 144).into_game_view();
+    assert_eq!((wide_hud.width, wide_hud.height), (344, 144));
+    let roi = recent_roi(&wide_hud, -3420, 140, 80, 50).unwrap();
+    assert_eq!((roi.origin_x, roi.origin_y, roi.width, roi.height), (-3420, 140, 80, 50));
+}
+
+#[test]
+fn physical_capture_geometry_keeps_rois_inside_each_supported_viewport() {
+    for (width, height) in [(1280, 720), (1280, 1024), (1600, 900),
+        (1920, 1080), (1920, 1200), (2560, 1440), (2560, 1600),
+        (3440, 1440), (3840, 2160)]
+    {
+        let (fitted_w, fitted_h) = ((height * 16 + 4) / 9, (width * 9 + 8) / 16);
+        let active_w = width.min(fitted_w);
+        let active_h = height.min(fitted_h);
+        let (left, top) = ((width - active_w) / 2, (height - active_h) / 2);
+        let mut bgra = vec![0; (width * height * 4) as usize];
+        for y in top..top + active_h {
+            let offset = ((y * width + left) * 4) as usize;
+            bgra[offset..offset + (active_w * 4) as usize].fill(48);
+        }
+        let frame = Frame::from_bgra_at(width as u32, height as u32, bgra, -3800, 120, Instant::now());
+        let view = frame.into_game_view();
+        assert_eq!(
+            (view.origin_x, view.origin_y, view.width, view.height),
+            (-3800 + left, 120 + top, active_w as u32, active_h as u32),
+            "{width}×{height}"
+        );
+        let (x, y, w, h) = crate::map_overlay::map_intro_region(active_w, active_h);
+        assert!(view.crop(x, y, w, h).is_valid());
+        let hex_width = crate::hex_tracker::hex_strip_width(active_w, active_h);
+        assert!(view.crop(active_w - hex_width, 0, hex_width, active_h).is_valid());
+    }
+}
+
+#[test]
+fn cached_dxgi_frame_and_roi_reads_share_buffer_without_full_clones() {
+    let mut cap = ScreenCapturer {
+        device: None,
+        context: None,
+        dupl: None,
+        gpu_shadow: None,
+        gpu_shadow_at: None,
+        gpu_shadow_verified_at: None,
+        gpu_shadow_seq: 0,
+        last_live_present_at: None,
+        consecutive_timeouts: 0,
+        watchdog_resets: 0,
+        bounds_mismatch_streak: 0,
+        last_watchdog_reset: Instant::now(),
+        present_seq: 0,
+        staging: None,
+        staging_w: 0,
+        staging_h: 0,
+        staging_fmt: 0,
+        hud_staging: None,
+        full_bgra_pool: Vec::new(),
+        roi_bgra_pool: Vec::new(),
+        using_dxgi: false,
+        last_dxgi_retry: Instant::now(),
+        dxgi_init_failures: 0,
+        dxgi_access_lost_streak: 0,
+        last_frame: None,
+        output: None,
+        client_needs_gdi: false,
+    };
+    let mut source = make_patterned_frame(1920, 1080);
+    source.present_seq = 42;
+    let returned = cap.cache_dxgi_frame(source);
+    let reused = cap.reuse_cached_dxgi_frame().expect("cached frame within 2.5s");
+    let hud_roi = cap.capture_rect(0, 0, 691, 1080);
+    let end_roi = cap.capture_rect(1344, 885, 576, 195);
+    let nested_horn = hud_roi.crop(56, 382, 144, 144);
+    let full_tab = cap.capture_rect(0, 0, 1920, 1080);
+    assert_eq!(nested_horn.present_seq, 42, "Frame::crop must preserve present_seq");
+
+    assert!(
+        returned.shares_pixel_buffer(&reused),
+        "caching and reusing DXGI frame must share backing pixel buffer without cloning"
+    );
+    assert!(
+        returned.shares_pixel_buffer(&hud_roi)
+            && returned.shares_pixel_buffer(&end_roi)
+            && returned.shares_pixel_buffer(&nested_horn)
+            && returned.shares_pixel_buffer(&full_tab),
+        "ROI, nested crop, and full-window reads from cached frame must share backing pixel buffer"
+    );
+    assert_eq!(end_roi.pixel_bgr(17, 23), returned.pixel_bgr(1344 + 17, 885 + 23));
+    assert_eq!(nested_horn.pixel_bgr(11, 29), returned.pixel_bgr(56 + 11, 382 + 29));
+    let end_contig = end_roi.contiguous_bgra();
+    assert_eq!(end_contig.len(), 576 * 195 * 4);
+    let px_off = (23 * 576 + 17) * 4;
+    assert_eq!(
+        (end_contig[px_off], end_contig[px_off + 1], end_contig[px_off + 2]),
+        end_roi.pixel_bgr(17, 23)
+    );
+
+    // Verify live GDI fallback + live ScreenCapturer (DXGI or GDI) also return valid frames & ROIs.
+    let gdi_roi = capture_gdi_rect(0, 0, 160, 90);
+    assert!(gdi_roi.is_valid() && gdi_roi.width == 160 && gdi_roi.height == 90);
+    let gdi_sub = gdi_roi.crop(12, 10, 48, 32);
+    assert!(gdi_roi.shares_pixel_buffer(&gdi_sub));
+    assert_eq!(gdi_sub.pixel_bgr(5, 7), gdi_roi.pixel_bgr(17, 17));
+
+    let mut live = ScreenCapturer::new();
+    let live_full = live.capture_desktop();
+    assert!(live_full.is_valid());
+    let live_roi = live.capture_rect(10, 14, 128, 96);
+    assert!(live_roi.is_valid() && live_roi.width == 128 && live_roi.height == 96);
+    if live_roi.shares_pixel_buffer(&live_full) {
+        assert_eq!(live_roi.pixel_bgr(9, 13), live_full.pixel_bgr(19, 27));
+    }
+    let mut strips = ScreenCapturer::new();
+    let hud = (0..3).find_map(|_| {
+        let frame = strips.capture_hud_strip(10, 14, 128, 96);
+        frame.is_valid().then_some(frame)
+    });
+    if let Some(hud) = hud {
+        assert_eq!((hud.origin_x, hud.origin_y, hud.width, hud.height), (10, 14, 128, 96));
+        assert_eq!(hud.contiguous_bgra().len(), 128 * 96 * 4);
+    } else {
+        // Some noninteractive Windows sessions produce no DXGI desktop presents.
+        assert!(strips.using_dxgi);
+    }
+}
+
+#[test]
+fn benchmark_frame_copy_1080p_and_1440p() {
+    use std::hint::black_box;
+    for &(label, w, h) in &[("1080p", 1920u32, 1080u32), ("1440p", 2560u32, 1440u32)] {
+        let base = make_patterned_frame(w, h);
+        let mut cap = ScreenCapturer {
+            device: None,
+            context: None,
+            dupl: None,
+            gpu_shadow: None,
+            gpu_shadow_at: None,
+            gpu_shadow_verified_at: None,
+            gpu_shadow_seq: 0,
+            last_live_present_at: None,
+            consecutive_timeouts: 0,
+            watchdog_resets: 0,
+            bounds_mismatch_streak: 0,
+            last_watchdog_reset: Instant::now(),
+            present_seq: 0,
+            staging: None,
+            staging_w: 0,
+            staging_h: 0,
+            staging_fmt: 0,
+            hud_staging: None,
+            full_bgra_pool: Vec::new(),
+            roi_bgra_pool: Vec::new(),
+            using_dxgi: false,
+            last_dxgi_retry: Instant::now(),
+            dxgi_init_failures: 0,
+            dxgi_access_lost_streak: 0,
+            last_frame: None,
+            output: None,
+            client_needs_gdi: false,
+        };
+
+        let hud_w = ((w as f32 * 0.36).round() as i32).max(320);
+        let map_y = (h as f32 * 0.66) as i32;
+        let map_w = (w as f32 * 0.56) as i32;
+        let map_h = (h as f32 * 0.32) as i32;
+        let end_x = (w as f32 * 0.70) as i32;
+        let end_y = (h as f32 * 0.82) as i32;
+        let end_w = w as i32 - end_x;
+        let end_h = h as i32 - end_y;
+
+        // Warmup
+        for _ in 0..15 {
+            let fresh = Frame { captured_at: Instant::now(), ..base.clone() };
+            let out = cap.cache_dxgi_frame(fresh);
+            let hud = cap.capture_rect(0, 0, hud_w, h as i32);
+            let map = cap.capture_rect(0, map_y, map_w, map_h);
+            let end = cap.capture_rect(end_x, end_y, end_w, end_h);
+            black_box((out.pixel_bgr(10, 10), hud.pixel_bgr(5, 5), map.pixel_bgr(5, 5), end.pixel_bgr(5, 5)));
+        }
+
+        let iters = 200u32;
+        // Pre-build fresh input frames outside the timed region so we measure ONLY cache + ROI/reuse overhead!
+        let mut tick_us_sum = 0.0f64;
+        let mut full_us_sum = 0.0f64;
+        let mut reuse_us_sum = 0.0f64;
+
+        for _ in 0..iters {
+            let fresh_a = Frame { captured_at: Instant::now(), ..base.clone() };
+            let t0 = Instant::now();
+            let out = cap.cache_dxgi_frame(fresh_a);
+            let hud = cap.capture_rect(0, 0, hud_w, h as i32);
+            let map = cap.capture_rect(0, map_y, map_w, map_h);
+            let end = cap.capture_rect(end_x, end_y, end_w, end_h);
+            let horn = hud.crop(56, 382, 144, 144);
+            black_box((
+                out.pixel_bgr(10, 10),
+                hud.pixel_bgr(120, 450),
+                map.pixel_bgr(60, 40),
+                end.pixel_bgr(30, 20),
+                horn.pixel_bgr(72, 72),
+            ));
+            tick_us_sum += t0.elapsed().as_secs_f64() * 1_000_000.0;
+
+            let fresh_b = Frame { captured_at: Instant::now(), ..base.clone() };
+            let t1 = Instant::now();
+            let out_b = cap.cache_dxgi_frame(fresh_b);
+            let pablo_full = cap.capture_rect(0, 0, w as i32, h as i32);
+            let tab_full = cap.capture_rect(0, 0, w as i32, h as i32);
+            black_box((
+                out_b.pixel_bgr(0, 0),
+                pablo_full.pixel_bgr(w / 2, h / 2),
+                tab_full.pixel_bgr(744, 255),
+            ));
+            full_us_sum += t1.elapsed().as_secs_f64() * 1_000_000.0;
+
+            let t2 = Instant::now();
+            let reused = cap.reuse_cached_dxgi_frame().unwrap();
+            let small = reused.crop(56, 382, 144, 144);
+            black_box(small.pixel_bgr(20, 20));
+            reuse_us_sum += t2.elapsed().as_secs_f64() * 1_000_000.0;
+        }
+
+        println!(
+            "BENCH_{label} ({w}x{h}): cache+3ROIs={:.2} us/iter | cache+Pablo+Tab={:.2} us/iter | timeout_reuse+horn={:.2} us/iter",
+            tick_us_sum / iters as f64,
+            full_us_sum / iters as f64,
+            reuse_us_sum / iters as f64,
+        );
+    }
+}
+
+#[test]
+fn lifted_reshade_black_bars_are_trimmed_by_into_game_view() {
+    // 2560x1080 (21:9) with ReShade lifted-black pillarboxes RGB=(28, 26, 30) around a 1920x1080 gameplay center
+    let (w, h) = (2560u32, 1080u32);
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            if x < 320 || x >= 2240 {
+                bgra[i] = 30;
+                bgra[i + 1] = 26;
+                bgra[i + 2] = 28;
+                bgra[i + 3] = 255;
+            } else {
+                bgra[i] = 70;
+                bgra[i + 1] = 95;
+                bgra[i + 2] = 110;
+                bgra[i + 3] = 255;
+            }
+        }
+    }
+    let frame = Frame::from_bgra_at(w, h, bgra, 0, 0, Instant::now());
+    let view = frame.into_game_view();
+    assert_eq!((view.width, view.height), (1920, 1080));
+    assert_eq!((view.origin_x, view.origin_y), (320, 0));
+}
+
+#[test]
+fn frame_into_compact_is_zero_copy_for_tight_strip_and_compacts_strided_crop() {
+    let tight = Frame::from_bgra(64, 32, vec![128u8; 64 * 32 * 4]);
+    let ptr_before = Arc::as_ptr(&tight.bgra);
+    let compact_tight = tight.into_compact();
+    assert_eq!(Arc::as_ptr(&compact_tight.bgra), ptr_before, "already-compact frame must be zero-copy");
+
+    let big = Frame::from_bgra(256, 128, vec![42u8; 256 * 128 * 4]);
+    let mut crop = big.crop(16, 8, 64, 32);
+    crop.present_seq = 77;
+    assert_eq!(crop.bgra.len(), 256 * 128 * 4);
+    let compact_crop = crop.into_compact();
+    assert_eq!(compact_crop.width, 64);
+    assert_eq!(compact_crop.height, 32);
+    assert_eq!(compact_crop.stride_bytes, 64 * 4);
+    assert_eq!(compact_crop.offset_bytes, 0);
+    assert_eq!(compact_crop.bgra.len(), 64 * 32 * 4);
+    assert_eq!(compact_crop.present_seq, 77, "into_compact must preserve present_seq");
+    assert_eq!(compact_crop.pixel_bgr(0, 0), (42, 42, 42));
+}
+
+#[test]
+fn dxgi_failed_init_honors_backoff_and_bgra_pool_isolates_roi_from_fullscreen() {
+    let mut cap = ScreenCapturer::new();
+    // `output` is None, so `init_dxgi` fails immediately — `ensure_dxgi` must escalate backoff instead of resetting it!
+    cap.ensure_dxgi();
+    assert_eq!(cap.dxgi_init_failures, 1);
+    assert!(cap.last_dxgi_retry.elapsed() < Duration::from_secs(1));
+    assert!(cap.dxgi_retry_cooldown() >= Duration::from_secs(2));
+    // Second call immediately after must be skipped by backoff (no failure increment)
+    cap.ensure_dxgi();
+    assert_eq!(cap.dxgi_init_failures, 1, "ensure_dxgi must not thrash init_dxgi during cooldown");
+
+    // Bucketed pool: repeated full-screen checkouts must never promote or starve ROI buffers
+    let roi_len = 512 * 1024;
+    let full_len = 1920 * 1080 * 4;
+    for _ in 0..4 {
+        let b = cap.checkout_bgra_buf(roi_len);
+        cap.checkin_bgra_buf(b);
+    }
+    let mut held_full = Vec::new();
+    for _ in 0..3 {
+        held_full.push(cap.checkout_bgra_buf(full_len));
+    }
+    for b in held_full {
+        cap.checkin_bgra_buf(b);
+    }
+    assert!(cap.full_bgra_pool.len() <= 2);
+    assert!(!cap.roi_bgra_pool.is_empty(), "full-screen captures must not steal ROI pool slots");
+    assert!(cap.roi_bgra_pool.iter().all(|b| b.capacity() <= ScreenCapturer::FULL_POOL_THRESHOLD));
+}
+
+#[test]
+fn dxgi_reset_and_live_present_tracking_recover_cleanly_after_alt_tab() {
+    let mut cap = ScreenCapturer::new();
+    let before = Instant::now();
+    assert!(!cap.has_live_present_since(before));
+    cap.last_live_present_at = Some(before);
+    assert!(cap.has_live_present_since(before));
+
+    // Simulate stale state & error backoff, then verify `reset_dxgi_and_output` clears backoff & output
+    cap.consecutive_timeouts = 15;
+    cap.bounds_mismatch_streak = 4;
+    cap.last_dxgi_retry = Instant::now();
+    cap.reset_dxgi_and_output();
+    assert_eq!(cap.consecutive_timeouts, 0);
+    assert_eq!(cap.bounds_mismatch_streak, 0);
+    assert!(cap.output.is_none());
+    assert!(
+        cap.last_dxgi_retry.elapsed() > Duration::from_secs(2),
+        "explicit reset_dxgi_and_output must clear retry backoff for immediate post-Alt-Tab recovery"
+    );
+}
