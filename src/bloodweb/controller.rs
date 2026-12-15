@@ -344,6 +344,26 @@ fn same_game_window(wr: WindowRect, dpi: u32) -> bool {
     is_dbd_foreground() && find_dbd_window().is_some_and(|current| current == wr && current.dpi() == dpi)
 }
 
+/// Decides whether the post-click purchase confirmation loop may exit early.
+/// Never aborts during mid-level purchase flash/smoke animations while the Bloodweb center is still
+/// visible (`center_visible == Some(true)`); only early-exits after 2 consecutive polls where BOTH
+/// the node's gold ring AND the Bloodweb center itself have disappeared (level-up transition!).
+#[inline]
+pub(super) fn should_abort_purchase_wait(
+    node_state: BwNodeState,
+    center_visible: Option<bool>,
+    probe_i: usize,
+    web_vanished_streak: &mut u8,
+) -> bool {
+    if node_state != BwNodeState::Available && probe_i >= 1 && center_visible == Some(false) {
+        *web_vanished_streak = web_vanished_streak.saturating_add(1);
+        *web_vanished_streak >= 2
+    } else {
+        *web_vanished_streak = 0;
+        false
+    }
+}
+
 struct BwWorkerCtx {
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<BloodwebStatus>>,
@@ -982,10 +1002,22 @@ impl BwWorkerCtx {
             ParkOutcome::Stopped => return PhaseFlow::BreakRun,
         }
 
-        // Fast subregion ROI purchase confirmation (22-65ms on normal frames, early-exits on level-up fade).
+        // Fast subregion ROI purchase confirmation (22-65ms on normal frames, early-exits ONLY when
+        // the Bloodweb center itself also vanishes on a level-up — never during mid-level purchase flash VFX!).
+        let center_roi_box = scan.center.map(|(cx, cy, cr)| {
+            let csx = frame.origin_x + cx;
+            let csy = frame.origin_y + cy;
+            let chalf = (cr as f32 * 1.85).round().max(64.0) as i32;
+            let c_rx = (csx - chalf).max(wr.x);
+            let c_ry = (csy - chalf).max(wr.y);
+            let c_rw = ((csx + chalf).min(wr.x + wr.width) - c_rx).max(1);
+            let c_rh = ((csy + chalf).min(wr.y + wr.height) - c_ry).max(1);
+            let gv = frame.clone().into_game_view();
+            (c_rx, c_ry, c_rw, c_rh, cr, gv.width.max(1), gv.height.max(1))
+        });
         let mut confirmed = false;
         let mut any_valid_roi = false;
-        let mut ring_vanished_streak = 0u8;
+        let mut web_vanished_streak = 0u8;
         let delays: &[u64] = if early_confirmed {
             &[22, 42, 70, 110, 180]
         } else {
@@ -1001,7 +1033,10 @@ impl BwWorkerCtx {
             let mut after_roi = self
                 .capturer
                 .capture_roi_fresh(roi_x, roi_y, roi_w, roi_h, Some(click_done_at));
-            if !after_roi.is_valid() && probe_i + 1 == delays.len() && !any_valid_roi {
+            if !after_roi.is_valid()
+                && !any_valid_roi
+                && ((early_confirmed && probe_i >= 1) || probe_i + 1 == delays.len())
+            {
                 after_roi = self.capturer.read_last_shadow_roi(roi_x, roi_y, roi_w, roi_h);
             }
             if after_roi.is_valid() {
@@ -1012,13 +1047,25 @@ impl BwWorkerCtx {
                 }
                 let (red, gold) = BloodwebDetector::ring_fractions(&after_roi, local_tx, local_ty, tr);
                 let st = node_ring_state(red, gold);
-                if st != BwNodeState::Available && probe_i >= 1 {
-                    ring_vanished_streak += 1;
-                    if ring_vanished_streak >= 2 {
-                        break;
-                    }
+                let center_visible = if st != BwNodeState::Available && probe_i >= 1 {
+                    center_roi_box.and_then(|(c_rx, c_ry, c_rw, c_rh, cr, vw, vh)| {
+                        let c_roi = self.capturer.read_last_shadow_roi(c_rx, c_ry, c_rw, c_rh);
+                        c_roi.is_valid().then(|| {
+                            self.detector.center_present_in_roi(
+                                &c_roi,
+                                cr,
+                                vw,
+                                vh,
+                                self.session.center_layout,
+                                cfg.ui_scale_pct,
+                            )
+                        })
+                    })
                 } else {
-                    ring_vanished_streak = 0;
+                    None
+                };
+                if should_abort_purchase_wait(st, center_visible, probe_i, &mut web_vanished_streak) {
+                    break;
                 }
             }
         }

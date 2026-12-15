@@ -432,6 +432,7 @@ pub(super) fn detect_bloodweb_edges(
         is_gold_ring_bgr(b, g, r)
     };
 
+    let center_r = nodes.first().map(|n| n.radius as f32).unwrap_or(0.0);
     for i in 0..nodes.len() {
         let a = &nodes[i];
         for j in (i + 1)..nodes.len() {
@@ -445,7 +446,10 @@ pub(super) fn detect_bloodweb_edges(
             let dy = (b.y - a.y) as f32;
             let dist = (dx * dx + dy * dy).sqrt();
             let radius = (a.radius + b.radius) as f32 * 0.5;
-            if dist < radius * 2.1 || dist > radius * 6.4 {
+            // Use `center_r * 0.85` floor for the max-edge-length gate so smaller inner radii at 70-80%
+            // UI scale never clip valid Ring-1 <-> Ring-2 cross-edges (dropping an entire subtree in BFS!).
+            let max_edge_r = radius.max(center_r * 0.85);
+            if dist < radius * 2.1 || dist > max_edge_r * 6.4 {
                 continue;
             }
             if layout == WebLayout::Outlined && a.state == BwNodeState::Center
@@ -502,7 +506,14 @@ pub(super) fn detect_bloodweb_edges(
                 let can_have_gold = (owned(a) && b.state == BwNodeState::Available)
                     || (owned(b) && a.state == BwNodeState::Available);
                 let mut found = false;
-                for offset in [0.0, -0.08, 0.08, -0.16, 0.16, -0.24, 0.24] {
+                // At 70-80% UI scale or 720p (`radius < 26`), the connector bright core is ~1.5px wide,
+                // so 0.08*r (~1.85px) can straddle the centerline; use finer 0.05*r (~1.1px) steps!
+                let offsets: &[f32] = if radius < 26.0 {
+                    &[0.0, -0.05, 0.05, -0.10, 0.10, -0.15, 0.15, -0.20, 0.20, -0.25, 0.25]
+                } else {
+                    &[0.0, -0.08, 0.08, -0.16, 0.16, -0.24, 0.24]
+                };
+                for &offset in offsets {
                     let mut hits = 0;
                     for i in 0..18 {
                         let t = start + (end - start) * ((i as f32 + 0.5) / 18.0);
@@ -512,7 +523,13 @@ pub(super) fn detect_bloodweb_edges(
                             let delta = (offset + side) * radius;
                             sample_gray(x + nx * delta, y + ny * delta)
                         };
-                        let fill = (sample(0.0) + sample(-0.045) + sample(0.045)) / 3.0;
+                        // At 70–80% UI scale or 720p (`radius < 26`), the connector inner fill is only
+                        // ~1.5–2px wide so ±0.045*r steps onto the dark rail; sample the centerline directly!
+                        let fill = if radius < 26.0 {
+                            sample(0.0)
+                        } else {
+                            (sample(0.0) + sample(-0.045) + sample(0.045)) / 3.0
+                        };
                         let rail = |sign: f32| [0.10, 0.15, 0.20, 0.25].into_iter()
                             .map(|side| sample(side * sign)).fold(255.0, f32::min);
                         let background = sample(-0.37).min(sample(0.37));
@@ -1024,12 +1041,20 @@ pub(super) fn new_level_settled_match(first: &BwScanSummary, second: &BwScanSumm
 }
 
 /// Stability check specifically for Center Auto-Buy confirmation:
-/// requires identical node count, positions, states, and zero preferred targets on BOTH scans,
-/// without failing when an irrelevant non-priority filler flickers near the 0.72 icon match cutoff.
+/// requires matching center, zero preferred targets on BOTH scans, exact 1-to-1 agreement on ALL
+/// Available, Purchased, and Ring-1 nodes, and tolerates at most 1 flickering outer (`ring >= 2`)
+/// Locked non-priority/non-perk/non-event filler (prevents 24x confirmation stalls on small 70–80%
+/// UI scale Ring-3 dark circles while preserving 100% protection against missed priorities!).
 pub(super) fn center_autobuy_safe_match(first: &BwScanSummary, second: &BwScanSummary, cfg: &Config) -> bool {
     let tolerance = first.center.map_or(4, |(_, _, r)| (r / 5).max(4));
-    if first.nodes.len() != second.nodes.len() {
-        return false;
+    match (first.center, second.center) {
+        (Some((x1, y1, _)), Some((x2, y2, _))) => {
+            if (x1 - x2).abs() > tolerance || (y1 - y2).abs() > tolerance {
+                return false;
+            }
+        }
+        (None, None) => {}
+        _ => return false,
     }
     let any_pref = |s: &BwScanSummary| {
         s.nodes.iter().any(|n| {
@@ -1039,12 +1064,39 @@ pub(super) fn center_autobuy_safe_match(first: &BwScanSummary, second: &BwScanSu
     if any_pref(first) || any_pref(second) {
         return false;
     }
-    first.nodes.iter().all(|node| {
-        second.nodes.iter().any(|other| {
-            (other.x - node.x).abs() <= tolerance
-                && (other.y - node.y).abs() <= tolerance
-                && other.state == node.state
+    let has_match = |nodes: &[BwNode], target: &BwNode| {
+        nodes.iter().any(|other| {
+            (other.x - target.x).abs() <= tolerance
+                && (other.y - target.y).abs() <= tolerance
+                && other.state == target.state
         })
-    })
+    };
+    let is_ignorable_outer_filler = |n: &BwNode| {
+        n.state == BwNodeState::Locked
+            && n.ring >= 2
+            && !n.is_perk
+            && !n.is_event
+            && !is_preferred_target(n, cfg)
+    };
+    let mut outer_diff = 0usize;
+    for node in &first.nodes {
+        if !has_match(&second.nodes, node) {
+            if is_ignorable_outer_filler(node) {
+                outer_diff += 1;
+            } else {
+                return false;
+            }
+        }
+    }
+    for node in &second.nodes {
+        if !has_match(&first.nodes, node) {
+            if is_ignorable_outer_filler(node) {
+                outer_diff += 1;
+            } else {
+                return false;
+            }
+        }
+    }
+    outer_diff <= 1
 }
 

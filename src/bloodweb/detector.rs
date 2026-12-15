@@ -502,12 +502,16 @@ impl BloodwebDetector {
         if node_ring_state(red, gold) == BwNodeState::Purchased {
             return true;
         }
-        // Purchased nodes shrink from full radius to ~76% radius immediately upon committing.
-        let shrunk_r = ((radius as f32 * 0.76).round() as i32).max(10);
-        if shrunk_r < radius - 1 {
-            let (sred, sgold) = Self::ring_fractions(roi, x, y, shrunk_r);
-            if node_ring_state(sred, sgold) == BwNodeState::Purchased {
-                return true;
+        // Purchased nodes shrink from full radius to ~66–76% radius immediately upon committing.
+        let mut prev_r = radius;
+        for frac in [0.76f32, 0.66f32] {
+            let shrunk_r = ((radius as f32 * frac).round() as i32).max(10);
+            if shrunk_r < prev_r - 1 {
+                prev_r = shrunk_r;
+                let (sred, sgold) = Self::ring_fractions(roi, x, y, shrunk_r);
+                if node_ring_state(sred, sgold) == BwNodeState::Purchased {
+                    return true;
+                }
             }
         }
         false
@@ -1461,20 +1465,25 @@ impl BloodwebDetector {
             let prev_state = node.state;
             let (mut red, mut gold) = Self::ring_fractions(frame, node.x, node.y, node.radius);
             let mut next_state = node_ring_state(red, gold);
-            // Purchased nodes shrink from full radius to ~76%; only previously Available nodes can
+            // Purchased nodes shrink from full radius to ~66–76%; only previously Available nodes can
             // become newly shrunk Purchased nodes, halving `ring_fractions` calls on 20+ Locked nodes!
             if prev_state == BwNodeState::Available
                 && next_state != BwNodeState::Purchased
-                && (node.radius as f32) >= (center.2 as f32 * 0.68)
+                && (node.radius as f32) >= (center.2 as f32 * 0.66)
             {
-                let shrunk_r = ((node.radius as f32 * 0.76).round() as i32).max(10);
-                if shrunk_r < node.radius - 1 {
-                    let (sr, sg) = Self::ring_fractions(frame, node.x, node.y, shrunk_r);
-                    if node_ring_state(sr, sg) == BwNodeState::Purchased {
-                        red = sr;
-                        gold = sg;
-                        next_state = BwNodeState::Purchased;
-                        node.radius = shrunk_r;
+                let mut prev_r = node.radius;
+                for frac in [0.76f32, 0.66f32] {
+                    let shrunk_r = ((node.radius as f32 * frac).round() as i32).max(10);
+                    if shrunk_r < prev_r - 1 {
+                        prev_r = shrunk_r;
+                        let (sr, sg) = Self::ring_fractions(frame, node.x, node.y, shrunk_r);
+                        if node_ring_state(sr, sg) == BwNodeState::Purchased {
+                            red = sr;
+                            gold = sg;
+                            next_state = BwNodeState::Purchased;
+                            node.radius = shrunk_r;
+                            break;
+                        }
                     }
                 }
             }
@@ -1890,7 +1899,7 @@ impl BloodwebDetector {
                 continue;
             }
 
-            // Fine center refinement (±3px, 3x3 grid) at best_r (fast 16-angle ring + 32-angle framing)
+            // Fine center refinement (±3px, 3x3 grid) at best_r (fast 16-angle ring + 16-angle framing)
             let mut rx = px;
             let mut ry = py;
             let mut best_ref_sc = best_sc;
@@ -1924,8 +1933,7 @@ impl BloodwebDetector {
                 }
             }
 
-            // Final radius tweak ±2px (fast 16-angle ring + 32-angle framing), then EXACT 64-angle
-            // ring_fractions + 64-angle framing ONCE on the winning (rx, ry, rr)!
+            // Final radius tweak ±2px (fast 16-angle ring + 16-angle framing)
             let mut rr = best_r;
             for dr in [-2, 2] {
                 let nr = (best_r + dr).clamp(r_min, r_max);
@@ -1940,9 +1948,36 @@ impl BloodwebDetector {
                     fr = tfr;
                 }
             }
-            // Reject clearly flat refined peaks cheaply before exact 64-angle validation
+            // Reject clearly flat refined peaks cheaply before micro-nudge & exact 64-angle validation
             if !is_seed && br.max(bg) < 0.30 && fr.regular < 0.28 && fr.valley < 0.16 && fr.dark_ring < 0.16 {
                 continue;
+            }
+            // 1px/2px coordinate-descent polish ONLY on small 70-85% UI scale surviving peaks (`base_r <= 34`,
+            // ~25-35 peaks, <0.6ms total) so tiny 20-25px nodes never sit 3-4px off-center and lose edges in BFS!
+            if base_r <= 34 {
+                let mut polish_sc = br.max(bg) * 1.8 + fr.valley * 0.9 + fr.dark_ring * 0.7 + fr.regular * 0.4;
+                for step in [2i32, 1] {
+                    let (cx0, cy0) = (rx, ry);
+                    for (dx, dy) in [(-step, 0), (step, 0), (0, -step), (0, step)] {
+                        let tx = cx0 + dx;
+                        let ty = cy0 + dy;
+                        if tx < rr + 4 || ty < rr + 4 || tx + rr + 4 >= w || ty + rr + 4 >= h {
+                            continue;
+                        }
+                        let (tr_red, tr_gold) = Self::ring_fractions_fast(frame, tx, ty, rr);
+                        let tfr = framing_metrics_fast(&gray, tx, ty, rr);
+                        let sc = tr_red.max(tr_gold) * 1.8
+                            + tfr.valley * 0.9
+                            + tfr.dark_ring * 0.7
+                            + tfr.regular * 0.4;
+                        if sc > polish_sc + 0.02 {
+                            polish_sc = sc;
+                            rx = tx;
+                            ry = ty;
+                            fr = tfr;
+                        }
+                    }
+                }
             }
             let (br, bg) = Self::ring_fractions(frame, rx, ry, rr);
             let has_ring = br > 0.42 || bg > 0.42;

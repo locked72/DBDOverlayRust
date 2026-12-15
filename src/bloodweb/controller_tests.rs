@@ -1,5 +1,7 @@
 use super::*;
-use super::controller::{BloodwebPhase, ClickErrorAction, ControllerSession, LevelTransition};
+use super::controller::{
+    should_abort_purchase_wait, BloodwebPhase, ClickErrorAction, ControllerSession, LevelTransition,
+};
 use std::sync::mpsc::channel;
 
 #[test]
@@ -1229,4 +1231,152 @@ fn controller_session_fsm_transitions_level_prestige_p0_and_input_errors() {
     ));
     sess.reset_input_errors();
     assert_eq!(sess.consecutive_input_errors, 0);
+}
+
+#[test]
+fn ui_scale_70_to_90_level45_detects_all_nodes_and_edges() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let detector = BloodwebDetector::load(root);
+    let catalog = IconCatalog::load(root);
+    let path = root.join("tests/fixtures/bloodweb/10_3_0_level45.png");
+    let mut img = image::open(&path).unwrap().into_rgba8();
+    let (w, h) = img.dimensions();
+    for p in img.pixels_mut() {
+        p.0.swap(0, 2);
+    }
+    let f1080 = Frame::from_bgra(w, h, img.into_raw());
+    for ui_pct in [70i32, 75, 80, 85, 90] {
+        let sc = ui_pct as f32 / 100.0;
+        let sw = (w as f32 * sc).round() as u32;
+        let sh = (h as f32 * sc).round() as u32;
+        let shrunk = resize_bgra(&f1080, sw, sh);
+        let mut canvas = vec![14u8; (w * h * 4) as usize];
+        let ox = 680 - (680.0 * sc).round() as i32;
+        let oy = 530 - (530.0 * sc).round() as i32;
+        for y in 0..sh {
+            let dy = y as i32 + oy;
+            if dy < 0 || dy >= h as i32 {
+                continue;
+            }
+            for x in 0..sw {
+                let dx = x as i32 + ox;
+                if dx < 0 || dx >= w as i32 {
+                    continue;
+                }
+                let (b, g, r) = shrunk.pixel_bgr(x, y);
+                let idx = ((dy as u32 * w + dx as u32) * 4) as usize;
+                canvas[idx..idx + 4].copy_from_slice(&[b, g, r, 255]);
+            }
+        }
+        let frame = Frame::from_bgra(w, h, canvas);
+        let (s, lay) = detector.scan_with_layout_hint(&frame, &catalog, "survivor", "", None, None, ui_pct);
+        assert_eq!(lay, Some(WebLayout::Outlined), "ui={ui_pct}% must keep Outlined layout");
+        assert_eq!(s.nodes.len(), 25, "ui={ui_pct}% must detect all 25 nodes on level45");
+        assert!(s.edges.len() >= 33, "ui={ui_pct}% must detect full connector graph (got {})", s.edges.len());
+    }
+}
+
+#[test]
+fn purchase_confirmation_waits_through_mid_level_flash_and_accepts_shrunk_ring() {
+    // 1. Mid-level purchase flash: gold ring disappears (`Locked`) while Bloodweb center is STILL visible ->
+    //    MUST NOT abort confirmation wait early!
+    let mut streak = 0u8;
+    for probe_i in 0..6 {
+        assert!(
+            !should_abort_purchase_wait(BwNodeState::Locked, Some(true), probe_i, &mut streak),
+            "mid-level purchase flash must never early-abort confirmation while center is visible (probe {probe_i})"
+        );
+        assert_eq!(streak, 0);
+    }
+
+    // 2. Level-up transition: BOTH gold ring AND Bloodweb center vanish for 2 consecutive probes (probe_i >= 1) ->
+    //    MUST early-exit cleanly!
+    assert!(!should_abort_purchase_wait(BwNodeState::Locked, Some(false), 0, &mut streak));
+    assert!(!should_abort_purchase_wait(BwNodeState::Locked, Some(false), 1, &mut streak));
+    assert_eq!(streak, 1);
+    assert!(should_abort_purchase_wait(BwNodeState::Locked, Some(false), 2, &mut streak));
+
+    // 3. Extra-shrunk purchased crimson ring (~0.66 * pre-purchase radius) must confirm cleanly!
+    let side = 128u32;
+    let cx = 64i32;
+    let cy = 64i32;
+    let orig_r = 30i32;
+    let shrunk_r = 20.0f32; // 0.667 * orig_r
+    let mut bgra = vec![20u8; (side * side * 4) as usize];
+    for y in 0..side as i32 {
+        for x in 0..side as i32 {
+            let d = (((x - cx).pow(2) + (y - cy).pow(2)) as f32).sqrt();
+            if (d - shrunk_r).abs() <= 2.0 {
+                let idx = ((y as u32 * side + x as u32) * 4) as usize;
+                bgra[idx..idx + 4].copy_from_slice(&[14, 18, 225, 255]);
+            }
+        }
+    }
+    let roi = Frame::from_bgra(side, side, bgra);
+    assert!(
+        BloodwebDetector::purchase_confirmed_roi(&roi, cx, cy, orig_r),
+        "purchase_confirmed_roi must confirm 0.66x shrunk crimson purchased ring"
+    );
+}
+
+#[test]
+fn center_autobuy_safe_match_tolerates_single_outer_locked_filler_flicker_only() {
+    let mut cfg = Config::default();
+    cfg.bw_role = "survivor".into();
+    cfg.bw_prefer_events = true;
+    cfg.bw_prefer_any_perk = true;
+    cfg.bw_priorities_by_char.insert(cfg.char_key(), vec!["marked".into()]);
+
+    let mk = |id, x, y, ring, state, icon: Option<&str>, is_perk, is_event| BwNode {
+        id, x, y, radius: 24, ring, state,
+        icon_id: icon.map(str::to_string),
+        icon_name: String::new(),
+        icon_score: 0.9,
+        rarity: "brown".into(),
+        is_perk,
+        is_event,
+        gold_score: if state == BwNodeState::Available { 1.0 } else { 0.0 },
+        red_score: if matches!(state, BwNodeState::Center | BwNodeState::Purchased) { 1.0 } else { 0.0 },
+    };
+    let base = BwScanSummary {
+        center: Some((680, 530, 30)),
+        nodes: vec![
+            mk(0, 680, 530, 0, BwNodeState::Center, None, false, false),
+            mk(1, 680, 440, 1, BwNodeState::Available, Some("filler_a"), false, false),
+            mk(2, 560, 640, 2, BwNodeState::Locked, Some("filler_b"), false, false),
+        ],
+        edges: vec![(0, 1), (1, 2)],
+        chosen_id: None,
+        route: vec![],
+        reason: String::new(),
+    };
+
+    // 1 flickering Ring-3 Locked non-priority filler appearing on scan #2 -> SAFE!
+    let mut plus_one_filler = base.clone();
+    plus_one_filler.nodes.push(mk(3, 460, 720, 3, BwNodeState::Locked, Some("filler_c"), false, false));
+    assert!(center_autobuy_safe_match(&base, &plus_one_filler, &cfg));
+    assert!(center_autobuy_safe_match(&plus_one_filler, &base, &cfg));
+
+    // 2 flickering Ring-3 Locked fillers (web still fading in!) -> REJECT!
+    let mut plus_two_fillers = plus_one_filler.clone();
+    plus_two_fillers.nodes.push(mk(4, 520, 790, 3, BwNodeState::Locked, Some("filler_d"), false, false));
+    assert!(!center_autobuy_safe_match(&base, &plus_two_fillers, &cfg));
+
+    // 1 new Ring-3 Locked node that IS a priority item, perk, or event -> REJECT!
+    let mut plus_prio = base.clone();
+    plus_prio.nodes.push(mk(3, 460, 720, 3, BwNodeState::Locked, Some("marked"), false, false));
+    assert!(!center_autobuy_safe_match(&base, &plus_prio, &cfg));
+
+    let mut plus_perk = base.clone();
+    plus_perk.nodes.push(mk(3, 460, 720, 3, BwNodeState::Locked, None, true, false));
+    assert!(!center_autobuy_safe_match(&base, &plus_perk, &cfg));
+
+    let mut plus_event = base.clone();
+    plus_event.nodes.push(mk(3, 460, 720, 3, BwNodeState::Locked, None, false, true));
+    assert!(!center_autobuy_safe_match(&base, &plus_event, &cfg));
+
+    // Extra Available node or Ring-1 Locked node -> REJECT!
+    let mut plus_avail = base.clone();
+    plus_avail.nodes.push(mk(3, 760, 500, 1, BwNodeState::Available, Some("filler_c"), false, false));
+    assert!(!center_autobuy_safe_match(&base, &plus_avail, &cfg));
 }
