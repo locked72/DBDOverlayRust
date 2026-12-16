@@ -1,6 +1,6 @@
 use eframe::egui;
 use egui::emath::GuiRounding;
-use egui::{Align, Color32, CornerRadius, Id, Margin, Pos2, Rect, Response, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{Align, Color32, CornerRadius, Id, Layout, Margin, Pos2, Rect, Response, RichText, Sense, Stroke, Ui, Vec2};
 
 use super::theme::{font_medium, text_medium, ui_palette};
 use super::*;
@@ -260,45 +260,50 @@ pub fn search_input(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> R
         .corner_radius(CornerRadius::same(R_CONTROL))
         .inner_margin(Margin::symmetric(9, 2));
     let frame_resp = pill.show(ui, |ui| {
-        ui.set_width((total_w - 20.0).max(56.0));
-        ui.set_min_height(24.0);
-        ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            // Inline vector magnifying glass icon
-            let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-            if ui.is_rect_visible(icon_rect) {
-                let c = icon_rect.center() + egui::vec2(-1.2, -1.2);
-                let st = Stroke::new(1.35_f32, palette.muted);
-                ui.painter().circle_stroke(c, 4.1, st);
-                ui.painter().line_segment(
-                    [c + egui::vec2(2.9, 2.9), c + egui::vec2(5.6, 5.6)],
-                    st,
-                );
-            }
-            let clear_w = if text.is_empty() { 0.0 } else { 22.0 };
-            let field_w = (ui.available_width() - clear_w).max(36.0);
-            let mut r = ui.add_sized(
-                [field_w, 22.0],
-                egui::TextEdit::singleline(text)
-                    .hint_text(hint)
-                    .frame(false)
-                    .vertical_align(Align::Center),
-            );
-            if !text.is_empty() {
-                let clr = ui.add(
-                    egui::Button::new(RichText::new("×").size(13.5).color(palette.secondary))
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(R_MICRO))
-                        .min_size(Vec2::new(18.0, 18.0)),
-                ).on_hover_cursor(egui::CursorIcon::PointingHand);
-                if clr.clicked() {
-                    text.clear();
-                    r.mark_changed();
+        let inner_w = (total_w - 20.0).max(56.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(inner_w, 24.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_width(inner_w);
+                ui.set_max_height(24.0);
+                ui.spacing_mut().item_spacing.x = 6.0;
+                // Inline vector magnifying glass icon
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                if ui.is_rect_visible(icon_rect) {
+                    let c = icon_rect.center() + egui::vec2(-1.2, -1.2);
+                    let st = Stroke::new(1.35_f32, palette.muted);
+                    ui.painter().circle_stroke(c, 4.1, st);
+                    ui.painter().line_segment(
+                        [c + egui::vec2(2.9, 2.9), c + egui::vec2(5.6, 5.6)],
+                        st,
+                    );
                 }
-            }
-            resp = Some(r);
-        });
+                let clear_w = if text.is_empty() { 0.0 } else { 22.0 };
+                let field_w = (ui.available_width() - clear_w).max(36.0);
+                let mut r = ui.add_sized(
+                    [field_w, 22.0],
+                    egui::TextEdit::singleline(text)
+                        .hint_text(hint)
+                        .frame(false)
+                        .vertical_align(Align::Center),
+                );
+                if !text.is_empty() {
+                    let clr = ui.add(
+                        egui::Button::new(RichText::new("×").size(13.5).color(palette.secondary))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(R_MICRO))
+                            .min_size(Vec2::new(18.0, 18.0)),
+                    ).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if clr.clicked() {
+                        text.clear();
+                        r.mark_changed();
+                    }
+                }
+                resp = Some(r);
+            },
+        );
     });
     if palette.glass {
         crate::glass_scene::control(ui, frame_resp.response.rect, f32::from(R_CONTROL));

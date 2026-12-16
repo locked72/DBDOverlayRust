@@ -47,26 +47,29 @@ impl DbdSuiteApp {
                     let combo = egui::ComboBox::from_id_salt("streak_char")
                         .selected_text(selected_char_disp)
                         .width(240.0)
-                        .height(360.0)
+                        .height(340.0)
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .show_ui(ui, |ui| {
+                            let popup_w = 248.0;
+                            ui.set_min_width(popup_w);
+                            ui.set_max_width(popup_w);
                             // Pinned search bar stays visible while scrolling through 70+ characters!
                             search_input(
                                 ui,
                                 &mut self.streak_char_search,
                                 lang.t("Поиск (Nancy, Нэнси, Вескер...)", "Search (Blight, Nancy, Wesker...)"),
-                                240.0,
+                                popup_w,
                             );
-                            ui.add_space(4.0);
+                            ui.add_space(6.0);
                             let q_inner = self.streak_char_search.trim().to_lowercase();
                             let mut shown = 0usize;
                             egui::ScrollArea::vertical()
                                 .id_salt("streak_char_popup_scroll")
-                                .min_scrolled_height(200.0)
-                                .max_height(280.0)
-                                .auto_shrink([false; 2])
+                                .max_height(266.0)
+                                .auto_shrink([false, true])
                                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                                 .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
                                     ui.spacing_mut().item_spacing.y = 2.0;
                                     for &ch in POPULAR_CHARACTERS {
                                         let disp = crate::i18n::format_character_name(ch, lang);
@@ -88,7 +91,7 @@ impl DbdSuiteApp {
                                         }
                                     }
                                     if shown == 0 {
-                                        ui.add_space(8.0);
+                                        ui.add_space(6.0);
                                         ui.label(RichText::new(lang.t("Никого не найдено", "No character found")).size(12.0).color(palette.muted));
                                     }
                                 });

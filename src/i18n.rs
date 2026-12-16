@@ -103,6 +103,73 @@ pub fn format_character_name<'a>(raw: &'a str, lang: UiLang) -> &'a str {
     }
 }
 
+/// Formats lowercase Bloodweb killer catalog slugs (`"blight"`, `"dark_lord"`, `"terrifier"`)
+/// into clean localized display labels while preserving the stored config slug untouched.
+pub fn format_killer_slug(slug: &str, lang: UiLang) -> String {
+    let known = match slug {
+        "animatronic" => Some(("Аниматроник (Springtrap)", "The Animatronic")),
+        "artist" => Some(("Художница (Artist)", "The Artist")),
+        "blight" => Some(("Мор (Blight)", "The Blight")),
+        "cannibal" => Some(("Каннибал (Bubba)", "The Cannibal")),
+        "cenobite" => Some(("Сенобит (Pinhead)", "The Cenobite")),
+        "clown" => Some(("Клоун (Clown)", "The Clown")),
+        "dark_lord" => Some(("Тёмный Властелин (Dracula)", "The Dark Lord")),
+        "deathslinger" => Some(("Стрелок (Deathslinger)", "The Deathslinger")),
+        "demogorgon" => Some(("Демогоргон (Demogorgon)", "The Demogorgon")),
+        "doctor" => Some(("Доктор (Doctor)", "The Doctor")),
+        "dredge" => Some(("Грязь (Dredge)", "The Dredge")),
+        "executioner" => Some(("Палач (Pyramid Head)", "The Executioner")),
+        "first" => Some(("Первый (First)", "The First")),
+        "ghost_face" => Some(("Гоуст Фейс (Ghost Face)", "The Ghost Face")),
+        "ghoul" => Some(("Гуль (Kaneki)", "The Ghoul")),
+        "good_guy" => Some(("Хороший парень (Chucky)", "The Good Guy")),
+        "hag" => Some(("Ведьма (Hag)", "The Hag")),
+        "hillbilly" => Some(("Деревенщина (Hillbilly)", "The Hillbilly")),
+        "houndmaster" => Some(("Егерь (Houndmaster)", "The Houndmaster")),
+        "huntress" => Some(("Охотница (Huntress)", "The Huntress")),
+        "judgment" => Some(("Судия (Judgment)", "The Judgment")),
+        "knight" => Some(("Рыцарь (Knight)", "The Knight")),
+        "krasue" => Some(("Красуэ (Krasue)", "The Krasue")),
+        "legion" => Some(("Легион (Legion)", "The Legion")),
+        "lich" => Some(("Лич (Vecna)", "The Lich")),
+        "mastermind" => Some(("Кукловод (Wesker)", "The Mastermind")),
+        "nemesis" => Some(("Немезис (Nemesis)", "The Nemesis")),
+        "nightmare" => Some(("Кошмар (Freddy)", "The Nightmare")),
+        "nurse" => Some(("Медсестра (Nurse)", "The Nurse")),
+        "oni" => Some(("Они (Oni)", "The Oni")),
+        "onryo" => Some(("Онрё (Sadako)", "The Onryo")),
+        "pig" => Some(("Свинья (Pig)", "The Pig")),
+        "plague" => Some(("Чума (Plague)", "The Plague")),
+        "shape" => Some(("Тень (Myers)", "The Shape")),
+        "singularity" => Some(("Сингулярность (Singularity)", "The Singularity")),
+        "skull_merchant" => Some(("Торговка черепами", "The Skull Merchant")),
+        "slasher" => Some(("Слэшер (Slasher)", "The Slasher")),
+        "spirit" => Some(("Дух (Spirit)", "The Spirit")),
+        "terrifier" => Some(("Ужасающий (Art)", "The Terrifier")),
+        "trapper" => Some(("Охотник (Trapper)", "The Trapper")),
+        "trickster" => Some(("Трюкач (Trickster)", "The Trickster")),
+        "twins" => Some(("Близнецы (Twins)", "The Twins")),
+        "unknown" => Some(("Неведомое (Unknown)", "The Unknown")),
+        "wraith" => Some(("Призрак (Wraith)", "The Wraith")),
+        "xenomorph" => Some(("Ксеноморф (Xenomorph)", "The Xenomorph")),
+        _ => None,
+    };
+    if let Some((ru, en)) = known {
+        return lang.t(ru, en).to_string();
+    }
+    slug.split('_')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Translates cached runtime status messages cleanly when the user switches UI language live.
 pub fn localize_status(msg: &str, lang: UiLang) -> String {
     if !lang.is_en() || msg.is_empty() {

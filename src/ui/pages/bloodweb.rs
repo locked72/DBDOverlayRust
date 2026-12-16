@@ -163,32 +163,35 @@ impl DbdSuiteApp {
                         changed = true;
                     }
                     if s.cfg.bw_role == "killer" {
-                        let killer_disp = crate::i18n::format_character_name(&s.cfg.bw_character, lang);
+                        let killer_disp = crate::i18n::format_killer_slug(&s.cfg.bw_character, lang);
                         let combo = egui::ComboBox::from_id_salt("bw_char")
                             .selected_text(killer_disp)
-                            .width(185.0)
-                            .height(340.0)
+                            .width(205.0)
+                            .height(330.0)
                             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                             .show_ui(ui, |ui| {
+                                let popup_w = 228.0;
+                                ui.set_min_width(popup_w);
+                                ui.set_max_width(popup_w);
                                 search_input(
                                     ui,
                                     &mut self.bw_killer_search,
                                     lang.t("Поиск киллера...", "Search killer..."),
-                                    210.0,
+                                    popup_w,
                                 );
-                                ui.add_space(4.0);
+                                ui.add_space(6.0);
                                 let q_k = self.bw_killer_search.trim().to_lowercase();
                                 let mut shown = 0usize;
                                 egui::ScrollArea::vertical()
                                     .id_salt("bw_killer_popup_scroll")
-                                    .min_scrolled_height(180.0)
-                                    .max_height(260.0)
-                                    .auto_shrink([false; 2])
+                                    .max_height(256.0)
+                                    .auto_shrink([false, true])
                                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                                     .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
                                         ui.spacing_mut().item_spacing.y = 2.0;
                                         for k in &self.bw_catalog.killers {
-                                            let disp = crate::i18n::format_character_name(k, lang);
+                                            let disp = crate::i18n::format_killer_slug(k, lang);
                                             if !q_k.is_empty()
                                                 && !k.to_lowercase().contains(&q_k)
                                                 && !disp.to_lowercase().contains(&q_k)
@@ -206,7 +209,7 @@ impl DbdSuiteApp {
                                             }
                                         }
                                         if shown == 0 {
-                                            ui.add_space(8.0);
+                                            ui.add_space(6.0);
                                             ui.label(RichText::new(lang.t("Киллер не найден", "No killer found")).size(12.0).color(palette.muted));
                                         }
                                     });

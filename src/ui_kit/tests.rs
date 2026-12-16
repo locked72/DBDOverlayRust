@@ -4,7 +4,7 @@ mod rendering_tests {
     use egui::{Color32, Pos2, Rect, Vec2};
 
     use super::super::controls::glass_switch_colors;
-    use super::super::surfaces::{glass_surface, lerp_color};
+    use super::super::surfaces::{glass_surface, lerp_color, list_item_row, search_input};
 
 
     #[test]
@@ -65,5 +65,32 @@ mod rendering_tests {
                 assert!((luminance(knob) + 0.05) / (luminance(track) + 0.05) >= if enabled { 3.0 } else { 2.4 });
             }
         }
+    }
+
+    #[test]
+    fn search_input_stays_compact_inside_tall_dropdown_popup() {
+        let context = egui::Context::default();
+        let mut query = String::new();
+        let mut search_rect = Rect::NOTHING;
+        let mut first_row_rect = Rect::NOTHING;
+        let _ = context.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.allocate_ui(Vec2::new(228.0, 340.0), |ui| {
+                    search_rect = search_input(ui, &mut query, "Search killer...", 228.0).rect;
+                    ui.add_space(6.0);
+                    first_row_rect = list_item_row(ui, true, "Мор (Blight)", None).rect;
+                });
+            });
+        });
+        assert!(
+            search_rect.height() <= 34.0,
+            "search_input must stay single-line compact inside tall ComboBox popups (got {:.1}px)",
+            search_rect.height()
+        );
+        assert!(
+            first_row_rect.top() - search_rect.bottom() <= 16.0,
+            "first list item must sit right below search_input, not pushed down by empty space (gap={:.1}px)",
+            first_row_rect.top() - search_rect.bottom()
+        );
     }
 }
