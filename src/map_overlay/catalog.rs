@@ -724,10 +724,16 @@ impl MapCatalog {
         preferred_creator: &str,
         allowed_creators: &[String],
     ) -> Option<&MapEntry> {
+        let is_gameplay_prompt = |l: &str| {
+            l.contains("dead hard")
+                || l.contains("throw tap")
+                || l.contains("charge hold")
+                || l.contains("open escape")
+        };
         let folded: Vec<String> = lines
             .iter()
             .map(|l| fold(l))
-            .filter(|f| f.chars().count() >= 3)
+            .filter(|f| f.chars().count() >= 3 && !is_gameplay_prompt(f))
             .collect();
         if folded.is_empty() {
             return None;
@@ -788,9 +794,17 @@ impl MapCatalog {
                     }
                 } else if nchars >= 6 {
                     // Only allow Levenshtein fuzzy match on non-trivial names (>= 6 chars) so "игру"/"игре" never match!
+                    // Keep short titles (< 12 chars, e.g. "dead sands") at edit distance <= 1 so unrelated
+                    // two-word gameplay prompts ("dead hards") cannot collide with a 2-letter substitution.
                     for line in &folded {
                         let d = levenshtein(line, &nf);
-                        let max_d = (nchars / 4).clamp(1, 3);
+                        let max_d = if nchars >= 16 {
+                            3
+                        } else if nchars >= 12 {
+                            2
+                        } else {
+                            1
+                        };
                         if d <= max_d {
                             let sc = 85 - (d as i32 * 16) + (nchars as i32) + creator_bonus;
                             if best.map(|b| sc > b.0).unwrap_or(true) {

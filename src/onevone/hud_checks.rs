@@ -6,10 +6,12 @@ use crate::vision::{match_template_ncc, resize_bgra, GrayImage, NccTemplate};
 /// The killer's hook counter can confirm a live HUD in a one-survivor match,
 /// where the general HUD check sees only a single dim nickname.
 pub fn killer_match_hud_visible(frame: &Frame, hud_scale_pct: i32) -> bool {
-    static HOOK_COUNTER: LazyLock<Option<NccTemplate>> = LazyLock::new(|| {
+    static HOOK_COUNTER_V103: LazyLock<Option<NccTemplate>> = LazyLock::new(|| {
+        NccTemplate::from_png_bytes(include_bytes!("../../assets/ui/hud/killer-hook-counter-v103.png"))
+    });
+    static HOOK_COUNTER_LEGACY: LazyLock<Option<NccTemplate>> = LazyLock::new(|| {
         NccTemplate::from_png_bytes(include_bytes!("../../assets/ui/hud/killer-hook-counter.png"))
     });
-    let Some(template) = HOOK_COUNTER.as_ref() else { return false };
     let res_scale = frame.height as f32 / 1080.0;
     let hud_scale = (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15);
     let scale = res_scale * hud_scale;
@@ -23,7 +25,12 @@ pub fn killer_match_hud_visible(frame: &Frame, hud_scale_pct: i32) -> bool {
     }
     let region = resize_bgra(&region, 52, 60);
     let gray = GrayImage::from_bgra(&region);
-    match_template_ncc(&gray, template, 2).0 >= 0.78
+    HOOK_COUNTER_V103
+        .as_ref()
+        .is_some_and(|tpl| match_template_ncc(&gray, tpl, 2).0 >= 0.78)
+        || HOOK_COUNTER_LEGACY
+            .as_ref()
+            .is_some_and(|tpl| match_template_ncc(&gray, tpl, 2).0 >= 0.78)
 }
 
 /// Instant (< 0.1 ms) zero-OCR detector for DBD's wide horizontal crimson/red Lobby action button
@@ -179,14 +186,48 @@ pub fn is_lobby_play_button_bar(bottom_right: &Frame) -> bool {
                 }
                 ix += col_step;
             }
-            // Path A: Classic full-crimson Lobby button (white `PLAY`/`READY` letters inside crimson)
+            // Path A: Classic full-crimson Lobby button (white `PLAY`/`READY` letters inside crimson).
+            // Verify vertical button bounds so tall red walls, lockers, jackets, or floors touching
+            // the top/bottom crop edges never pass as a bounded horizontal Lobby action bar.
             if best_run >= min_run_classic
                 && inner_tot >= 40
                 && inner_red * 100 >= inner_tot * 42
                 && inner_white >= 4
                 && inner_white * 100 <= inner_tot * 38
             {
-                return true;
+                let row_red_pct = |ry: usize| -> u32 {
+                    let mut rr = 0u32;
+                    let mut rt = 0u32;
+                    let mut rx = ix0;
+                    while rx < ix1 {
+                        let (b, g, r) = bottom_right.pixel_bgr(rx as u32, ry as u32);
+                        if is_crimson(b, g, r) {
+                            rr += 1;
+                        }
+                        rt += 1;
+                        rx += col_step;
+                    }
+                    if rt == 0 { 0 } else { (rr * 100) / rt }
+                };
+                let mut red_top = y0;
+                while red_top > 0 && row_red_pct(red_top.saturating_sub(2)) >= 28 {
+                    red_top = red_top.saturating_sub(2);
+                }
+                let mut red_bot = (y0 + bar_h).min(h.saturating_sub(1));
+                while red_bot + 2 < h && row_red_pct(red_bot + 2) >= 28 {
+                    red_bot += 2;
+                }
+                let span_h = red_bot.saturating_sub(red_top);
+                let above_y = red_top.saturating_sub(8);
+                let below_y = (red_bot + 8).min(h.saturating_sub(1));
+                if red_top >= (h * 12) / 100
+                    && red_bot < (h * 93) / 100
+                    && span_h <= (h * 45) / 100
+                    && row_red_pct(above_y) < 18
+                    && row_red_pct(below_y) < 18
+                {
+                    return true;
+                }
             }
             // Path B: Modern DBD Lobby button (`PLAY` / `READY` / `CANCEL` white text over a dark
             // button box immediately to the left of the crimson brush stroke, cleanly bordered above & below).
@@ -197,8 +238,12 @@ pub fn is_lobby_play_button_bar(bottom_right: &Frame) -> bool {
                 let mut box_red = 0u32;
                 let mut box_white = 0u32;
                 let mut box_tot = 0u32;
+                let mut left_dark = 0u32;
+                let mut left_white = 0u32;
+                let mut left_tot = 0u32;
                 let mut bx = box_x0;
                 while bx < box_x1 {
+                    let in_left_box = bx < best_start;
                     let mut by = y0;
                     while by < y0 + bar_h {
                         let (b, g, r) = bottom_right.pixel_bgr(bx as u32, by as u32);
@@ -206,10 +251,19 @@ pub fn is_lobby_play_button_bar(bottom_right: &Frame) -> bool {
                             box_red += 1;
                         } else if is_bright_label(b, g, r) {
                             box_white += 1;
+                            if in_left_box {
+                                left_white += 1;
+                            }
                         } else if is_dark_button(b, g, r) {
                             box_dark += 1;
+                            if in_left_box {
+                                left_dark += 1;
+                            }
                         }
                         box_tot += 1;
+                        if in_left_box {
+                            left_tot += 1;
+                        }
                         by += 2;
                     }
                     bx += col_step;
@@ -234,7 +288,12 @@ pub fn is_lobby_play_button_bar(bottom_right: &Frame) -> bool {
                 };
                 let above_y = y0.saturating_sub((bar_h / 2).max(6));
                 let below_y = (y0 + bar_h + (bar_h / 2).max(6)).min(h.saturating_sub(1));
+                // Require genuine white label text on the dark left button box (`left_white >= 5`)
+                // so a glowing red perk diamond with a white perk icon inside cannot pass Path B.
                 if box_tot >= 60
+                    && left_tot >= 24
+                    && left_white >= 5
+                    && left_dark * 100 >= left_tot * 42
                     && box_dark * 100 >= box_tot * 28
                     && (box_dark + box_red) * 100 >= box_tot * 56
                     && box_white >= 6

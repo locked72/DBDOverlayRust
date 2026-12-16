@@ -19,7 +19,7 @@ fn reference_match(detector: &HudGlyphDetector, patch: &Frame) -> (SurvivorHudSt
             let score = match_template_ncc(&gray, &template.ncc, 1).0;
             if score > best.1 {
                 best.1 = score;
-                if score >= GLYPH_THRESHOLD {
+                if score >= glyph_threshold_for(*status) {
                     best.0 = *status;
                 }
             }
@@ -249,4 +249,12 @@ fn bright_dead_sands_never_falsely_latches_alternate_hud_scale() {
         detector.has_single_survivor_hud(&solo_1v1, 100, &[]),
         "1v1 single survivor anchored at bottom slot REF_PORTRAIT_Y[3] must be detected"
     );
+}
+
+#[test]
+fn carried_threshold_guards_pale_portraits_while_preserving_other_statuses() {
+    assert!(glyph_threshold_for(SurvivorHudStatus::Carried) >= 0.65);
+    assert_eq!(glyph_threshold_for(SurvivorHudStatus::Hooked), GLYPH_THRESHOLD);
+    assert_eq!(glyph_threshold_for(SurvivorHudStatus::Dying), GLYPH_THRESHOLD);
+    assert_eq!(glyph_threshold_for(SurvivorHudStatus::Dead), GLYPH_THRESHOLD);
 }

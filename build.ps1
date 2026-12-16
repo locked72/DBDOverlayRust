@@ -64,6 +64,7 @@ try {
             'assets/ui/hud/cursed_status_reference.png',
             'assets/ui/hud/ds_perk_icon.png',
             'assets/ui/hud/killer-hook-counter.png',
+            'assets/ui/hud/killer-hook-counter-v103.png',
             'assets/fonts/Poppins-Regular.ttf',
             'assets/fonts/Poppins-Medium.ttf',
             # Offline generator metadata / unreferenced legacy assets (0 runtime references)

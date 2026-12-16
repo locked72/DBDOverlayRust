@@ -86,7 +86,19 @@ pub const PATCH_SIZE: u32 = 88;
 pub const GLYPH_RADIUS: i32 = 38;
 pub const GLYPH_WHITE_LEVELS: [u8; 4] = [195, 150, 110, 80];
 pub const GLYPH_THRESHOLD: f32 = 0.58;
+/// Higher threshold for the compact square-ish `Carried` silhouette (`33x33`), preventing pale/white-hooded
+/// survivor portraits (e.g. Aurora Stardotter) from flapping `Other <-> Carried` at 0.58..0.62 while real
+/// `Carried` glyphs score 0.79..0.95.
+pub(super) const CARRIED_GLYPH_THRESHOLD: f32 = 0.66;
 pub(super) const HOOKED_HOLD_THRESHOLD: f32 = 0.48;
+
+#[inline]
+pub(super) fn glyph_threshold_for(status: SurvivorHudStatus) -> f32 {
+    match status {
+        SurvivorHudStatus::Carried => CARRIED_GLYPH_THRESHOLD,
+        _ => GLYPH_THRESHOLD,
+    }
+}
 pub(super) const HOOKED_TO_OTHER_MIN_MS: u64 = 320;
 pub const STABLE_READS: u32 = 2;
 pub const EXPIRED_FADE_SEC: f64 = 4.5;

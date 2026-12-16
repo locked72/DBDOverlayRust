@@ -217,7 +217,7 @@ Quick reference for navigating, debugging, and extending the Rust Windows overla
    - Current embedded files and their source paths:
      - `src/ds_tracker/render.rs`: `../../assets/ui/hud/ds_perk_icon.png`
      - `src/hex_tracker/detector.rs`: `../../assets/ui/hud/cursed_status_reference.png`
-     - `src/onevone/hud_checks.rs`: `../../assets/ui/hud/killer-hook-counter.png`
+     - `src/onevone/hud_checks.rs`: `../../assets/ui/hud/killer-hook-counter.png` & `../../assets/ui/hud/killer-hook-counter-v103.png`
      - `src/overlay/draw.rs`: `../../assets/fonts/Poppins-Regular.ttf`
      - `src/ui_kit/theme.rs`: `../../assets/fonts/Poppins-Regular.ttf`
      - `src/perk_artwork.rs`: `../assets/ui/teammate-perks.png` & `../assets/data/teammate_perks.json`

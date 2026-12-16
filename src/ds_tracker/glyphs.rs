@@ -993,7 +993,7 @@ impl HudGlyphDetector {
                     }
                     if score > best_sc {
                         best_sc = score;
-                        if score >= (GLYPH_THRESHOLD + 0.04) {
+                        if score >= (glyph_threshold_for(*status) + 0.04) {
                             best_st = *status;
                         }
                     }
@@ -1057,7 +1057,7 @@ impl HudGlyphDetector {
                 }
                 if score > best_sc {
                     best_sc = score;
-                    if score >= GLYPH_THRESHOLD {
+                    if score >= glyph_threshold_for(*status) {
                         best_st = *status;
                     }
                 }

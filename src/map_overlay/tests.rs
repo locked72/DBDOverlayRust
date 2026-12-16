@@ -557,3 +557,29 @@ fn split_tab_realm_and_title_handles_dropped_apostrophes_and_merged_realm_words(
     assert_eq!(title2, "rotten fields");
     assert_eq!(dist2, 0);
 }
+
+#[test]
+fn gameplay_dead_hard_prompt_never_falsely_matches_dead_sands() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let catalog = MapCatalog::load(root);
+    let dead_hard_lines: Vec<String> = [
+        "THROW<TAP)",
+        "E DEAD HARD",
+        "DEAD HARDS",
+        "THROW (TAP) / CHARGE (HOLD)",
+        "Nea Karlsson",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert!(
+        catalog.match_ocr(&dead_hard_lines, "Hens333").is_none(),
+        "In-game [E] DEAD HARD prompt must never falsely match Dead Sands"
+    );
+
+    // Genuine Dead Sands intro (exact or 1-char OCR typo) must still match cleanly.
+    let exact = catalog.match_ocr(&["DEAD SANDS".into(), "FORSAKEN BONEYARD".into()], "Hens333");
+    assert_eq!(exact.map(|e| e.name_en.as_str()), Some("Dead Sands"));
+    let one_typo = catalog.match_ocr(&["DEAD SAND5".into()], "Hens333");
+    assert_eq!(one_typo.map(|e| e.name_en.as_str()), Some("Dead Sands"));
+}

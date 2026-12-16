@@ -308,5 +308,51 @@ mod lobby_bar_tests {
             is_lobby_play_button_bar(&Frame::from_bgra(uw_w as u32, h as u32, uw_play_70)),
             "32:9 ultrawide 70% UI scale crimson PLAY bar must be detected"
         );
+
+        // 8. Patch 10.3.2 false-positive regressions:
+        //    (a) Glowing red perk diamond (~96px wide) with white icon inside and dark ground to the left
+        //        (NO white PLAY text on the dark left half) -> MUST reject Path B!
+        let mut red_perk_diamond = vec![20u8; w * h * 4];
+        fill_rect(&mut red_perk_diamond, w, 343, 70, 439, 108, 22, 18, 155);
+        fill_rect(&mut red_perk_diamond, w, 378, 82, 404, 98, 235, 235, 235);
+        assert!(
+            !is_lobby_play_button_bar(&Frame::from_bgra(w as u32, h as u32, red_perk_diamond)),
+            "Glowing crimson perk diamond with no white label to its left must NOT match Path B"
+        );
+
+        //    (b) Tall red wooden locker / crimson wall extending from y=30 down to bottom edge -> MUST reject Path A!
+        let mut red_locker = vec![24u8; w * h * 4];
+        fill_rect(&mut red_locker, w, 330, 30, 550, h, 26, 22, 152);
+        fill_rect(&mut red_locker, w, 410, 136, 446, 158, 235, 235, 235);
+        assert!(
+            !is_lobby_play_button_bar(&Frame::from_bgra(w as u32, h as u32, red_locker)),
+            "Tall red locker wall reaching bottom edge must NOT match Path A"
+        );
+    }
+
+    #[test]
+    fn patch_10_3_killer_hook_counter_template_matches_across_hud_scales() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let hook_tpl = image::open(root.join("assets/ui/hud/killer-hook-counter-v103.png"))
+            .unwrap()
+            .into_rgba8();
+        for hud_pct in [70, 85, 100] {
+            let scale = f64::from(hud_pct) / 100.0;
+            let w = (30.0 * scale).round() as u32;
+            let h = (42.0 * scale).round() as u32;
+            let x = (125.0 * scale).round() as i64 - i64::from(w / 2);
+            let y = (1075.0 - 247.0 * scale).round() as i64 - i64::from(h / 2);
+            let mut rgba = image::RgbaImage::from_pixel(460, 1080, image::Rgba([28, 28, 28, 255]));
+            let patch = image::imageops::resize(&hook_tpl, w, h, image::imageops::FilterType::Triangle);
+            image::imageops::replace(&mut rgba, &patch, x, y);
+            for px in rgba.pixels_mut() {
+                px.0.swap(0, 2);
+            }
+            let frame = Frame::from_bgra(rgba.width(), rgba.height(), rgba.into_raw());
+            assert!(
+                killer_match_hud_visible(&frame, hud_pct),
+                "Patch 10.3 hook-counter icon must match at {hud_pct}% HUD scale"
+            );
+        }
     }
 }
