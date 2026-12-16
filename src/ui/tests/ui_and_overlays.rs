@@ -537,7 +537,12 @@ fn startup_update_modal_supports_download_later_and_dismiss_per_version() {
         }
     };
 
-    let notes = "### Что нового\n- Обновлён Competitive пак портретов\n- Новый шрифт для порч";
+    let notes = concat!(
+        "### Что нового\n",
+        "- Убран ложный «Престиж ур. 50» на смене каждого уровня: белый вихрь анимации перехода в DBD 10.3.x больше не принимается за медальон Престижа, добавлена проверка диска и подтверждение 320 мс без лишних зажатий.\n",
+        "- Убран спам повторных кликов по центру во время автодобора при сжатии уже купленных узлов до 0.60·base_r.\n",
+        "SHA-256: 0975242D19A69AA682C2E68B7D048CBE64866BC967E585CCEEE23034D1328CAB"
+    );
     let release = crate::updater::test_release("4.6.0", notes, 42 * 1024 * 1024);
     let mut app = make_app(Config::default(), crate::updater::Status::Available(release));
     let mut frame = eframe::Frame::_new_kittest();
@@ -603,6 +608,19 @@ fn startup_update_modal_supports_download_later_and_dismiss_per_version() {
             assert!(
                 dismiss_rect.right() < later_rect.left() && later_rect.right() < dl_rect.left(),
                 "update modal footer buttons overlapped ({theme:?}/{lang:?}): dismiss={dismiss_rect:?}, later={later_rect:?}, dl={dl_rect:?}"
+            );
+            assert!(
+                dismiss_rect.left() >= 180.0 && dl_rect.right() <= 780.0 && (dl_rect.right() - dismiss_rect.left()) <= 470.0,
+                "long bullet release notes stretched update modal off-screen ({theme:?}/{lang:?}): dismiss={dismiss_rect:?}, dl={dl_rect:?}"
+            );
+            let long_bullet_rect = labels
+                .iter()
+                .find(|(t, _)| t.contains("Убран ложный"))
+                .expect("wrapped long bullet label")
+                .1;
+            assert!(
+                long_bullet_rect.width() <= 430.0 && long_bullet_rect.height() >= 28.0,
+                "long bullet line must wrap inside modal width instead of extending horizontally: {long_bullet_rect:?}"
             );
         }
     }

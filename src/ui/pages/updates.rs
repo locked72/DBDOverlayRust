@@ -33,7 +33,9 @@ impl DbdSuiteApp {
                         download = primary_button(ui, lang.t("Скачать и перезапустить", "Download & Restart"), Vec2::new(0.0, 26.0)).clicked();
                     });
                     if !release.notes.trim().is_empty() {
-                        ui.collapsing(lang.t("Что изменилось", "Release Notes"), |ui| { ui.label(&release.notes); });
+                        ui.collapsing(lang.t("Что изменилось", "Release Notes"), |ui| {
+                            ui.add(egui::Label::new(&release.notes).wrap());
+                        });
                     }
                 }
                 Status::Downloading(progress, size) => {
@@ -164,7 +166,9 @@ impl DbdSuiteApp {
                     })
                     .inner_margin(egui::Margin::same(20))
                     .show(ui, |ui| {
-                        ui.set_width(modal_w - 40.0);
+                        let inner_w = modal_w - 40.0;
+                        ui.set_width(inner_w);
+                        ui.set_max_width(inner_w);
                         ui.spacing_mut().item_spacing.y = 12.0;
 
                         let current_ver = VERSION.split('-').next().unwrap_or(VERSION);
@@ -291,15 +295,20 @@ impl DbdSuiteApp {
                                     .corner_radius(CornerRadius::same(R_CONTAINER))
                                     .inner_margin(egui::Margin::symmetric(12, 10))
                                     .show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
+                                        let notes_w = (inner_w - 24.0).max(200.0);
+                                        ui.set_width(notes_w);
+                                        ui.set_max_width(notes_w);
                                         if notes_trimmed.is_empty() {
-                                            ui.label(
-                                                RichText::new(lang.t(
-                                                    "Новая версия DBDOverlaySuite готова к установке. Все ваши настройки, профили и очереди сохранятся.",
-                                                    "A new version of DBDOverlaySuite is ready to install. All your settings, profiles, and queues will be preserved.",
-                                                ))
-                                                .size(12.2)
-                                                .color(palette.secondary),
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(lang.t(
+                                                        "Новая версия DBDOverlaySuite готова к установке. Все ваши настройки, профили и очереди сохранятся.",
+                                                        "A new version of DBDOverlaySuite is ready to install. All your settings, profiles, and queues will be preserved.",
+                                                    ))
+                                                    .size(12.2)
+                                                    .color(palette.secondary),
+                                                )
+                                                .wrap(),
                                             );
                                         } else {
                                             egui::ScrollArea::vertical()
@@ -307,6 +316,7 @@ impl DbdSuiteApp {
                                                 .max_height(168.0)
                                                 .auto_shrink([false, true])
                                                 .show(ui, |ui| {
+                                                    ui.set_max_width(ui.available_width());
                                                     render_update_notes(ui, notes_trimmed, palette);
                                                 });
                                         }
@@ -463,6 +473,7 @@ impl DbdSuiteApp {
 
 fn render_update_notes(ui: &mut egui::Ui, notes: &str, palette: UiPalette) {
     ui.spacing_mut().item_spacing.y = 4.0;
+    let max_w = ui.available_width().max(120.0);
     for raw_line in notes.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
@@ -473,21 +484,22 @@ fn render_update_notes(ui: &mut egui::Ui, notes: &str, palette: UiPalette) {
             let clean = strip_inline_md(heading);
             if !clean.is_empty() {
                 ui.add_space(2.0);
-                ui.label(text_semibold(&clean, 12.4, palette.text));
+                ui.add(egui::Label::new(text_semibold(&clean, 12.4, palette.text)).wrap());
             }
         } else if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
             let clean = strip_inline_md(item);
             if !clean.is_empty() {
                 ui.horizontal_top(|ui| {
+                    ui.set_max_width(max_w);
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(RichText::new("•").size(12.0).color(STATUS_OK));
-                    ui.label(RichText::new(clean).size(11.8).color(palette.secondary));
+                    ui.add(egui::Label::new(RichText::new(clean).size(11.8).color(palette.secondary)).wrap());
                 });
             }
         } else {
             let clean = strip_inline_md(line);
             if !clean.is_empty() {
-                ui.label(RichText::new(clean).size(11.8).color(palette.secondary));
+                ui.add(egui::Label::new(RichText::new(clean).size(11.8).color(palette.secondary)).wrap());
             }
         }
     }
