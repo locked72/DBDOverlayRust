@@ -80,6 +80,72 @@ impl PrestigeWreathTemplate {
         }
         dot / (self.norm * obs_sq.sqrt() + 1e-5)
     }
+
+    /// Verifies that a wreath correlation hit actually sits on a solid Level 50 Prestige medallion
+    /// rather than DBD 10.3.x's transient white level-up swirl around a normal Bloodweb center:
+    /// 1. The body annulus between the laurel wreath and outer ring (`r = 13.0..18.25` in template
+    ///    coords, i.e. `26..36.5 * scale` px) must be solid dark-crimson (`>= 30%`; real P1..P100
+    ///    medallions score `42%..85%`, while oversized matches on normal centers hit empty grey fog
+    ///    at `0%..7%`).
+    /// 2. The inner disk (`r <= 6.25`, i.e. `<= 12.5 * scale` px) must contain bright white pixels
+    ///    from the P1..P100 numeral (`>= 2.5%`; even thin `"1"` scores `>= 6.8%`, while unhovered
+    ///    normal Bloodweb centers have dark-red web artwork at `0%..1%`).
+    pub(in crate::bloodweb) fn verify_medallion_body(
+        &self,
+        frame: &Frame,
+        cx: i32,
+        cy: i32,
+        scale: f32,
+    ) -> bool {
+        let w = frame.width as i32;
+        let h = frame.height as i32;
+        let half = (self.size / 2) as f32;
+        let mut mid_crim = 0u32;
+        let mut mid_tot = 0u32;
+        let mut in_white = 0u32;
+        let mut in_tot = 0u32;
+        for y in 0..self.size {
+            let dy = y as f32 - half;
+            let dy2 = dy * dy;
+            if dy2 > 18.25 * 18.25 {
+                continue;
+            }
+            let py = (cy as f32 + dy * 2.0 * scale).round() as i32;
+            if py < 0 || py >= h {
+                continue;
+            }
+            for x in 0..self.size {
+                let dx = x as f32 - half;
+                let r2 = dx * dx + dy2;
+                let in_mid = (13.0 * 13.0..=18.25 * 18.25).contains(&r2);
+                let in_core = r2 <= 6.25 * 6.25;
+                if !in_mid && !in_core {
+                    continue;
+                }
+                let px = (cx as f32 + dx * 2.0 * scale).round() as i32;
+                if px < 0 || px >= w {
+                    continue;
+                }
+                let (b, g, r) = frame.pixel_bgr(px as u32, py as u32);
+                let (hh, ss, vv) = bgr_to_hsv_cv(b, g, r);
+                if in_mid {
+                    mid_tot += 1;
+                    if (hh < 15 || hh > 165) && ss > 80 && vv >= 22 && r > g.max(b).saturating_add(14) {
+                        mid_crim += 1;
+                    }
+                } else {
+                    in_tot += 1;
+                    if ss < 115 && vv > 130 {
+                        in_white += 1;
+                    }
+                }
+            }
+        }
+        mid_tot >= 40
+            && mid_crim * 100 >= mid_tot * 30
+            && in_tot >= 16
+            && in_white * 1000 >= in_tot * 25
+    }
 }
 
 pub(in crate::bloodweb) struct CenterTemplateEntry {
@@ -306,13 +372,18 @@ impl BloodwebDetector {
             let pane_offsets = [-off_s * 3, -off_s * 2, -off_s, 0, off_s, off_s * 2, off_s * 3];
             let wide_offsets = [-off_s * 2, -off_s, 0, off_s, off_s * 2];
             let offsets: &[i32] = if at_pane { &pane_offsets } else { &wide_offsets };
-            // Refine center and verify annular white wreath correlation
+            // Refine center and verify annular white wreath correlation + solid crimson medallion body
             for &sc in &scales {
                 for &dy in offsets {
                     for &dx in offsets {
-                        let s = wreath.score_at(frame, cx + dx, cy + dy, sc);
-                        if s >= threshold && best.map(|b| s > b.0).unwrap_or(true) {
-                            best = Some((s, cx + dx, cy + dy, (42.0 * sc).round() as i32));
+                        let tx = cx + dx;
+                        let ty = cy + dy;
+                        let s = wreath.score_at(frame, tx, ty, sc);
+                        if s >= threshold
+                            && best.map(|b| s > b.0).unwrap_or(true)
+                            && wreath.verify_medallion_body(frame, tx, ty, sc)
+                        {
+                            best = Some((s, tx, ty, (42.0 * sc).round() as i32));
                         }
                     }
                 }
@@ -695,6 +766,7 @@ impl BloodwebDetector {
             let db = (b.base_r as f32 - hint_r_norm).abs();
             da.total_cmp(&db)
         });
+        let min_score = if hint_layout.is_some() { 0.76 } else { 0.80 };
         let mut best_score = 0.0f32;
         for entry in ordered {
             if gray.width < entry.tpl.width || gray.height < entry.tpl.height {
@@ -717,7 +789,7 @@ impl BloodwebDetector {
                 }
             }
         }
-        best_score >= 0.82
+        best_score >= min_score
     }
 
     /// Ultra-fast (< 0.4ms) tight-ROI center presence check safe to run inside an active
@@ -771,6 +843,7 @@ impl BloodwebDetector {
             let db = (b.base_r as f32 - hint_r_norm).abs();
             da.total_cmp(&db)
         });
+        let min_score = if hint_layout.is_some() { 0.76 } else { 0.80 };
         let mut best_score = 0.0f32;
         for entry in ordered {
             if gray.width < entry.tpl.width || gray.height < entry.tpl.height {
@@ -793,7 +866,7 @@ impl BloodwebDetector {
                 }
             }
         }
-        best_score >= 0.82
+        best_score >= min_score
     }
 
     /// Ultra-fast (< 0.6ms) tight-ROI Prestige medallion presence check safe to run inside

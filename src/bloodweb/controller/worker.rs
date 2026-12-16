@@ -342,15 +342,15 @@ impl BwWorkerCtx {
         scan: &BwScanSummary,
         c: (i32, i32, i32),
     ) -> PhaseFlow {
-        self.session.phase = BloodwebPhase::PrestigePending;
         self.session.level.cached_level = None;
-        if !cfg.bw_auto_prestige {
-            self.stop_with("Достигнут Престиж (ур. 50) — включите Авто-Престиж для продолжения");
+        // Wait 320ms and re-confirm on a fresh frame BEFORE stopping (when Auto-Prestige is OFF) or
+        // committing a 1.4s+ hold: transient level-up burst animations vanish in <320ms, whereas a
+        // real Level 50 Prestige medallion remains static indefinitely until held!
+        if self.sleep_stop(320) {
             return PhaseFlow::BreakRun;
         }
-        if self.session.prestige_retries >= 3 {
-            self.stop_with("Остановлено: недостаточно Bloodpoints для Престижа (нужно 20 000 BP)");
-            return PhaseFlow::BreakRun;
+        if !same_game_window(wr, dpi) {
+            return PhaseFlow::ContinueLoop;
         }
         let fresh = self.capturer.capture_rect_fresh(wr.x, wr.y, wr.width, wr.height);
         let confirmed = fresh.is_valid()
@@ -362,13 +362,22 @@ impl BwWorkerCtx {
                 self.stop_with("Остановлено: не удалось подтвердить медальон Престижа");
                 return PhaseFlow::BreakRun;
             }
-            return if self.sleep_stop(180) {
+            return if self.sleep_stop(120) {
                 PhaseFlow::BreakRun
             } else {
                 PhaseFlow::ContinueLoop
             };
         }
+        self.session.phase = BloodwebPhase::PrestigePending;
         self.session.watchdog.prestige_confirm_stalls = 0;
+        if !cfg.bw_auto_prestige {
+            self.stop_with("Достигнут Престиж (ур. 50) — включите Авто-Престиж для продолжения");
+            return PhaseFlow::BreakRun;
+        }
+        if self.session.prestige_retries >= 3 {
+            self.stop_with("Остановлено: недостаточно Bloodpoints для Престижа (нужно 20 000 BP)");
+            return PhaseFlow::BreakRun;
+        }
         self.session.nodes_bought += u32::from(self.session.level.pending_final_purchase);
         self.session.level.pending_final_purchase = false;
         self.sync_counters();
@@ -912,6 +921,7 @@ impl BwWorkerCtx {
         // still tolerating up to 1.1s+ server lag!
         let mut center_changed = false;
         let mut center_gone = false;
+        let mut initial_post: Option<BwScanSummary> = None;
         for (poll_i, wait_ms) in [100u64, 90, 110, 140, 180, 220, 260].into_iter().enumerate() {
             if self.sleep_stop(wait_ms) {
                 return PhaseFlow::BreakRun;
@@ -930,6 +940,7 @@ impl BwWorkerCtx {
                 let post_purch = fast_post.nodes.iter().filter(|n| n.state == BwNodeState::Purchased).count();
                 if fast_post.nodes.len() != scan.nodes.len() || post_avail != avail_cnt || post_purch != purch_cnt {
                     center_changed = true;
+                    initial_post = Some(fast_post);
                     break;
                 }
             } else if !self.detector.center_present_at_hint(
@@ -964,18 +975,39 @@ impl BwWorkerCtx {
                 let post_purch = post.nodes.iter().filter(|n| n.state == BwNodeState::Purchased).count();
                 if post.nodes.len() != scan.nodes.len() || post_avail != avail_cnt || post_purch != purch_cnt {
                     center_changed = true;
+                    initial_post = Some(post);
                     break;
                 }
             }
         }
 
-        // Wait out large L49-50 Center Auto-Buy sweeps (2.5-4.5s) with lightweight cached checks.
+        // Wait out Center Auto-Buy sweeps (including L49-50 sweeps & multi-node Entity chains) without
+        // prematurely aborting when a freshly purchased node shrinks or invalidates the fast cache!
         if center_changed && !center_gone {
+            let sweep_sig = |s: &BwScanSummary| -> (usize, usize, usize, u64) {
+                let mut pa = 0usize;
+                let mut pp = 0usize;
+                let mut phash = 0u64;
+                for n in s.nodes.iter().skip(1) {
+                    match n.state {
+                        BwNodeState::Available => pa += 1,
+                        BwNodeState::Purchased => {
+                            pp += 1;
+                            let kx = (n.x / 12) as u64;
+                            let ky = (n.y / 12) as u64;
+                            phash ^= kx.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                ^ ky.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                        }
+                        _ => {}
+                    }
+                }
+                (s.nodes.len(), pa, pp, phash)
+            };
             let sweep_start = Instant::now();
             let mut last_progress = sweep_start;
-            let mut sweep_scan = scan.clone();
-            let mut last_sig = (sweep_scan.nodes.len(), avail_cnt, purch_cnt);
-            while sweep_start.elapsed() < Duration::from_secs(6) {
+            let mut sweep_scan = initial_post.unwrap_or_else(|| scan.clone());
+            let mut last_sig = sweep_sig(&sweep_scan);
+            while sweep_start.elapsed() < Duration::from_secs(7) {
                 if self.sleep_stop(100) {
                     return PhaseFlow::BreakRun;
                 }
@@ -992,19 +1024,52 @@ impl BwWorkerCtx {
                     self.session.center_layout,
                     cfg.ui_scale_pct,
                 ) {
-                    let pa = fast_post.nodes.iter().filter(|n| n.state == BwNodeState::Available).count();
-                    let pp = fast_post.nodes.iter().filter(|n| n.state == BwNodeState::Purchased).count();
-                    let sig = (fast_post.nodes.len(), pa, pp);
+                    let sig = sweep_sig(&fast_post);
                     sweep_scan = fast_post;
                     if sig != last_sig {
                         last_sig = sig;
                         last_progress = Instant::now();
-                    } else if last_progress.elapsed() >= Duration::from_millis(750) {
+                    } else if last_progress.elapsed() >= Duration::from_millis(950) {
                         break;
                     }
-                } else {
+                } else if !self.detector.center_present_at_hint(
+                    &sf,
+                    center_info,
+                    self.session.center_layout,
+                    cfg.ui_scale_pct,
+                ) {
                     center_gone = true;
                     break;
+                } else {
+                    // Center is still on screen: rescan geometry-only to distinguish true sweep
+                    // completion (`avail == 0`) from a shrunk-node / Entity cache miss mid-sweep!
+                    let (re_scan, lay) = self.detector.scan_with_layout_hint_ex(
+                        &sf,
+                        &self.catalog,
+                        &cfg.bw_role,
+                        &cfg.bw_character,
+                        self.session.center_hint,
+                        self.session.center_layout,
+                        cfg.ui_scale_pct,
+                        false,
+                    );
+                    if lay.is_some() {
+                        self.session.center_layout = lay;
+                    }
+                    let is_prestige = re_scan.nodes.first().map(|n| n.state) == Some(BwNodeState::Prestige);
+                    let re_avail = re_scan.nodes.iter().filter(|n| n.state == BwNodeState::Available).count();
+                    if re_scan.center.is_none() || is_prestige || re_avail == 0 {
+                        center_gone = true;
+                        break;
+                    }
+                    let sig = sweep_sig(&re_scan);
+                    sweep_scan = re_scan;
+                    if sig != last_sig {
+                        last_sig = sig;
+                        last_progress = Instant::now();
+                    } else if last_progress.elapsed() >= Duration::from_millis(950) {
+                        break;
+                    }
                 }
             }
         }

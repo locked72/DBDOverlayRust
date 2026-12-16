@@ -1516,3 +1516,157 @@ fn outlined_shrunk_purchased_bridge_nodes_preserve_ring3_available_reachability(
         "planner must pick the Ring-3 Available node instead of stalling with avail_cnt=0"
     );
 }
+
+#[test]
+fn prestige_detector_rejects_levelup_white_swirl_and_accepts_all_real_medallions() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let detector = BloodwebDetector::load(root);
+    let catalog = IconCatalog::load(root);
+
+    let load_bgra = |name: &str| -> Frame {
+        let mut img = image::open(root.join("tests/fixtures/bloodweb").join(name))
+            .unwrap()
+            .into_rgba8();
+        let (w, h) = img.dimensions();
+        for p in img.pixels_mut() {
+            p.0.swap(0, 2);
+        }
+        Frame::from_bgra(w, h, img.into_raw())
+    };
+
+    // 1. All real Level 50 Prestige fixtures MUST remain reliably detected & confirmed!
+    for fixture in ["native_ready.png", "bloodweb_prestige_node.png", "prestige_node_example.png"] {
+        let f = load_bgra(fixture);
+        let c = detector
+            .find_prestige_center_with_hint(&f, None)
+            .unwrap_or_else(|| panic!("real Prestige fixture {fixture} must still be detected"));
+        assert!(
+            detector.confirm_prestige_normalized(&f, c),
+            "confirm_prestige_normalized must confirm real Prestige fixture {fixture}"
+        );
+    }
+
+    // 2. Synthesize DBD 10.3.x level-up white swirl ring around a normal red Bloodweb center on
+    //    grey fog (the exact animation that previously scored 0.45..0.54 on PrestigeWreathTemplate
+    //    at sc=1.50 and triggered a fake 1.4s Prestige hold or false stop on every level-up!).
+    let ref_frame = load_bgra("10_3_0_level14.png");
+    let (ref_scan, _) = detector.scan_with_layout_hint(&ref_frame, &catalog, "survivor", "", None, None, 100);
+    let (cx, cy, base_r) = ref_scan.center.expect("level14 center");
+    let (w, h) = (ref_frame.width, ref_frame.height);
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    for px in bgra.chunks_exact_mut(4) {
+        px.copy_from_slice(&[86, 82, 78, 255]); // neutral grey Bloodweb fog
+    }
+    // Copy ONLY the normal red center emblem (r <= 34) and surround it with a bright white swirl ring (r = 32..41).
+    for y in (cy - 52).max(0)..=(cy + 52).min(h as i32 - 1) {
+        for x in (cx - 52).max(0)..=(cx + 52).min(w as i32 - 1) {
+            let d = (((x - cx).pow(2) + (y - cy).pow(2)) as f32).sqrt();
+            let idx = ((y as u32 * w + x as u32) * 4) as usize;
+            if (32.0..=41.0).contains(&d) {
+                bgra[idx..idx + 4].copy_from_slice(&[245, 245, 245, 255]);
+            } else if d < 32.0 {
+                let (b, g, r) = ref_frame.pixel_bgr(x as u32, y as u32);
+                bgra[idx..idx + 4].copy_from_slice(&[b, g, r, 255]);
+            }
+        }
+    }
+    let swirl_frame = Frame::from_bgra(w, h, bgra);
+    assert!(
+        detector
+            .find_prestige_center_with_hint(&swirl_frame, Some((cx, cy, base_r)))
+            .is_none(),
+        "level-up white swirl around normal Bloodweb center must NEVER false-trigger Prestige!"
+    );
+    assert!(
+        !detector.confirm_prestige_normalized(&swirl_frame, (cx, cy, base_r)),
+        "confirm_prestige_normalized must reject level-up white swirl!"
+    );
+    let scan = detector.scan(&swirl_frame, &catalog, "killer", "mastermind", Some((cx, cy, base_r)));
+    assert_ne!(
+        scan.nodes.first().map(|n| n.state),
+        Some(BwNodeState::Prestige),
+        "full scan on level-up white swirl must NEVER return BwNodeState::Prestige!"
+    );
+}
+
+#[test]
+fn refresh_cached_web_tracks_shrunk_purchased_and_locked_sweep_nodes() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let detector = BloodwebDetector::load(root);
+    let catalog = IconCatalog::load(root);
+    let path = root.join("tests/fixtures/bloodweb/10_3_0_level14.png");
+    let mut img = image::open(path).unwrap().into_rgba8();
+    let (w, h) = img.dimensions();
+    for p in img.pixels_mut() {
+        p.0.swap(0, 2);
+    }
+    let mut frame = Frame::from_bgra(w, h, img.into_raw());
+    let (mut cached, layout) = detector.scan_with_layout_hint(&frame, &catalog, "survivor", "", None, None, 100);
+    let (_, _, base_r) = cached.center.expect("center");
+    let shrunk_r = ((base_r as f32 * 0.60).round() as i32).max(12);
+
+    // Pick one Available node (simulating already-Purchased at full radius about to shrink) and one Locked node
+    // (simulating Center Auto-Buy buying it and shrinking it within a single 100ms sweep poll!).
+    let purch_idx = cached
+        .nodes
+        .iter()
+        .position(|n| n.state == BwNodeState::Available)
+        .expect("available node");
+    let locked_idx = cached
+        .nodes
+        .iter()
+        .position(|n| n.state == BwNodeState::Locked)
+        .expect("locked node");
+    let full_r = ((base_r as f32 * 0.90).round() as i32).max(shrunk_r + 10);
+    cached.nodes[purch_idx].state = BwNodeState::Purchased;
+    cached.nodes[purch_idx].radius = full_r;
+    cached.nodes[locked_idx].radius = full_r;
+    let p_node = cached.nodes[purch_idx].clone();
+    let l_node = cached.nodes[locked_idx].clone();
+
+    let paint_shrunk_purchased = |buf: &mut [u8], nx: i32, ny: i32, old_r: i32, new_r: i32| {
+        let lim = old_r + 12;
+        for y in (ny - lim).max(0)..=(ny + lim).min(h as i32 - 1) {
+            for x in (nx - lim).max(0)..=(nx + lim).min(w as i32 - 1) {
+                let d = (((x - nx).pow(2) + (y - ny).pow(2)) as f32).sqrt();
+                let idx = ((y as u32 * w + x as u32) * 4) as usize;
+                if (d - new_r as f32).abs() <= 2.6 {
+                    buf[idx..idx + 4].copy_from_slice(&[14, 18, 222, 255]); // vivid shrunk crimson ring
+                } else if d > new_r as f32 + 2.6 && d <= (old_r + 10) as f32 {
+                    buf[idx..idx + 4].copy_from_slice(&[72, 70, 68, 255]); // fog outside shrunk ring
+                }
+            }
+        }
+    };
+    {
+        let raw = frame.bgra_mut();
+        paint_shrunk_purchased(raw, p_node.x, p_node.y, p_node.radius, shrunk_r);
+        paint_shrunk_purchased(raw, l_node.x, l_node.y, l_node.radius, shrunk_r);
+    }
+
+    let refreshed = detector
+        .refresh_cached_web_states(&frame, &cached, layout, 100)
+        .expect("shrinking a Purchased node to 0.60*base_r must NOT invalidate cached sweep state!");
+    let after_p = refreshed
+        .nodes
+        .iter()
+        .find(|n| (n.x - p_node.x).abs() <= 4 && (n.y - p_node.y).abs() <= 4)
+        .expect("shrunk Purchased node");
+    assert_eq!(after_p.state, BwNodeState::Purchased);
+    assert!(
+        after_p.radius < p_node.radius,
+        "shrunk Purchased node must update its cached radius ({} -> {})",
+        p_node.radius,
+        after_p.radius
+    );
+    let after_l = refreshed
+        .nodes
+        .iter()
+        .find(|n| (n.x - l_node.x).abs() <= 4 && (n.y - l_node.y).abs() <= 4)
+        .expect("Locked -> shrunk Purchased sweep node");
+    assert_eq!(
+        after_l.state,
+        BwNodeState::Purchased,
+        "Locked node bought & shrunk during rapid Center Auto-Buy sweep must transition to Purchased!"
+    );
+}

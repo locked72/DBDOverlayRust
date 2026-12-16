@@ -59,30 +59,68 @@ impl BloodwebDetector {
         let mut updated = cached.nodes.clone();
         let mut avail_cnt = 0usize;
         let mut newly_unlocked: Vec<usize> = Vec::new();
+        let probe_shrunk_purchased = |x: i32, y: i32, cur_r: i32, allow_weak_red: bool| -> Option<(i32, f32, f32)> {
+            let mut prev_r = cur_r;
+            let shrunk_from_center = ((center.2 as f32 * 0.60).round() as i32).max(10);
+            let candidates = [
+                ((cur_r as f32 * 0.76).round() as i32).max(10),
+                ((cur_r as f32 * 0.66).round() as i32).max(10),
+                ((cur_r as f32 * 0.58).round() as i32).max(10),
+                shrunk_from_center,
+            ];
+            for shrunk_r in candidates {
+                if shrunk_r < prev_r - 1 {
+                    prev_r = shrunk_r;
+                    let (sr, sg) = Self::ring_fractions(frame, x, y, shrunk_r);
+                    if node_ring_state(sr, sg) == BwNodeState::Purchased || (allow_weak_red && sr > 0.25) {
+                        return Some((shrunk_r, sr, sg));
+                    }
+                }
+            }
+            None
+        };
+        let has_inner_red_hint = |x: i32, y: i32| -> bool {
+            let rf = (center.2 as f32 * 0.60).max(10.0);
+            let mut hits = 0u32;
+            for step in 0..8usize {
+                let (ca, sa) = trig[step * 8];
+                let px = (x as f32 + ca * rf).round() as i32;
+                let py = (y as f32 + sa * rf).round() as i32;
+                if px >= 0 && py >= 0 && px < w && py < h {
+                    let (b, g, r) = frame.pixel_bgr(px as u32, py as u32);
+                    if is_red_ring_bgr(b, g, r) {
+                        hits += 1;
+                        if hits >= 3 {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        };
         for (idx, node) in updated.iter_mut().enumerate().skip(1) {
             let prev_state = node.state;
             let (mut red, mut gold) = Self::ring_fractions(frame, node.x, node.y, node.radius);
             let mut next_state = node_ring_state(red, gold);
-            // Purchased nodes shrink from full radius to ~66–76%; only previously Available nodes can
-            // become newly shrunk Purchased nodes, halving `ring_fractions` calls on 20+ Locked nodes!
-            if prev_state == BwNodeState::Available
-                && next_state != BwNodeState::Purchased
-                && (node.radius as f32) >= (center.2 as f32 * 0.66)
+            // DBD 10.3.x shrinks Purchased nodes from full size (~0.90*base_r) to ~0.60*base_r ~150ms
+            // after turning red. Probe shrunk radii for Available, already-Purchased (which may shrink
+            // on the poll AFTER turning red!), AND Locked nodes that show an inner crimson hint during
+            // rapid Center Auto-Buy sweeps (zero extra ring_fractions work on untouched Locked nodes!).
+            let can_shrink = (node.radius as f32) >= (center.2 as f32 * 0.64);
+            if next_state != BwNodeState::Purchased
+                && can_shrink
+                && (prev_state == BwNodeState::Available
+                    || (prev_state == BwNodeState::Purchased && red <= 0.25)
+                    || (prev_state == BwNodeState::Locked
+                        && next_state == BwNodeState::Locked
+                        && has_inner_red_hint(node.x, node.y)))
             {
-                let mut prev_r = node.radius;
-                for frac in [0.76f32, 0.66f32] {
-                    let shrunk_r = ((node.radius as f32 * frac).round() as i32).max(10);
-                    if shrunk_r < prev_r - 1 {
-                        prev_r = shrunk_r;
-                        let (sr, sg) = Self::ring_fractions(frame, node.x, node.y, shrunk_r);
-                        if node_ring_state(sr, sg) == BwNodeState::Purchased {
-                            red = sr;
-                            gold = sg;
-                            next_state = BwNodeState::Purchased;
-                            node.radius = shrunk_r;
-                            break;
-                        }
-                    }
+                let allow_weak = prev_state == BwNodeState::Purchased;
+                if let Some((shrunk_r, sr, sg)) = probe_shrunk_purchased(node.x, node.y, node.radius, allow_weak) {
+                    red = sr;
+                    gold = sg;
+                    next_state = BwNodeState::Purchased;
+                    node.radius = shrunk_r;
                 }
             }
             if prev_state == BwNodeState::Purchased {
