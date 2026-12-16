@@ -538,10 +538,18 @@ fn startup_update_modal_supports_download_later_and_dismiss_per_version() {
     };
 
     let notes = concat!(
-        "### Что нового\n",
-        "- Убран ложный «Престиж ур. 50» на смене каждого уровня: белый вихрь анимации перехода в DBD 10.3.x больше не принимается за медальон Престижа, добавлена проверка диска и подтверждение 320 мс без лишних зажатий.\n",
-        "- Убран спам повторных кликов по центру во время автодобора при сжатии уже купленных узлов до 0.60·base_r.\n",
-        "SHA-256: 0975242D19A69AA682C2E68B7D048CBE64866BC967E585CCEEE23034D1328CAB"
+        "## 🇷🇺 Что нового в v4.6.2\n",
+        "### Auto Bloodweb\n",
+        "- **Нет ложного Престижа** — белый вихрь анимации перехода в DBD 10.3.x больше не принимается за медальон Престижа, добавлена проверка диска и подтверждение `320 мс` без лишних зажатий.\n",
+        "• **Без спама кликов по центру** — автодобор спокойно дожидается конца прокачки.\n",
+        "---\n",
+        "## 🇬🇧 What's New in v4.6.2\n",
+        "### Auto Bloodweb\n",
+        "- **No false Prestige triggers** — level-up swirl animations in DBD 10.3.x no longer trigger wasted 1.4 s center holds or stops when Auto-Prestige is disabled.\n",
+        "---\n",
+        "### 📦 Installation / Установка\n",
+        "1. Download zip.\n",
+        "SHA-256: E5740D343650D0C3FD5BFAA243AC6633BC967F3497867F0A6E7023576874DB21"
     );
     let release = crate::updater::test_release("4.6.0", notes, 42 * 1024 * 1024);
     let mut app = make_app(Config::default(), crate::updater::Status::Available(release));
@@ -610,17 +618,25 @@ fn startup_update_modal_supports_download_later_and_dismiss_per_version() {
                 "update modal footer buttons overlapped ({theme:?}/{lang:?}): dismiss={dismiss_rect:?}, later={later_rect:?}, dl={dl_rect:?}"
             );
             assert!(
-                dismiss_rect.left() >= 180.0 && dl_rect.right() <= 780.0 && (dl_rect.right() - dismiss_rect.left()) <= 470.0,
+                dismiss_rect.left() >= 180.0 && dl_rect.right() <= 780.0 && (dl_rect.right() - dismiss_rect.left()) <= 500.0,
                 "long bullet release notes stretched update modal off-screen ({theme:?}/{lang:?}): dismiss={dismiss_rect:?}, dl={dl_rect:?}"
             );
+            let (want_snippet, hide_snippet) = match lang {
+                UiLang::Ru => ("Нет ложного Престижа", "No false Prestige triggers"),
+                UiLang::En => ("No false Prestige triggers", "Нет ложного Престижа"),
+            };
             let long_bullet_rect = labels
                 .iter()
-                .find(|(t, _)| t.contains("Убран ложный"))
-                .expect("wrapped long bullet label")
+                .find(|(t, _)| t.contains(want_snippet))
+                .unwrap_or_else(|| panic!("expected {want_snippet:?} for {lang:?}"))
                 .1;
             assert!(
-                long_bullet_rect.width() <= 430.0 && long_bullet_rect.height() >= 28.0,
+                long_bullet_rect.width() <= 465.0 && long_bullet_rect.height() >= 28.0,
                 "long bullet line must wrap inside modal width instead of extending horizontally: {long_bullet_rect:?}"
+            );
+            assert!(
+                !labels.iter().any(|(t, _)| t.contains(hide_snippet) || t.contains("SHA-256") || t.contains("**")),
+                "bilingual modal must filter out other language, SHA-256 footer, and raw ** markers ({lang:?})"
             );
         }
     }

@@ -33,9 +33,13 @@ impl DbdSuiteApp {
                         download = primary_button(ui, lang.t("Скачать и перезапустить", "Download & Restart"), Vec2::new(0.0, 26.0)).clicked();
                     });
                     if !release.notes.trim().is_empty() {
-                        ui.collapsing(lang.t("Что изменилось", "Release Notes"), |ui| {
-                            ui.add(egui::Label::new(&release.notes).wrap());
-                        });
+                        let palette = ui_palette(ui);
+                        let filtered = select_update_notes_for_lang(&release.notes, lang);
+                        if !filtered.is_empty() {
+                            ui.collapsing(lang.t("Что изменилось", "Release Notes"), |ui| {
+                                render_update_notes(ui, &filtered, palette);
+                            });
+                        }
                     }
                 }
                 Status::Downloading(progress, size) => {
@@ -134,7 +138,8 @@ impl DbdSuiteApp {
         let mut action_later = scrim_clicked && !busy;
         let mut action_dismiss: Option<String> = None;
 
-        let modal_w = (screen.width() - 48.0).clamp(320.0, 468.0);
+        let modal_w = (screen.width() - 48.0).clamp(320.0, 520.0);
+        let notes_max_h = (screen.height() * 0.42).clamp(160.0, 260.0);
         let radius = 12.0;
         let card_fill = if palette.glass {
             Color32::from_rgba_unmultiplied(16, 20, 28, 232)
@@ -283,9 +288,10 @@ impl DbdSuiteApp {
                         // Body section by updater state
                         match &self.updater.status {
                             Status::Available(release) => {
-                                let notes_trimmed = release.notes.trim();
+                                let notes_filtered = select_update_notes_for_lang(&release.notes, lang);
+                                let notes_trimmed = notes_filtered.trim();
                                 let notes_fill = if palette.glass {
-                                    Color32::from_rgba_unmultiplied(10, 13, 19, 152)
+                                    Color32::from_rgba_unmultiplied(10, 13, 19, 168)
                                 } else {
                                     palette.track
                                 };
@@ -293,9 +299,9 @@ impl DbdSuiteApp {
                                     .fill(notes_fill)
                                     .stroke(Stroke::new(1.0_f32, palette.border))
                                     .corner_radius(CornerRadius::same(R_CONTAINER))
-                                    .inner_margin(egui::Margin::symmetric(12, 10))
+                                    .inner_margin(egui::Margin::symmetric(14, 12))
                                     .show(ui, |ui| {
-                                        let notes_w = (inner_w - 24.0).max(200.0);
+                                        let notes_w = (inner_w - 28.0).max(200.0);
                                         ui.set_width(notes_w);
                                         ui.set_max_width(notes_w);
                                         if notes_trimmed.is_empty() {
@@ -305,7 +311,7 @@ impl DbdSuiteApp {
                                                         "Новая версия DBDOverlaySuite готова к установке. Все ваши настройки, профили и очереди сохранятся.",
                                                         "A new version of DBDOverlaySuite is ready to install. All your settings, profiles, and queues will be preserved.",
                                                     ))
-                                                    .size(12.2)
+                                                    .size(12.6)
                                                     .color(palette.secondary),
                                                 )
                                                 .wrap(),
@@ -313,7 +319,7 @@ impl DbdSuiteApp {
                                         } else {
                                             egui::ScrollArea::vertical()
                                                 .id_salt("update_modal_notes_scroll")
-                                                .max_height(168.0)
+                                                .max_height(notes_max_h)
                                                 .auto_shrink([false, true])
                                                 .show(ui, |ui| {
                                                     ui.set_max_width(ui.available_width());
@@ -471,38 +477,186 @@ impl DbdSuiteApp {
     }
 }
 
+/// Selects only the user's active language section from bilingual GitHub release notes
+/// (and hides horizontal rules, manual installation footers, and raw SHA-256 lines already
+/// verified automatically by the built-in updater).
+pub(in crate::ui) fn select_update_notes_for_lang(notes: &str, lang: UiLang) -> String {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Common,
+        Ru,
+        En,
+        Footer,
+    }
+
+    let mut ru_lines: Vec<&str> = Vec::new();
+    let mut en_lines: Vec<&str> = Vec::new();
+    let mut common_lines: Vec<&str> = Vec::new();
+    let mut current = Section::Common;
+    let mut has_ru = false;
+    let mut has_en = false;
+
+    for raw in notes.lines() {
+        let trimmed = raw.trim();
+        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+            continue;
+        }
+        let lower = trimmed.to_lowercase();
+        if trimmed.starts_with('#') {
+            let heading_l = lower.trim_start_matches('#').trim();
+            if heading_l.contains("installation") || heading_l.contains("установка") {
+                current = Section::Footer;
+                continue;
+            }
+            if heading_l.contains("что нового") || trimmed.contains("🇷🇺") {
+                current = Section::Ru;
+                has_ru = true;
+                continue;
+            }
+            if heading_l.contains("what's new") || heading_l.contains("whats new") || trimmed.contains("🇬🇧") {
+                current = Section::En;
+                has_en = true;
+                continue;
+            }
+        }
+        if lower.starts_with("sha-256") || lower.starts_with("**sha-256") {
+            continue;
+        }
+        match current {
+            Section::Ru => ru_lines.push(raw),
+            Section::En => en_lines.push(raw),
+            Section::Common => common_lines.push(raw),
+            Section::Footer => {}
+        }
+    }
+
+    let chosen = if has_ru && has_en {
+        if lang.is_en() { &en_lines } else { &ru_lines }
+    } else if has_ru && !ru_lines.is_empty() {
+        &ru_lines
+    } else if has_en && !en_lines.is_empty() {
+        &en_lines
+    } else {
+        &common_lines
+    };
+    chosen.join("\n").trim().to_owned()
+}
+
 fn render_update_notes(ui: &mut egui::Ui, notes: &str, palette: UiPalette) {
-    ui.spacing_mut().item_spacing.y = 4.0;
+    ui.spacing_mut().item_spacing.y = 6.0;
     let max_w = ui.available_width().max(120.0);
+    let mut first_block = true;
     for raw_line in notes.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
-            ui.add_space(3.0);
             continue;
         }
-        if let Some(heading) = line.strip_prefix("### ").or_else(|| line.strip_prefix("## ")).or_else(|| line.strip_prefix("# ")) {
+        if let Some(heading) = line
+            .strip_prefix("### ")
+            .or_else(|| line.strip_prefix("## "))
+            .or_else(|| line.strip_prefix("# "))
+        {
             let clean = strip_inline_md(heading);
             if !clean.is_empty() {
-                ui.add_space(2.0);
-                ui.add(egui::Label::new(text_semibold(&clean, 12.4, palette.text)).wrap());
+                if !first_block {
+                    ui.add_space(6.0);
+                }
+                ui.add(egui::Label::new(text_semibold(&clean, 13.0, palette.text)).wrap());
+                first_block = false;
             }
-        } else if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
-            let clean = strip_inline_md(item);
-            if !clean.is_empty() {
+        } else if let Some(item) = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("• "))
+        {
+            let item = item.trim();
+            if !item.is_empty() {
                 ui.horizontal_top(|ui| {
                     ui.set_max_width(max_w);
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(RichText::new("•").size(12.0).color(STATUS_OK));
-                    ui.add(egui::Label::new(RichText::new(clean).size(11.8).color(palette.secondary)).wrap());
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(RichText::new("•").size(13.0).color(palette.accent));
+                    let job = build_note_job(item, 12.6, palette);
+                    ui.add(egui::Label::new(job).wrap());
                 });
+                first_block = false;
             }
         } else {
-            let clean = strip_inline_md(line);
-            if !clean.is_empty() {
-                ui.add(egui::Label::new(RichText::new(clean).size(11.8).color(palette.secondary)).wrap());
+            let job = build_note_job(line, 12.6, palette);
+            if !job.text.trim().is_empty() {
+                ui.add(egui::Label::new(job).wrap());
+                first_block = false;
             }
         }
     }
+}
+
+fn build_note_job(line: &str, size: f32, palette: UiPalette) -> egui::text::LayoutJob {
+    use egui::text::{LayoutJob, TextFormat};
+    let mut job = LayoutJob::default();
+    let normal_fmt = TextFormat {
+        font_id: egui::FontId::proportional(size),
+        color: palette.secondary,
+        line_height: Some(size * 1.42),
+        ..Default::default()
+    };
+    let bold_fmt = TextFormat {
+        font_id: crate::ui_kit::font_semibold(size),
+        color: palette.text,
+        line_height: Some(size * 1.42),
+        ..Default::default()
+    };
+    let code_fmt = TextFormat {
+        font_id: egui::FontId::monospace((size - 0.8).max(10.5)),
+        color: palette.text,
+        background: Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+        line_height: Some(size * 1.42),
+        ..Default::default()
+    };
+
+    let mut rest = line;
+    while !rest.is_empty() {
+        let next_bold = rest.find("**");
+        let next_code = rest.find('`');
+        let next = match (next_bold, next_code) {
+            (Some(b), Some(c)) => Some(if b <= c { (b, true) } else { (c, false) }),
+            (Some(b), None) => Some((b, true)),
+            (None, Some(c)) => Some((c, false)),
+            (None, None) => None,
+        };
+        let Some((idx, is_bold)) = next else {
+            job.append(rest, 0.0, normal_fmt.clone());
+            break;
+        };
+        if idx > 0 {
+            job.append(&rest[..idx], 0.0, normal_fmt.clone());
+        }
+        if is_bold {
+            let after_open = &rest[idx + 2..];
+            if let Some(end) = after_open.find("**") {
+                let inner = &after_open[..end];
+                if !inner.is_empty() {
+                    job.append(inner, 0.0, bold_fmt.clone());
+                }
+                rest = &after_open[end + 2..];
+            } else {
+                job.append(after_open, 0.0, normal_fmt.clone());
+                break;
+            }
+        } else {
+            let after_open = &rest[idx + 1..];
+            if let Some(end) = after_open.find('`') {
+                let inner = &after_open[..end];
+                if !inner.is_empty() {
+                    job.append(&format!(" {inner} "), 0.0, code_fmt.clone());
+                }
+                rest = &after_open[end + 1..];
+            } else {
+                job.append(after_open, 0.0, normal_fmt.clone());
+                break;
+            }
+        }
+    }
+    job
 }
 
 fn strip_inline_md(s: &str) -> String {

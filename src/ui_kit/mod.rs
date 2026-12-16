@@ -65,6 +65,6 @@ pub use surfaces::{
 pub use theme::current_theme;
 pub(crate) use theme::{shared_google_sans_bold, shared_google_sans_medium};
 pub use theme::{
-    configure_theme, configured_theme, current_lang, font_medium, set_lang,
+    configure_theme, configured_theme, current_lang, font_medium, font_semibold, set_lang,
     sync_frame_font_weights, text_medium, text_semibold, theme_palette, ui_palette, UiPalette,
 };
