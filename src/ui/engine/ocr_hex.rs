@@ -50,6 +50,10 @@ impl EngineState {
             && !skip_confirmed_lobby_bar
             && self.last_endgame_scan.elapsed() >= endgame_interval
             && (want_1v1_lobby_check || (!has_strong_match_hud && want_endgame_cleanup));
+        let roi_from_tab = |roi: &Frame| -> bool {
+            tick.last_tab_held
+                .is_some_and(|held| roi.captured_at <= held + Duration::from_millis(260))
+        };
         if check_endgame {
             let epoch = {
                 let s = self.shared.read_or_recover();
@@ -65,7 +69,10 @@ impl EngineState {
                     self.capturer.read_last_shadow_roi(ex, ey, ew, eh)
                 }
             };
-            if end_roi.is_valid() && end_roi.captured_at.elapsed() <= Duration::from_millis(400) {
+            if end_roi.is_valid()
+                && !roi_from_tab(&end_roi)
+                && end_roi.captured_at.elapsed() <= Duration::from_millis(400)
+            {
                 self.last_endgame_scan = Instant::now();
                 let end_sig = roi_diff_signature(&end_roi);
                 // Never dedup away a 1v1 lobby-clear heartbeat that is close to expiring (`2200ms`).
@@ -106,7 +113,10 @@ impl EngineState {
                         let lw = (viewport.width as f32 * 0.19).round().max(80.0) as i32;
                         let lh = (viewport.height - (ly - viewport.y)).max(1);
                         let esc_roi = self.capturer.read_last_shadow_roi(lx, ly, lw, lh);
-                        if esc_roi.is_valid() && esc_roi.captured_at.elapsed() <= Duration::from_millis(400) {
+                        if esc_roi.is_valid()
+                            && !roi_from_tab(&esc_roi)
+                            && esc_roi.captured_at.elapsed() <= Duration::from_millis(400)
+                        {
                             let esc_sig = roi_diff_signature(&esc_roi);
                             self.last_endgame_sig = Some((epoch.0, epoch.1, esc_sig, Instant::now()));
                             queue_endgame_sample(&self.ocr_tx, esc_roi, 0, epoch);
@@ -123,11 +133,16 @@ impl EngineState {
         }
 
         let mut map_queued = false;
-        if !endgame_queued {
+        // Real DBD Match Start Map Intros NEVER display the `< BACK [ESC]` pill or crimson Lobby
+        // `PLAY/READY` bar; gating automatic intro OCR prevents DBD's centered Tab scoreboard footer
+        // (which overlaps `map_intro_region`) from falsely firing `confirm_new_map_intro` and wiping Pablo!
+        let allow_auto_map_intro = !ctx.menu_esc_bar && !ctx.lobby_play_bar;
+        if !endgame_queued && allow_auto_map_intro {
             if let Some((frame, mode, selection, epoch)) = self.deferred_title.take() {
                 let mut s = self.shared.write_or_recover();
                 if ctx.auto_ocr
                     && !ctx.force_ocr
+                    && !roi_from_tab(&frame)
                     && ((s.cfg.map.enabled && s.cfg.map_auto_detect) || s.needs_intro_cleanup_probe())
                     && s.map_requests.generation == selection
                     && s.vision_revision == epoch.1
@@ -148,7 +163,11 @@ impl EngineState {
                 }
             }
         }
-        if ctx.do_ocr && (ctx.force_ocr || !endgame_queued) && !map_queued && self.deferred_title.is_none() {
+        if ctx.do_ocr
+            && (ctx.force_ocr || (allow_auto_map_intro && !endgame_queued))
+            && !map_queued
+            && self.deferred_title.is_none()
+        {
             self.last_title_probe = Instant::now();
             let (generation_before, epoch) = {
                 let s = self.shared.read_or_recover();
@@ -162,6 +181,7 @@ impl EngineState {
                 self.capturer.read_last_shadow_roi(viewport.x + x, viewport.y + y, w, h)
             };
             let fresh = roi.is_valid()
+                && (ctx.force_ocr || !roi_from_tab(&roi))
                 && roi.captured_at.elapsed() <= Duration::from_millis(400)
                 && (ctx.force_ocr || self.last_title_frame != Some(roi.captured_at));
             let intro_sig = if fresh { roi_diff_signature(&roi) } else { 0 };

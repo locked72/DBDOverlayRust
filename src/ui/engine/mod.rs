@@ -61,6 +61,7 @@ pub(super) struct TickInput {
     pub(super) auto_start_on: bool,
     pub(super) perks_were_hidden: bool,
     pub(super) tab_covering_hud: bool,
+    pub(super) last_tab_held: Option<Instant>,
     pub(super) bw_running: bool,
     pub(super) bw_preview_on: bool,
     pub(super) fast_chase_scan: bool,

@@ -52,11 +52,13 @@ impl TabCapture {
             if down {
                 self.probed_while_held = true;
             }
-            // Probe tightly during the first 220ms (35 -> 90 -> 145 -> 200ms) so quick ~95-130ms
-            // first Tab checks ALWAYS capture a post-fade full-opacity scoreboard before release,
-            // then back off to 100ms (and 300ms during long loading screens).
+            // Probe tightly during the first 130ms (35 -> 65 -> 95 -> 125ms) so quick ~70-115ms
+            // first Tab checks ALWAYS capture a post-fade / post-stream full-opacity scoreboard
+            // before release, then step down to 55ms -> 100ms -> 300ms during long holds.
             let interval = if down && since >= Duration::from_millis(1500) {
                 300
+            } else if down && since < Duration::from_millis(130) {
+                30
             } else if down && since < Duration::from_millis(220) {
                 55
             } else {
@@ -377,10 +379,18 @@ impl TabWorker {
                 let mut perks_done = !read_perks || perks_done_seq || already_complete_match;
                 let mut pending_name_ocr: Option<TabReadAnalysis> = None;
                 let mut read_perks_this_job = 0usize;
+                let mut defer_slow_ocr = false;
 
                 if read_perks && !perks_done {
                     let analysis = recognize(&job.frame, job.ui_scale_pct);
                     read_perks_this_job = analysis.read_perks;
+                    // If this early/partial frame read < 12 perks and a fresher Tab frame is already
+                    // waiting in `q.pending`, skip slow Map OCR + Nickname OCR on this partial frame
+                    // so the newer full-opacity frame runs immediately instead of waiting ~400-600ms!
+                    defer_slow_ocr = read_perks_this_job < 12
+                        && lock.lock_or_recover().pending.as_ref().is_some_and(|p| {
+                            p.press_seq == job.press_seq || p.revision == job.revision
+                        });
                     let needs_name_ocr = {
                         let s = shared_bg.read_or_recover();
                         s.cfg.tp_enabled
@@ -407,13 +417,36 @@ impl TabWorker {
                                     s.overlays_dirty = true;
                                     preview_changed = true;
                                 }
+                                if defer_slow_ocr {
+                                    let log_on = s.cfg.diag_log_enabled;
+                                    let epoch = s.match_state.epoch;
+                                    s.diag_log.record_tab(
+                                        log_on,
+                                        TabDiagEntry {
+                                            match_epoch: epoch,
+                                            since_press_ms: job.since_press_ms,
+                                            read_ms: preview_summary.read_ms,
+                                            frame_w: preview_summary.frame_w,
+                                            frame_h: preview_summary.frame_h,
+                                            ui_scale_pct: preview_summary.ui_scale_pct,
+                                            fitted_scale: preview_summary.fitted_scale,
+                                            read_perks: preview_summary.read_perks,
+                                            assigned_perks: preview_summary.assigned_perks,
+                                            assigned_teammates: preview_summary.assigned_teammates,
+                                            hud_known_slots: preview_summary.hud_known_slots,
+                                            outcome: preview_summary.outcome,
+                                        },
+                                    );
+                                }
                             }
                         }
                         if preview_changed {
                             crate::ui::request_ui_repaint_if_visible(&egui_ctx);
                         }
-                        // Defer slow multi-row nickname OCR until AFTER fast Tab Map footer OCR!
-                        pending_name_ocr = Some(analysis);
+                        if !defer_slow_ocr {
+                            // Defer slow multi-row nickname OCR until AFTER fast Tab Map footer OCR!
+                            pending_name_ocr = Some(analysis);
+                        }
                     } else {
                         // Zero nickname OCR needed (all rows resolved by portrait / Obsession / 2-of-3 pigeonhole!)
                         let mut s = shared_bg.write_or_recover();
@@ -452,7 +485,7 @@ impl TabWorker {
                                 repaint = true;
                             }
                             if s.tp.has_all_twelve_perks()
-                                || (s.tp.scoreboard_read_complete() && job.since_press_ms >= 150)
+                                || (s.tp.scoreboard_read_complete() && job.since_press_ms >= 450)
                             {
                                 perks_done = true;
                                 perks_done_seq = true;
@@ -488,7 +521,8 @@ impl TabWorker {
                 // 2. Run Tab Map footer OCR IMMEDIATELY after fast visual perks (~120-180ms total)
                 //    so Map callouts NEVER wait 1.5-3s behind slow duplicate/occluded nickname OCR!
                 let map_bonus = !map_bonus_used && map_attempt_at > 0 && read_perks_this_job >= 4;
-                if job.map_generation.is_some()
+                if !defer_slow_ocr
+                    && job.map_generation.is_some()
                     && !map_done
                     && (job.since_press_ms >= map_attempt_at || map_bonus)
                     && job.frame.captured_at.elapsed() <= Duration::from_millis(3500)
@@ -592,7 +626,7 @@ impl TabWorker {
                                 repaint = true;
                             }
                             if s.tp.has_all_twelve_perks()
-                                || (s.tp.scoreboard_read_complete() && job.since_press_ms >= 150)
+                                || (s.tp.scoreboard_read_complete() && job.since_press_ms >= 450)
                             {
                                 perks_done = true;
                                 perks_done_seq = true;

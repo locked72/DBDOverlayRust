@@ -210,13 +210,19 @@ impl EngineState {
                 }
                 let fresh_pablo_frame =
                     frame.is_valid() && frame.captured_at.elapsed() <= Duration::from_millis(300);
-                let (own_occluders, prev_hooked0) = if fresh_pablo_frame {
+                // Instant (<0.05ms) check for `< BACK/QUIT [ESC]` so a Tab/Esc pause menu frame
+                // never enters Pablo Chase detection with stale `self.prev_hud_visible == true`!
+                if fresh_pablo_frame {
+                    menu_esc_bar = is_menu_esc_bar(&frame);
+                }
+                let pablo_hud_visible = self.prev_hud_visible && !menu_esc_bar;
+                let (own_occluders, prev_hooked0) = if fresh_pablo_frame && !menu_esc_bar {
                     let s = self.shared.read_or_recover();
                     (s.own_hud_occluders_for(&frame), s.ds.hooked_slots()[0])
                 } else {
                     (Vec::new(), false)
                 };
-                let slot0_status = if fresh_pablo_frame {
+                let slot0_status = if fresh_pablo_frame && !menu_esc_bar {
                     self.hud_det
                         .classify_slot0_masked(&frame, hud_scale, &own_occluders, prev_hooked0)
                 } else {
@@ -236,7 +242,7 @@ impl EngineState {
                     let (chase_ev, chase_diag) = s.chase_detector.update_with_health(
                         pablo_frame,
                         hud_scale,
-                        self.prev_hud_visible,
+                        pablo_hud_visible,
                         slot0_status,
                         sample_at,
                     );
@@ -289,7 +295,7 @@ impl EngineState {
                 };
                 // Instant (<0.05ms) check for DBD's bottom-left `< QUIT [ESC]` / `< BACK [ESC]` menu pill
                 // (Main Menu, Play Submenu, Lobby, Bloodweb, Store, Pause Menu — NEVER present in live gameplay!).
-                if new_hud_sample {
+                if fresh_hud {
                     menu_esc_bar = is_menu_esc_bar(&frame);
                 }
                 // Instant (<0.15ms VRAM shadow) check for DBD's crimson bottom-right Lobby PLAY/READY button

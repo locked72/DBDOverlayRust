@@ -405,7 +405,9 @@ impl EngineState {
             // Safety fallback: prevent teammate perks from staying hidden if HUD scan misses after Tab closes.
             self.tab_hides_perks = false;
         }
-        let tab_covering_hud = self.last_tab_held.is_some_and(|held| held.elapsed() < Duration::from_millis(60));
+        // Keep a 200ms post-release grace so closing-Tab frames / Tab `gpu_shadow` snapshots
+        // never leak into HUD absence tracking, Pablo Chase detection, or Endgame/Map Intro OCR.
+        let tab_covering_hud = self.last_tab_held.is_some_and(|held| held.elapsed() < Duration::from_millis(200));
         let bw_running = self.bw_ctrl.lock_or_recover().is_running();
         if let Some(wr) = dbd_win.filter(|w| {
             dbd_fg && !tab_covering_hud && !bw_running && Instant::now() >= self.next_view_probe
@@ -550,6 +552,7 @@ impl EngineState {
             auto_start_on,
             perks_were_hidden,
             tab_covering_hud,
+            last_tab_held: self.last_tab_held,
             bw_running,
             bw_preview_on,
             fast_chase_scan,

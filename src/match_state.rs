@@ -139,7 +139,8 @@ pub struct MatchState {
     /// into `new_epoch` after `confirm_new_map_intro` bumps `epoch`.
     tab_intro_grace: Option<(u64, Instant)>,
     unfocused_since: Option<Instant>,
-    post_unfocus_probe_until: Option<Instant>,
+    /// `(left_at, until)` for the 12s post-Alt-Tab intro window; cleared once a map is observed `>= left_at`.
+    post_unfocus_probe: Option<(Instant, Instant)>,
 }
 
 impl MatchState {
@@ -168,7 +169,7 @@ impl MatchState {
             tp_last_tab_at: None,
             tab_intro_grace: None,
             unfocused_since: None,
-            post_unfocus_probe_until: None,
+            post_unfocus_probe: None,
         }
     }
 
@@ -276,7 +277,7 @@ impl MatchState {
                 if !can_restore_strict && !sustained_generic_lobby {
                     return HudTransition::default();
                 }
-                self.post_unfocus_probe_until = None;
+                self.post_unfocus_probe = None;
                 self.phase = MatchPhase::InMatch {
                     entered_at: now,
                     hud_kind,
@@ -347,7 +348,7 @@ impl MatchState {
 
         self.lobby_ocr_clear_at = None;
         self.consecutive_hud_returns = 0;
-        self.post_unfocus_probe_until = None;
+        self.post_unfocus_probe = None;
 
         if was_already_lobby && !has_match_artifacts {
             return LobbyTransition::AlreadyInLobby;
@@ -381,7 +382,7 @@ impl MatchState {
         self.consecutive_hud_returns = 0;
         self.tp_last_tab_at = None;
         self.tab_intro_grace = None;
-        self.post_unfocus_probe_until = None;
+        self.post_unfocus_probe = None;
     }
 
     /// Handles DBD focus / window-geometry transitions WITHOUT blindly wiping `HudAbsent`!
@@ -406,7 +407,7 @@ impl MatchState {
                     *absent_since += away;
                 }
             } else if matches!(self.phase, MatchPhase::InMatch { .. } | MatchPhase::HudAbsent { .. }) {
-                self.post_unfocus_probe_until = Some(now + Self::POST_GAP_INTRO_WINDOW);
+                self.post_unfocus_probe = Some((left_at, now + Self::POST_GAP_INTRO_WINDOW));
                 if let MatchPhase::InMatch {
                     ref mut recent_gap, ..
                 } = self.phase
@@ -455,8 +456,14 @@ impl MatchState {
         })
     }
 
+    fn has_active_post_unfocus_probe(&self, at: Instant) -> bool {
+        self.post_unfocus_probe.is_some_and(|(left_at, until)| {
+            at <= until && self.map_observed_at.is_none_or(|obs| obs < left_at)
+        })
+    }
+
     pub fn has_recent_new_match_gap(&self, now: Instant) -> bool {
-        if self.post_unfocus_probe_until.is_some_and(|until| now <= until) {
+        if self.has_active_post_unfocus_probe(now) {
             return true;
         }
         match self.phase {
@@ -476,7 +483,7 @@ impl MatchState {
         if map_enabled || !has_stale_state {
             return false;
         }
-        if self.post_unfocus_probe_until.is_some_and(|until| now <= until) {
+        if self.has_active_post_unfocus_probe(now) {
             return true;
         }
         match self.phase {
@@ -487,6 +494,7 @@ impl MatchState {
             } => {
                 restored.saturating_duration_since(since) >= Self::MIN_HUD_GAP
                     && now.saturating_duration_since(restored) <= Duration::from_secs(4)
+                    && self.map_observed_at.is_none_or(|obs| obs < since)
             }
             _ => false,
         }
@@ -495,7 +503,7 @@ impl MatchState {
     /// Returns `true` if a map title captured at `at` marks a brand-new match after a missed endgame.
     /// Never blocked by `prev_epoch_map_grace` from an earlier match!
     pub fn is_new_match_intro(&self, at: Instant) -> bool {
-        if self.post_unfocus_probe_until.is_some_and(|until| at <= until) {
+        if self.has_active_post_unfocus_probe(at) {
             return true;
         }
         match self.phase {
@@ -540,7 +548,7 @@ impl MatchState {
         self.map_read_for_match = false;
         self.map_observed_at = None;
         self.lobby_ocr_clear_at = None;
-        self.post_unfocus_probe_until = None;
+        self.post_unfocus_probe = None;
         if !preserve_tp {
             self.tp_last_tab_at = None;
         }
@@ -572,7 +580,7 @@ impl MatchState {
         self.tp_last_tab_at = Some(now);
         let exited_hidden = matches!(self.phase, MatchPhase::Lobby { .. } | MatchPhase::HudAbsent { .. });
         if matches!(self.phase, MatchPhase::Lobby { .. } | MatchPhase::HudAbsent { .. } | MatchPhase::Unknown) {
-            self.post_unfocus_probe_until = None;
+            self.post_unfocus_probe = None;
             self.phase = MatchPhase::InMatch {
                 entered_at: now,
                 hud_kind: MatchHudKind::Generic,
@@ -856,5 +864,27 @@ mod tests {
             tr2.sustained_absence_due,
             "sustained lobby_play_bar must trigger post-match cleanup after 9s"
         );
+    }
+
+    #[test]
+    fn post_unfocus_intro_probe_clears_after_tab_map_observed_so_pablo_is_not_wiped() {
+        let t0 = Instant::now();
+        let mut ms = MatchState::new(None);
+        ms.observe_hud(Some(HudObservation::strong_4v1()), false, t0);
+
+        // Long >= 6s Alt-Tab opens the 12s post-unfocus intro window.
+        let left_at = t0 + Duration::from_secs(30);
+        let back_at = left_at + Duration::from_secs(8);
+        ms.on_focus_change(false, left_at);
+        ms.on_focus_change(true, back_at);
+        assert!(ms.has_recent_new_match_gap(back_at + Duration::from_secs(1)));
+        assert!(ms.is_new_match_intro(back_at + Duration::from_secs(1)));
+
+        // Once the current match's map has been observed after returning (e.g. via Tab),
+        // subsequent OCR within the 12s window must NOT treat it as a brand-new match intro.
+        ms.map_observed_at = Some(back_at + Duration::from_secs(1));
+        assert!(!ms.has_recent_new_match_gap(back_at + Duration::from_secs(2)));
+        assert!(!ms.is_new_match_intro(back_at + Duration::from_secs(2)));
+        assert!(!ms.needs_intro_cleanup_probe(false, true, back_at + Duration::from_secs(2)));
     }
 }

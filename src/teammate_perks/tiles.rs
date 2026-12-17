@@ -131,6 +131,7 @@ pub(super) fn perk_diamond_score_step(frame: &Frame, cx: i32, cy: i32, half: i32
     let mut rarity_px = 0u32;
     let mut red_px = 0u32;
     let mut white_px = 0u32;
+    let mut dim_white_px = 0u32;
     let mut inner_cnt = 0u32;
     let mut luma_sum = 0.0f64;
     let mut luma_sq = 0.0f64;
@@ -153,14 +154,20 @@ pub(super) fn perk_diamond_score_step(frame: &Frame, cx: i32, cy: i32, half: i32
 
                 if (sat <= 72 && val >= 160) || (sat <= 108 && val >= 178 && luma >= 156.0) {
                     white_px += 1;
-                } else if sat >= 46 && val >= 38 {
-                    // Valid DBD perk rarity hues: Tier 1 yellow/amber, Tier 2 green, blue, Tier 3 purple
-                    // (closes hue == 39 gap while preserving red notification rejection at hue <= 11 or >= 166)
-                    let is_perk_hue = (14..=165).contains(&hue);
-                    if is_perk_hue {
-                        rarity_px += 1;
-                    } else if !(12..=165).contains(&hue) && sat >= 110 {
-                        red_px += 1;
+                    dim_white_px += 1;
+                } else {
+                    if sat <= 64 && val >= 124 && luma >= 115.0 {
+                        dim_white_px += 1;
+                    }
+                    if sat >= 46 && val >= 38 {
+                        // Valid DBD perk rarity hues: Tier 1 yellow/amber, Tier 2 green, blue, Tier 3 purple
+                        // (closes hue == 39 gap while preserving red notification rejection at hue <= 11 or >= 166)
+                        let is_perk_hue = (14..=165).contains(&hue);
+                        if is_perk_hue {
+                            rarity_px += 1;
+                        } else if !(12..=165).contains(&hue) && sat >= 110 {
+                            red_px += 1;
+                        }
                     }
                 }
             } else if d >= outer_lim {
@@ -176,6 +183,7 @@ pub(super) fn perk_diamond_score_step(frame: &Frame, cx: i32, cy: i32, half: i32
     }
     let rarity_frac = rarity_px as f32 / inner_cnt as f32;
     let white_frac = white_px as f32 / inner_cnt as f32;
+    let dim_white_frac = dim_white_px as f32 / inner_cnt as f32;
     let mean = luma_sum / inner_cnt as f64;
     let var = (luma_sq / inner_cnt as f64 - mean * mean).max(0.0);
     let luma_std = var.sqrt() as f32;
@@ -184,10 +192,17 @@ pub(super) fn perk_diamond_score_step(frame: &Frame, cx: i32, cy: i32, half: i32
     let standard_perk = rarity_frac >= 0.15 && (0.06..=0.66).contains(&white_frac);
     let thin_glyph_perk = rarity_frac >= 0.21 && (0.042..0.06).contains(&white_frac) && luma_std >= 27.0;
     let dense_white_perk = rarity_frac >= 0.09 && (0.64..=0.82).contains(&white_frac) && luma_std >= 40.0;
-    if !standard_perk && !thin_glyph_perk && !dense_white_perk {
+    // Mid-fade first-Tab perk diamonds (60-75% opacity over dark maps) dim white glyph strokes
+    // to val 124-159 while keeping strong rarity fill, dark outer corners, and clear contrast.
+    let dimmed_perk = rarity_frac >= 0.22
+        && (0.06..=0.66).contains(&dim_white_frac)
+        && luma_std >= 20.0
+        && corner_mean_v <= 92.0
+        && (mean as f32 - corner_mean_v) >= 12.0;
+    if !standard_perk && !thin_glyph_perk && !dense_white_perk && !dimmed_perk {
         return 0.0;
     }
-    if luma_std < 25.0 {
+    if luma_std < 25.0 && !dimmed_perk {
         return 0.0;
     }
     // Allow slightly brighter translucent Tab corners under lifted-gamma ReShade / snow maps
@@ -206,7 +221,8 @@ pub(super) fn perk_diamond_score_step(frame: &Frame, cx: i32, cy: i32, half: i32
     // Score prefers crisp white glyph + dark corners + rich rarity fill
     let dark_corner_bonus = ((120.0 - corner_mean_v) / 120.0).clamp(0.0, 1.0);
     let contrast_bonus = (luma_std / 80.0).clamp(0.0, 1.0);
-    0.45 * rarity_frac.min(0.75) + 0.35 * white_frac.min(0.45) + 0.20 * dark_corner_bonus + 0.15 * contrast_bonus
+    let eff_white = white_frac.max(dim_white_frac * 0.85);
+    0.45 * rarity_frac.min(0.75) + 0.35 * eff_white.min(0.45) + 0.20 * dark_corner_bonus + 0.15 * contrast_bonus
 }
 
 pub(super) fn capture_diamond_tile(frame: &Frame, cx: i32, cy: i32, half: i32) -> Option<CapturedTile> {

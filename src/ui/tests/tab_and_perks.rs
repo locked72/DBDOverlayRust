@@ -790,3 +790,106 @@ fn first_tab_exiting_lobby_marks_overlays_dirty_even_when_perks_were_already_pen
         "exiting Lobby via Tab must set overlays_dirty even when perks were unchanged"
     );
 }
+
+#[test]
+fn first_tab_burst_cadence_and_partial_frame_upgrade_on_same_press() {
+    // 1. Tight 30ms early burst (35 -> 65 -> 95 -> 125ms) guarantees quick ~75-105ms first Tab
+    //    holds capture a mature post-fade frame before release.
+    let t0 = Instant::now();
+    let mut cap = TabCapture::default();
+    assert_eq!(cap.poll_elapsed(t0, true), None);
+    assert_eq!(cap.poll_elapsed(t0 + Duration::from_millis(35), true), Some(35));
+    cap.note_probe_result(t0 + Duration::from_millis(35), true, true);
+    assert_eq!(cap.poll_elapsed(t0 + Duration::from_millis(65), true), Some(65));
+    cap.note_probe_result(t0 + Duration::from_millis(65), true, true);
+    assert_eq!(cap.poll_elapsed(t0 + Duration::from_millis(95), true), Some(95));
+    cap.note_probe_result(t0 + Duration::from_millis(95), true, true);
+    assert_eq!(cap.poll_elapsed(t0 + Duration::from_millis(125), true), Some(125));
+
+    // 2. Partial first-Tab read (3 + 1 + 1 = 5 perks at 160ms) must NOT prematurely latch
+    //    `perks_done_seq`, and a follow-up full 12-perk frame on the SAME press must upgrade cleanly!
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let image = image::open(root.join("tests/fixtures/teammate-perks/pair02.png"))
+        .unwrap()
+        .to_rgba8();
+    let (w, h) = image.dimensions();
+    let mut bgra = image.into_raw();
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    let full_frame = Frame::from_bgra(w, h, bgra);
+    let full_analysis = crate::teammate_perks::analyze_tab_for_overlay(&full_frame, 100);
+    assert_eq!(full_analysis.read_perks, 12);
+
+    // Mask out 1..3 perk diamonds per teammate row on a real Tab frame to simulate partial first-Tab loading
+    // (still leaving >= 1 perk on every teammate row so `scoreboard_read_complete()` becomes true).
+    let mut partial_frame = full_frame.clone();
+    let blank_diamond = |frame: &mut Frame, cx: usize, cy: usize| {
+        let fw = frame.width as usize;
+        let fh = frame.height as usize;
+        let stride = fw * 4;
+        let raw = frame.bgra_mut();
+        for y in cy.saturating_sub(24)..=(cy + 24).min(fh - 1) {
+            for x in cx.saturating_sub(24)..=(cx + 24).min(fw - 1) {
+                let off = y * stride + x * 4;
+                raw[off] = 28;
+                raw[off + 1] = 26;
+                raw[off + 2] = 24;
+                raw[off + 3] = 255;
+            }
+        }
+    };
+    for &ry in &[255usize, 368, 482, 596] {
+        blank_diamond(&mut partial_frame, 852, ry);
+        blank_diamond(&mut partial_frame, 906, ry);
+    }
+    let partial_analysis = crate::teammate_perks::analyze_tab_for_overlay(&partial_frame, 100);
+    assert_eq!(partial_analysis.read_perks, 6, "masked first-Tab frame should yield 2 perks per teammate (6 total)");
+
+    let mut cfg = Config::default();
+    cfg.tp_enabled = true;
+    let mut rt = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
+    rt.tp.update_hud_portraits(&full_frame, 100, [false; 4]);
+    let shared = Arc::new(RwLock::new(rt));
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_bg = Arc::clone(&calls);
+    let partial_bg = partial_analysis.clone();
+    let full_bg = full_analysis.clone();
+    let worker = TabWorker::spawn_with(shared.clone(), egui::Context::default(), move |_, _| {
+        let n = calls_bg.fetch_add(1, Ordering::AcqRel);
+        if n == 0 {
+            partial_bg.clone()
+        } else {
+            full_bg.clone()
+        }
+    });
+
+    let mut press_cap = TabCapture::default();
+    press_cap.press_seq = 1;
+    // Probe 1 at 160ms returns 6 perks (all 3 rows >= 1 -> `scoreboard_read_complete == true`).
+    worker.submit_test_frame(partial_frame, 100, 160, 1, true);
+    assert!(worker.wait_until_idle(Duration::from_secs(5)));
+    worker.sync_completed(&mut press_cap);
+    assert_eq!(
+        shared.read_or_recover().tp.hud_summary().0,
+        6,
+        "partial preview must publish immediately"
+    );
+    assert!(
+        !shared.read_or_recover().tp.has_all_twelve_perks(),
+        "only 6 perks read so far"
+    );
+
+    // Probe 2 at 220ms on the SAME `press_seq == 1` must NOT be ignored and must upgrade to all 12!
+    worker.submit_test_frame(full_frame, 100, 220, 1, true);
+    assert!(worker.wait_until_idle(Duration::from_secs(5)));
+    assert_eq!(
+        calls.load(Ordering::Acquire),
+        2,
+        "partial <12-perk read at 160ms must NOT lock out Probe 2 on the same Tab press"
+    );
+    let s = shared.read_or_recover();
+    assert_eq!(s.tp.hud_summary().0, 12, "follow-up probe on 1st Tab press must upgrade to all 12 perks");
+    assert!(s.tp.has_all_twelve_perks());
+}

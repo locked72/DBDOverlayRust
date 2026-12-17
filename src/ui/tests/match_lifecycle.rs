@@ -897,7 +897,6 @@ fn endgame_multi_button_ocr_priority_queue_lobby_bloodweb_and_early_tab_perks() 
         "КРОВАВАЯ ПАУТИНА",
         "НАЙТИ МАТЧ",
         "FIND MATCH",
-        "[ESC] LEAVE MATCH",
     ] {
         assert!(is_endgame_ocr(&[hit.into()]), "expected endgame/lobby match for {hit:?}");
     }
@@ -905,6 +904,9 @@ fn endgame_multi_button_ocr_priority_queue_lobby_bloodweb_and_early_tab_perks() 
         "Continue repairing the generator",
         "Ready to rescue survivor",
         "MacMillan Estate",
+        "LEAVE MATCH",
+        "ПОКИНУТЬ МАТЧ",
+        "[ESC] LEAVE MATCH",
     ] {
         assert!(!is_endgame_ocr(&[miss.into()]), "must not false-match {miss:?}");
     }

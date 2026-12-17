@@ -285,8 +285,6 @@ pub fn is_endgame_ocr(lines: &[String]) -> bool {
         "continue",
         "наблюдать",
         "spectate",
-        "покинуть матч",
-        "leave match",
         "weiter",
         "continuer",
         "continuar",
@@ -371,8 +369,8 @@ pub fn is_endgame_ocr(lines: &[String]) -> bool {
             return true;
         }
         // Handle multi-button bottom-right lines merged by WinRT OCR (e.g. "SPECTATE CONTINUE",
-        // "НАБЛЮДАТЬ ПРОДОЛЖИТЬ", "[ESC] LEAVE MATCH") WITHOUT matching gameplay tips/sentences
-        // like "Continue repairing the generator"!
+        // "НАБЛЮДАТЬ ПРОДОЛЖИТЬ") WITHOUT matching mid-match Tab/Esc pause buttons ("LEAVE MATCH" /
+        // "ПОКИНУТЬ МАТЧ") or gameplay tips/sentences like "Continue repairing the generator"!
         let words: Vec<&str> = f.split_whitespace().collect();
         // Main Menu bottom-left button (`QUIT [ESC]` / `ВЫХОД [ESC]` — never appears in mid-match Esc menu,
         // where bottom-left says `BACK [ESC]` and bottom-right says bare `QUIT`).

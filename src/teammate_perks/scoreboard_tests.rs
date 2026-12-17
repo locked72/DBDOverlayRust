@@ -1054,3 +1054,29 @@ fn distinct_teammates_with_occluded_dying_slot_skip_ocr_and_preserve_red_nick_in
         assert!(sum_vid.assigned_perks >= 11, "expected >=11 perks assigned, got {}", sum_vid.assigned_perks);
     }
 }
+
+#[test]
+fn dimmed_first_tab_fade_in_resolves_all_perks_without_false_positives() {
+    // Simulate a 68%-opacity first-Tab fade-in over a dark indoor backdrop (e.g. Gideon Meat Plant).
+    let mut dimmed = sample("pair02");
+    for px in dimmed.bgra_mut().chunks_exact_mut(4) {
+        px[0] = ((u32::from(px[0]) * 68 + 22 * 32) / 100) as u8;
+        px[1] = ((u32::from(px[1]) * 68 + 22 * 32) / 100) as u8;
+        px[2] = ((u32::from(px[2]) * 68 + 22 * 32) / 100) as u8;
+    }
+    let ana = analyze_tab_for_overlay(&dimmed, 100);
+    assert_eq!(ana.rows.len(), 3);
+    assert_eq!(
+        ana.read_perks, 12,
+        "68%-opacity mid-fade first-Tab frame over dark map must still resolve all 12 teammate perks"
+    );
+
+    // Ensure `dimmed_perk` never creates false positives on real empty perk slots (`pair03`).
+    let empty_slot = sample("pair03");
+    let ana_empty = analyze_tab_for_overlay(&empty_slot, 100);
+    assert_eq!(ana_empty.rows.len(), 3);
+    assert_eq!(
+        ana_empty.read_perks, 11,
+        "empty perk slot in pair03 must remain empty (11 real perks, zero false positives)"
+    );
+}
