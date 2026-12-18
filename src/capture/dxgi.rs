@@ -12,8 +12,8 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIDevice1, IDXGIFactory1, IDXGIOutput1,
-    IDXGIOutput5, IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
-    DXGI_ERROR_WAS_STILL_DRAWING, DXGI_OUTDUPL_FRAME_INFO,
+    IDXGIOutput5, IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_ERROR_WAS_STILL_DRAWING, DXGI_OUTDUPL_FRAME_INFO,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
@@ -77,7 +77,8 @@ struct PendingHudAsync {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AsyncEnqueueResult {
-    /// GPU `CopySubresourceRegion` + `Flush()` queued and DXGI frame released (<50 µs).
+    /// GPU `CopySubresourceRegion` + `Flush()` queued (<50 µs); DXGI frame ownership is retained
+    /// until the next `AcquireNextFrame` so DWM tracks dirty rects instead of copying intermediate frames.
     Enqueued,
     /// Healthy DXGI had no new desktop present yet (`WAIT_TIMEOUT` / pointer-only); retry without blocking.
     NoNewFrame,
@@ -105,6 +106,11 @@ pub struct ScreenCapturer {
     pub(super) device: Option<ID3D11Device>,
     pub(super) context: Option<ID3D11DeviceContext>,
     pub(super) dupl: Option<IDXGIOutputDuplication>,
+    /// True while we hold ownership of the latest DXGI duplication frame.
+    /// Released immediately BEFORE the next `AcquireNextFrame` (Microsoft's recommended pattern)
+    /// so Windows DWM tracks dirty rects instead of copying every intermediate game present
+    /// into the duplication surface during our 65–105 ms polling gaps.
+    pub(super) frame_acquired: bool,
     /// VRAM-only shadow copy of the latest DXGI desktop present (~0.1ms GPU CopyResource, 0 PCIe).
     pub(super) gpu_shadow: Option<(u32, u32, DXGI_FORMAT, ID3D11Texture2D)>,
     /// Exact timestamp when `gpu_shadow` pixels were captured from a real GPU desktop present.
@@ -144,6 +150,12 @@ pub struct ScreenCapturer {
     pub using_dxgi: bool,
 }
 
+impl Drop for ScreenCapturer {
+    fn drop(&mut self) {
+        let _ = self.release_acquired_frame();
+    }
+}
+
 impl ScreenCapturer {
     const SHADOW_MAX_STALE: Duration = Duration::from_millis(2500);
     const WATCHDOG_TIMEOUT_COUNT: u32 = 12;
@@ -155,6 +167,7 @@ impl ScreenCapturer {
             device: None,
             context: None,
             dupl: None,
+            frame_acquired: false,
             gpu_shadow: None,
             gpu_shadow_at: None,
             gpu_shadow_verified_at: None,
@@ -185,7 +198,23 @@ impl ScreenCapturer {
         }
     }
 
+    fn release_acquired_frame(&mut self) -> Result<(), windows::core::HRESULT> {
+        if !self.frame_acquired {
+            return Ok(());
+        }
+        self.frame_acquired = false;
+        if let Some(dupl) = self.dupl.as_ref() {
+            if let Err(e) = unsafe { dupl.ReleaseFrame() } {
+                if e.code() != DXGI_ERROR_INVALID_CALL {
+                    return Err(e.code());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn clear_dxgi_objects(&mut self) {
+        let _ = self.release_acquired_frame();
         self.last_frame = None;
         self.gpu_shadow = None;
         self.gpu_shadow_at = None;
@@ -743,10 +772,11 @@ impl ScreenCapturer {
         self.hud_async_pending = None;
     }
 
-    /// Unified non-blocking periodic capture phase 1 (65ms Pablo, 4 Hz HUD, Hex, Endgame, Map Intro):
-    /// acquires ONE DXGI desktop present, enqueues tight `CopySubresourceRegion` copies for up to 4
-    /// requested ROIs directly from `&tex` (ZERO full-desktop `gpu_shadow` copy!), calls `Flush()`,
-    /// and IMMEDIATELY releases `dupl.ReleaseFrame()` (<50 µs!).
+    /// Unified non-blocking periodic capture phase 1 (65–105ms Pablo, 4 Hz HUD, Hex, Endgame, Map Intro):
+    /// releases the previously held DXGI frame just before acquiring ONE new desktop present (per
+    /// Microsoft's `IDXGIOutputDuplication::ReleaseFrame` guidance so DWM only tracks dirty rects
+    /// during idle polling gaps), enqueues tight `CopySubresourceRegion` copies for up to 4 requested
+    /// ROIs directly from `&tex`, calls `Flush()`, drops `tex`, and retains frame ownership until the next poll.
     /// Never stalls the engine thread or DBD's DX12 queue on a synchronous `ctx.Map(0)`!
     pub fn enqueue_hud_batch_async(
         &mut self,
@@ -787,7 +817,12 @@ impl ScreenCapturer {
                 ));
             }
         }
-        let timeout_ms = if self
+        // When releasing a deferred DXGI frame, allow up to 2 ms for DWM to hand back the
+        // accumulated dirty surface so we re-acquire frame ownership immediately instead of
+        // sitting unowned through a 24 ms retry gap.
+        let timeout_ms = if self.frame_acquired {
+            2
+        } else if self
             .last_live_present_at
             .is_some_and(|at| at.elapsed() < Duration::from_millis(250))
         {
@@ -814,9 +849,6 @@ impl ScreenCapturer {
                 };
                 if rois.iter().flatten().any(|&r| !valid_box(r)) {
                     drop(tex);
-                    if let Some(dupl) = self.dupl.as_ref() {
-                        let _ = dupl.ReleaseFrame();
-                    }
                     self.bounds_mismatch_streak = self.bounds_mismatch_streak.saturating_add(1);
                     if self.bounds_mismatch_streak >= 3 {
                         self.handle_dxgi_error(DXGI_ERROR_ACCESS_LOST);
@@ -858,11 +890,10 @@ impl ScreenCapturer {
                     ctx.Flush();
                     Ok(())
                 })();
-                // Release the DXGI desktop surface IMMEDIATELY after queueing async GPU copies!
+                // Drop our COM texture handle right after queueing the async GPU copies, but
+                // intentionally defer `dupl.ReleaseFrame()` until just before the next
+                // `AcquireNextFrame` so Windows DWM skips copying intermediate frames while we sleep!
                 drop(tex);
-                if let Some(dupl) = self.dupl.as_ref() {
-                    let _ = dupl.ReleaseFrame();
-                }
                 if let Err(code) = res {
                     self.handle_dxgi_error(code);
                     return AsyncEnqueueResult::NoNewFrame;
@@ -1135,14 +1166,19 @@ impl ScreenCapturer {
         capture_gdi_rect(x, y, w, h)
     }
 
-    /// Acquires the next DXGI desktop present, draining pointer-only gaming-mouse updates
-    /// (`LastPresentTime == 0 && AccumulatedFrames == 0`) up to the time budget without dropping frames.
+    /// Releases any previously held DXGI frame just before acquiring the next desktop present,
+    /// draining pointer-only gaming-mouse updates (`LastPresentTime == 0 && AccumulatedFrames == 0`)
+    /// up to the time budget without dropping frames. Returns with `self.frame_acquired = true` on `Ok(Ok(tex))`.
     unsafe fn acquire_dxgi_texture(
         &mut self,
         timeout_ms: u32,
     ) -> Result<Result<ID3D11Texture2D, AcquireOutcome>, windows::core::HRESULT> {
         let missing = windows::Win32::Foundation::E_FAIL;
-        let dupl = self.dupl.as_ref().ok_or(missing)?;
+        if self.dupl.is_none() {
+            return Err(missing);
+        }
+        self.release_acquired_frame()?;
+        let dupl = self.dupl.as_ref().ok_or(missing)?.clone();
         let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
         // High-polling (500–8000 Hz) mice emit many cursor-only packets per frame; drain them
         // cleanly without premature exhaustion even on 0ms non-blocking polls!
@@ -1161,7 +1197,9 @@ impl ScreenCapturer {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             resource = None;
             match dupl.AcquireNextFrame(rem_ms, &mut info, &mut resource) {
-                Ok(()) => {}
+                Ok(()) => {
+                    self.frame_acquired = true;
+                }
                 Err(e) => {
                     if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
                         if timeout_ms > 0 {
@@ -1177,6 +1215,7 @@ impl ScreenCapturer {
             }
             if info.LastPresentTime == 0 && info.AccumulatedFrames == 0 {
                 let _ = dupl.ReleaseFrame();
+                self.frame_acquired = false;
                 if timeout_ms > 0 && Instant::now() >= deadline {
                     self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
                     return Ok(Err(AcquireOutcome::Exhausted));
@@ -1196,14 +1235,15 @@ impl ScreenCapturer {
             Ok(t) => t,
             Err(code) => {
                 let _ = dupl.ReleaseFrame();
+                self.frame_acquired = false;
                 return Err(code);
             }
         };
         Ok(Ok(tex))
     }
 
-    /// Acquires the next DXGI desktop present and copies it VRAM-to-VRAM into `self.gpu_shadow`
-    /// before releasing the DXGI frame.
+    /// Acquires the next DXGI desktop present and copies it VRAM-to-VRAM into `self.gpu_shadow`,
+    /// deferring `ReleaseFrame()` until just before the next `AcquireNextFrame`.
     fn acquire_into_gpu_shadow(&mut self, timeout_ms: u32) -> Result<AcquireOutcome, windows::core::HRESULT> {
         unsafe {
             let missing = windows::Win32::Foundation::E_FAIL;
@@ -1246,8 +1286,8 @@ impl ScreenCapturer {
                 Ok(())
             })();
             drop(tex);
-            if let Some(dupl) = self.dupl.as_ref() {
-                let _ = dupl.ReleaseFrame();
+            if res.is_err() {
+                let _ = self.release_acquired_frame();
             }
             res.map(|()| AcquireOutcome::NewFrame)
         }

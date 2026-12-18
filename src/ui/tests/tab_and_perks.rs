@@ -670,23 +670,53 @@ fn early_spawn_tab_ocr_commits_across_delayed_map_intro_epoch() {
 
 #[test]
 fn tab_capture_stops_probing_after_held_release_and_manual_ocr_beats_endgame() {
-    // 1. Once Tab has been probed while held, releasing Tab stops probing immediately
-    //    so closed-Tab gameplay frames never overwrite/cancel a live Tab scoreboard read.
+    // 1. Long Tab hold (>= 380ms) with held probes stops immediately on release,
+    //    while a short DBD toggle-Tab tap (~45-150ms) keeps probing post-release through
+    //    the 420ms grace window so first-open UE5 fade-in/texture streaming still completes
+    //    on the VERY FIRST Tab press!
     let t0 = Instant::now();
     let mut cap = TabCapture::default();
     assert_eq!(cap.poll_elapsed(t0, true), None);
     assert!(cap.poll_elapsed(t0 + Duration::from_millis(45), true).is_some());
-    assert_eq!(
-        cap.poll_elapsed(t0 + Duration::from_millis(90), false),
-        None,
-        "releasing Tab after >=1 held probe must stop probing immediately!"
+    assert!(
+        cap.poll_elapsed(t0 + Duration::from_millis(400), true).is_some(),
+        "long hold probes while held"
     );
-    // Contrast: ultra-short <35ms tap that never probed while held STILL gets 180ms grace!
-    let t1 = t0 + Duration::from_secs(1);
+    assert_eq!(
+        cap.poll_elapsed(t0 + Duration::from_millis(420), false),
+        None,
+        "releasing Tab after a long >=380ms hold with held probes must stop probing immediately"
+    );
+
+    // Short ~90ms toggle-Tab tap (held probe at 45ms, released at 90ms): MUST continue probing
+    // post-release at ~120ms/220ms until completed or 420ms post-release grace expires!
+    let t_tap = t0 + Duration::from_secs(1);
+    assert_eq!(cap.poll_elapsed(t_tap, true), None);
+    assert_eq!(cap.poll_elapsed(t_tap + Duration::from_millis(45), true), Some(45));
+    assert_eq!(cap.poll_elapsed(t_tap + Duration::from_millis(75), true), Some(75));
+    assert_eq!(cap.poll_elapsed(t_tap + Duration::from_millis(90), false), None);
+    assert_eq!(
+        cap.poll_elapsed(t_tap + Duration::from_millis(105), false),
+        Some(105),
+        "short toggle-Tab tap must continue probing post-release while Match Details finishes fading in"
+    );
+    assert_eq!(
+        cap.poll_elapsed(t_tap + Duration::from_millis(210), false),
+        Some(210),
+        "short toggle-Tab tap must keep 100ms follow-up cadence post-release"
+    );
+    assert_eq!(
+        cap.poll_elapsed(t_tap + Duration::from_millis(520), false),
+        None,
+        "post-release grace must expire cleanly after 420ms"
+    );
+
+    // Ultra-short <35ms tap with zero held probes ALSO probes cleanly post-release!
+    let t1 = t0 + Duration::from_secs(3);
     assert_eq!(cap.poll_elapsed(t1, true), None);
     assert!(
         cap.poll_elapsed(t1 + Duration::from_millis(45), false).is_some(),
-        "quick <35ms Tab tap with zero held probes must still probe once within 180ms grace"
+        "quick <35ms Tab tap with zero held probes must still probe within post-release grace"
     );
 
     // 2. Manual Ctrl+F8 Map OCR (`force_ocr = true`) runs AHEAD of queued Endgame OCR!
@@ -734,6 +764,9 @@ fn tab_capture_quick_first_press_gets_second_probe_and_retries_empty_pre_tab_fra
     );
     cap.note_probe_result(t0 + Duration::from_millis(90), true, true);
     assert_eq!(cap.poll_elapsed(t0 + Duration::from_millis(95), false), None);
+    // Toggle-Tab follow-up: because the key was only held 95ms (< 380ms), the next post-release
+    // probe still fires at 120ms+ if TabWorker hasn't finished all 12 perks yet!
+    assert_eq!(cap.poll_elapsed(t0 + Duration::from_millis(125), false), Some(125));
 
     // 2. If probe #1 at 35ms returns Frame::empty() because DXGI hadn't seen a post-Tab frame yet,
     //    note_probe_result clears probed_while_held and retries 25ms later (even if released shortly after)!
@@ -892,4 +925,38 @@ fn first_tab_burst_cadence_and_partial_frame_upgrade_on_same_press() {
     let s = shared.read_or_recover();
     assert_eq!(s.tp.hud_summary().0, 12, "follow-up probe on 1st Tab press must upgrade to all 12 perks");
     assert!(s.tp.has_all_twelve_perks());
+
+    // 3. Also verify a post-release mature frame (>= 120ms, tab_down = false) replaces an early
+    //    < 120ms mid-fade frame sitting in `q.pending` on the same `press_seq`!
+    let (blk_tx, blk_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let seen_ms = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let seen_bg = Arc::clone(&seen_ms);
+    let empty_a = crate::teammate_perks::analyze_tab_for_overlay(&Frame::empty(), 100);
+    let rt2 = SharedRuntime::new(Config { tp_enabled: true, ..Config::default() }, root, MapCatalog::load(root), None);
+    let shared2 = Arc::new(RwLock::new(rt2));
+    let worker2 = TabWorker::spawn_with(shared2, egui::Context::default(), move |f, _| {
+        let _ = blk_tx.send(());
+        let _ = go_rx.recv();
+        seen_bg.lock_or_recover().push(u64::from(f.width));
+        empty_a.clone()
+    });
+    // Job 1 (48ms, held) is popped and blocks worker2
+    worker2.submit_test_frame(Frame::from_bgra(10, 10, vec![0; 400]), 100, 48, 7, true);
+    blk_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    // Job 2 (84ms, held mid-fade) queues in `q.pending`
+    worker2.submit_test_frame(Frame::from_bgra(11, 11, vec![0; 484]), 100, 84, 7, true);
+    // Job 3 (140ms, post-release toggle-Tab full-opacity!) MUST replace early <120ms Job 2!
+    worker2.submit_test_frame(Frame::from_bgra(12, 12, vec![0; 576]), 100, 140, 7, false);
+    // Job 4 (240ms, post-release) must NOT clobber mature >=120ms Job 3 while worker2 is busy!
+    worker2.submit_test_frame(Frame::from_bgra(13, 13, vec![0; 676]), 100, 240, 7, false);
+    go_tx.send(()).unwrap();
+    blk_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    go_tx.send(()).unwrap();
+    assert!(worker2.wait_until_idle(Duration::from_secs(3)));
+    assert_eq!(
+        *seen_ms.lock_or_recover(),
+        vec![10, 12],
+        "mature post-release >=120ms frame must replace early <120ms mid-fade frame without being clobbered by later closed-Tab frames"
+    );
 }

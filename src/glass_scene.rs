@@ -363,6 +363,79 @@ pub fn sync_menu_capture_affinity(excluded: bool) {
     }
 }
 
+unsafe fn cached_menu_rect(hwnd: HWND) -> Option<RECT> {
+    let cached_r = MENU_RECT_CACHE.lock().ok().and_then(|g| *g);
+    cached_r.or_else(|| {
+        let mut r = RECT::default();
+        let ok = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut r as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok()
+            || GetWindowRect(hwnd, &mut r).is_ok();
+        if ok && r.right > r.left && r.bottom > r.top {
+            if let Ok(mut cache) = MENU_RECT_CACHE.lock() {
+                *cache = Some(r);
+            }
+            Some(r)
+        } else {
+            None
+        }
+    })
+}
+
+unsafe fn menu_on_fullscreen_game_monitor(
+    hwnd: HWND,
+    game: crate::capture::WindowRect,
+    rect_opt: Option<RECT>,
+) -> bool {
+    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    !mon.is_invalid()
+        && GetMonitorInfoW(mon, &mut mi).as_bool()
+        && game.x <= mi.rcMonitor.left + 8
+        && game.y <= mi.rcMonitor.top + 8
+        && game.x + game.width >= mi.rcMonitor.right - 8
+        && game.y + game.height >= mi.rcMonitor.bottom - 8
+        && rect_opt.is_none_or(|r| {
+            r.left >= mi.rcMonitor.left - 24
+                && r.top >= mi.rcMonitor.top - 24
+                && r.right <= mi.rcMonitor.right + 24
+                && r.bottom <= mi.rcMonitor.bottom + 24
+        })
+}
+
+/// Asynchronously minimizes the main settings window without activating it (`SW_SHOWMINNOACTIVE`)
+/// when the user switches into fullscreen DBD covering the monitor that hosts the settings window.
+/// Never minimizes when DBD runs in the background, windowed, on another monitor, or while the
+/// settings window itself has focus or is being dragged.
+pub fn minimize_menu_if_covered_by_fullscreen(dbd_win: Option<crate::capture::WindowRect>) -> bool {
+    let (Some(hwnd), Some(game)) = (menu_hwnd(), dbd_win) else {
+        return false;
+    };
+    if MENU_IN_MOVESIZE.load(Ordering::Relaxed) {
+        return false;
+    }
+    unsafe {
+        if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        if GetForegroundWindow() == hwnd {
+            return false;
+        }
+        let rect_opt = cached_menu_rect(hwnd);
+        if !menu_on_fullscreen_game_monitor(hwnd, game, rect_opt) {
+            return false;
+        }
+        ShowWindowAsync(hwnd, SW_SHOWMINNOACTIVE).as_bool()
+    }
+}
+
 /// Pauses DWM Acrylic backdrop composition on the settings window while it is minimized
 /// or completely hidden behind fullscreen DBD on the same monitor, eliminating hidden-window
 /// DWM Acrylic GPU blur work during gameplay, and restores it immediately upon focus/return.
@@ -378,26 +451,7 @@ pub fn sync_menu_background_occlusion(dbd_fg: bool, dbd_win: Option<crate::captu
                 if fg == hwnd {
                     false
                 } else {
-                    let cached_r = MENU_RECT_CACHE.lock().ok().and_then(|g| *g);
-                    let rect_opt = cached_r.or_else(|| {
-                        let mut r = RECT::default();
-                        let ok = DwmGetWindowAttribute(
-                            hwnd,
-                            DWMWA_EXTENDED_FRAME_BOUNDS,
-                            (&mut r as *mut RECT).cast(),
-                            std::mem::size_of::<RECT>() as u32,
-                        )
-                        .is_ok()
-                            || GetWindowRect(hwnd, &mut r).is_ok();
-                        if ok && r.right > r.left && r.bottom > r.top {
-                            if let Ok(mut cache) = MENU_RECT_CACHE.lock() {
-                                *cache = Some(r);
-                            }
-                            Some(r)
-                        } else {
-                            None
-                        }
-                    });
+                    let rect_opt = cached_menu_rect(hwnd);
                     let covered_directly = rect_opt.is_some_and(|r| {
                         r.left >= game.x - 8
                             && r.top >= game.y - 8
@@ -408,28 +462,7 @@ pub fn sync_menu_background_occlusion(dbd_fg: bool, dbd_win: Option<crate::captu
                     // covered by fullscreen DBD (e.g. maximized menu with -8px Win11 border or
                     // dragged slightly off-edge on a single-monitor laptop) so WCA Acrylic blur
                     // and OpenGL SwapBuffers NEVER stay active behind fullscreen gameplay!
-                    let covered_via_monitor = if covered_directly {
-                        true
-                    } else {
-                        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                        let mut mi = MONITORINFO {
-                            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                            ..Default::default()
-                        };
-                        !mon.is_invalid()
-                            && GetMonitorInfoW(mon, &mut mi).as_bool()
-                            && game.x <= mi.rcMonitor.left + 8
-                            && game.y <= mi.rcMonitor.top + 8
-                            && game.x + game.width >= mi.rcMonitor.right - 8
-                            && game.y + game.height >= mi.rcMonitor.bottom - 8
-                            && rect_opt.is_none_or(|r| {
-                                r.left >= mi.rcMonitor.left - 24
-                                    && r.top >= mi.rcMonitor.top - 24
-                                    && r.right <= mi.rcMonitor.right + 24
-                                    && r.bottom <= mi.rcMonitor.bottom + 24
-                            })
-                    };
-                    covered_directly || covered_via_monitor
+                    covered_directly || menu_on_fullscreen_game_monitor(hwnd, game, rect_opt)
                 }
             } else {
                 false

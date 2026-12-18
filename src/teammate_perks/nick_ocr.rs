@@ -12,6 +12,15 @@ pub struct TabReadAnalysis {
     pub(super) failure: Option<TabOutcome>,
 }
 
+impl TabReadAnalysis {
+    pub fn is_no_scoreboard(&self) -> bool {
+        matches!(
+            self.failure,
+            Some(TabOutcome::NoScoreboardFit | TabOutcome::InsufficientBands)
+        )
+    }
+}
+
 pub(super) fn normalize_ocr_nick(s: &str) -> String {
     let folded = crate::map_overlay::fold(s);
     let mut out = String::with_capacity(folded.len());

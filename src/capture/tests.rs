@@ -347,4 +347,20 @@ fn dxgi_reset_and_live_present_tracking_recover_cleanly_after_alt_tab() {
     );
     cap.clear_hud_async_pending();
     assert!(matches!(cap.try_read_hud_batch_async(), AsyncHudReadback::None));
+
+    // Verify deferred DXGI ReleaseFrame bookkeeping resets cleanly on reset_dxgi()
+    cap.frame_acquired = true;
+    cap.reset_dxgi();
+    assert!(!cap.frame_acquired, "reset_dxgi must clear deferred frame ownership");
+
+    // Exercise consecutive live captures with deferred ReleaseFrame() -> AcquireNextFrame()
+    let mut live = ScreenCapturer::new();
+    let f1 = live.capture_rect(0, 0, 128, 96);
+    assert!(f1.is_valid());
+    let f2 = live.capture_rect_fresh(0, 0, 128, 96);
+    assert!(f2.is_valid());
+    let _ = live.enqueue_hud_batch_async((0, 0, 128, 96), None, None, None);
+    let _ = live.try_read_hud_batch_async();
+    live.reset_dxgi();
+    assert!(!live.frame_acquired);
 }

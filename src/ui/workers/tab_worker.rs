@@ -22,10 +22,15 @@ impl TabCapture {
         let pressed = down && !self.down;
         if self.down && !down {
             self.released_at = Some(now);
-            // If we already captured >= 1 live frame while Tab was held, stop immediately on release
-            // so we NEVER capture a post-release closed-Tab gameplay frame and overwrite/starve Tab OCR!
-            // Quick taps (< 35ms) where `probed_while_held == false` keep the 180ms post-release grace.
-            if self.probed_while_held {
+            // In DBD, Match Details (Tab) is a toggle UI: a short tap (< 380ms) opens the
+            // scoreboard and leaves it on screen while UE5 finishes fading/streaming all 12 perk
+            // icons (~90-220ms on first open). Stop immediately on release ONLY after a long hold
+            // (>= 380ms with >= 1 held probe); short taps continue probing through the post-release
+            // grace window until `TabWorker::sync_completed` confirms the full scoreboard was read.
+            let held_for = self
+                .pending_since
+                .map_or(Duration::ZERO, |start| now.saturating_duration_since(start));
+            if self.probed_while_held && held_for >= Duration::from_millis(380) {
                 self.accepted();
                 self.down = false;
                 return None;
@@ -40,10 +45,13 @@ impl TabCapture {
             self.probed_while_held = false;
             self.valid_probes_while_held = 0;
         }
-        if self
-            .released_at
-            .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_millis(180))
-        {
+        let post_release_expired = self.released_at.is_some_and(|at| {
+            now.saturating_duration_since(at) >= Duration::from_millis(420)
+                || self
+                    .pending_since
+                    .is_some_and(|start| now.saturating_duration_since(start) >= Duration::from_millis(560))
+        });
+        if post_release_expired {
             self.accepted();
         }
         let since = now.saturating_duration_since(self.pending_since?);
@@ -381,10 +389,12 @@ impl TabWorker {
                 let mut pending_name_ocr: Option<TabReadAnalysis> = None;
                 let mut read_perks_this_job = 0usize;
                 let mut defer_slow_ocr = false;
+                let mut pre_tab_no_scoreboard = false;
 
                 if read_perks && !perks_done {
                     let analysis = recognize(&job.frame, job.ui_scale_pct);
                     read_perks_this_job = analysis.read_perks;
+                    pre_tab_no_scoreboard = analysis.is_no_scoreboard() && job.since_press_ms < 85;
                     // If this early/partial frame read < 12 perks and a fresher Tab frame is already
                     // waiting in `q.pending`, skip slow Map OCR + Nickname OCR on this partial frame
                     // so the newer full-opacity frame runs immediately instead of waiting ~400-600ms!
@@ -523,6 +533,7 @@ impl TabWorker {
                 //    so Map callouts NEVER wait 1.5-3s behind slow duplicate/occluded nickname OCR!
                 let map_bonus = !map_bonus_used && map_attempt_at > 0 && read_perks_this_job >= 4;
                 if !defer_slow_ocr
+                    && !pre_tab_no_scoreboard
                     && job.map_generation.is_some()
                     && !map_done
                     && (job.since_press_ms >= map_attempt_at || map_bonus)
@@ -705,7 +716,11 @@ impl TabWorker {
         }
         let (lock, cvar) = &*self.queue;
         let mut q = lock.lock_or_recover();
-        if !q.closed && q.pending.as_ref().is_none_or(|pending| tab_down || pending.press_seq != job.press_seq) {
+        if !q.closed
+            && q.pending.as_ref().is_none_or(|pending| {
+                tab_down || pending.press_seq != job.press_seq || pending.since_press_ms < 120
+            })
+        {
             q.pending = Some(job);
             cvar.notify_one();
         }

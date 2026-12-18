@@ -133,13 +133,33 @@ impl EngineState {
 
         // 2. Poll global hotkeys OUTSIDE `shared` lock so 20+ Win32 `GetAsyncKeyState` syscalls
         //    never stall the UI thread or background workers.
-        let (hk_editing, only_when_dbd) = {
+        let (hk_editing, only_when_dbd, any_edit_mode) = {
             let s = self.shared.read_or_recover();
             if self.cached_hotkeys != s.cfg.hotkeys {
                 self.cached_hotkeys.clone_from(&s.cfg.hotkeys);
             }
-            (s.hotkey_editing, s.cfg.only_when_dbd_active)
+            (s.hotkey_editing, s.cfg.only_when_dbd_active, s.any_edit_mode())
         };
+        // Auto-minimize the main settings window ONCE when the user actively switches INTO
+        // fullscreen DBD covering the same monitor, completely removing the hidden WGL/Acrylic
+        // surface from DWM composition during gameplay. Never minimizes while DBD runs in the
+        // background, during Alt+Tab, in windowed mode, on a second monitor, or in Edit Mode.
+        if !dbd_fg || dbd_win.is_none() {
+            self.dbd_fg_entered_at = None;
+            self.dbd_fg_session_minimized = false;
+        } else {
+            let entered = *self.dbd_fg_entered_at.get_or_insert_with(Instant::now);
+            if !self.dbd_fg_session_minimized
+                && !alt_down
+                && !any_edit_mode
+                && !hk_editing
+                && entered.elapsed() >= Duration::from_millis(120)
+                && crate::glass_scene::menu_hwnd().is_some()
+            {
+                self.dbd_fg_session_minimized = true;
+                crate::glass_scene::minimize_menu_if_covered_by_fullscreen(dbd_win);
+            }
+        }
         let fired = self.hotkeys.poll(&self.cached_hotkeys);
         let emergency_stop = fired.iter().any(|key| key == "bw_stop");
         let mut any_hotkey_fired = emergency_stop;
@@ -432,16 +452,18 @@ impl EngineState {
             self.next_view_probe = Instant::now() + Duration::from_millis(next_delay);
         }
         if let Some(wr) = dbd_win.filter(|_| dbd_fg && !bw_running) {
-            let (enabled, ui_scale_pct, revision, map_generation, map_ocr_lang_mode) = {
+            let (enabled, ui_scale_pct, revision, map_generation, map_ocr_lang_mode, match_tab_complete) = {
                 let s = self.shared.read_or_recover();
                 let map_generation = (s.cfg.map.enabled && s.cfg.map_detect_on_tab).then_some(s.map_requests.generation);
                 let need_tab_perks = s.cfg.tp_enabled && !(s.tp.has_all_twelve_perks() && s.tp.scoreboard_read_complete());
+                let map_already_read = map_generation.is_none() || s.match_state.map_read_for_match;
                 (
                     need_tab_perks || map_generation.is_some(),
                     s.cfg.ui_scale_pct,
                     s.tab_revision(),
                     map_generation,
                     s.cfg.map_ocr_lang_mode,
+                    !need_tab_perks && map_already_read,
                 )
             };
             if !enabled {
@@ -455,6 +477,12 @@ impl EngineState {
                     self.tab_worker.clear_pending();
                 }
                 self.tab_worker.sync_completed(&mut self.tab_capture);
+                // Once all 12 perks and the current match's map are already read, stop post-release
+                // probing immediately on release (so closing Tab or checking ping mid-match never
+                // runs extra post-release captures/OCR).
+                if match_tab_complete && !tab_held && self.tab_capture.probed_while_held {
+                    self.tab_capture.accepted();
+                }
                 let now_tab = Instant::now();
                 let probed_ms = if tab_tapped && !tab_held && !self.tab_capture.down {
                     // Ultra-quick Tab tap completed between 16ms ticks: register press + release cleanly!
