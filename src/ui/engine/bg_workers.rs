@@ -82,15 +82,26 @@ pub(super) fn spawn_hex_worker(
                     request_ui_repaint_if_visible(&egui_ctx);
                 }
             }
-            let throttle_ms = if needs_name { 240 } else if visible { 420 } else { 700 };
             let notice_roi = if rising_edge || visible || match_hud_recent {
                 Some(hex_notice_region(&frame))
             } else {
                 None
             };
-            let has_toast_text = notice_roi
+            let (has_toast_text, has_crimson_accent) = notice_roi
                 .as_ref()
-                .is_some_and(crate::hex_tracker::hex_notice_has_toast_text);
+                .map_or((false, false), crate::hex_tracker::hex_notice_toast_profile);
+            // When Cursed icon is active/unnamed, keep fast 240-420ms OCR.
+            // When NO Cursed icon is visible: run 1500ms if a crimson status header/icon is present,
+            // and back off to 3500ms mask-only OCR on pure white Bloodpoint/Tome text popups!
+            let throttle_ms = if needs_name {
+                240
+            } else if visible {
+                420
+            } else if has_crimson_accent {
+                1500
+            } else {
+                3500
+            };
             let notice_sig = if has_toast_text {
                 notice_roi.as_ref().map(crate::hex_tracker::hex_notice_signature)
             } else {
@@ -120,9 +131,15 @@ pub(super) fn spawn_hex_worker(
                     // `ru_en = false` enables ALL installed Windows OCR languages (RU & EN checked first
                     // with immediate early-exit once a Hex name resolves, falling back to DE/FR/ES/JA/KO/ZH/TH!).
                     let ocr_eng = ocr.get_or_insert_with(WinOcr::new);
-                    let mut lines = ocr_eng.recognize_positioned_until(roi, false, |page| {
-                        crate::hex_tracker::HexTracker::page_resolves_hex_name(signal, page)
-                    });
+                    let skip_raw_if_empty = !visible && !needs_name;
+                    let mask_only = !visible && !needs_name && !has_crimson_accent;
+                    let mut lines = ocr_eng.recognize_positioned_until_opt(
+                        roi,
+                        false,
+                        skip_raw_if_empty,
+                        mask_only,
+                        |page| crate::hex_tracker::HexTracker::page_resolves_hex_name(signal, page),
+                    );
                     let mut applied = {
                         let mut s = shared.write_or_recover();
                         if current(&s) && frame.captured_at.elapsed() <= Duration::from_millis(2400) {

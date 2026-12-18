@@ -145,6 +145,7 @@ pub fn hex_toast_fallback_crops(
 struct HexScratch {
     gray_min: GrayImage,
     gray_luma: GrayImage,
+    bits: Vec<u8>,
     mask: Vec<u8>,
 }
 
@@ -192,7 +193,7 @@ impl HexDetector {
         let hud_height = strip.height as f32 * (hud_scale as f32 / 100.0).clamp(0.65, 1.15);
         let factor = 720.0 / hud_height;
         let small_hud = hud_height < 820.0;
-        let glyph_white = if small_hud { 112 } else { 140 };
+        let glyph_white: u8 = if small_hud { 112 } else { 140 };
         let (w, h) = (strip.width as i32, strip.height as i32);
         // Rightmost 17% of height covers both DBD status columns up to 115% HUD scale while
         // excluding 3D world geometry (red generators) and Bloodpoint text labels!
@@ -245,11 +246,22 @@ impl HexDetector {
         scratch.gray_luma.width = sw;
         scratch.gray_luma.height = sh;
         scratch.gray_luma.data.resize(n_px, 0);
+        scratch.bits.resize(n_px, 0);
         scratch.mask.resize(n_px, 0);
-        let HexScratch { gray_min, gray_luma, mask } = &mut *scratch;
+        let HexScratch { gray_min, gray_luma, bits, mask } = &mut *scratch;
 
-        // Pass 1 prep: fill reusable gray_min + gray_luma + standard red mask in one pass (0 heap allocs!).
+        // Single-pass pixel prep: compute gray_min, gray_luma, and all 4 red-mask predicates as
+        // bitflags in ONE pass (zero redundant full-strip loops!) while filling Pass 1 `mask`.
+        const BIT_STD: u8 = 1 << 0;
+        const BIT_CRIMSON: u8 = 1 << 1;
+        const BIT_BURGUNDY: u8 = 1 << 2;
+        const BIT_STRICT: u8 = 1 << 3;
         let mut std_hits = 0u32;
+        let mut crimson_hits = 0u32;
+        let mut burgundy_hits = 0u32;
+        let mut strict_hits = 0u32;
+        let mut burgundy_diff_crimson = false;
+        let mut strict_diff_crimson = false;
         for (i, pixel) in scaled
             .rows()
             .flat_map(|row| row.chunks_exact(4))
@@ -261,16 +273,55 @@ impl HexDetector {
                 ((u16::from(b) * 29 + u16::from(g) * 150 + u16::from(r) * 77) >> 8) as u8;
             let gb = g.max(b);
             let diff = r.saturating_sub(gb);
-            // Require genuine crimson red saturation (>=28%) so pinkish Ormond snow (`5% sat`) never matches!
-            let hit = r >= 30 && diff >= 13 && u32::from(diff) * 100 >= u32::from(r) * 28;
-            mask[i] = u8::from(hit);
-            std_hits += u32::from(hit);
+            // Pass 2/3/4 red predicates are strict mathematical subsets of Pass 1 (`r>=30, diff>=13, sat>=28%`).
+            let std_hit = r >= 30 && diff >= 13 && u32::from(diff) * 100 >= u32::from(r) * 28;
+            mask[i] = u8::from(std_hit);
+            if !std_hit {
+                bits[i] = 0;
+                continue;
+            }
+            std_hits += 1;
+            let mut flags = BIT_STD;
+            let rg = r.saturating_sub(g);
+            let g_over_b = g.saturating_sub(b);
+            let is_crimson = r >= 42 && diff >= 18 && u32::from(g_over_b) * 3 <= u32::from(rg);
+            if is_crimson {
+                flags |= BIT_CRIMSON;
+                crimson_hits += 1;
+            }
+            let is_burgundy = r >= 42 && diff >= 22 && u32::from(diff) * 100 >= u32::from(r) * 32 && g <= b.saturating_add(10);
+            if is_burgundy {
+                flags |= BIT_BURGUNDY;
+                burgundy_hits += 1;
+            }
+            if is_burgundy != is_crimson {
+                burgundy_diff_crimson = true;
+            }
+            let is_strict = r >= 38 && diff >= 24 && u32::from(diff) * 100 >= u32::from(r) * 35;
+            if is_strict {
+                flags |= BIT_STRICT;
+                strict_hits += 1;
+            }
+            if is_strict != is_crimson {
+                strict_diff_crimson = true;
+            }
+            bits[i] = flags;
+        }
+
+        if std_hits < 20 {
+            return false;
         }
 
         let templates = &self.templates;
-        let check_mask = |mask: &[u8], gray: &GrayImage, luma: &GrayImage, white_cut: u8, ncc_cut: f32| -> bool {
-            let sw = gray.width as usize;
-            connected_components(mask, gray.width, gray.height)
+        let check_mask_dual = |mask: &[u8],
+                               gray_a: &GrayImage,
+                               luma: &GrayImage,
+                               white_cut_a: u8,
+                               ncc_cut_a: f32,
+                               also_check_luma: bool|
+         -> bool {
+            let sw = gray_a.width as usize;
+            connected_components(mask, gray_a.width, gray_a.height)
                 .into_iter()
                 .any(|c| {
                     let (cw, ch) = (c.width() as i32, c.height() as i32);
@@ -326,102 +377,70 @@ impl HexDetector {
 
                     let size = (cw + ch) / 2;
                     let tolerance = (size / 8).clamp(2, 4);
-                    templates.iter().any(|tpl| {
-                        let glyph = tpl.width as i32;
-                        if glyph * 20 < size * 9 || glyph * 4 > size * 3 {
-                            return false;
-                        }
-                        let px0 = c.min_x as i32 + (cw - glyph) / 2 - tolerance;
-                        let py0 = c.min_y as i32 + (ch - glyph) / 2 - tolerance;
-                        let pw = glyph + 2 * tolerance;
-                        let ph = glyph + 2 * tolerance;
-                        let patch = gray.crop(px0, py0, pw, ph);
-                        let luma_patch = luma.crop(px0, py0, pw, ph);
-                        if patch.data.is_empty() || luma_patch.data.is_empty() {
-                            return false;
-                        }
-                        // Require BOTH bright glyph strokes AND a dark status-disc interior
-                        // (real Cursed interior is ~80% dark < 55; bright Ormond snow 170..235 has 0% dark!).
-                        let dark_cnt = luma_patch.data.iter().filter(|&&v| v < 95).count();
-                        let min_l = *luma_patch.data.iter().min().unwrap_or(&255);
-                        let max_l = *luma_patch.data.iter().max().unwrap_or(&0);
-                        dark_cnt * 100 >= luma_patch.data.len() * 30
-                            && max_l.saturating_sub(min_l) >= 85
-                            && patch.data.iter().filter(|&&v| v >= white_cut).take(6).count() == 6
-                            && match_template_ncc(&patch, tpl, 1).0 >= ncc_cut
-                    })
+                    let match_on = |img: &GrayImage, white_cut: u8, ncc_cut: f32| -> bool {
+                        templates.iter().any(|tpl| {
+                            let glyph = tpl.width as i32;
+                            if glyph * 20 < size * 9 || glyph * 4 > size * 3 {
+                                return false;
+                            }
+                            let px0 = c.min_x as i32 + (cw - glyph) / 2 - tolerance;
+                            let py0 = c.min_y as i32 + (ch - glyph) / 2 - tolerance;
+                            let pw = glyph + 2 * tolerance;
+                            let ph = glyph + 2 * tolerance;
+                            let patch = img.crop(px0, py0, pw, ph);
+                            let luma_patch = luma.crop(px0, py0, pw, ph);
+                            if patch.data.is_empty() || luma_patch.data.is_empty() {
+                                return false;
+                            }
+                            // Require BOTH bright glyph strokes AND a dark status-disc interior
+                            // (real Cursed interior is ~80% dark < 55; bright Ormond snow 170..235 has 0% dark!).
+                            let dark_cnt = luma_patch.data.iter().filter(|&&v| v < 95).count();
+                            let min_l = *luma_patch.data.iter().min().unwrap_or(&255);
+                            let max_l = *luma_patch.data.iter().max().unwrap_or(&0);
+                            dark_cnt * 100 >= luma_patch.data.len() * 30
+                                && max_l.saturating_sub(min_l) >= 85
+                                && patch.data.iter().filter(|&&v| v >= white_cut).take(6).count() == 6
+                                && match_template_ncc(&patch, tpl, 1).0 >= ncc_cut
+                        })
+                    };
+                    match_on(gray_a, white_cut_a, ncc_cut_a)
+                        || (also_check_luma && match_on(luma, glyph_white.saturating_sub(6), 0.78))
                 })
         };
 
-        // Pass 1: exact standard red-ring + min-channel skull match (fastest & cleanest — skips all fallback masks!)
-        if std_hits >= 20 && check_mask(mask, gray_min, gray_luma, glyph_white, 0.76) {
+        // Pass 1: exact standard red-ring + min-channel skull match (fastest & cleanest).
+        if check_mask_dual(mask, gray_min, gray_luma, glyph_white, 0.76, false) {
             return true;
         }
 
-        // Pass 2 (lazy): orange-free crimson mask — isolates the Cursed ring cleanly over sunlit
-        // golden hay bales, wooden walls, and Coldwind/Borgo; checked on BOTH min-channel & luma (ReShade)!
-        let mut crimson_hits = 0u32;
-        for (i, pixel) in scaled
-            .rows()
-            .flat_map(|row| row.chunks_exact(4))
-            .enumerate()
-        {
-            let (b, g, r) = (pixel[0], pixel[1], pixel[2]);
-            let gb = g.max(b);
-            let diff = r.saturating_sub(gb);
-            let rg = r.saturating_sub(g);
-            let g_over_b = g.saturating_sub(b);
-            let hit = r >= 42
-                && diff >= 18
-                && u32::from(diff) * 100 >= u32::from(r) * 28
-                && u32::from(g_over_b) * 3 <= u32::from(rg);
-            mask[i] = u8::from(hit);
-            crimson_hits += u32::from(hit);
-        }
-        if crimson_hits >= 20
-            && (check_mask(mask, gray_min, gray_luma, glyph_white, 0.76)
-                || check_mask(mask, gray_luma, gray_luma, glyph_white.saturating_sub(6), 0.78))
-        {
-            return true;
+        // Pass 2: orange-free crimson mask — checked on BOTH min-channel & luma in ONE connected_components run!
+        if crimson_hits >= 20 {
+            for (m, &f) in mask.iter_mut().zip(bits.iter()) {
+                *m = u8::from((f & BIT_CRIMSON) != 0);
+            }
+            if check_mask_dual(mask, gray_min, gray_luma, glyph_white, 0.76, true) {
+                return true;
+            }
         }
 
-        // Pass 3 (lazy): pure burgundy-magenta mask (`G <= B + 10`) — isolates the Cursed ring
-        // even directly on top of bright red barrels, pallets, or Borgo walls!
-        let mut burgundy_hits = 0u32;
-        for (i, pixel) in scaled
-            .rows()
-            .flat_map(|row| row.chunks_exact(4))
-            .enumerate()
-        {
-            let (b, g, r) = (pixel[0], pixel[1], pixel[2]);
-            let gb = g.max(b);
-            let diff = r.saturating_sub(gb);
-            let hit = r >= 42
-                && diff >= 22
-                && u32::from(diff) * 100 >= u32::from(r) * 32
-                && g <= b.saturating_add(10);
-            mask[i] = u8::from(hit);
-            burgundy_hits += u32::from(hit);
-        }
-        if burgundy_hits >= 20 && check_mask(mask, gray_min, gray_luma, glyph_white, 0.76) {
-            return true;
+        // Pass 3: pure burgundy-magenta mask (`G <= B + 10`) — skip only if bit-for-bit identical to Pass 2!
+        if burgundy_hits >= 20 && burgundy_diff_crimson {
+            for (m, &f) in mask.iter_mut().zip(bits.iter()) {
+                *m = u8::from((f & BIT_BURGUNDY) != 0);
+            }
+            if check_mask_dual(mask, gray_min, gray_luma, glyph_white, 0.76, false) {
+                return true;
+            }
         }
 
-        // Pass 4 (lazy): ReShade warm-LUT / tinted-white fallback with strict crimson ring (>=35% sat).
-        let mut strict_hits = 0u32;
-        for (i, pixel) in scaled
-            .rows()
-            .flat_map(|row| row.chunks_exact(4))
-            .enumerate()
-        {
-            let (b, g, r) = (pixel[0], pixel[1], pixel[2]);
-            let gb = g.max(b);
-            let diff = r.saturating_sub(gb);
-            let hit = r >= 38 && diff >= 24 && u32::from(diff) * 100 >= u32::from(r) * 35;
-            mask[i] = u8::from(hit);
-            strict_hits += u32::from(hit);
+        // Pass 4: ReShade warm-LUT / tinted-white fallback with strict crimson ring (>=35% sat).
+        if strict_hits >= 20 && strict_diff_crimson {
+            for (m, &f) in mask.iter_mut().zip(bits.iter()) {
+                *m = u8::from((f & BIT_STRICT) != 0);
+            }
+            return check_mask_dual(mask, gray_luma, gray_luma, glyph_white.saturating_sub(6), 0.78, false);
         }
-        strict_hits >= 20 && check_mask(mask, gray_luma, gray_luma, glyph_white.saturating_sub(6), 0.78)
+        false
     }
 
     /// Scan the right HUD strip. Red rings delimit the status slots to search.
@@ -434,59 +453,132 @@ impl HexDetector {
 }
 
 /// Fast (<0.2ms) prefilter checking whether the right-side Hex toast notice ROI contains
-/// concentrated horizontal bright text strokes (or saturated crimson status accents) before invoking WinRT OCR!
+/// horizontal multi-character text strokes (bright white/silver or saturated crimson header ink
+/// with repeated horizontal ink<->gap transitions) before invoking WinRT OCR!
+/// Rejects bright sky/snow/clouds, tree silhouettes, and solid red generator/hook auras.
+#[cfg(test)]
 pub fn hex_notice_has_toast_text(roi: &Frame) -> bool {
+    hex_notice_toast_profile(roi).0
+}
+
+/// Returns `(has_toast_text, has_crimson_status_accent)` in a single pass (<0.2ms):
+/// - `has_toast_text`: multi-character horizontal white or red text strokes exist in `roi`.
+/// - `has_crimson_status_accent`: a crimson status header OR a compact crimson status icon/ring
+///   exists along the right notification column (true for every DBD Hex/Debuff toast `CURSED`,
+///   `EXPOSED`, `OBLIVIOUS`, `BLINDNESS`, while false for pure white Bloodpoint / Tome popups).
+pub fn hex_notice_toast_profile(roi: &Frame) -> (bool, bool) {
     if !roi.is_valid() || roi.width < 16 || roi.height < 16 {
-        return false;
+        return (false, false);
     }
-    let mut contrast_edges = 0u32;
-    let mut red_accents = 0u32;
     let step_y = 2usize;
     let step_x = 2usize;
+    let sampled_cols = (roi.width as usize).div_ceil(step_x).max(1);
+    let right_icon_x = (roi.width as usize) * 74 / 100;
     // Sliding vertical window (~44px = 22 sampled rows) to require text strokes to concentrate in
-    // a real horizontal toast band rather than 18 scattered snow/lamp pixels across 700px of screen!
+    // a real horizontal toast band rather than scattered snow/lamp pixels across 500px of screen!
     const WIN_ROWS: usize = 22;
     let mut ring_edges = [0u16; WIN_ROWS];
+    let mut ring_trans = [0u16; WIN_ROWS];
     let mut ring_active = [0u8; WIN_ROWS];
+    let mut ring_red_trans = [0u16; WIN_ROWS];
+    let mut ring_red_active = [0u8; WIN_ROWS];
+    let mut ring_right_red = [0u16; WIN_ROWS];
     let mut win_edges = 0u32;
+    let mut win_trans = 0u32;
     let mut win_active_rows = 0u32;
+    let mut win_red_trans = 0u32;
+    let mut win_red_rows = 0u32;
+    let mut win_right_red = 0u32;
     let mut ring_i = 0usize;
+    let mut has_white_text = false;
+    let mut has_crimson_accent = false;
 
     for y in (2..roi.height as usize - 2).step_by(step_y) {
         let row = roi.row_bytes(y as u32);
         let row_up = roi.row_bytes((y - 2) as u32);
         let row_dn = roi.row_bytes((y + 2) as u32);
         let mut row_edges = 0u16;
+        let mut row_bright_px = 0usize;
+        let mut row_ink_trans = 0u16;
+        let mut prev_bright_ink = false;
+        let mut row_red_px = 0usize;
+        let mut row_red_trans = 0u16;
+        let mut prev_red_ink = false;
+        let mut row_right_red = 0u16;
         for x in (0..roi.width as usize).step_by(step_x) {
             let off = x * 4;
             let (b, g, r) = (row[off], row[off + 1], row[off + 2]);
             let min_c = b.min(g).min(r);
             let max_c = b.max(g).max(r);
             let gb = g.max(b);
-            if r >= 95 && r >= gb.saturating_add(40) {
-                red_accents += 1;
+            let is_red = r >= 135 && r >= gb.saturating_add(50) && g <= 115 && b <= 115;
+            if is_red {
+                row_red_px += 1;
+                if x >= right_icon_x {
+                    row_right_red = row_right_red.saturating_add(1);
+                }
             }
-            if min_c >= 155 && max_c - min_c <= 65 {
+            if is_red != prev_red_ink {
+                row_red_trans = row_red_trans.saturating_add(1);
+                prev_red_ink = is_red;
+            }
+            let is_bright = min_c >= 172 && max_c - min_c <= 55;
+            if is_bright {
+                row_bright_px += 1;
                 let luma = ((u16::from(b) * 29 + u16::from(g) * 150 + u16::from(r) * 77) >> 8) as u8;
                 let up = ((u16::from(row_up[off]) * 29 + u16::from(row_up[off + 1]) * 150 + u16::from(row_up[off + 2]) * 77) >> 8) as u8;
                 let dn = ((u16::from(row_dn[off]) * 29 + u16::from(row_dn[off + 1]) * 150 + u16::from(row_dn[off + 2]) * 77) >> 8) as u8;
-                if luma >= up.saturating_add(45) || luma >= dn.saturating_add(45) {
+                if luma >= up.saturating_add(44) || luma >= dn.saturating_add(44) {
                     row_edges = row_edges.saturating_add(1);
                 }
             }
+            if is_bright != prev_bright_ink {
+                row_ink_trans = row_ink_trans.saturating_add(1);
+                prev_bright_ink = is_bright;
+            }
         }
-        contrast_edges += u32::from(row_edges);
-        win_edges = win_edges.saturating_sub(u32::from(ring_edges[ring_i])) + u32::from(row_edges);
-        let is_text_row = u8::from(row_edges >= 3);
+        let not_bright_flood = row_bright_px * 100 <= sampled_cols * 55;
+        let is_text_row = u8::from(not_bright_flood && row_edges >= 6 && row_ink_trans >= 8);
+        let eff_edges = if is_text_row != 0 { row_edges } else { 0 };
+        let eff_trans = if is_text_row != 0 { row_ink_trans } else { 0 };
+
+        let not_red_blob = row_red_px * 100 <= sampled_cols * 42;
+        let is_red_text_row = u8::from(not_red_blob && row_red_px >= 8 && row_red_trans >= 8);
+        let eff_red_trans = if is_red_text_row != 0 { row_red_trans } else { 0 };
+        let eff_right_red = if not_red_blob { row_right_red } else { 0 };
+
+        win_edges = win_edges.saturating_sub(u32::from(ring_edges[ring_i])) + u32::from(eff_edges);
+        win_trans = win_trans.saturating_sub(u32::from(ring_trans[ring_i])) + u32::from(eff_trans);
         win_active_rows = win_active_rows.saturating_sub(u32::from(ring_active[ring_i])) + u32::from(is_text_row);
-        ring_edges[ring_i] = row_edges;
+        win_red_trans = win_red_trans.saturating_sub(u32::from(ring_red_trans[ring_i])) + u32::from(eff_red_trans);
+        win_red_rows = win_red_rows.saturating_sub(u32::from(ring_red_active[ring_i])) + u32::from(is_red_text_row);
+        win_right_red = win_right_red.saturating_sub(u32::from(ring_right_red[ring_i])) + u32::from(eff_right_red);
+
+        ring_edges[ring_i] = eff_edges;
+        ring_trans[ring_i] = eff_trans;
         ring_active[ring_i] = is_text_row;
+        ring_red_trans[ring_i] = eff_red_trans;
+        ring_red_active[ring_i] = is_red_text_row;
+        ring_right_red[ring_i] = eff_right_red;
         ring_i = (ring_i + 1) % WIN_ROWS;
-        if win_active_rows >= 4 && win_edges >= 22 {
-            return true;
+
+        let white_band = win_active_rows >= 4 && win_edges >= 36 && win_trans >= 40;
+        let red_header = win_red_rows >= 3 && win_red_trans >= 24;
+        if white_band {
+            has_white_text = true;
+            // Right-side DBD status toast icons sit alongside the white toast text in the same 44px band.
+            if win_right_red >= 18 && win_right_red <= 320 {
+                has_crimson_accent = true;
+            }
+        }
+        if red_header {
+            return (true, true);
+        }
+        if has_white_text && has_crimson_accent {
+            return (true, true);
         }
     }
-    red_accents >= 25 && contrast_edges >= 10
+    (has_white_text || has_crimson_accent, has_crimson_accent)
 }
 
 /// Fast (<0.05ms) dense band-quantized visual fingerprint of the Hex notice ROI to skip redundant

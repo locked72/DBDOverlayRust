@@ -1,6 +1,33 @@
 use super::super::*;
 use super::map_already_selected;
 
+/// Fast (<10 µs) strided brightness check: DBD's lower-left Map Intro banner sits on a dark
+/// vignette (`mean luma ~ 15..85`, even under ReShade lifted-gamma). Bright sunlit gameplay
+/// (`mean luma >= 120`) blows out to pure white under 5× `boost_map_text`, so skip the fallback.
+fn frame_is_dim_for_intro_boost(frame: &Frame) -> bool {
+    if !frame.is_valid() || frame.width < 16 || frame.height < 16 {
+        return true;
+    }
+    let step_y = (frame.height / 24).max(1);
+    let step_x = (frame.width / 32).max(1);
+    let mut sum = 0u64;
+    let mut cnt = 0u64;
+    let mut y = 0u32;
+    while y < frame.height {
+        let row = frame.row_bytes(y);
+        let mut x = 0u32;
+        while x < frame.width {
+            let off = (x as usize) * 4;
+            let luma = (u32::from(row[off]) * 29 + u32::from(row[off + 1]) * 150 + u32::from(row[off + 2]) * 77) >> 8;
+            sum += u64::from(luma);
+            cnt += 1;
+            x += step_x;
+        }
+        y += step_y;
+    }
+    cnt == 0 || (sum / cnt) < 120
+}
+
 pub(in crate::ui) enum OcrJob {
     Map {
         frame: Frame,
@@ -187,8 +214,20 @@ where
                         (pref.clone(), allowed.clone(), primary)
                     };
                     let fallback_lines = if primary.is_none() {
-                        let intro = crate::map_overlay::dim_map_intro_frame(&frame);
-                        if intro.is_valid() { recognize(&intro, lang_mode) } else { Vec::new() }
+                        // `dim_map_intro_frame` applies a 5x dark-floor stretch meant for dim lower-left
+                        // DBD map intros (mean luma ~15..85). On bright daytime gameplay (mean luma >= 120)
+                        // stretching 5x saturates the entire frame to solid white (wasted 4x WinRT OCR!).
+                        let worth_dim_boost = force_ocr || frame_is_dim_for_intro_boost(&frame);
+                        let intro = if worth_dim_boost {
+                            crate::map_overlay::dim_map_intro_frame(&frame)
+                        } else {
+                            Frame::empty()
+                        };
+                        if intro.is_valid() {
+                            recognize(&intro, lang_mode)
+                        } else {
+                            Vec::new()
+                        }
                     } else {
                         Vec::new()
                     };

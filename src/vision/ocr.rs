@@ -227,6 +227,25 @@ impl WinOcr {
         &self,
         frame: &Frame,
         ru_en: bool,
+        on_page: F,
+    ) -> Vec<Vec<OcrLine>>
+    where
+        F: FnMut(&[OcrLine]) -> bool,
+    {
+        self.recognize_positioned_until_opt(frame, ru_en, false, false, on_page)
+    }
+
+    /// Extended variant of `recognize_positioned_until`:
+    /// - `skip_raw_if_mask_empty`: when `true`, skips Pass 2 (raw BGRA) if Pass 1 produced zero
+    ///   real alphabetic words (`>= 3` letters).
+    /// - `mask_only`: when `true`, skips Pass 2 unconditionally (used for low-priority speculative
+    ///   white-only score/Tome frames with no Cursed icon and no crimson status header/icon).
+    pub fn recognize_positioned_until_opt<F>(
+        &self,
+        frame: &Frame,
+        ru_en: bool,
+        skip_raw_if_mask_empty: bool,
+        mask_only: bool,
         mut on_page: F,
     ) -> Vec<Vec<OcrLine>>
     where
@@ -289,6 +308,17 @@ impl WinOcr {
         let (mask_frame, mask_scale) = Self::build_text_mask_with_scale(frame, true, self.max_dim);
         if let Some(sb_mask) = Self::frame_to_software_bitmap(&mask_frame, true) {
             if read_bitmap(&sb_mask, 1.0 / mask_scale, &mut pages) {
+                return pages;
+            }
+        }
+        if mask_only {
+            return pages;
+        }
+        if skip_raw_if_mask_empty {
+            let has_real_word = pages.iter().flatten().any(|line| {
+                line.text.chars().filter(|c| c.is_alphabetic()).count() >= 3
+            });
+            if !has_real_word {
                 return pages;
             }
         }

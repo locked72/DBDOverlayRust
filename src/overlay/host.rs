@@ -340,6 +340,7 @@ fn run_overlay_thread(
         }
 
         let mut last_z_pulse = Instant::now();
+        let mut steady_z_clean = false;
         let mut last_fg = HWND::default();
         let mut msg = MSG::default();
 
@@ -517,11 +518,20 @@ fn run_overlay_thread(
             if !cur_fg.0.is_null() {
                 last_fg = cur_fg;
             }
+            if fg_switched || promoted_any || !any_visible {
+                steady_z_clean = false;
+            }
 
             // Re-assert HWND_TOPMOST ONLY when an overlay genuinely lost WS_EX_TOPMOST / visibility,
             // or when the foreground app (e.g. ReShade/DX12 swapchain) or optical plane actually slipped
-            // ABOVE any of our visible overlays! (Never compares against invisible Windows Shell bands!)
-            if any_visible && (fg_switched || last_z_pulse.elapsed() >= Duration::from_millis(1500)) {
+            // ABOVE any of our visible overlays! Once verified steady with unchanged foreground,
+            // relax the 256-window walk from 1.5s to 4.0s to eliminate periodic Win32 jitter in-match.
+            let z_pulse_interval = if steady_z_clean {
+                Duration::from_millis(4000)
+            } else {
+                Duration::from_millis(1500)
+            };
+            if any_visible && (fg_switched || last_z_pulse.elapsed() >= z_pulse_interval) {
                 last_z_pulse = Instant::now();
                 let visible_count = windows_map.values().filter(|s| s.visible).count();
                 let plane_raw = optical.plane_hwnd();
@@ -601,6 +611,9 @@ fn run_overlay_thread(
                         }
                     }
                 }
+                if !need_promote && !optical_dirty && !fg_switched {
+                    steady_z_clean = true;
+                }
             }
 
             let all_visible_excluded = windows_map
@@ -615,7 +628,13 @@ fn run_overlay_thread(
 
             if let Some(ref w) = wake {
                 let handles = [w.0];
-                let timeout_ms = if any_visible { 300 } else { 2000 };
+                let timeout_ms = if !any_visible {
+                    2000
+                } else if steady_z_clean {
+                    1000
+                } else {
+                    300
+                };
                 let _ = MsgWaitForMultipleObjectsEx(Some(&handles), timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             } else {
                 thread::sleep(Duration::from_millis(if any_visible { 16 } else { 50 }));

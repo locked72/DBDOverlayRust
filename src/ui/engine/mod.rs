@@ -127,6 +127,7 @@ pub(super) struct EngineState {
     // Periodic HUD / Pablo / DS / Teammate Perks state
     pub(super) last_hud_scan: Instant,
     pub(super) last_full_hud_scan: Instant,
+    pub(super) hud_async_inflight: Option<(WindowRect, Instant)>,
     pub(super) fast_retry_used: bool,
     pub(super) last_pablo_frame_at: Option<Instant>,
     pub(super) last_status_frame_at: Option<Instant>,
@@ -244,6 +245,7 @@ impl EngineState {
             prev_bw_running: false,
             last_hud_scan: past,
             last_full_hud_scan: past,
+            hud_async_inflight: None,
             fast_retry_used: false,
             last_pablo_frame_at: None,
             last_status_frame_at: None,

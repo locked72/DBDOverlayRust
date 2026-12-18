@@ -85,35 +85,7 @@ fn physical_capture_geometry_keeps_rois_inside_each_supported_viewport() {
 
 #[test]
 fn cached_dxgi_frame_and_roi_reads_share_buffer_without_full_clones() {
-    let mut cap = ScreenCapturer {
-        device: None,
-        context: None,
-        dupl: None,
-        gpu_shadow: None,
-        gpu_shadow_at: None,
-        gpu_shadow_verified_at: None,
-        gpu_shadow_seq: 0,
-        last_live_present_at: None,
-        consecutive_timeouts: 0,
-        watchdog_resets: 0,
-        bounds_mismatch_streak: 0,
-        last_watchdog_reset: Instant::now(),
-        present_seq: 0,
-        staging: None,
-        staging_w: 0,
-        staging_h: 0,
-        staging_fmt: 0,
-        hud_staging: None,
-        full_bgra_pool: Vec::new(),
-        roi_bgra_pool: Vec::new(),
-        using_dxgi: false,
-        last_dxgi_retry: Instant::now(),
-        dxgi_init_failures: 0,
-        dxgi_access_lost_streak: 0,
-        last_frame: None,
-        output: None,
-        client_needs_gdi: false,
-    };
+    let mut cap = ScreenCapturer::new();
     let mut source = make_patterned_frame(1920, 1080);
     source.present_seq = 42;
     let returned = cap.cache_dxgi_frame(source);
@@ -179,35 +151,7 @@ fn benchmark_frame_copy_1080p_and_1440p() {
     use std::hint::black_box;
     for &(label, w, h) in &[("1080p", 1920u32, 1080u32), ("1440p", 2560u32, 1440u32)] {
         let base = make_patterned_frame(w, h);
-        let mut cap = ScreenCapturer {
-            device: None,
-            context: None,
-            dupl: None,
-            gpu_shadow: None,
-            gpu_shadow_at: None,
-            gpu_shadow_verified_at: None,
-            gpu_shadow_seq: 0,
-            last_live_present_at: None,
-            consecutive_timeouts: 0,
-            watchdog_resets: 0,
-            bounds_mismatch_streak: 0,
-            last_watchdog_reset: Instant::now(),
-            present_seq: 0,
-            staging: None,
-            staging_w: 0,
-            staging_h: 0,
-            staging_fmt: 0,
-            hud_staging: None,
-            full_bgra_pool: Vec::new(),
-            roi_bgra_pool: Vec::new(),
-            using_dxgi: false,
-            last_dxgi_retry: Instant::now(),
-            dxgi_init_failures: 0,
-            dxgi_access_lost_streak: 0,
-            last_frame: None,
-            output: None,
-            client_needs_gdi: false,
-        };
+        let mut cap = ScreenCapturer::new();
 
         let hud_w = ((w as f32 * 0.36).round() as i32).max(320);
         let map_y = (h as f32 * 0.66) as i32;
@@ -378,4 +322,19 @@ fn dxgi_reset_and_live_present_tracking_recover_cleanly_after_alt_tab() {
         cap.last_dxgi_retry.elapsed() > Duration::from_secs(2),
         "explicit reset_dxgi_and_output must clear retry backoff for immediate post-Alt-Tab recovery"
     );
+
+    // Verify `shadow_matches_latest_present` stays false when `present_seq` advances past `gpu_shadow_seq`
+    cap.present_seq = 5;
+    cap.gpu_shadow_seq = 5;
+    cap.gpu_shadow_at = Some(Instant::now());
+    assert!(!cap.shadow_matches_latest_present(), "no shadow texture means not fresh");
+    cap.present_seq = 6;
+    assert!(!cap.shadow_matches_latest_present(), "advancing present_seq must invalidate NoChangeTimeout shadow match");
+
+    // Verify async HUD readback returns None when idle and rejects invalid rects cleanly
+    assert!(matches!(cap.try_read_hud_strips_async(), AsyncHudReadback::None));
+    assert!(!cap.enqueue_hud_strips_async((0, 0, 0, 100), None, false));
+    assert!(!cap.enqueue_hud_strips_async((0, 0, 100, 100), Some((0, 0, -5, 100)), false));
+    cap.clear_hud_async_pending();
+    assert!(matches!(cap.try_read_hud_strips_async(), AsyncHudReadback::None));
 }

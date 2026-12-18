@@ -69,6 +69,7 @@ pub struct NativeOpticalRenderer {
     pub(super) last_present_at: Option<Instant>,
     pub(super) last_z_check_at: Option<Instant>,
     pub(super) last_bounds_check_at: Option<Instant>,
+    pub(super) last_bounds_changed_at: Option<Instant>,
     pub(super) cached_live_sources: Vec<Source>,
     pub(super) last_status_key: StatusKey,
 }
@@ -129,9 +130,8 @@ impl NativeOpticalRenderer {
         }
 
         let dxgi_device: IDXGIDevice = device.cast().map_err(|e| format!("IDXGIDevice: {e}"))?;
-        // Keep normal GPU queue priority (0) + max frame latency 1: with scissor-clipped Kawase
-        // covering only actual glass surfaces (<0.1ms GPU), priority 0 adds zero game input lag
-        // while preventing WDDM from starving Liquid Glass by 5-15 frames under 95-99% DBD GPU load!
+        // Keep max frame latency at 1 so Liquid Glass never queues >1 DWM frame while avoiding
+        // lowered GPU priority (which caused 2-buffer FLIP_SEQUENTIAL spin-waits under HAGS).
         unsafe {
             if let Ok(dxgi1) = dxgi_device.cast::<IDXGIDevice1>() {
                 let _ = dxgi1.SetMaximumFrameLatency(1);
@@ -403,6 +403,7 @@ impl NativeOpticalRenderer {
             last_present_at: None,
             last_z_check_at: None,
             last_bounds_check_at: None,
+            last_bounds_changed_at: None,
             cached_live_sources: Vec::with_capacity(4),
             last_status_key: StatusKey::None,
         };
@@ -802,6 +803,7 @@ impl NativeOpticalRenderer {
             self.win_y = min_y;
             self.win_w = bw;
             self.win_h = bh;
+            self.last_bounds_changed_at = Some(Instant::now());
             if let Err(e) = self.ensure_swapchain_size(bw as u32, bh as u32) {
                 crate::log_step(&format!("Native optical resize failed: {e}"));
                 return (None, None, true);
@@ -844,9 +846,22 @@ impl NativeOpticalRenderer {
             fresh
         };
 
+        let fullscreen_game_steady = live_sources.len() == 1
+            && live_sources[0].kind == SourceKind::Window
+            && !is_menu_source(&live_sources[0])
+            && live_sources[0].w >= scene.monitor[2].saturating_sub(4)
+            && live_sources[0].h >= scene.monitor[3].saturating_sub(4);
+        let recently_moved = bounds_changed
+            || self
+                .last_bounds_changed_at
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(350));
+
         let mut cursor_owner_idx: Option<usize> = None;
         if live_sources.len() == 1 {
-            if live_sources[0].kind != SourceKind::Wallpaper {
+            // In fullscreen games (e.g. DBD), disabling WGC hardware cursor capture eliminates
+            // phantom 240 Hz mouse-move WGC wakeups & DWM flip storms while the game renders its
+            // own in-swapchain cursor! Keep hardware cursor refraction ON for desktop/menu/windowed.
+            if live_sources[0].kind != SourceKind::Wallpaper && !fullscreen_game_steady {
                 cursor_owner_idx = Some(0);
             }
         } else {
@@ -979,9 +994,15 @@ impl NativeOpticalRenderer {
                 entry.last_used = now;
                 if let Some(wgc) = entry.wgc.as_mut() {
                     wgc.set_cursor_enabled(cursor_owner_idx == Some(idx));
-                    // Native DWM VBlank cadence (Duration = 0): zero skipped frames on 120/144/165/240 Hz
-                    // or variable-FPS gameplay, while 2-buffer pool + acquire_latest drain keeps latency minimal.
-                    wgc.set_min_interval_100ns(0);
+                    // Cap steady fullscreen game capture to <=120 Hz (8.33 ms = 83_333 × 100ns) so
+                    // 240/360 Hz displays don't generate redundant 232+ Hz DirectComposition flip
+                    // storms against 120 FPS gameplay, while keeping Edit Mode drags uncapped (0)!
+                    let min_interval_100ns = if fullscreen_game_steady && !recently_moved {
+                        83_333
+                    } else {
+                        0
+                    };
+                    wgc.set_min_interval_100ns(min_interval_100ns);
                     // On steady single-layer gameplay frames (overlays unmoved + baseline full frame already
                     // copied), copy ONLY the padded overlay cluster boxes in VRAM (~80-90% less copy bandwidth!).
                     let surfaces_steady = self.has_rendered

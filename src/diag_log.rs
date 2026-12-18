@@ -123,8 +123,12 @@ pub struct DiagLog {
     started_at: Instant,
     last_pablo_write: Option<Instant>,
     last_pablo_outcome: Option<PabloOutcome>,
+    #[cfg(test)]
     dir_created: bool,
+    #[cfg(test)]
     cached_len: Option<usize>,
+    #[cfg(not(test))]
+    writer_tx: Option<std::sync::mpsc::SyncSender<String>>,
 }
 
 impl DiagLog {
@@ -143,8 +147,12 @@ impl DiagLog {
             started_at: Instant::now(),
             last_pablo_write: None,
             last_pablo_outcome: None,
+            #[cfg(test)]
             dir_created: false,
+            #[cfg(test)]
             cached_len: None,
+            #[cfg(not(test))]
+            writer_tx: None,
         }
     }
 
@@ -207,16 +215,17 @@ impl DiagLog {
         if !enabled {
             return;
         }
+        // Never treat normal 3D camera motion (`motion_frac >= 0.10`) as a chase near-miss;
+        // only genuine horn correlation (`>= 0.28`) or active chase warrants higher cadence.
         let near_miss = sample.left_ncc >= 0.28
             || sample.right_ncc >= 0.28
-            || sample.motion_frac >= 0.10
             || sample.in_chase;
         let min_gap = if sample.outcome.is_transition() || self.last_pablo_outcome != Some(sample.outcome) {
             Duration::ZERO
         } else if near_miss {
-            Duration::from_millis(300)
+            Duration::from_millis(500)
         } else {
-            Duration::from_millis(2_000)
+            Duration::from_millis(3_000)
         };
         if self
             .last_pablo_write
@@ -250,40 +259,98 @@ impl DiagLog {
         if line.is_empty() {
             return;
         }
+        #[cfg(test)]
+        {
+            Self::write_chunk_bounded(
+                &self.path,
+                self.max_bytes,
+                &mut self.dir_created,
+                &mut self.cached_len,
+                line,
+            );
+        }
+        #[cfg(not(test))]
+        {
+            let path = &self.path;
+            let max_bytes = self.max_bytes;
+            let tx = self.writer_tx.get_or_insert_with(|| {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<String>(64);
+                let bg_path = path.clone();
+                std::thread::spawn(move || {
+                    let mut dir_created = false;
+                    let mut cached_len: Option<usize> = None;
+                    while let Ok(first) = rx.recv() {
+                        let mut batch = first;
+                        let coalesce_deadline = Instant::now() + Duration::from_millis(250);
+                        while batch.len() < 4096 {
+                            let rem = coalesce_deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            match rx.recv_timeout(rem) {
+                                Ok(more) => batch.push_str(&more),
+                                Err(_) => break,
+                            }
+                        }
+                        while let Ok(more) = rx.try_recv() {
+                            batch.push_str(&more);
+                        }
+                        Self::write_chunk_bounded(
+                            &bg_path,
+                            max_bytes,
+                            &mut dir_created,
+                            &mut cached_len,
+                            &batch,
+                        );
+                    }
+                });
+                tx
+            });
+            // Non-blocking enqueue (<1 us): never stalls `shared.write()` or the engine loop on disk/Defender I/O!
+            let _ = tx.try_send(line.to_string());
+        }
+    }
+
+    fn write_chunk_bounded(
+        path: &PathBuf,
+        max_bytes: usize,
+        dir_created: &mut bool,
+        cached_len: &mut Option<usize>,
+        line: &str,
+    ) {
         let bytes = line.as_bytes();
-        let line_bytes = if bytes.len() <= self.max_bytes {
+        let line_bytes = if bytes.len() <= max_bytes {
             bytes
         } else {
-            &bytes[bytes.len() - self.max_bytes..]
+            &bytes[bytes.len() - max_bytes..]
         };
 
-        if !self.dir_created {
-            if let Some(parent) = self.path.parent() {
+        if !*dir_created {
+            if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() {
                     let _ = fs::create_dir_all(parent);
                 }
             }
-            self.dir_created = true;
+            *dir_created = true;
         }
 
-        let existing_len = match self.cached_len {
+        let existing_len = match *cached_len {
             Some(len) => len,
-            None => fs::metadata(&self.path).map(|m| m.len() as usize).unwrap_or(0),
+            None => fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0),
         };
-        if existing_len + line_bytes.len() <= self.max_bytes {
-            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&self.path) {
+        if existing_len + line_bytes.len() <= max_bytes {
+            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
                 if f.write_all(line_bytes).is_ok() {
-                    self.cached_len = Some(existing_len + line_bytes.len());
+                    *cached_len = Some(existing_len + line_bytes.len());
                 }
             }
             return;
         }
 
-        let existing = fs::read(&self.path).unwrap_or_default();
-        let budget = self
-            .max_bytes
+        let existing = fs::read(path).unwrap_or_default();
+        let budget = max_bytes
             .saturating_sub(line_bytes.len())
-            .min((self.max_bytes * 3) / 5);
+            .min((max_bytes * 3) / 5);
         let tail = if budget == 0 || existing.is_empty() {
             &[][..]
         } else if existing.len() <= budget {
@@ -301,10 +368,10 @@ impl DiagLog {
         combined.extend_from_slice(tail);
         combined.extend_from_slice(line_bytes);
         let new_len = combined.len();
-        if fs::write(&self.path, combined).is_ok() {
-            self.cached_len = Some(new_len);
+        if fs::write(path, combined).is_ok() {
+            *cached_len = Some(new_len);
         } else {
-            self.cached_len = None;
+            *cached_len = None;
         }
     }
 }
@@ -465,5 +532,43 @@ mod tests {
         for line in capped.lines() {
             assert!(line.starts_with("[+"), "rotated log left a torn line: {line}");
         }
+    }
+
+    #[test]
+    fn pablo_throttling_ignores_camera_motion_spam_while_logging_transitions_immediately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("pablo_throttle.log");
+        let mut log = DiagLog::with_path_and_limit(log_path.clone(), 4096);
+        let t0 = Instant::now();
+        let idle_motion = PabloDiagSample {
+            hud_visible: true,
+            in_chase: false,
+            left_ncc: 0.05,
+            right_ncc: 0.04,
+            aligned: false,
+            active_white: 5000,
+            motion_frac: 1.0,
+            moving_hits: 0,
+            outcome: PabloOutcome::RejectedLowHornScore,
+        };
+        // Over 2.5 seconds of 65ms camera movement, only the initial sample must be logged (no 300ms storm!).
+        for step in 0..38u64 {
+            log.record_pablo_throttled(true, t0 + Duration::from_millis(step * 65), 1, idle_motion);
+        }
+        let lines_before = fs::read_to_string(&log_path).unwrap().lines().count();
+        assert_eq!(lines_before, 1, "camera motion alone must not spam diag log every 300ms");
+
+        // A genuine transition (`Started`) must still log immediately with zero delay.
+        let started = PabloDiagSample {
+            in_chase: true,
+            left_ncc: 0.65,
+            right_ncc: 0.62,
+            aligned: true,
+            outcome: PabloOutcome::Started,
+            ..idle_motion
+        };
+        log.record_pablo_throttled(true, t0 + Duration::from_millis(2500), 1, started);
+        let lines_after = fs::read_to_string(&log_path).unwrap().lines().count();
+        assert_eq!(lines_after, 2, "chase transitions must still log immediately");
     }
 }

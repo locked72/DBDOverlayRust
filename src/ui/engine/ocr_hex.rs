@@ -193,9 +193,22 @@ impl EngineState {
                         && at.elapsed() < Duration::from_millis(1800)
                 });
             let has_title = fresh && !intro_unchanged && crate::map_overlay::may_contain_intro_title(&roi);
-            let allow_regular_fallback =
-                !ctx.in_confirmed_lobby && !intro_unchanged && (!ctx.map_recognized || ctx.new_match_window) && ctx.regular_ocr;
-            if fresh && (ctx.force_ocr || allow_regular_fallback || has_title) {
+            // Enforce a minimum cooldown between consecutive automatic Map Intro WinRT OCR jobs so
+            // outdoor gameplay textures can NEVER pin `ocr_worker` at 100% CPU:
+            // - 450ms during actual match-start camera pan (`!has_strong_match_hud || new_match_window`)
+            // - 1800ms once live 4-survivor gameplay HUD is already steady (`has_strong_match_hud`)
+            let min_auto_ocr_gap = if ctx.has_strong_match_hud && !ctx.new_match_window {
+                Duration::from_millis(2400)
+            } else {
+                Duration::from_millis(450)
+            };
+            let auto_ocr_ready = self.last_ocr_scan.elapsed() >= min_auto_ocr_gap;
+            let allow_regular_fallback = !ctx.in_confirmed_lobby
+                && !ctx.has_strong_match_hud
+                && !intro_unchanged
+                && (!ctx.map_recognized || ctx.new_match_window)
+                && ctx.regular_ocr;
+            if fresh && (ctx.force_ocr || (auto_ocr_ready && (allow_regular_fallback || has_title))) {
                 let mut s = self.shared.write_or_recover();
                 let captured_at = roi.captured_at;
                 if ctx.force_ocr == s.force_ocr_now
@@ -261,6 +274,15 @@ impl EngineState {
                 })
             };
             if let Some((revision, scale, recent, active, needs_name, own_hex_rect)) = hex_job {
+                // Prefer zero-stall paired async HUD+Hex capture whenever the HUD scan loop is
+                // active (<= 300ms since last HUD scan), falling back to standalone capture only
+                // if HUD polling is paused!
+                if paired_hex_right.is_none()
+                    && self.capturer.using_dxgi
+                    && self.last_hud_scan.elapsed() < Duration::from_millis(300)
+                {
+                    return;
+                }
                 let right = paired_hex_right.take().unwrap_or_else(|| {
                     let width = hex_strip_width(viewport.width, viewport.height);
                     self.capturer
@@ -284,7 +306,7 @@ impl EngineState {
                     false
                 };
                 let delay = if queued {
-                    if needs_name { 200 } else if recent || active { 250 } else { 750 }
+                    if needs_name { 200 } else if recent || active { 220 } else { 750 }
                 } else {
                     75
                 };

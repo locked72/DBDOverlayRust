@@ -454,3 +454,110 @@ fn hex_detector_isolates_cursed_ring_over_warm_golden_hay_and_clears_when_unseen
         &[mk_line("REPAIRS +407", 40.0)]
     ));
 }
+
+#[test]
+fn hex_notice_prefilter_rejects_sky_snow_red_auras_and_accepts_text_toasts() {
+    let (w, h) = (580u32, 496u32);
+    // 1. Bright sky over dark ground (single horizontal horizon edge, zero letter transitions) -> MUST reject!
+    let mut sky = vec![24u8; (w * h * 4) as usize];
+    for y in 0..220u32 {
+        for x in 0..w {
+            let off = ((y * w + x) * 4) as usize;
+            sky[off] = 220;
+            sky[off + 1] = 222;
+            sky[off + 2] = 225;
+            sky[off + 3] = 255;
+        }
+    }
+    assert!(
+        !hex_notice_has_toast_text(&Frame::from_bgra(w, h, sky)),
+        "flat bright sky horizon must not trigger WinRT OCR"
+    );
+
+    // 2. Solid red generator/hook aura blob on dark map -> MUST reject!
+    let mut red_blob = vec![24u8; (w * h * 4) as usize];
+    for y in 140..210u32 {
+        for x in 320..420u32 {
+            let off = ((y * w + x) * 4) as usize;
+            red_blob[off] = 20;
+            red_blob[off + 1] = 22;
+            red_blob[off + 2] = 210;
+            red_blob[off + 3] = 255;
+        }
+    }
+    assert!(
+        !hex_notice_has_toast_text(&Frame::from_bgra(w, h, red_blob)),
+        "solid red generator aura must not trigger WinRT OCR"
+    );
+
+    // 3. Simulated white uppercase HUD text row ("CURSED" / 7 discrete letters with gaps) -> MUST accept!
+    let mut white_toast = vec![26u8; (w * h * 4) as usize];
+    for ch in 0..7u32 {
+        let lx0 = 330 + ch * 16;
+        for y in 180..198u32 {
+            for x in lx0..(lx0 + 10) {
+                let stroke = y < 184 || y >= 194 || x < lx0 + 4 || x >= lx0 + 7;
+                if stroke {
+                    let off = ((y * w + x) * 4) as usize;
+                    white_toast[off] = 235;
+                    white_toast[off + 1] = 235;
+                    white_toast[off + 2] = 238;
+                    white_toast[off + 3] = 255;
+                }
+            }
+        }
+    }
+    assert!(
+        hex_notice_has_toast_text(&Frame::from_bgra(w, h, white_toast.clone())),
+        "crisp white multi-character HUD toast must trigger WinRT OCR"
+    );
+    assert_eq!(
+        hex_notice_toast_profile(&Frame::from_bgra(w, h, white_toast.clone())),
+        (true, false),
+        "pure white score/Tome toast without crimson icon/header must not flag crimson accent"
+    );
+    // 3b. White toast paired with a right-side crimson status icon (`x >= 74%`) -> MUST flag crimson accent!
+    let mut white_plus_icon = white_toast;
+    for y in 176..204u32 {
+        for x in 460..488u32 {
+            let dx = x as i32 - 474;
+            let dy = y as i32 - 190;
+            let d2 = dx * dx + dy * dy;
+            if (9 * 9..=13 * 13).contains(&d2) {
+                let off = ((y * w + x) * 4) as usize;
+                white_plus_icon[off] = 24;
+                white_plus_icon[off + 1] = 28;
+                white_plus_icon[off + 2] = 210;
+                white_plus_icon[off + 3] = 255;
+            }
+        }
+    }
+    assert_eq!(
+        hex_notice_toast_profile(&Frame::from_bgra(w, h, white_plus_icon)),
+        (true, true),
+        "white toast accompanied by right-side crimson status ring must flag crimson accent"
+    );
+
+    // 4. Simulated crimson red "CURSED" header text (6 discrete red letters) -> MUST accept!
+    let mut red_toast = vec![26u8; (w * h * 4) as usize];
+    for ch in 0..6u32 {
+        let lx0 = 360 + ch * 16;
+        for y in 210..226u32 {
+            for x in lx0..(lx0 + 10) {
+                let stroke = y < 214 || y >= 222 || x < lx0 + 4;
+                if stroke {
+                    let off = ((y * w + x) * 4) as usize;
+                    red_toast[off] = 30;
+                    red_toast[off + 1] = 34;
+                    red_toast[off + 2] = 215;
+                    red_toast[off + 3] = 255;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        hex_notice_toast_profile(&Frame::from_bgra(w, h, red_toast)),
+        (true, true),
+        "crimson red CURSED header toast must trigger fast WinRT OCR"
+    );
+}

@@ -4,6 +4,7 @@ use super::{EngineState, TickInput};
 pub(super) struct HudScanContext {
     pub(super) need_1v1: bool,
     pub(super) in_confirmed_lobby: bool,
+    pub(super) has_strong_match_hud: bool,
     pub(super) auto_ocr: bool,
     pub(super) force_ocr: bool,
     pub(super) ocr_lang_mode: i32,
@@ -51,20 +52,63 @@ impl EngineState {
         }
 
         let mut paired_hex_right: Option<Frame> = None;
-        let hud_interval = if tick.fast_chase_scan && !tick.in_lobby_idle { 65 } else { 240 };
+        if tick.bw_running || tick.tab_covering_hud || !tick.dbd_fg {
+            if self.hud_async_inflight.take().is_some() {
+                self.capturer.clear_hud_async_pending();
+            }
+        }
+        let mut pre_captured: Option<(Frame, Option<Frame>)> = None;
+        if let Some((enq_vp, enq_at)) = self.hud_async_inflight {
+            if enq_vp != viewport {
+                self.hud_async_inflight = None;
+                self.capturer.clear_hud_async_pending();
+            } else {
+                match self.capturer.try_read_hud_strips_async() {
+                    crate::capture::AsyncHudReadback::Ready(left, right_opt) => {
+                        self.hud_async_inflight = None;
+                        pre_captured = Some((left, right_opt));
+                    }
+                    crate::capture::AsyncHudReadback::Pending
+                        if enq_at.elapsed() < Duration::from_millis(90) =>
+                    {
+                        // Wait one 16ms tick for the low-priority async GPU copy to retire
+                        // with zero GPU stall; defer `run_hex_scan` until the paired frame lands.
+                        return hud_overlays_dirty;
+                    }
+                    crate::capture::AsyncHudReadback::Pending
+                    | crate::capture::AsyncHudReadback::None => {
+                        self.hud_async_inflight = None;
+                        self.capturer.clear_hud_async_pending();
+                    }
+                }
+            }
+        }
+
+        let hud_interval = if tick.fast_chase_scan && !tick.in_lobby_idle {
+            65
+        } else {
+            240
+        };
         // Never contend with Auto Bloodweb over DXGI desktop duplication while the bot is running in lobby.
-        if !tick.bw_running && self.last_hud_scan.elapsed() >= Duration::from_millis(hud_interval) {
-            let mut ocr_ctx = self.run_hud_scan(
+        if !tick.bw_running
+            && (pre_captured.is_some()
+                || self.last_hud_scan.elapsed() >= Duration::from_millis(hud_interval))
+        {
+            if let Some(mut ocr_ctx) = self.run_hud_scan(
                 tick,
                 wr,
                 viewport,
+                pre_captured,
                 &mut paired_hex_right,
                 &mut hud_overlays_dirty,
-            );
-            self.run_endgame_and_map_ocr(tick, viewport, &mut ocr_ctx);
+            ) {
+                self.run_endgame_and_map_ocr(tick, viewport, &mut ocr_ctx);
+            }
         }
 
-        self.run_hex_scan(tick, viewport, &mut paired_hex_right);
+        if self.hud_async_inflight.is_none() {
+            self.run_hex_scan(tick, viewport, &mut paired_hex_right);
+        }
         hud_overlays_dirty
     }
 
@@ -73,9 +117,10 @@ impl EngineState {
         tick: &TickInput,
         wr: WindowRect,
         viewport: WindowRect,
+        pre_captured: Option<(Frame, Option<Frame>)>,
         paired_hex_right: &mut Option<Frame>,
         hud_overlays_dirty: &mut bool,
-    ) -> HudScanContext {
+    ) -> Option<HudScanContext> {
         self.last_hud_scan = Instant::now();
         let now_ocr = Instant::now();
         let (
@@ -92,7 +137,9 @@ impl EngineState {
             new_match_window,
             should_probe_title,
             in_confirmed_lobby,
-            need_endgame_hud,
+            has_strong_match_hud,
+            need_endgame_watch,
+            need_endgame_ocr_now,
             hex_enabled,
         ) = {
             let s = self.shared.read_or_recover();
@@ -108,17 +155,30 @@ impl EngineState {
                 && s.cfg.map_auto_detect
                 && !past_intro_window
                 && (!s.match_state.map_read_for_match || new_match_win);
-            let end_hud = tick.dbd_fg
+            let strong_match_hud = s.match_state.has_strong_match_hud();
+            let pablo_needs_post_match_clear = s.cfg.chase_timer.enabled
+                && s.chase_timer.has_recorded_data()
+                && s.match_state.pablo_clear_due_at.is_none();
+            let want_endgame_cleanup = needs_endgame_ocr(
+                should_hide_map_at_end(&s.cfg, s.loaded_map.is_some() || s.map_requests.pending),
+                s.tp.has_any_match_state(),
+                s.chase_detector.in_chase,
+            ) || s.ds.has_any_match_state()
+                || s.timer.auto_round_in_progress()
+                || (n1v1 && s.timer.state == OneVOneState::Armed)
+                || pablo_needs_post_match_clear
+                || s.hex.is_active();
+            let want_1v1_lobby_check = n1v1
+                && (s.timer.state != OneVOneState::Running || s.timer.auto_round_in_progress());
+            let end_watch = tick.dbd_fg
                 && ((s.cfg.map.enabled && s.cfg.map_auto_hide_endgame)
-                    || s.tp.has_any_match_state()
-                    || s.ds.has_any_match_state()
+                    || want_endgame_cleanup
                     || (s.cfg.ds.enabled && s.cfg.ds_always_show_slots)
-                    || s.hex.is_active()
-                    || s.timer.auto_round_in_progress()
-                    || n1v1
-                    || (s.cfg.chase_timer.enabled
-                        && s.chase_timer.has_recorded_data()
-                        && s.match_state.pablo_clear_due_at.is_none()));
+                    || n1v1);
+            // Match `ocr_hex.rs::check_endgame` 1-to-1 so `endgame_due_soon` never stays latched
+            // while live 4v1 HUD is strong (which previously disabled 65ms `pablo_only_tick`!).
+            let end_ocr_now =
+                tick.dbd_fg && (want_1v1_lobby_check || (!strong_match_hud && want_endgame_cleanup));
             (
                 tick.dbd_fg && s.cfg.ds.enabled && s.cfg.ds_auto_detect,
                 n1v1,
@@ -134,24 +194,46 @@ impl EngineState {
                 tick.dbd_fg
                     && s.cfg.bw_preview_enabled
                     && !tick.bw_running
-                    && !s.match_state.has_strong_match_hud(),
+                    && !strong_match_hud,
                 s.match_state.map_read_for_match,
                 new_match_win,
                 map_probe || intro_cleanup,
                 s.match_state.is_confirmed_lobby(),
-                end_hud,
+                strong_match_hud,
+                end_watch,
+                end_ocr_now,
                 tick.dbd_fg && s.cfg.pablo_hex_tracker,
             )
         };
 
         let regular_ocr = self.last_ocr_scan.elapsed() >= Duration::from_millis(1200);
-        let probe_ms = if in_confirmed_lobby && !force_ocr { 1500 } else { 220 };
+        let probe_ms = if force_ocr {
+            0
+        } else if in_confirmed_lobby || (has_strong_match_hud && !new_match_window) {
+            1500
+        } else {
+            320
+        };
+        let min_auto_ocr_gap = if has_strong_match_hud && !new_match_window {
+            Duration::from_millis(2400)
+        } else {
+            Duration::from_millis(450)
+        };
+        let auto_ocr_ready = self.last_ocr_scan.elapsed() >= min_auto_ocr_gap;
         let fast_probe = self.last_title_probe.elapsed() >= Duration::from_millis(probe_ms);
+        // Gate `do_ocr` on BOTH `fast_probe` and `auto_ocr_ready` so `regular_ocr` (1200ms)
+        // never latches `do_ocr = true` across every 65ms tick between 1.2s and 2.4s (which
+        // previously broke `pablo_only_tick`, forced full VRAM shadows, and caused 24x/5s sync `ctx.Map`!).
         let do_ocr = tick.dbd_fg
             && !tick.tab_covering_hud
-            && (force_ocr || (auto_ocr && should_probe_title && (regular_ocr || fast_probe)));
+            && (force_ocr || (auto_ocr && should_probe_title && fast_probe && auto_ocr_ready));
         let need_hud_strip =
-            need_ds || need_1v1 || need_tp || chase_detect_on || need_endgame_hud || hex_enabled || auto_ocr;
+            need_ds || need_1v1 || need_tp || chase_detect_on || need_endgame_watch || hex_enabled || auto_ocr;
+        if !need_hud_strip && !need_bw_prev && !tick.bw_running && self.capturer.using_dxgi {
+            // Release IDXGIOutputDuplication whenever no continuous screen detector is enabled
+            // so Windows DWM stays at pure zero-overhead baseline until Tab/Bloodweb/manual OCR!
+            self.capturer.reset_dxgi();
+        }
 
         let bw_preview_interval = if self.bw_preview_had_center { 240 } else { 1100 };
         if need_bw_prev
@@ -178,14 +260,15 @@ impl EngineState {
             let full_hud_due = !tick.fast_chase_scan
                 || self.last_full_hud_scan.elapsed() >= Duration::from_millis(220)
                 || !self.prev_hud_visible;
-            let endgame_due_soon = (need_1v1 || need_endgame_hud)
+            let endgame_due_soon = need_endgame_ocr_now
                 && self.last_endgame_scan.elapsed()
                     >= if self.prev_1v1_match_hud {
                         Duration::from_millis(2400)
                     } else {
-                        Duration::from_millis(350)
+                        Duration::from_millis(380)
                     };
-            let pablo_only_tick = tick.fast_chase_scan
+            let pablo_only_tick = pre_captured.is_none()
+                && tick.fast_chase_scan
                 && chase_detect_on
                 && !full_hud_due
                 && !hex_due_now
@@ -262,20 +345,40 @@ impl EngineState {
                     }
                 }
             } else {
-                self.last_full_hud_scan = Instant::now();
-                let frame = if hex_due_now {
-                    let hw = hex_strip_width(viewport.width, viewport.height);
-                    let (left, right) = self.capturer.capture_hud_strips_pair(
-                        (viewport.x, viewport.y, capture_w, viewport.height),
-                        (viewport.x + viewport.width - hw, viewport.y, hw, viewport.height),
-                    );
-                    if right.is_valid() {
-                        *paired_hex_right = Some(right.into_compact());
+                let frame = if let Some((left, right_opt)) = pre_captured {
+                    self.last_full_hud_scan = Instant::now();
+                    if let Some(right) = right_opt {
+                        if right.is_valid() {
+                            *paired_hex_right = Some(right.into_compact());
+                        }
                     }
                     left
                 } else {
-                    self.capturer
-                        .capture_hud_strip(viewport.x, viewport.y, capture_w, viewport.height)
+                    let left_rect = (viewport.x, viewport.y, capture_w, viewport.height);
+                    let right_rect = hex_due_now.then(|| {
+                        let hw = hex_strip_width(viewport.width, viewport.height);
+                        (viewport.x + viewport.width - hw, viewport.y, hw, viewport.height)
+                    });
+                    // Only refresh full-desktop `gpu_shadow` when a shadow reader (Map OCR,
+                    // Endgame/Lobby check, or 1v1) will actually read it — saves ~80% VRAM copy!
+                    let need_shadow = do_ocr || need_endgame_ocr_now || need_1v1 || in_confirmed_lobby;
+                    if self.capturer.using_dxgi
+                        && self.capturer.enqueue_hud_strips_async(left_rect, right_rect, need_shadow)
+                    {
+                        self.hud_async_inflight = Some((viewport, Instant::now()));
+                        return None;
+                    }
+                    self.last_full_hud_scan = Instant::now();
+                    if let Some(rr) = right_rect {
+                        let (left, right) = self.capturer.capture_hud_strips_pair(left_rect, rr);
+                        if right.is_valid() {
+                            *paired_hex_right = Some(right.into_compact());
+                        }
+                        left
+                    } else {
+                        self.capturer
+                            .capture_hud_strip(left_rect.0, left_rect.1, left_rect.2, left_rect.3)
+                    }
                 };
                 let frame_at = Instant::now();
                 let fresh_hud = frame.is_valid() && frame.captured_at.elapsed() <= Duration::from_millis(300);
@@ -659,9 +762,10 @@ impl EngineState {
             }
         }
 
-        HudScanContext {
+        Some(HudScanContext {
             need_1v1,
             in_confirmed_lobby,
+            has_strong_match_hud,
             auto_ocr,
             force_ocr,
             ocr_lang_mode,
@@ -672,6 +776,6 @@ impl EngineState {
             lobby_play_bar,
             menu_esc_bar,
             cached_end_roi,
-        }
+        })
     }
 }

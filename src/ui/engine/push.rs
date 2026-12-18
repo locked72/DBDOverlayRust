@@ -154,7 +154,7 @@ impl EngineState {
                 || s.any_edit_mode()
                 || s.overlays_dirty;
             (
-                s.cfg.ui_theme.is_glass() && s.cfg.optical_streak,
+                s.optical_active(),
                 s.cfg.exclude_from_capture,
                 s.cfg.optical_material(),
                 tick.dbd_win.is_none() && !tick.bw_running && !active_tick && !full_dirty,
