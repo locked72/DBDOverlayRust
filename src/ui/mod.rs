@@ -88,7 +88,7 @@ pub(in crate::ui) use runtime::{
 #[cfg(test)]
 pub(in crate::ui) use runtime::MapRequests;
 pub(in crate::ui) use workers::{
-    hud_capture_width, needs_endgame_ocr, queue_endgame_sample, queue_map_ocr, set_preview_route,
+    hud_capture_width, needs_endgame_ocr, pablo_capture_width, queue_endgame_sample, queue_map_ocr, set_preview_route,
     should_hide_map_at_end, spawn_ocr_worker, LazyHudNameJob, TabCapture, TabJob, TabRevision,
     TabWorker,
 };

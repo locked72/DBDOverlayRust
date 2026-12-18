@@ -71,6 +71,7 @@ pub(super) struct TickInput {
     pub(super) bw_running: bool,
     pub(super) bw_preview_on: bool,
     pub(super) fast_chase_scan: bool,
+    pub(super) chase_hot: bool,
     pub(super) in_lobby_idle: bool,
 }
 
@@ -305,6 +306,7 @@ pub(in crate::ui) fn run_engine_loop(
     bw_ctrl: Arc<Mutex<BloodwebController>>,
     egui_ctx: egui::Context,
 ) {
+    crate::set_background_thread_priority(false);
     let mut state = EngineState::new(
         host,
         shared,

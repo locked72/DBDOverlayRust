@@ -11,7 +11,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -397,12 +398,38 @@ pub fn sync_menu_background_occlusion(dbd_fg: bool, dbd_win: Option<crate::captu
                             None
                         }
                     });
-                    rect_opt.is_some_and(|r| {
-                        r.left >= game.x - 4
-                            && r.top >= game.y - 4
-                            && r.right <= game.x + game.width + 4
-                            && r.bottom <= game.y + game.height + 4
-                    })
+                    let covered_directly = rect_opt.is_some_and(|r| {
+                        r.left >= game.x - 8
+                            && r.top >= game.y - 8
+                            && r.right <= game.x + game.width + 8
+                            && r.bottom <= game.y + game.height + 8
+                    });
+                    // Also treat the settings window as occluded if it sits on a monitor fully
+                    // covered by fullscreen DBD (e.g. maximized menu with -8px Win11 border or
+                    // dragged slightly off-edge on a single-monitor laptop) so WCA Acrylic blur
+                    // and OpenGL SwapBuffers NEVER stay active behind fullscreen gameplay!
+                    let covered_via_monitor = if covered_directly {
+                        true
+                    } else {
+                        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                        let mut mi = MONITORINFO {
+                            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                            ..Default::default()
+                        };
+                        !mon.is_invalid()
+                            && GetMonitorInfoW(mon, &mut mi).as_bool()
+                            && game.x <= mi.rcMonitor.left + 8
+                            && game.y <= mi.rcMonitor.top + 8
+                            && game.x + game.width >= mi.rcMonitor.right - 8
+                            && game.y + game.height >= mi.rcMonitor.bottom - 8
+                            && rect_opt.is_none_or(|r| {
+                                r.left >= mi.rcMonitor.left - 24
+                                    && r.top >= mi.rcMonitor.top - 24
+                                    && r.right <= mi.rcMonitor.right + 24
+                                    && r.bottom <= mi.rcMonitor.bottom + 24
+                            })
+                    };
+                    covered_directly || covered_via_monitor
                 }
             } else {
                 false

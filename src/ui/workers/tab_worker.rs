@@ -256,6 +256,7 @@ impl TabWorker {
         let queue_bg = Arc::clone(&queue);
         let completed_bg = Arc::clone(&completed_press_seq);
         std::thread::spawn(move || {
+            crate::set_background_thread_priority(false);
             let (lock, cvar) = &*queue_bg;
             let mut ocr: Option<WinOcr> = None;
             let mut prewarm_pending = prewarm_ocr;

@@ -132,6 +132,7 @@ where
 {
     let (tx, rx) = std::sync::mpsc::sync_channel::<OcrJob>(8);
     std::thread::spawn(move || {
+        crate::set_background_thread_priority(true);
         let recognize = init(&shared, &egui_ctx);
         // Bounded 3-slot coalescing queue: zero unbounded frame accumulation while keeping
         // manual Ctrl+F8 top priority and alternating Endgame <-> Auto-Map so neither starves the other!

@@ -494,11 +494,12 @@ impl EngineState {
             self.tab_worker.clear_pending();
         }
 
-        let (bw_preview_on, fast_chase_scan, in_lobby_idle) = {
+        let (bw_preview_on, fast_chase_scan, chase_hot, in_lobby_idle) = {
             let s = self.shared.read_or_recover();
             (
                 s.cfg.bw_preview_enabled,
                 dbd_fg && s.cfg.chase_timer.enabled && s.cfg.pablo_auto_timer,
+                s.chase_detector.wants_fast_poll(),
                 s.match_state.is_confirmed_lobby() && !s.chase_detector.in_chase,
             )
         };
@@ -556,6 +557,7 @@ impl EngineState {
             bw_running,
             bw_preview_on,
             fast_chase_scan,
+            chase_hot,
             in_lobby_idle,
         }
     }

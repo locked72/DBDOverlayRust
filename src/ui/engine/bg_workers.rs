@@ -20,6 +20,7 @@ pub(super) fn spawn_hex_worker(
     let hex_busy = Arc::new(AtomicBool::new(false));
     let hex_busy_bg = Arc::clone(&hex_busy);
     std::thread::spawn(move || {
+        crate::set_background_thread_priority(true);
         struct BusyGuard<'a>(&'a AtomicBool);
         impl Drop for BusyGuard<'_> {
             fn drop(&mut self) {
@@ -34,6 +35,7 @@ pub(super) fn spawn_hex_worker(
         let mut last_notice_read: Option<((u64, u64, u64), Instant)> = None;
         let mut last_notice_sig: Option<u64> = None;
         let mut prev_has_crimson = false;
+        let mut empty_white_ocr_streak: u8 = 0;
         let mut last_revision = None;
         let mut prev_visible = false;
         for (revision, mut frame, scale, match_hud_recent, verified_hud, needs_name, own_hex_rect) in hex_rx {
@@ -48,6 +50,7 @@ pub(super) fn spawn_hex_worker(
                 last_revision = Some(revision);
                 prev_visible = false;
                 prev_has_crimson = false;
+                empty_white_ocr_streak = 0;
                 last_notice_sig = None;
             }
             last_frame = Some((revision, frame.captured_at));
@@ -94,9 +97,13 @@ pub(super) fn spawn_hex_worker(
                 .map_or((false, false), crate::hex_tracker::hex_notice_toast_profile);
             let crimson_rising = has_crimson_accent && !prev_has_crimson;
             prev_has_crimson = has_crimson_accent;
+            if !has_toast_text || visible || needs_name || has_crimson_accent {
+                empty_white_ocr_streak = 0;
+            }
             // When Cursed icon is active/unnamed or a crimson toast accent just appeared, run fast 240-420ms OCR.
-            // Steady crimson accents re-check every 1500ms; pure white Bloodpoint/Tome popups back off to
-            // 1800ms mask-only OCR (still short enough to catch a 2.5-3.5s toast right after a BP popup!).
+            // Steady crimson accents re-check every 1500ms; persistent pure-white prompts (such as
+            // `(M1) KILLER'S POWER` in the top-right corner with moving 3D foliage behind them)
+            // back off smoothly (1800 -> 3500 -> 6000ms) while crimson Hex toasts immediately reset to 250ms!
             let throttle_ms = if needs_name {
                 240
             } else if crimson_rising {
@@ -106,7 +113,11 @@ pub(super) fn spawn_hex_worker(
             } else if has_crimson_accent {
                 1500
             } else {
-                1800
+                match empty_white_ocr_streak {
+                    0 => 1800,
+                    1 => 3500,
+                    _ => 6000,
+                }
             };
             let notice_sig = if has_toast_text {
                 notice_roi.as_ref().map(crate::hex_tracker::hex_notice_signature)
@@ -180,11 +191,14 @@ pub(super) fn spawn_hex_worker(
                         }
                     }
                     if applied {
+                        empty_white_ocr_streak = 0;
                         {
                             let mut s = shared.write_or_recover();
                             s.overlays_dirty = true;
                         }
                         request_ui_repaint_if_visible(&egui_ctx);
+                    } else if mask_only {
+                        empty_white_ocr_streak = empty_white_ocr_streak.saturating_add(1);
                     }
                 }
             }
@@ -204,6 +218,7 @@ pub(super) fn spawn_bw_preview_worker(
     let (preview_tx, jobs) = std::sync::mpsc::sync_channel::<BwPreviewJob>(1);
     let (results, preview_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        crate::set_background_thread_priority(true);
         let mut cached_gen = u64::MAX;
         let mut center_hint: Option<(i32, i32, i32)> = None;
         let mut center_layout: Option<crate::bloodweb::WebLayout> = None;

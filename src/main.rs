@@ -35,13 +35,47 @@ use std::io::Write;
 use std::path::PathBuf;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentThread, SetThreadInformation, SetThreadPriority,
+    ThreadPowerThrottling, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+    THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+    THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST,
+};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 
 const MAX_LAUNCH_LOG_BYTES: usize = 256 * 1024;
 static LAUNCH_LOG_STATE: std::sync::Mutex<Option<(PathBuf, usize)>> = std::sync::Mutex::new(None);
+
+/// Lowers the current background thread's scheduling priority so overlay CV/OCR/logging
+/// never preempts Dead by Daylight's render or input threads on P-cores.
+/// When `eco_qos == true`, also opts into Windows 11 EcoQoS (`THREAD_POWER_THROTTLING_EXECUTION_SPEED`)
+/// so Intel Thread Director steers heavy OCR/vision bursts onto E-cores automatically.
+pub fn set_background_thread_priority(eco_qos: bool) {
+    unsafe {
+        let thread = GetCurrentThread();
+        let prio = if eco_qos {
+            THREAD_PRIORITY_LOWEST
+        } else {
+            THREAD_PRIORITY_BELOW_NORMAL
+        };
+        let _ = SetThreadPriority(thread, prio);
+        if eco_qos {
+            let state = THREAD_POWER_THROTTLING_STATE {
+                Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+                StateMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            };
+            let _ = SetThreadInformation(
+                thread,
+                ThreadPowerThrottling,
+                std::ptr::from_ref(&state).cast(),
+                std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+            );
+        }
+    }
+}
 
 fn launch_log_path() -> PathBuf {
     config::Config::app_dir().join("launch_debug.log")

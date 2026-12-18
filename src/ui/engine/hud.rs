@@ -84,8 +84,11 @@ impl EngineState {
             }
         }
 
+        // Adaptive Pablo polling: 65ms (15.4 Hz) whenever a chase is active or any horn hint
+        // appeared, relaxing to 105ms (~9.5 Hz) during calm walking/repairing (~40% fewer DXGI
+        // submits & GPU copies while still switching to 65ms on the very first horn frame!).
         let hud_interval = if tick.fast_chase_scan && !tick.in_lobby_idle {
-            65
+            if tick.chase_hot { 65 } else { 105 }
         } else {
             240
         };
@@ -232,11 +235,17 @@ impl EngineState {
         let do_ocr = tick.dbd_fg
             && !tick.tab_covering_hud
             && (force_ocr || (auto_ocr && should_probe_title && fast_probe && auto_ocr_ready));
-        let need_hud_strip =
-            need_ds || need_1v1 || need_tp || chase_detect_on || need_endgame_watch || hex_enabled || auto_ocr;
+        let need_hud_strip = need_ds
+            || need_1v1
+            || need_tp
+            || chase_detect_on
+            || need_endgame_watch
+            || hex_enabled
+            || (auto_ocr && should_probe_title)
+            || force_ocr;
         if !need_hud_strip && !need_bw_prev && !tick.bw_running && self.capturer.using_dxgi {
-            // Release IDXGIOutputDuplication whenever no continuous screen detector is enabled
-            // so Windows DWM stays at pure zero-overhead baseline until Tab/Bloodweb/manual OCR!
+            // Release IDXGIOutputDuplication whenever no continuous screen detector is active
+            // so Windows 11 DWM immediately drops back to pure zero-duplication baseline!
             self.capturer.reset_dxgi();
         }
 
@@ -304,6 +313,12 @@ impl EngineState {
                 } else {
                     AsyncHudMode::FullHud
                 };
+                let batch_left_rect = if mode == AsyncHudMode::PabloOnly {
+                    let pw = pablo_capture_width(viewport.width, viewport.height);
+                    (viewport.x, viewport.y, pw, viewport.height)
+                } else {
+                    left_rect
+                };
                 let right_rect = (mode == AsyncHudMode::FullHud && hex_due_now).then(|| {
                     let hw = hex_strip_width(viewport.width, viewport.height);
                     (viewport.x + viewport.width - hw, viewport.y, hw, viewport.height)
@@ -323,7 +338,7 @@ impl EngineState {
                 });
                 match self
                     .capturer
-                    .enqueue_hud_batch_async(left_rect, right_rect, end_rect, map_rect)
+                    .enqueue_hud_batch_async(batch_left_rect, right_rect, end_rect, map_rect)
                 {
                     AsyncEnqueueResult::Enqueued => {
                         self.hud_async_inflight = Some((viewport, Instant::now(), mode));

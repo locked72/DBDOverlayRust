@@ -18,6 +18,12 @@ pub(in crate::ui) fn hud_capture_width(window_width: i32, window_height: i32) ->
     ((460.0 * window_height as f32 / 1080.0).ceil().max(160.0) as i32).min(window_width)
 }
 
+pub(in crate::ui) fn pablo_capture_width(window_width: i32, window_height: i32) -> i32 {
+    // Intermediate Pablo ticks only inspect slot-0 horns/glyph (`x <= 210` at 1080p) and
+    // bottom-left `< QUIT/BACK [ESC]` (`x <= 308` at 1080p), cutting PCIe copy bandwidth by ~31%.
+    ((316.0 * window_height as f32 / 1080.0).ceil().max(160.0) as i32).min(window_width)
+}
+
 pub(in crate::ui) fn set_preview_route(scan: &mut BwScanSummary, cfg: &Config) {
     if scan.nodes.first().is_some_and(|n| n.state == BwNodeState::Prestige) {
         if !cfg.bw_auto_prestige {

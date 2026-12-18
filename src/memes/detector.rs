@@ -214,6 +214,13 @@ impl ChaseDetector {
         }
     }
 
+    pub fn wants_fast_poll(&self) -> bool {
+        self.in_chase
+            || self.active_horn_frames > 0
+            || self.steady_horns.is_some()
+            || !self.moving_hits.is_empty()
+    }
+
     pub fn reset(&mut self) -> Option<ChaseResult> {
         let result = self.stop_chase(None);
         self.hud_hidden_since = None;

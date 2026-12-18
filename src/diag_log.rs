@@ -277,6 +277,7 @@ impl DiagLog {
                 let (tx, rx) = std::sync::mpsc::sync_channel::<String>(64);
                 let bg_path = path.clone();
                 std::thread::spawn(move || {
+                    crate::set_background_thread_priority(true);
                     let mut dir_created = false;
                     let mut cached_len: Option<usize> = None;
                     while let Ok(first) = rx.recv() {
