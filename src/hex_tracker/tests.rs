@@ -560,4 +560,42 @@ fn hex_notice_prefilter_rejects_sky_snow_red_auras_and_accepts_text_toasts() {
         (true, true),
         "crimson red CURSED header toast must trigger fast WinRT OCR"
     );
+
+    // 5. Short dimmed 70%-HUD-scale Hex toast ("RUIN" = 4 compact dim letters @ min_c=166)
+    //    paired with a right-side crimson icon -> MUST still trigger `(true, true)`!
+    let mut dim_short = vec![28u8; (w * h * 4) as usize];
+    for ch in 0..4u32 {
+        let lx0 = 370 + ch * 12;
+        for y in 182..194u32 {
+            for x in lx0..(lx0 + 7) {
+                let stroke = y < 185 || y >= 191 || x < lx0 + 3;
+                if stroke {
+                    let off = ((y * w + x) * 4) as usize;
+                    dim_short[off] = 166;
+                    dim_short[off + 1] = 168;
+                    dim_short[off + 2] = 172;
+                    dim_short[off + 3] = 255;
+                }
+            }
+        }
+    }
+    for y in 176..204u32 {
+        for x in 460..488u32 {
+            let dx = x as i32 - 474;
+            let dy = y as i32 - 190;
+            let d2 = dx * dx + dy * dy;
+            if (9 * 9..=13 * 13).contains(&d2) {
+                let off = ((y * w + x) * 4) as usize;
+                dim_short[off] = 24;
+                dim_short[off + 1] = 28;
+                dim_short[off + 2] = 205;
+                dim_short[off + 3] = 255;
+            }
+        }
+    }
+    assert_eq!(
+        hex_notice_toast_profile(&Frame::from_bgra(w, h, dim_short)),
+        (true, true),
+        "dimmed short 70%-scale Hex toast with right-side crimson icon must trigger full OCR"
+    );
 }

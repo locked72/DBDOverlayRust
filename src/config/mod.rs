@@ -168,7 +168,7 @@ impl Default for Config {
             use_square_font: false,
             ui_theme: UiTheme::Graphite,
             ui_lang: UiLang::Ru,
-            optical_streak: true,
+            optical_streak: false,
             optical_blur_pct: 78,
             optical_ior_x100: 154,
             optical_bevel_px: 18,

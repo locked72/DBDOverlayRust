@@ -1,5 +1,6 @@
 use super::super::*;
-use super::{EngineState, TickInput};
+use super::{AsyncHudMode, EngineState, TickInput};
+use crate::capture::{AsyncEnqueueResult, AsyncHudBatch, AsyncHudReadback};
 
 pub(super) struct HudScanContext {
     pub(super) need_1v1: bool,
@@ -15,6 +16,8 @@ pub(super) struct HudScanContext {
     pub(super) lobby_play_bar: bool,
     pub(super) menu_esc_bar: bool,
     pub(super) cached_end_roi: Option<Frame>,
+    pub(super) cached_map_roi: Option<Frame>,
+    pub(super) cached_left_hud: Option<Frame>,
 }
 
 impl EngineState {
@@ -57,26 +60,23 @@ impl EngineState {
                 self.capturer.clear_hud_async_pending();
             }
         }
-        let mut pre_captured: Option<(Frame, Option<Frame>)> = None;
-        if let Some((enq_vp, enq_at)) = self.hud_async_inflight {
+        let mut pre_captured: Option<(AsyncHudBatch, Instant, AsyncHudMode)> = None;
+        if let Some((enq_vp, enq_at, mode)) = self.hud_async_inflight {
             if enq_vp != viewport {
                 self.hud_async_inflight = None;
                 self.capturer.clear_hud_async_pending();
             } else {
-                match self.capturer.try_read_hud_strips_async() {
-                    crate::capture::AsyncHudReadback::Ready(left, right_opt) => {
+                match self.capturer.try_read_hud_batch_async() {
+                    AsyncHudReadback::Ready(batch) => {
                         self.hud_async_inflight = None;
-                        pre_captured = Some((left, right_opt));
+                        pre_captured = Some((*batch, enq_at, mode));
                     }
-                    crate::capture::AsyncHudReadback::Pending
-                        if enq_at.elapsed() < Duration::from_millis(90) =>
-                    {
+                    AsyncHudReadback::Pending if enq_at.elapsed() < Duration::from_millis(90) => {
                         // Wait one 16ms tick for the low-priority async GPU copy to retire
                         // with zero GPU stall; defer `run_hex_scan` until the paired frame lands.
                         return hud_overlays_dirty;
                     }
-                    crate::capture::AsyncHudReadback::Pending
-                    | crate::capture::AsyncHudReadback::None => {
+                    AsyncHudReadback::Pending | AsyncHudReadback::None => {
                         self.hud_async_inflight = None;
                         self.capturer.clear_hud_async_pending();
                     }
@@ -98,6 +98,7 @@ impl EngineState {
                 tick,
                 wr,
                 viewport,
+                hud_interval,
                 pre_captured,
                 &mut paired_hex_right,
                 &mut hud_overlays_dirty,
@@ -112,16 +113,17 @@ impl EngineState {
         hud_overlays_dirty
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_hud_scan(
         &mut self,
         tick: &TickInput,
         wr: WindowRect,
         viewport: WindowRect,
-        pre_captured: Option<(Frame, Option<Frame>)>,
+        hud_interval: u64,
+        pre_captured: Option<(AsyncHudBatch, Instant, AsyncHudMode)>,
         paired_hex_right: &mut Option<Frame>,
         hud_overlays_dirty: &mut bool,
     ) -> Option<HudScanContext> {
-        self.last_hud_scan = Instant::now();
         let now_ocr = Instant::now();
         let (
             need_ds,
@@ -140,6 +142,8 @@ impl EngineState {
             has_strong_match_hud,
             need_endgame_watch,
             need_endgame_ocr_now,
+            want_1v1_lobby_check,
+            lobby_clear_fresh,
             hex_enabled,
         ) = {
             let s = self.shared.read_or_recover();
@@ -202,6 +206,8 @@ impl EngineState {
                 strong_match_hud,
                 end_watch,
                 end_ocr_now,
+                want_1v1_lobby_check,
+                s.is_lobby_ocr_clear_for_1v1(),
                 tick.dbd_fg && s.cfg.pablo_hex_tracker,
             )
         };
@@ -222,8 +228,7 @@ impl EngineState {
         let auto_ocr_ready = self.last_ocr_scan.elapsed() >= min_auto_ocr_gap;
         let fast_probe = self.last_title_probe.elapsed() >= Duration::from_millis(probe_ms);
         // Gate `do_ocr` on BOTH `fast_probe` and `auto_ocr_ready` so `regular_ocr` (1200ms)
-        // never latches `do_ocr = true` across every 65ms tick between 1.2s and 2.4s (which
-        // previously broke `pablo_only_tick`, forced full VRAM shadows, and caused 24x/5s sync `ctx.Map`!).
+        // never latches `do_ocr = true` across every 65ms tick between 1.2s and 2.4s.
         let do_ocr = tick.dbd_fg
             && !tick.tab_covering_hud
             && (force_ocr || (auto_ocr && should_probe_title && fast_probe && auto_ocr_ready));
@@ -249,54 +254,186 @@ impl EngineState {
         }
 
         let mut cached_end_roi: Option<Frame> = None;
+        let mut cached_map_roi: Option<Frame> = None;
+        let mut cached_left_hud: Option<Frame> = None;
         let mut lobby_play_bar = false;
         let mut menu_esc_bar = false;
-        if need_hud_strip && !tick.tab_covering_hud {
+        if !need_hud_strip || tick.tab_covering_hud {
+            self.last_hud_scan = Instant::now();
+        } else {
             let capture_w = hud_capture_width(viewport.width, viewport.height);
+            let left_rect = (viewport.x, viewport.y, capture_w, viewport.height);
+            // Small lookahead prevents a 240ms Full HUD cadence (Pablo OFF) from skipping Hex
+            // whenever WinRT OCR shifts `next_hex_scan` slightly past the HUD tick boundary.
+            let hex_lookahead = if tick.fast_chase_scan {
+                Duration::from_millis(25)
+            } else {
+                Duration::from_millis(80)
+            };
             let hex_due_now = hex_enabled
                 && !tick.bw_running
                 && !self.hex_busy.load(Ordering::Acquire)
-                && Instant::now() >= self.next_hex_scan;
+                && Instant::now() + hex_lookahead >= self.next_hex_scan;
             let full_hud_due = !tick.fast_chase_scan
                 || self.last_full_hud_scan.elapsed() >= Duration::from_millis(220)
                 || !self.prev_hud_visible;
             let endgame_due_soon = need_endgame_ocr_now
-                && self.last_endgame_scan.elapsed()
-                    >= if self.prev_1v1_match_hud {
-                        Duration::from_millis(2400)
-                    } else {
-                        Duration::from_millis(380)
-                    };
-            let pablo_only_tick = pre_captured.is_none()
-                && tick.fast_chase_scan
+                && (!lobby_clear_fresh
+                    || self.last_endgame_scan.elapsed()
+                        >= if self.prev_1v1_match_hud {
+                            Duration::from_millis(2400)
+                        } else {
+                            Duration::from_millis(350)
+                        });
+            let pablo_only_wanted = tick.fast_chase_scan
                 && chase_detect_on
                 && !full_hud_due
                 && !hex_due_now
                 && !in_confirmed_lobby
                 && !do_ocr
                 && !endgame_due_soon;
-            if pablo_only_tick {
-                // Intermediate 65ms Pablo chase tick: direct single-ROI DXGI copy (ZERO full-screen
-                // `CopyResource`) + live single-slot-0 glyph check (<0.1ms, zero stale status replay!),
-                // skipping full 4-slot DS/Obsession/nickname scans (~70% less load!).
-                let frame = self
-                    .capturer
-                    .capture_single_roi_poll(viewport.x, viewport.y, capture_w, viewport.height);
-                let frame_at = Instant::now();
-                if !frame.is_valid() {
-                    if !self.fast_retry_used {
-                        self.fast_retry_used = true;
-                        self.last_hud_scan = Instant::now() - Duration::from_millis(40);
-                    }
+
+            // Phase 1: if no async batch has landed yet, enqueue a single unified non-blocking
+            // DXGI copy for BOTH Pablo-only (1 ROI) and Full HUD (up to 4 ROIs: left, right,
+            // bottom-right endgame/lobby, bottom-left map intro). Never blocks on `ctx.Map(0)`!
+            let (batch, scan_started_at, run_mode) = if let Some((batch, enq_at, mode)) = pre_captured {
+                (batch, enq_at, mode)
+            } else {
+                let mode = if pablo_only_wanted {
+                    AsyncHudMode::PabloOnly
                 } else {
-                    self.fast_retry_used = false;
+                    AsyncHudMode::FullHud
+                };
+                let right_rect = (mode == AsyncHudMode::FullHud && hex_due_now).then(|| {
+                    let hw = hex_strip_width(viewport.width, viewport.height);
+                    (viewport.x + viewport.width - hw, viewport.y, hw, viewport.height)
+                });
+                let want_end_roi = mode == AsyncHudMode::FullHud
+                    && (want_1v1_lobby_check || in_confirmed_lobby || self.prev_menu_esc_bar || endgame_due_soon);
+                let end_rect = want_end_roi.then(|| {
+                    let ex = viewport.x + (viewport.width as f32 * 0.70) as i32;
+                    let ey = viewport.y + (viewport.height as f32 * 0.82) as i32;
+                    let ew = (viewport.width - (ex - viewport.x)).max(1);
+                    let eh = (viewport.height - (ey - viewport.y)).max(1);
+                    (ex, ey, ew, eh)
+                });
+                let map_rect = (mode == AsyncHudMode::FullHud && do_ocr && !force_ocr).then(|| {
+                    let (mx, my, mw, mh) = crate::map_overlay::map_intro_region(viewport.width, viewport.height);
+                    (viewport.x + mx, viewport.y + my, mw, mh)
+                });
+                match self
+                    .capturer
+                    .enqueue_hud_batch_async(left_rect, right_rect, end_rect, map_rect)
+                {
+                    AsyncEnqueueResult::Enqueued => {
+                        self.hud_async_inflight = Some((viewport, Instant::now(), mode));
+                        self.fast_retry_used = false;
+                        return None;
+                    }
+                    AsyncEnqueueResult::NoNewFrame => {
+                        // Healthy DXGI had no new present yet: retry asynchronously in ~24ms once
+                        // instead of blocking on sync `ctx.Map(0)` or spamming `ChaseDetector`!
+                        let now = Instant::now();
+                        if !self.fast_retry_used {
+                            self.fast_retry_used = true;
+                            self.last_hud_scan =
+                                now - Duration::from_millis(hud_interval.saturating_sub(24));
+                        } else {
+                            self.last_hud_scan = now;
+                            // On a genuinely frozen/static screen (>300ms with no presents), notify
+                            // `ChaseDetector` so `HORN_LOSS_TIMEOUT` can still expire cleanly.
+                            if chase_detect_on
+                                && self
+                                    .last_pablo_frame_at
+                                    .is_none_or(|at| at.elapsed() > Duration::from_millis(300))
+                            {
+                                let mut s = self.shared.write_or_recover();
+                                if s.cfg.chase_timer.enabled
+                                    && s.cfg.pablo_auto_timer
+                                    && s.chase_detector.in_chase
+                                {
+                                    let empty = Frame::empty();
+                                    let (chase_ev, chase_diag) = s.chase_detector.update_with_health(
+                                        &empty,
+                                        hud_scale,
+                                        self.prev_hud_visible && !self.prev_menu_esc_bar,
+                                        SurvivorHudStatus::Other,
+                                        now,
+                                    );
+                                    let log_on = s.cfg.diag_log_enabled;
+                                    let epoch = s.match_state.epoch;
+                                    s.diag_log.record_pablo_throttled(log_on, now, epoch, chase_diag);
+                                    if let ChaseEvent::Ended(result) = chase_ev {
+                                        s.overlays_dirty |= s.chase_timer.on_chase_ended_after(result);
+                                    }
+                                }
+                            }
+                        }
+                        if force_ocr {
+                            // Never delay manual Ctrl+F8 map OCR on a static screen.
+                            return Some(HudScanContext {
+                                need_1v1,
+                                in_confirmed_lobby,
+                                has_strong_match_hud,
+                                auto_ocr,
+                                force_ocr,
+                                ocr_lang_mode,
+                                map_recognized,
+                                new_match_window,
+                                do_ocr,
+                                regular_ocr,
+                                lobby_play_bar: false,
+                                menu_esc_bar: self.prev_menu_esc_bar,
+                                cached_end_roi: None,
+                                cached_map_roi: None,
+                                cached_left_hud: None,
+                            });
+                        }
+                        return None;
+                    }
+                    AsyncEnqueueResult::FallbackGdi => {
+                        let started = Instant::now();
+                        let (left, right) = if let Some(rr) = right_rect {
+                            let (l, r) = self.capturer.capture_hud_strips_pair(left_rect, rr);
+                            (l, r.is_valid().then_some(r))
+                        } else {
+                            (
+                                self.capturer.capture_hud_strip(
+                                    left_rect.0,
+                                    left_rect.1,
+                                    left_rect.2,
+                                    left_rect.3,
+                                ),
+                                None,
+                            )
+                        };
+                        (
+                            AsyncHudBatch {
+                                left,
+                                right,
+                                end_roi: None,
+                                map_roi: None,
+                            },
+                            started,
+                            mode,
+                        )
+                    }
                 }
+            };
+
+            self.last_hud_scan = scan_started_at;
+            if run_mode == AsyncHudMode::PabloOnly {
+                // Intermediate 65ms Pablo chase tick on the SAME unified zero-stall async queue
+                // (~16ms latency, 0% ring desync, live single-slot-0 glyph check <0.1ms!).
+                let frame = batch.left;
+                let frame_at = Instant::now();
                 let fresh_pablo_frame =
                     frame.is_valid() && frame.captured_at.elapsed() <= Duration::from_millis(300);
                 // Instant (<0.05ms) check for `< BACK/QUIT [ESC]` so a Tab/Esc pause menu frame
                 // never enters Pablo Chase detection with stale `self.prev_hud_visible == true`!
                 if fresh_pablo_frame {
                     menu_esc_bar = is_menu_esc_bar(&frame);
+                    self.prev_menu_esc_bar = menu_esc_bar;
                 }
                 let pablo_hud_visible = self.prev_hud_visible && !menu_esc_bar;
                 let (own_occluders, prev_hooked0) = if fresh_pablo_frame && !menu_esc_bar {
@@ -344,42 +481,17 @@ impl EngineState {
                         ChaseEvent::None => {}
                     }
                 }
+                return None;
             } else {
-                let frame = if let Some((left, right_opt)) = pre_captured {
-                    self.last_full_hud_scan = Instant::now();
-                    if let Some(right) = right_opt {
-                        if right.is_valid() {
-                            *paired_hex_right = Some(right.into_compact());
-                        }
+                self.last_full_hud_scan = scan_started_at;
+                if let Some(right) = batch.right {
+                    if right.is_valid() {
+                        *paired_hex_right = Some(right.into_compact());
                     }
-                    left
-                } else {
-                    let left_rect = (viewport.x, viewport.y, capture_w, viewport.height);
-                    let right_rect = hex_due_now.then(|| {
-                        let hw = hex_strip_width(viewport.width, viewport.height);
-                        (viewport.x + viewport.width - hw, viewport.y, hw, viewport.height)
-                    });
-                    // Only refresh full-desktop `gpu_shadow` when a shadow reader (Map OCR,
-                    // Endgame/Lobby check, or 1v1) will actually read it — saves ~80% VRAM copy!
-                    let need_shadow = do_ocr || need_endgame_ocr_now || need_1v1 || in_confirmed_lobby;
-                    if self.capturer.using_dxgi
-                        && self.capturer.enqueue_hud_strips_async(left_rect, right_rect, need_shadow)
-                    {
-                        self.hud_async_inflight = Some((viewport, Instant::now()));
-                        return None;
-                    }
-                    self.last_full_hud_scan = Instant::now();
-                    if let Some(rr) = right_rect {
-                        let (left, right) = self.capturer.capture_hud_strips_pair(left_rect, rr);
-                        if right.is_valid() {
-                            *paired_hex_right = Some(right.into_compact());
-                        }
-                        left
-                    } else {
-                        self.capturer
-                            .capture_hud_strip(left_rect.0, left_rect.1, left_rect.2, left_rect.3)
-                    }
-                };
+                }
+                cached_end_roi = batch.end_roi.filter(Frame::is_valid);
+                cached_map_roi = batch.map_roi.filter(Frame::is_valid);
+                let frame = batch.left;
                 let frame_at = Instant::now();
                 let fresh_hud = frame.is_valid() && frame.captured_at.elapsed() <= Duration::from_millis(300);
                 let new_hud_sample = fresh_hud && self.last_status_frame_at.is_none_or(|at| frame.captured_at > at);
@@ -400,18 +512,28 @@ impl EngineState {
                 // (Main Menu, Play Submenu, Lobby, Bloodweb, Store, Pause Menu — NEVER present in live gameplay!).
                 if fresh_hud {
                     menu_esc_bar = is_menu_esc_bar(&frame);
+                    self.prev_menu_esc_bar = menu_esc_bar;
+                    if menu_esc_bar {
+                        cached_left_hud = Some(frame.clone());
+                    }
                 }
-                // Instant (<0.15ms VRAM shadow) check for DBD's crimson bottom-right Lobby PLAY/READY button
-                // run ahead of scale-probe so lobby PLAY/READY screens skip 7-scale probing!
+                // Check DBD's crimson bottom-right Lobby PLAY/READY button using the async batch ROI
+                // (ZERO blocking `ctx.Map(0)` in DXGI mode; GDI fallback only when DXGI is inactive).
                 if new_hud_sample && ((need_1v1 && timer_needs_lobby_check) || in_confirmed_lobby || menu_esc_bar) {
-                    let ex = viewport.x + (viewport.width as f32 * 0.70) as i32;
-                    let ey = viewport.y + (viewport.height as f32 * 0.82) as i32;
-                    let ew = (viewport.width - (ex - viewport.x)).max(1);
-                    let eh = (viewport.height - (ey - viewport.y)).max(1);
-                    let roi = self.capturer.read_last_shadow_roi(ex, ey, ew, eh);
-                    if roi.is_valid() && roi.captured_at.elapsed() <= Duration::from_millis(400) {
-                        lobby_play_bar = is_lobby_play_button_bar(&roi);
-                        cached_end_roi = Some(roi);
+                    if cached_end_roi.is_none() && !self.capturer.using_dxgi {
+                        let ex = viewport.x + (viewport.width as f32 * 0.70) as i32;
+                        let ey = viewport.y + (viewport.height as f32 * 0.82) as i32;
+                        let ew = (viewport.width - (ex - viewport.x)).max(1);
+                        let eh = (viewport.height - (ey - viewport.y)).max(1);
+                        let roi = self.capturer.read_last_shadow_roi(ex, ey, ew, eh);
+                        if roi.is_valid() {
+                            cached_end_roi = Some(roi);
+                        }
+                    }
+                    if let Some(ref roi) = cached_end_roi {
+                        if roi.is_valid() && roi.captured_at.elapsed() <= Duration::from_millis(400) {
+                            lobby_play_bar = is_lobby_play_button_bar(roi);
+                        }
                     }
                 }
                 let menu_or_lobby = menu_esc_bar || lobby_play_bar;
@@ -776,6 +898,8 @@ impl EngineState {
             lobby_play_bar,
             menu_esc_bar,
             cached_end_roi,
+            cached_map_roi,
+            cached_left_hud,
         })
     }
 }

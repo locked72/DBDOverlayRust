@@ -60,8 +60,8 @@ impl DbdSuiteApp {
                         crate::i18n::localize_status(&s.optical_status, lang)
                     } else {
                         lang.t(
-                            "Нативное GPU-преломление (D3D11 + DirectComposition) на всех виджетах-оверлеях.",
-                            "Native GPU glass refraction (D3D11 + DirectComposition) on all overlay widgets.",
+                            "Выкл — лёгкая прозрачность без нагрузки на GPU/DWM. Вкл — живое GPU-преломление (D3D11 + DirectComposition, доп. нагрузка в матче).",
+                            "Off — lightweight transparency with zero GPU/DWM overhead. On — live GPU refraction (D3D11 + DirectComposition, extra in-match GPU/DWM load).",
                         ).to_owned()
                     };
                     changed |= setting_toggle_row(

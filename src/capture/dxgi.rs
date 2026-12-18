@@ -67,39 +67,40 @@ enum AcquireOutcome {
 }
 
 #[derive(Clone, Copy)]
-struct PendingPollReadback {
-    roi: (u32, u32, u32, u32),
-    desktop: RECT,
-    fmt: DXGI_FORMAT,
-    captured_at: Instant,
-    seq: u64,
-}
-
-#[derive(Default)]
-pub(super) struct PollStagingSlot {
-    tex: Option<(u32, u32, u32, ID3D11Texture2D)>,
-    pending: Option<PendingPollReadback>,
-}
-
-#[derive(Clone, Copy)]
 struct PendingHudAsync {
-    roi_a: (u32, u32, u32, u32),
-    roi_b: Option<(u32, u32, u32, u32)>,
+    rois: [Option<(u32, u32, u32, u32)>; 4],
     desktop: RECT,
     fmt: DXGI_FORMAT,
     captured_at: Instant,
     seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsyncEnqueueResult {
+    /// GPU `CopySubresourceRegion` + `Flush()` queued and DXGI frame released (<50 µs).
+    Enqueued,
+    /// Healthy DXGI had no new desktop present yet (`WAIT_TIMEOUT` / pointer-only); retry without blocking.
+    NoNewFrame,
+    /// DXGI unavailable or ROI outside a single monitor; caller may fall back to GDI.
+    FallbackGdi,
+}
+
+pub struct AsyncHudBatch {
+    pub left: Frame,
+    pub right: Option<Frame>,
+    pub end_roi: Option<Frame>,
+    pub map_roi: Option<Frame>,
 }
 
 pub enum AsyncHudReadback {
-    Ready(Frame, Option<Frame>),
+    Ready(Box<AsyncHudBatch>),
     Pending,
     None,
 }
 
 /// DXGI Desktop Duplication capturer (works in DX12 Fullscreen & Borderless Fullscreen)
-/// with seamless GDI BitBlt fallback, self-healing timeout watchdog, zero-stall async staging
-/// ring for periodic HUD/Pablo polling, and zero-VirtualAlloc BGRA buffer pooling.
+/// with seamless GDI BitBlt fallback, self-healing timeout watchdog, unified zero-stall async
+/// staging batch for periodic HUD/Pablo/Hex/Endgame/Map polling, and zero-VirtualAlloc BGRA pooling.
 pub struct ScreenCapturer {
     pub(super) device: Option<ID3D11Device>,
     pub(super) context: Option<ID3D11DeviceContext>,
@@ -126,12 +127,9 @@ pub struct ScreenCapturer {
     pub(super) hud_staging: Option<(u32, u32, u32, ID3D11Texture2D)>,
     /// Second staging texture so `capture_hud_strips_pair` batches both GPU ROI copies before mapping.
     pub(super) hud_staging_b: Option<(u32, u32, u32, ID3D11Texture2D)>,
-    /// Double-buffered non-blocking (`D3D11_MAP_FLAG_DO_NOT_WAIT`) staging ring for 65ms Pablo polls.
-    pub(super) poll_ring: [PollStagingSlot; 2],
-    pub(super) poll_write_idx: usize,
-    /// Non-blocking (`D3D11_MAP_FLAG_DO_NOT_WAIT`) staging slots for 4 Hz Left HUD (+ optional Right Hex) scans.
-    pub(super) hud_async_a: Option<(u32, u32, u32, ID3D11Texture2D)>,
-    pub(super) hud_async_b: Option<(u32, u32, u32, ID3D11Texture2D)>,
+    /// Unified non-blocking (`D3D11_MAP_FLAG_DO_NOT_WAIT`) staging slots:
+    /// `[0]=Left HUD/Pablo, [1]=Right Hex, [2]=Bottom-Right Endgame/Lobby, [3]=Bottom-Left Map Intro`.
+    pub(super) hud_async_slots: [Option<(u32, u32, u32, ID3D11Texture2D)>; 4],
     hud_async_pending: Option<PendingHudAsync>,
     /// Reusable BGRA pixel buffers split into full-screen (max 2) and ROI (max 4) buckets so
     /// ROI slots can never be monotonically promoted into 33 MB 4K full-screen buffers.
@@ -173,10 +171,7 @@ impl ScreenCapturer {
             staging_fmt: 0,
             hud_staging: None,
             hud_staging_b: None,
-            poll_ring: Default::default(),
-            poll_write_idx: 0,
-            hud_async_a: None,
-            hud_async_b: None,
+            hud_async_slots: Default::default(),
             hud_async_pending: None,
             full_bgra_pool: Vec::with_capacity(2),
             roi_bgra_pool: Vec::with_capacity(4),
@@ -201,10 +196,7 @@ impl ScreenCapturer {
         self.staging = None;
         self.hud_staging = None;
         self.hud_staging_b = None;
-        self.poll_ring = Default::default();
-        self.poll_write_idx = 0;
-        self.hud_async_a = None;
-        self.hud_async_b = None;
+        self.hud_async_slots = Default::default();
         self.hud_async_pending = None;
         self.dupl = None;
         self.context = None;
@@ -598,8 +590,11 @@ impl ScreenCapturer {
                 acquired = self.acquire_into_gpu_shadow(16);
             }
             // Self-heal silently wedged DXGI duplication immediately on fresh-frame demand (e.g. Tab press),
-            // but only when `gpu_shadow` is actually stale/missing (never thrash DXGI on healthy high-Hz pointer drains!).
-            if !matches!(acquired, Ok(AcquireOutcome::NewFrame)) && !self.shadow_is_fresh() {
+            // but only when NO live present has arrived for `SHADOW_MAX_STALE` (never thrash healthy DXGI!).
+            let live_recent = self
+                .last_live_present_at
+                .is_some_and(|at| at.elapsed() <= Self::SHADOW_MAX_STALE);
+            if matches!(acquired, Ok(AcquireOutcome::NoChangeTimeout)) && !live_recent {
                 if self.last_watchdog_reset.elapsed() >= Duration::from_secs(2) {
                     self.last_watchdog_reset = Instant::now();
                     self.watchdog_resets = self.watchdog_resets.saturating_add(1);
@@ -632,7 +627,9 @@ impl ScreenCapturer {
                             Ok(f) => return f,
                             Err(code) => self.handle_dxgi_error(code),
                         }
-                    } else if self.gpu_shadow.is_none() {
+                    } else if self.gpu_shadow.is_none() || min_fresh_after.is_none() {
+                        // On static screens where async HUD scans advanced `present_seq` without copying
+                        // full `gpu_shadow`, one-shot GDI keeps manual Ctrl+F8 / Bloodweb working cleanly.
                         return capture_gdi_rect(x, y, w, h);
                     }
                     return Frame::empty();
@@ -742,87 +739,54 @@ impl ScreenCapturer {
         capture_gdi_rect(x, y, w, h)
     }
 
-    /// Ultra-lightweight single-ROI poll (e.g. 65ms Pablo chase slot-0 horn check):
-    /// copies ONLY the tiny requested `D3D11_BOX` directly from the DXGI desktop texture into
-    /// `hud_staging` — skipping the full 1080p/1440p/4K `CopyResource(shadow, &tex)` VRAM copy!
-    pub fn capture_single_roi_poll(&mut self, x: i32, y: i32, w: i32, h: i32) -> Frame {
-        if w <= 0 || h <= 0 {
-            return Frame::empty();
-        }
-        if self.client_needs_gdi {
-            return capture_gdi_rect(x, y, w, h);
-        }
-        if let Some(roi) = self.last_frame.as_ref().and_then(|f| recent_roi(f, x, y, w, h)) {
-            return roi;
-        }
-        let Some(bounds) = self.output_for(x, y, w, h) else {
-            return capture_gdi_rect(x, y, w, h);
-        };
-        self.ensure_dxgi();
-        if self.dupl.is_some() {
-            let roi = ((x - bounds.left) as u32, (y - bounds.top) as u32, w as u32, h as u32);
-            // Non-blocking 0ms poll while live presents are arriving (<250ms), falling back to a 1ms
-            // probe only if presents pause so the wedged-duplication watchdog still triggers cleanly!
-            let timeout_ms = if self
-                .last_live_present_at
-                .is_some_and(|at| at.elapsed() < Duration::from_millis(250))
-            {
-                0
-            } else {
-                1
-            };
-            match self.acquire_direct_roi(roi, timeout_ms) {
-                Ok(Some(f)) => return f,
-                Ok(None) => {
-                    let _ = self.maybe_recover_wedged_dxgi();
-                    return Frame::empty();
-                }
-                Err(code) => self.handle_dxgi_error(code),
-            }
-        }
-        capture_gdi_rect(x, y, w, h)
-    }
-
     pub fn clear_hud_async_pending(&mut self) {
         self.hud_async_pending = None;
     }
 
-    /// Non-blocking 4 Hz HUD (+ optional Right Hex) capture phase 1:
-    /// acquires the next DXGI desktop present, enqueues tight `CopySubresourceRegion` copies into
-    /// `hud_async_a` (and `hud_async_b` if paired), optionally refreshes `gpu_shadow` ONLY when
-    /// `update_shadow == true`, calls `Flush()`, and IMMEDIATELY releases `dupl.ReleaseFrame()` (<50 µs!).
+    /// Unified non-blocking periodic capture phase 1 (65ms Pablo, 4 Hz HUD, Hex, Endgame, Map Intro):
+    /// acquires ONE DXGI desktop present, enqueues tight `CopySubresourceRegion` copies for up to 4
+    /// requested ROIs directly from `&tex` (ZERO full-desktop `gpu_shadow` copy!), calls `Flush()`,
+    /// and IMMEDIATELY releases `dupl.ReleaseFrame()` (<50 µs!).
     /// Never stalls the engine thread or DBD's DX12 queue on a synchronous `ctx.Map(0)`!
-    pub fn enqueue_hud_strips_async(
+    pub fn enqueue_hud_batch_async(
         &mut self,
-        a: (i32, i32, i32, i32),
-        b: Option<(i32, i32, i32, i32)>,
-        update_shadow: bool,
-    ) -> bool {
-        if self.client_needs_gdi
-            || a.2 <= 0
-            || a.3 <= 0
-            || b.is_some_and(|r| r.2 <= 0 || r.3 <= 0)
-        {
-            return false;
+        left: (i32, i32, i32, i32),
+        right: Option<(i32, i32, i32, i32)>,
+        end_roi: Option<(i32, i32, i32, i32)>,
+        map_roi: Option<(i32, i32, i32, i32)>,
+    ) -> AsyncEnqueueResult {
+        let reqs = [Some(left), right, end_roi, map_roi];
+        if self.client_needs_gdi || reqs.iter().flatten().any(|r| r.2 <= 0 || r.3 <= 0) {
+            return AsyncEnqueueResult::FallbackGdi;
         }
-        let (ux, uy, uw, uh) = if let Some(rb) = b {
-            let x0 = a.0.min(rb.0);
-            let y0 = a.1.min(rb.1);
-            let x1 = (a.0 + a.2).max(rb.0 + rb.2);
-            let y1 = (a.1 + a.3).max(rb.1 + rb.3);
-            (x0, y0, x1 - x0, y1 - y0)
-        } else {
-            a
-        };
-        let Some(bounds) = self.output_for(ux, uy, uw, uh) else {
-            return false;
+        let mut x0 = left.0;
+        let mut y0 = left.1;
+        let mut x1 = left.0 + left.2;
+        let mut y1 = left.1 + left.3;
+        for r in reqs.iter().skip(1).flatten() {
+            x0 = x0.min(r.0);
+            y0 = y0.min(r.1);
+            x1 = x1.max(r.0 + r.2);
+            y1 = y1.max(r.1 + r.3);
+        }
+        let Some(bounds) = self.output_for(x0, y0, x1 - x0, y1 - y0) else {
+            return AsyncEnqueueResult::FallbackGdi;
         };
         self.ensure_dxgi();
         if self.dupl.is_none() {
-            return false;
+            return AsyncEnqueueResult::FallbackGdi;
         }
-        let ra = ((a.0 - bounds.left) as u32, (a.1 - bounds.top) as u32, a.2 as u32, a.3 as u32);
-        let rb = b.map(|r| ((r.0 - bounds.left) as u32, (r.1 - bounds.top) as u32, r.2 as u32, r.3 as u32));
+        let mut rois: [Option<(u32, u32, u32, u32)>; 4] = [None; 4];
+        for (i, req) in reqs.into_iter().enumerate() {
+            if let Some(r) = req {
+                rois[i] = Some((
+                    (r.0 - bounds.left) as u32,
+                    (r.1 - bounds.top) as u32,
+                    r.2 as u32,
+                    r.3 as u32,
+                ));
+            }
+        }
         let timeout_ms = if self
             .last_live_present_at
             .is_some_and(|at| at.elapsed() < Duration::from_millis(250))
@@ -848,7 +812,7 @@ impl ScreenCapturer {
                         && r.0.saturating_add(r.2) <= desc.Width
                         && r.1.saturating_add(r.3) <= desc.Height
                 };
-                if !valid_box(ra) || rb.is_some_and(|r| !valid_box(r)) {
+                if rois.iter().flatten().any(|&r| !valid_box(r)) {
                     drop(tex);
                     if let Some(dupl) = self.dupl.as_ref() {
                         let _ = dupl.ReleaseFrame();
@@ -857,75 +821,39 @@ impl ScreenCapturer {
                     if self.bounds_mismatch_streak >= 3 {
                         self.handle_dxgi_error(DXGI_ERROR_ACCESS_LOST);
                     }
-                    return false;
+                    return AsyncEnqueueResult::NoNewFrame;
                 }
                 self.bounds_mismatch_streak = 0;
 
                 let res = (|| -> Result<(), windows::core::HRESULT> {
                     let dev = self.device.as_ref().ok_or(missing)?.clone();
-                    if update_shadow {
-                        let needs_new_shadow = self.gpu_shadow.as_ref().is_none_or(|(w, h, fmt, _)| {
-                            *w != desc.Width || *h != desc.Height || *fmt != desc.Format
-                        });
-                        if needs_new_shadow {
-                            let mut sdesc = desc;
-                            sdesc.Usage = D3D11_USAGE_DEFAULT;
-                            sdesc.BindFlags = 0;
-                            sdesc.CPUAccessFlags = 0;
-                            sdesc.MiscFlags = 0;
-                            let mut sh = None;
-                            dev.CreateTexture2D(&sdesc, None, Some(&mut sh))
-                                .map_err(|e| e.code())?;
-                            self.gpu_shadow = sh.map(|t| (desc.Width, desc.Height, desc.Format, t));
+                    let mut stg_handles: [Option<ID3D11Texture2D>; 4] = [None, None, None, None];
+                    for (i, roi_opt) in rois.into_iter().enumerate() {
+                        if let Some(r) = roi_opt {
+                            stg_handles[i] = Some(Self::ensure_staging_slot(
+                                &dev,
+                                &mut self.hud_async_slots[i],
+                                desc,
+                                r.2,
+                                r.3,
+                                desc.Width,
+                                desc.Height,
+                            )?);
                         }
                     }
-                    let stg_a = Self::ensure_staging_slot(
-                        &dev,
-                        &mut self.hud_async_a,
-                        desc,
-                        ra.2,
-                        ra.3,
-                        desc.Width,
-                        desc.Height,
-                    )?;
-                    let stg_b = if let Some(r) = rb {
-                        Some(Self::ensure_staging_slot(
-                            &dev,
-                            &mut self.hud_async_b,
-                            desc,
-                            r.2,
-                            r.3,
-                            desc.Width,
-                            desc.Height,
-                        )?)
-                    } else {
-                        None
-                    };
                     let ctx = self.context.as_ref().ok_or(missing)?;
-                    if update_shadow {
-                        if let Some((_, _, _, shadow)) = self.gpu_shadow.as_ref() {
-                            ctx.CopyResource(shadow, &tex);
+                    for i in 0..4 {
+                        if let (Some(r), Some(stg)) = (rois[i], stg_handles[i].as_ref()) {
+                            let b = D3D11_BOX {
+                                left: r.0,
+                                top: r.1,
+                                front: 0,
+                                right: r.0 + r.2,
+                                bottom: r.1 + r.3,
+                                back: 1,
+                            };
+                            ctx.CopySubresourceRegion(stg, 0, 0, 0, 0, &tex, 0, Some(&b));
                         }
-                    }
-                    let box_a = D3D11_BOX {
-                        left: ra.0,
-                        top: ra.1,
-                        front: 0,
-                        right: ra.0 + ra.2,
-                        bottom: ra.1 + ra.3,
-                        back: 1,
-                    };
-                    ctx.CopySubresourceRegion(&stg_a, 0, 0, 0, 0, &tex, 0, Some(&box_a));
-                    if let (Some(r), Some(sb)) = (rb, stg_b.as_ref()) {
-                        let box_b = D3D11_BOX {
-                            left: r.0,
-                            top: r.1,
-                            front: 0,
-                            right: r.0 + r.2,
-                            bottom: r.1 + r.3,
-                            back: 1,
-                        };
-                        ctx.CopySubresourceRegion(sb, 0, 0, 0, 0, &tex, 0, Some(&box_b));
                     }
                     ctx.Flush();
                     Ok(())
@@ -937,42 +865,35 @@ impl ScreenCapturer {
                 }
                 if let Err(code) = res {
                     self.handle_dxgi_error(code);
-                    return false;
+                    return AsyncEnqueueResult::NoNewFrame;
                 }
 
                 self.present_seq = self.present_seq.wrapping_add(1).max(1);
                 self.last_frame = None;
-                if update_shadow {
-                    self.gpu_shadow_at = Some(now);
-                    self.gpu_shadow_verified_at = Some(now);
-                    self.gpu_shadow_seq = self.present_seq;
-                } else {
-                    self.gpu_shadow_verified_at = None;
-                }
+                self.gpu_shadow_verified_at = None;
                 self.hud_async_pending = Some(PendingHudAsync {
-                    roi_a: ra,
-                    roi_b: rb,
+                    rois,
                     desktop: bounds,
                     fmt: desc.Format,
                     captured_at: now,
                     seq: self.present_seq,
                 });
-                true
+                AsyncEnqueueResult::Enqueued
             },
             Ok(Err(_)) => {
                 let _ = self.maybe_recover_wedged_dxgi();
-                false
+                AsyncEnqueueResult::NoNewFrame
             }
             Err(code) => {
                 self.handle_dxgi_error(code);
-                false
+                AsyncEnqueueResult::NoNewFrame
             }
         }
     }
 
-    /// Non-blocking 4 Hz HUD (+ optional Right Hex) capture phase 2:
-    /// maps the completed staging texture(s) with `D3D11_MAP_FLAG_DO_NOT_WAIT` (0 ms GPU stall!).
-    pub fn try_read_hud_strips_async(&mut self) -> AsyncHudReadback {
+    /// Unified non-blocking periodic capture phase 2:
+    /// maps all enqueued staging textures with `D3D11_MAP_FLAG_DO_NOT_WAIT` (0 ms GPU stall!).
+    pub fn try_read_hud_batch_async(&mut self) -> AsyncHudReadback {
         let Some(pending) = self.hud_async_pending else {
             return AsyncHudReadback::None;
         };
@@ -984,47 +905,52 @@ impl ScreenCapturer {
             self.hud_async_pending = None;
             return AsyncHudReadback::None;
         };
-        let Some(stg_a) = self.hud_async_a.as_ref().map(|t| t.3.clone()) else {
-            self.hud_async_pending = None;
-            return AsyncHudReadback::None;
-        };
-        let stg_b = if pending.roi_b.is_some() {
-            match self.hud_async_b.as_ref().map(|t| t.3.clone()) {
-                Some(t) => Some(t),
-                None => {
-                    self.hud_async_pending = None;
-                    return AsyncHudReadback::None;
+        let mut textures: [Option<ID3D11Texture2D>; 4] = [None, None, None, None];
+        let mut last_idx = 0usize;
+        for i in 0..4 {
+            if pending.rois[i].is_some() {
+                match self.hud_async_slots[i].as_ref().map(|t| t.3.clone()) {
+                    Some(t) => {
+                        textures[i] = Some(t);
+                        last_idx = i;
+                    }
+                    None => {
+                        self.hud_async_pending = None;
+                        return AsyncHudReadback::None;
+                    }
                 }
             }
-        } else {
-            None
-        };
-        unsafe {
-            // Check `stg_b` FIRST when paired: because `CopySubresourceRegion(stg_b)` was enqueued
-            // after `stg_a` on the immediate FIFO context, `stg_b` ready implies `stg_a` is ready!
-            let fb = if let (Some(rb), Some(sb)) = (pending.roi_b, stg_b.as_ref()) {
-                let mut mapped_b = D3D11_MAPPED_SUBRESOURCE::default();
+        }
+        // Probe the LAST enqueued slot first: because `CopySubresourceRegion` is FIFO on the
+        // immediate context, `last_idx` ready implies all earlier copies in the batch are ready!
+        let mut frames: [Option<Frame>; 4] = [None, None, None, None];
+        for i in (0..=last_idx).rev() {
+            let (Some(roi), Some(stg)) = (pending.rois[i], textures[i].as_ref()) else {
+                continue;
+            };
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
                 match ctx.Map(
-                    sb,
+                    stg,
                     0,
                     D3D11_MAP_READ,
                     D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
-                    Some(&mut mapped_b),
+                    Some(&mut mapped),
                 ) {
                     Ok(()) => {
                         let res = self.unpack_mapped_surface(
-                            &mapped_b,
+                            &mapped,
                             pending.fmt,
-                            rb.2,
-                            rb.3,
-                            pending.desktop.left + rb.0 as i32,
-                            pending.desktop.top + rb.1 as i32,
+                            roi.2,
+                            roi.3,
+                            pending.desktop.left + roi.0 as i32,
+                            pending.desktop.top + roi.1 as i32,
                             pending.captured_at,
                             pending.seq,
                         );
-                        ctx.Unmap(sb, 0);
+                        ctx.Unmap(stg, 0);
                         match res {
-                            Ok(f) => Some(f),
+                            Ok(f) => frames[i] = Some(f),
                             Err(code) => {
                                 self.hud_async_pending = None;
                                 self.handle_dxgi_error(code);
@@ -1041,47 +967,18 @@ impl ScreenCapturer {
                         return AsyncHudReadback::None;
                     }
                 }
-            } else {
-                None
-            };
-
-            let mut mapped_a = D3D11_MAPPED_SUBRESOURCE::default();
-            match ctx.Map(
-                &stg_a,
-                0,
-                D3D11_MAP_READ,
-                D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
-                Some(&mut mapped_a),
-            ) {
-                Ok(()) => {
-                    let res = self.unpack_mapped_surface(
-                        &mapped_a,
-                        pending.fmt,
-                        pending.roi_a.2,
-                        pending.roi_a.3,
-                        pending.desktop.left + pending.roi_a.0 as i32,
-                        pending.desktop.top + pending.roi_a.1 as i32,
-                        pending.captured_at,
-                        pending.seq,
-                    );
-                    ctx.Unmap(&stg_a, 0);
-                    self.hud_async_pending = None;
-                    match res {
-                        Ok(fa) => AsyncHudReadback::Ready(fa, fb),
-                        Err(code) => {
-                            self.handle_dxgi_error(code);
-                            AsyncHudReadback::None
-                        }
-                    }
-                }
-                Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => AsyncHudReadback::Pending,
-                Err(e) => {
-                    self.hud_async_pending = None;
-                    self.handle_dxgi_error(e.code());
-                    AsyncHudReadback::None
-                }
             }
         }
+        self.hud_async_pending = None;
+        let Some(left) = frames[0].take() else {
+            return AsyncHudReadback::None;
+        };
+        AsyncHudReadback::Ready(Box::new(AsyncHudBatch {
+            left,
+            right: frames[1].take(),
+            end_roi: frames[2].take(),
+            map_roi: frames[3].take(),
+        }))
     }
 
     /// Captures two screen strips (e.g., Left HUD + Right Hex) from ONE DXGI acquire using TWO
@@ -1269,7 +1166,7 @@ impl ScreenCapturer {
                     if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
                         if timeout_ms > 0 {
                             self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
-                            if self.shadow_is_fresh() {
+                            if self.shadow_matches_latest_present() {
                                 self.gpu_shadow_verified_at = Some(Instant::now());
                             }
                         }
@@ -1353,149 +1250,6 @@ impl ScreenCapturer {
                 let _ = dupl.ReleaseFrame();
             }
             res.map(|()| AcquireOutcome::NewFrame)
-        }
-    }
-
-    /// Zero-stall double-buffered async ROI poll (used by 65ms Pablo chase scanning):
-    /// 1. Acquires the next DXGI desktop present, enqueues ONLY `CopySubresourceRegion(roi)` into
-    /// `poll_ring[write_idx]`, calls `Flush()`, and IMMEDIATELY releases `dupl.ReleaseFrame()` (<50 µs!).
-    /// 2. Reads back the PREVIOUS slot via `D3D11_MAP_FLAG_DO_NOT_WAIT` (0 ms GPU pipeline stall!).
-    /// Never holds `IDXGIOutputDuplication` locked across `ctx.Map` or stalls DBD's DX12 queue!
-    fn acquire_direct_roi(
-        &mut self,
-        roi: (u32, u32, u32, u32),
-        timeout_ms: u32,
-    ) -> Result<Option<Frame>, windows::core::HRESULT> {
-        let (_, desktop) = self.output.ok_or(windows::Win32::Foundation::E_FAIL)?;
-        unsafe {
-            let missing = windows::Win32::Foundation::E_FAIL;
-            let acquired = self.acquire_dxgi_texture(timeout_ms)?;
-
-            let mut wrote_new = false;
-            if let Ok(tex) = acquired {
-                let now = Instant::now();
-                self.last_live_present_at = Some(now);
-                self.consecutive_timeouts = 0;
-                self.watchdog_resets = 0;
-
-                let mut desc = D3D11_TEXTURE2D_DESC::default();
-                tex.GetDesc(&mut desc);
-                let (rx, ry, rw, rh) = roi;
-                let out_of_bounds = rw == 0
-                    || rh == 0
-                    || rx.saturating_add(rw) > desc.Width
-                    || ry.saturating_add(rh) > desc.Height;
-                if out_of_bounds {
-                    drop(tex);
-                    if let Some(dupl) = self.dupl.as_ref() {
-                        let _ = dupl.ReleaseFrame();
-                    }
-                    self.bounds_mismatch_streak = self.bounds_mismatch_streak.saturating_add(1);
-                    if self.bounds_mismatch_streak >= 3 {
-                        return Err(DXGI_ERROR_ACCESS_LOST);
-                    }
-                    return Ok(None);
-                }
-                self.bounds_mismatch_streak = 0;
-
-                let write_idx = self.poll_write_idx;
-                let dev = self.device.as_ref().ok_or(missing)?.clone();
-                let copy_res = Self::ensure_staging_slot(
-                    &dev,
-                    &mut self.poll_ring[write_idx].tex,
-                    desc,
-                    rw,
-                    rh,
-                    desc.Width,
-                    desc.Height,
-                )
-                .and_then(|dst| {
-                    let ctx = self.context.as_ref().ok_or(missing)?;
-                    let bounds = D3D11_BOX {
-                        left: rx,
-                        top: ry,
-                        front: 0,
-                        right: rx + rw,
-                        bottom: ry + rh,
-                        back: 1,
-                    };
-                    ctx.CopySubresourceRegion(&dst, 0, 0, 0, 0, &tex, 0, Some(&bounds));
-                    ctx.Flush();
-                    Ok(())
-                });
-                // Release the DXGI desktop surface IMMEDIATELY after queueing the async GPU copy!
-                drop(tex);
-                if let Some(dupl) = self.dupl.as_ref() {
-                    let _ = dupl.ReleaseFrame();
-                }
-                copy_res?;
-
-                self.present_seq = self.present_seq.wrapping_add(1).max(1);
-                // Preserve `gpu_shadow_at` for Map/Endgame shadow reuse while advancing `present_seq`
-                // and clearing `gpu_shadow_verified_at` so Tab/Bloodweb `NoChangeTimeout` guards stay strict.
-                self.gpu_shadow_verified_at = None;
-                self.last_frame = None;
-                self.poll_ring[write_idx].pending = Some(PendingPollReadback {
-                    roi,
-                    desktop,
-                    fmt: desc.Format,
-                    captured_at: now,
-                    seq: self.present_seq,
-                });
-                self.poll_write_idx = 1 - write_idx;
-                wrote_new = true;
-            }
-
-            // Read back the older completed ring slot with DO_NOT_WAIT (zero GPU stall!).
-            let read_idx = if wrote_new {
-                self.poll_write_idx
-            } else {
-                1 - self.poll_write_idx
-            };
-            let Some(pending) = self.poll_ring[read_idx].pending else {
-                return Ok(None);
-            };
-            if pending.roi != roi
-                || pending.seq < self.gpu_shadow_seq
-                || pending.captured_at.elapsed() > Duration::from_millis(260)
-            {
-                self.poll_ring[read_idx].pending = None;
-                return Ok(None);
-            }
-            let Some((_, _, _, stg)) = self.poll_ring[read_idx].tex.as_ref().map(|t| (t.0, t.1, t.2, t.3.clone())) else {
-                self.poll_ring[read_idx].pending = None;
-                return Ok(None);
-            };
-            let ctx = self.context.as_ref().ok_or(missing)?.clone();
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            match ctx.Map(
-                &stg,
-                0,
-                D3D11_MAP_READ,
-                D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
-                Some(&mut mapped),
-            ) {
-                Ok(()) => {
-                    let frame_res = self.unpack_mapped_surface(
-                        &mapped,
-                        pending.fmt,
-                        pending.roi.2,
-                        pending.roi.3,
-                        pending.desktop.left + pending.roi.0 as i32,
-                        pending.desktop.top + pending.roi.1 as i32,
-                        pending.captured_at,
-                        pending.seq,
-                    );
-                    ctx.Unmap(&stg, 0);
-                    self.poll_ring[read_idx].pending = None;
-                    frame_res.map(Some)
-                }
-                Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => Ok(None),
-                Err(e) => {
-                    self.poll_ring[read_idx].pending = None;
-                    Err(e.code())
-                }
-            }
         }
     }
 

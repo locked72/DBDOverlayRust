@@ -54,6 +54,12 @@ pub(super) fn roi_diff_signature(frame: &Frame) -> u64 {
     h_val
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AsyncHudMode {
+    PabloOnly,
+    FullHud,
+}
+
 pub(super) struct TickInput {
     pub(super) dbd_win: Option<WindowRect>,
     pub(super) dbd_fg: bool,
@@ -127,8 +133,9 @@ pub(super) struct EngineState {
     // Periodic HUD / Pablo / DS / Teammate Perks state
     pub(super) last_hud_scan: Instant,
     pub(super) last_full_hud_scan: Instant,
-    pub(super) hud_async_inflight: Option<(WindowRect, Instant)>,
+    pub(super) hud_async_inflight: Option<(WindowRect, Instant, AsyncHudMode)>,
     pub(super) fast_retry_used: bool,
+    pub(super) prev_menu_esc_bar: bool,
     pub(super) last_pablo_frame_at: Option<Instant>,
     pub(super) last_status_frame_at: Option<Instant>,
     pub(super) last_verified_hex_hud: Option<Instant>,
@@ -247,6 +254,7 @@ impl EngineState {
             last_full_hud_scan: past,
             hud_async_inflight: None,
             fast_retry_used: false,
+            prev_menu_esc_bar: false,
             last_pablo_frame_at: None,
             last_status_frame_at: None,
             last_verified_hex_hud: None,

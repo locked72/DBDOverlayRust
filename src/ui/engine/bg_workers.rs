@@ -33,6 +33,7 @@ pub(super) fn spawn_hex_worker(
         let mut last_frame = None;
         let mut last_notice_read: Option<((u64, u64, u64), Instant)> = None;
         let mut last_notice_sig: Option<u64> = None;
+        let mut prev_has_crimson = false;
         let mut last_revision = None;
         let mut prev_visible = false;
         for (revision, mut frame, scale, match_hud_recent, verified_hud, needs_name, own_hex_rect) in hex_rx {
@@ -46,6 +47,7 @@ pub(super) fn spawn_hex_worker(
             if last_revision != Some(revision) {
                 last_revision = Some(revision);
                 prev_visible = false;
+                prev_has_crimson = false;
                 last_notice_sig = None;
             }
             last_frame = Some((revision, frame.captured_at));
@@ -90,17 +92,21 @@ pub(super) fn spawn_hex_worker(
             let (has_toast_text, has_crimson_accent) = notice_roi
                 .as_ref()
                 .map_or((false, false), crate::hex_tracker::hex_notice_toast_profile);
-            // When Cursed icon is active/unnamed, keep fast 240-420ms OCR.
-            // When NO Cursed icon is visible: run 1500ms if a crimson status header/icon is present,
-            // and back off to 3500ms mask-only OCR on pure white Bloodpoint/Tome text popups!
+            let crimson_rising = has_crimson_accent && !prev_has_crimson;
+            prev_has_crimson = has_crimson_accent;
+            // When Cursed icon is active/unnamed or a crimson toast accent just appeared, run fast 240-420ms OCR.
+            // Steady crimson accents re-check every 1500ms; pure white Bloodpoint/Tome popups back off to
+            // 1800ms mask-only OCR (still short enough to catch a 2.5-3.5s toast right after a BP popup!).
             let throttle_ms = if needs_name {
                 240
+            } else if crimson_rising {
+                250
             } else if visible {
                 420
             } else if has_crimson_accent {
                 1500
             } else {
-                3500
+                1800
             };
             let notice_sig = if has_toast_text {
                 notice_roi.as_ref().map(crate::hex_tracker::hex_notice_signature)
@@ -122,7 +128,10 @@ pub(super) fn spawn_hex_worker(
             // Gate steady-state OCR on `has_toast_text` AND frame-diff signature once name is known
             // (eliminating continuous all-language WinRT OCR spam on unchanged map geometry!).
             let should_ocr = rising_edge
-                || (has_toast_text && (visible || match_hud_recent) && throttle_ok && (needs_name || toast_changed))
+                || (has_toast_text
+                    && (visible || match_hud_recent)
+                    && throttle_ok
+                    && (needs_name || crimson_rising || toast_changed))
                 || slow_name_fallback_ok;
             if should_ocr {
                 if let Some(ref roi) = notice_roi {
@@ -131,7 +140,9 @@ pub(super) fn spawn_hex_worker(
                     // `ru_en = false` enables ALL installed Windows OCR languages (RU & EN checked first
                     // with immediate early-exit once a Hex name resolves, falling back to DE/FR/ES/JA/KO/ZH/TH!).
                     let ocr_eng = ocr.get_or_insert_with(WinOcr::new);
-                    let skip_raw_if_empty = !visible && !needs_name;
+                    // Keep Pass 2 (raw BGRA) active whenever `has_crimson_accent` is true so bright
+                    // maps (Ormond/Eyrie/Dead Sands) never drop a crimson Hex toast if Pass 1 mask is empty!
+                    let skip_raw_if_empty = !visible && !needs_name && !has_crimson_accent;
                     let mask_only = !visible && !needs_name && !has_crimson_accent;
                     let mut lines = ocr_eng.recognize_positioned_until_opt(
                         roi,

@@ -331,10 +331,20 @@ fn dxgi_reset_and_live_present_tracking_recover_cleanly_after_alt_tab() {
     cap.present_seq = 6;
     assert!(!cap.shadow_matches_latest_present(), "advancing present_seq must invalidate NoChangeTimeout shadow match");
 
-    // Verify async HUD readback returns None when idle and rejects invalid rects cleanly
-    assert!(matches!(cap.try_read_hud_strips_async(), AsyncHudReadback::None));
-    assert!(!cap.enqueue_hud_strips_async((0, 0, 0, 100), None, false));
-    assert!(!cap.enqueue_hud_strips_async((0, 0, 100, 100), Some((0, 0, -5, 100)), false));
+    // Verify async HUD batch readback returns None when idle and rejects invalid rects cleanly
+    assert!(matches!(cap.try_read_hud_batch_async(), AsyncHudReadback::None));
+    assert_eq!(
+        cap.enqueue_hud_batch_async((0, 0, 0, 100), None, None, None),
+        AsyncEnqueueResult::FallbackGdi
+    );
+    assert_eq!(
+        cap.enqueue_hud_batch_async((0, 0, 100, 100), Some((0, 0, -5, 100)), None, None),
+        AsyncEnqueueResult::FallbackGdi
+    );
+    assert_eq!(
+        cap.enqueue_hud_batch_async((0, 0, 100, 100), None, Some((0, 0, 50, 0)), None),
+        AsyncEnqueueResult::FallbackGdi
+    );
     cap.clear_hud_async_pending();
-    assert!(matches!(cap.try_read_hud_strips_async(), AsyncHudReadback::None));
+    assert!(matches!(cap.try_read_hud_batch_async(), AsyncHudReadback::None));
 }

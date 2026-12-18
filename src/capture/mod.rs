@@ -5,7 +5,7 @@ mod window;
 #[cfg(test)]
 mod tests;
 
-pub use dxgi::{AsyncHudReadback, ScreenCapturer};
+pub use dxgi::{AsyncEnqueueResult, AsyncHudBatch, AsyncHudReadback, ScreenCapturer};
 #[cfg(test)]
 pub(self) use dxgi::{capture_gdi_rect, recent_roi};
 pub use frame::Frame;

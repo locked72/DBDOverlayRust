@@ -61,13 +61,14 @@ impl EngineState {
             };
             let end_roi = match ctx.cached_end_roi.take() {
                 Some(roi) => roi,
-                None => {
+                None if !self.capturer.using_dxgi => {
                     let ex = viewport.x + (viewport.width as f32 * 0.70) as i32;
                     let ey = viewport.y + (viewport.height as f32 * 0.82) as i32;
                     let ew = (viewport.width - (ex - viewport.x)).max(1);
                     let eh = (viewport.height - (ey - viewport.y)).max(1);
                     self.capturer.read_last_shadow_roi(ex, ey, ew, eh)
                 }
+                None => Frame::empty(),
             };
             if end_roi.is_valid()
                 && !roi_from_tab(&end_roi)
@@ -107,12 +108,23 @@ impl EngineState {
                         endgame_queued = true;
                     } else if ctx.menu_esc_bar {
                         // Main Menu has an empty bottom-right corner (`QUIT [ESC]` sits bottom-left):
-                        // verify bottom-left via Endgame OCR so Main Menu immediately transitions to Lobby!
+                        // crop directly from the already-captured Left HUD frame (0 GPU cost on 16:9/16:10!),
+                        // falling back to shadow readback only if ultrawide extends past `left_hud`.
                         let lx = viewport.x + (viewport.width as f32 * 0.025) as i32;
                         let ly = viewport.y + (viewport.height as f32 * 0.89) as i32;
                         let lw = (viewport.width as f32 * 0.19).round().max(80.0) as i32;
                         let lh = (viewport.height - (ly - viewport.y)).max(1);
-                        let esc_roi = self.capturer.read_last_shadow_roi(lx, ly, lw, lh);
+                        let cropped_from_left = ctx.cached_left_hud.as_ref().and_then(|hud| {
+                            let dx = lx - hud.origin_x;
+                            let dy = ly - hud.origin_y;
+                            (dx >= 0
+                                && dy >= 0
+                                && dx + lw <= hud.width as i32
+                                && dy + lh <= hud.height as i32)
+                                .then(|| hud.crop(dx, dy, lw, lh))
+                        });
+                        let esc_roi = cropped_from_left
+                            .unwrap_or_else(|| self.capturer.read_last_shadow_roi(lx, ly, lw, lh));
                         if esc_roi.is_valid()
                             && !roi_from_tab(&esc_roi)
                             && esc_roi.captured_at.elapsed() <= Duration::from_millis(400)
@@ -168,17 +180,24 @@ impl EngineState {
             && !map_queued
             && self.deferred_title.is_none()
         {
+            let roi = if ctx.force_ocr {
+                // Manual Ctrl+F8 must bypass cached ROIs so the live screen is always scanned.
+                let (x, y, w, h) = crate::map_overlay::map_intro_region(viewport.width, viewport.height);
+                self.capturer.capture_rect_fresh(viewport.x + x, viewport.y + y, w, h)
+            } else if let Some(cached) = ctx.cached_map_roi.take() {
+                cached
+            } else if !self.capturer.using_dxgi {
+                let (x, y, w, h) = crate::map_overlay::map_intro_region(viewport.width, viewport.height);
+                self.capturer.read_last_shadow_roi(viewport.x + x, viewport.y + y, w, h)
+            } else {
+                // Probe window crossed during the 16ms async flight; skip without blocking or
+                // advancing `last_title_probe` so the next HUD tick enqueues `map_roi` cleanly!
+                return;
+            };
             self.last_title_probe = Instant::now();
             let (generation_before, epoch) = {
                 let s = self.shared.read_or_recover();
                 (s.map_requests.generation, (s.match_state.epoch, s.vision_revision))
-            };
-            let (x, y, w, h) = crate::map_overlay::map_intro_region(viewport.width, viewport.height);
-            let roi = if ctx.force_ocr {
-                // Manual Ctrl+F8 must bypass the cached shadow frame so the live screen is always scanned.
-                self.capturer.capture_rect_fresh(viewport.x + x, viewport.y + y, w, h)
-            } else {
-                self.capturer.read_last_shadow_roi(viewport.x + x, viewport.y + y, w, h)
             };
             let fresh = roi.is_valid()
                 && (ctx.force_ocr || !roi_from_tab(&roi))
@@ -196,15 +215,17 @@ impl EngineState {
             // Enforce a minimum cooldown between consecutive automatic Map Intro WinRT OCR jobs so
             // outdoor gameplay textures can NEVER pin `ocr_worker` at 100% CPU:
             // - 450ms during actual match-start camera pan (`!has_strong_match_hud || new_match_window`)
-            // - 1800ms once live 4-survivor gameplay HUD is already steady (`has_strong_match_hud`)
+            // - 2400ms once live 4-survivor gameplay HUD is already steady (and stopped after 25s by `past_intro_window`)
             let min_auto_ocr_gap = if ctx.has_strong_match_hud && !ctx.new_match_window {
                 Duration::from_millis(2400)
             } else {
                 Duration::from_millis(450)
             };
             let auto_ocr_ready = self.last_ocr_scan.elapsed() >= min_auto_ocr_gap;
+            // Allow regular OCR fallback during the initial 25s intro window (already bounded by
+            // `past_intro_window` in `hud.rs` + `2400ms` cooldown) even after portraits appear so
+            // dim Map Intro banners on bright maps aren't missed if `may_contain_intro_title` skips them.
             let allow_regular_fallback = !ctx.in_confirmed_lobby
-                && !ctx.has_strong_match_hud
                 && !intro_unchanged
                 && (!ctx.map_recognized || ctx.new_match_window)
                 && ctx.regular_ocr;
@@ -256,7 +277,7 @@ impl EngineState {
         if tick.dbd_fg
             && !tick.tab_covering_hud
             && !tick.bw_running
-            && now >= self.next_hex_scan
+            && (paired_hex_right.is_some() || now >= self.next_hex_scan)
             && !self.hex_busy.load(Ordering::Acquire)
         {
             let hex_job = {

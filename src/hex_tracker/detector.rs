@@ -204,25 +204,28 @@ impl HexDetector {
         }
         // Fast crimson prescan before `resize_bgra` + connected_components:
         // skips ~90%+ of match frames where no red Hex/status diamond exists on the right edge!
+        // Use a smaller stride/threshold at low HUD heights (e.g. 720p @ 70% HUD) so small icons never false-reject.
+        let quick_step = if hud_height < 600.0 { 1usize } else { 2usize };
+        let quick_min = if small_hud { 4u32 } else { 6u32 };
         let mut quick_crimson = 0u32;
-        for y in (0..area.height).step_by(2) {
+        for y in (0..area.height).step_by(quick_step) {
             let row = area.row_bytes(y);
-            for px in row.chunks_exact(4).step_by(2) {
+            for px in row.chunks_exact(4).step_by(quick_step) {
                 let r = px[2];
                 let gb = px[1].max(px[0]);
                 let diff = r.saturating_sub(gb);
                 if r >= 30 && diff >= 13 && u32::from(diff) * 100 >= u32::from(r) * 28 {
                     quick_crimson += 1;
-                    if quick_crimson >= 8 {
+                    if quick_crimson >= quick_min {
                         break;
                     }
                 }
             }
-            if quick_crimson >= 8 {
+            if quick_crimson >= quick_min {
                 break;
             }
         }
-        if quick_crimson < 8 {
+        if quick_crimson < quick_min {
             return false;
         }
         let scaled_owned;
@@ -522,7 +525,7 @@ pub fn hex_notice_toast_profile(roi: &Frame) -> (bool, bool) {
                 row_red_trans = row_red_trans.saturating_add(1);
                 prev_red_ink = is_red;
             }
-            let is_bright = min_c >= 172 && max_c - min_c <= 55;
+            let is_bright = min_c >= 162 && max_c - min_c <= 60;
             if is_bright {
                 row_bright_px += 1;
                 let luma = ((u16::from(b) * 29 + u16::from(g) * 150 + u16::from(r) * 77) >> 8) as u8;
@@ -538,7 +541,7 @@ pub fn hex_notice_toast_profile(roi: &Frame) -> (bool, bool) {
             }
         }
         let not_bright_flood = row_bright_px * 100 <= sampled_cols * 55;
-        let is_text_row = u8::from(not_bright_flood && row_edges >= 6 && row_ink_trans >= 8);
+        let is_text_row = u8::from(not_bright_flood && row_edges >= 4 && row_ink_trans >= 6);
         let eff_edges = if is_text_row != 0 { row_edges } else { 0 };
         let eff_trans = if is_text_row != 0 { row_ink_trans } else { 0 };
 
@@ -562,14 +565,17 @@ pub fn hex_notice_toast_profile(roi: &Frame) -> (bool, bool) {
         ring_right_red[ring_i] = eff_right_red;
         ring_i = (ring_i + 1) % WIN_ROWS;
 
-        let white_band = win_active_rows >= 4 && win_edges >= 36 && win_trans >= 40;
+        let white_band = win_active_rows >= 4 && win_edges >= 26 && win_trans >= 34;
+        let soft_white_band = win_active_rows >= 3 && win_edges >= 18 && win_trans >= 24;
         let red_header = win_red_rows >= 3 && win_red_trans >= 24;
         if white_band {
             has_white_text = true;
-            // Right-side DBD status toast icons sit alongside the white toast text in the same 44px band.
-            if win_right_red >= 18 && win_right_red <= 320 {
-                has_crimson_accent = true;
-            }
+        }
+        // Right-side DBD status toast icons sit alongside or just beside the white toast text:
+        // accept a crimson status icon next to either a full or dimmed/short white text band.
+        if (white_band || soft_white_band) && win_right_red >= 16 && win_right_red <= 320 {
+            has_white_text = true;
+            has_crimson_accent = true;
         }
         if red_header {
             return (true, true);
