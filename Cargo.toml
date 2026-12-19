@@ -1,6 +1,6 @@
 [package]
 name = "dbd-overlay-rs"
-version = "4.6.2"
+version = "4.6.3"
 edition = "2021"
 description = "Dead by Daylight All-in-One Overlay Suite & AutoBloodWeb (Rust)"
 
