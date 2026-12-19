@@ -817,16 +817,15 @@ impl ScreenCapturer {
                 ));
             }
         }
-        // When releasing a deferred DXGI frame, allow up to 2 ms for DWM to hand back the
-        // accumulated dirty surface so we re-acquire frame ownership immediately instead of
-        // sitting unowned through a 24 ms retry gap.
-        let timeout_ms = if self.frame_acquired {
-            2
-        } else if self
+        // When releasing a deferred DXGI frame or polling active gameplay, allow up to 10 ms
+        // (one full 120 FPS frame = 8.33 ms) so DWM delivers the accumulated dirty surface and
+        // we immediately re-acquire `frame_acquired = true` instead of timing out at 2 ms and
+        // sitting unowned through a 24 ms retry gap (where DWM copies every game frame!).
+        let recent_present = self
             .last_live_present_at
-            .is_some_and(|at| at.elapsed() < Duration::from_millis(250))
-        {
-            0
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(250));
+        let timeout_ms = if self.frame_acquired || recent_present {
+            10
         } else {
             1
         };
@@ -1185,7 +1184,7 @@ impl ScreenCapturer {
         let max_tries = if timeout_ms == 0 { 64 } else { 256 };
         let mut resource = None;
         let mut got_frame = false;
-        for _ in 0..max_tries {
+        for attempt in 0..max_tries {
             let rem_ms = if timeout_ms == 0 {
                 0
             } else {
@@ -1214,12 +1213,21 @@ impl ScreenCapturer {
                 }
             }
             if info.LastPresentTime == 0 && info.AccumulatedFrames == 0 {
-                let _ = dupl.ReleaseFrame();
-                self.frame_acquired = false;
-                if timeout_ms > 0 && Instant::now() >= deadline {
-                    self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+                // Always drop the COM resource interface BEFORE releasing (or returning with)
+                // the acquired frame per IDXGIOutputDuplication::ReleaseFrame contract.
+                drop(resource.take());
+                let hit_budget = attempt + 1 >= max_tries
+                    || (timeout_ms > 0 && Instant::now() >= deadline);
+                if hit_budget {
+                    // Retain `self.frame_acquired = true` instead of releasing right before a
+                    // retry sleep so Windows DWM stays in dirty-rect-only mode until the next poll!
+                    if timeout_ms > 0 {
+                        self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+                    }
                     return Ok(Err(AcquireOutcome::Exhausted));
                 }
+                let _ = dupl.ReleaseFrame();
+                self.frame_acquired = false;
                 continue;
             }
             got_frame = true;
@@ -1231,7 +1239,11 @@ impl ScreenCapturer {
             }
             return Ok(Err(AcquireOutcome::Exhausted));
         }
-        let tex: ID3D11Texture2D = match resource.ok_or(missing).and_then(|r| r.cast().map_err(|e| e.code())) {
+        let tex: ID3D11Texture2D = match resource
+            .take()
+            .ok_or(missing)
+            .and_then(|r| r.cast().map_err(|e| e.code()))
+        {
             Ok(t) => t,
             Err(code) => {
                 let _ = dupl.ReleaseFrame();

@@ -294,10 +294,11 @@ impl EngineState {
     }
 
     fn step(&mut self) {
+        let tick_started = Instant::now();
         self.tick_edit_mode_and_map_refresh();
         let tick = self.tick_focus_hotkeys_and_tab();
         let hud_overlays_dirty = self.tick_hud_ocr_and_hex(&tick);
-        self.tick_push_overlays_and_sleep(&tick, hud_overlays_dirty);
+        self.tick_push_overlays_and_sleep(&tick, hud_overlays_dirty, tick_started);
     }
 }
 

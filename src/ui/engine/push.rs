@@ -2,7 +2,12 @@ use super::super::*;
 use super::{EngineState, TickInput};
 
 impl EngineState {
-    pub(super) fn tick_push_overlays_and_sleep(&mut self, tick: &TickInput, mut hud_overlays_dirty: bool) {
+    pub(super) fn tick_push_overlays_and_sleep(
+        &mut self,
+        tick: &TickInput,
+        mut hud_overlays_dirty: bool,
+        tick_started: Instant,
+    ) {
         // 6. HUD changes refresh only the overlays positioned or populated by that HUD.
         let perks_visibility_changed = tick.perks_were_hidden != self.tab_hides_perks;
         let (full_dirty, tick_timer, cur_1v1_sec, tick_chase_timer, cur_pablo_sec, tick_ds, tick_map) = {
@@ -164,6 +169,11 @@ impl EngineState {
         self.host
             .optical
             .update(enabled, excluded, tick.dbd_win.filter(|_| tick.dbd_fg), material);
-        std::thread::sleep(Duration::from_millis(if idle_sleep { 50 } else { 16 }));
+        let target_sleep = Duration::from_millis(if idle_sleep { 50 } else { 16 });
+        if let Some(rem) = target_sleep.checked_sub(tick_started.elapsed()) {
+            if !rem.is_zero() {
+                std::thread::sleep(rem);
+            }
+        }
     }
 }
