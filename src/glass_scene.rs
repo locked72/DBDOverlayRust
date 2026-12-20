@@ -7,15 +7,17 @@ use std::sync::atomic::{AtomicBool, AtomicI8, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMSBT_NONE, DWMWA_CAPTION_COLOR, DWMWA_CLOAKED,
+    DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea, DwmGetWindowAttribute,
+    DwmSetWindowAttribute, DWMSBT_NONE, DWMWA_CAPTION_COLOR, DWMWA_CLOAKED,
     DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+    CreateRectRgn, DeleteObject, GetMonitorInfoW, InvalidateRect, MonitorFromPoint,
+    MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
@@ -768,7 +770,8 @@ unsafe fn apply_wca_blur(hwnd: HWND, enable: bool) {
 }
 
 /// Applies native see-through DWM blur to the main settings window in Liquid Glass mode
-/// while preserving `winit`/`eframe` WGL per-pixel alpha transparency, or disables blur in Graphite.
+/// while preserving `winit`/`eframe` WGL per-pixel alpha transparency, or restores a clean
+/// 100% solid opaque Win11 titlebar matching `BG_SIDEBAR` (`#12151B`) in Graphite mode.
 pub fn caption(theme: crate::config::UiTheme) {
     let Some(hwnd) = menu_hwnd() else { return };
     let dark: i32 = 1;
@@ -780,12 +783,52 @@ pub fn caption(theme: crate::config::UiTheme) {
     }
     let backdrop = DWMSBT_NONE;
     let corners = DWMWCP_ROUND;
-    let caption_bgr: u32 = 0x001d_1917;
+    // Exact BGR match for `ui_kit::BG_SIDEBAR` = RGB(18, 21, 27) -> 0x001B1512
+    let caption_bgr: u32 = 0x001b_1512;
     unsafe {
         ensure_menu_subclass(hwnd);
-        // Keep `winit`'s WGL alpha transparency active (do NOT disable `DwmEnableBlurBehindWindow`,
-        // which makes WGL framebuffers solid opaque on Win11!) and clear `DWMSBT_*` so it cannot
-        // conflict with `SetWindowCompositionAttribute`.
+        if glass {
+            // Re-enable winit's empty-region blur-behind (required for WGL client alpha on Win11)
+            // and extend the DWM sheet-of-glass so WCA Acrylic blurs seamlessly behind the window.
+            let empty_rgn = CreateRectRgn(0, 0, -1, -1);
+            let bb = DWM_BLURBEHIND {
+                dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+                fEnable: true.into(),
+                hRgnBlur: empty_rgn,
+                fTransitionOnMaximized: false.into(),
+            };
+            let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
+            if !empty_rgn.is_invalid() {
+                let _ = DeleteObject(empty_rgn);
+            }
+            let margins = MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            };
+            if let Err(error) = DwmExtendFrameIntoClientArea(hwnd, &margins) {
+                crate::log_step(&format!("DWM glass margins: {error}"));
+            }
+        } else {
+            // In solid Graphite mode, disable sheet-of-glass and blur-behind so DWM paints a
+            // 100% opaque dark native title bar (`DWMWA_CAPTION_COLOR`) instead of leaving the
+            // caption strip see-through over desktop windows behind it!
+            let bb = DWM_BLURBEHIND {
+                dwFlags: DWM_BB_ENABLE,
+                fEnable: false.into(),
+                hRgnBlur: Default::default(),
+                fTransitionOnMaximized: false.into(),
+            };
+            let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
+            let margins = MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 0,
+                cyBottomHeight: 0,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        }
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -815,6 +858,15 @@ pub fn caption(theme: crate::config::UiTheme) {
             glass
                 && !MENU_SNAP_PAUSED.load(Ordering::Relaxed)
                 && !MENU_BG_OCCLUDED.load(Ordering::Relaxed),
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
 }

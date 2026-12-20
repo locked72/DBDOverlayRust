@@ -210,28 +210,20 @@ pub struct DbdSuiteApp {
     confirm_profile_reset: Option<(ModeProfileId, Instant)>,
 }
 
-// A decorated WGL window needs the DWM frame extended behind its client pixels.
-fn enable_desktop_composition(cc: &eframe::CreationContext<'_>) {
+// Registers the Win32 menu HWND before `glass_scene::caption(cfg.ui_theme)` applies the
+// theme-appropriate DWM frame/backdrop mode (opaque titlebar in Graphite, sheet-of-glass +
+// Acrylic blur in Liquid Glass).
+fn register_menu_window_handle(cc: &eframe::CreationContext<'_>) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows::Win32::{Foundation::HWND, Graphics::Dwm::DwmExtendFrameIntoClientArea, UI::Controls::MARGINS};
     let Ok(handle) = cc.window_handle() else { return };
     if let RawWindowHandle::Win32(win) = handle.as_raw() {
         crate::glass_scene::menu_window(win.hwnd.get());
-        let margins = MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        };
-        if let Err(error) = unsafe { DwmExtendFrameIntoClientArea(HWND(win.hwnd.get() as *mut _), &margins) } {
-            crate::log_step(&format!("DWM transparency: {error}"));
-        }
     }
 }
 
 impl DbdSuiteApp {
     pub fn new(cc: &eframe::CreationContext<'_>, root: PathBuf) -> Self {
-        enable_desktop_composition(cc);
+        register_menu_window_handle(cc);
         crate::ui_lens_gl::init(cc.gl.as_ref());
         let update_startup = crate::updater::Startup::from_args(&root);
         let update_status = update_startup.as_ref().map_or(crate::updater::Status::Idle, |startup| startup.status());
