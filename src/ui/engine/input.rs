@@ -202,18 +202,21 @@ impl EngineState {
             if s.dbd_running != dbd_running_now
                 || s.dbd_foreground != dbd_fg
                 || s.using_dxgi != self.capturer.using_dxgi
+                || s.last_dbd_window != dbd_win
             {
                 s.dbd_running = dbd_running_now;
                 s.dbd_foreground = dbd_fg;
                 s.using_dxgi = self.capturer.using_dxgi;
+                s.last_dbd_window = dbd_win;
                 request_ui_repaint_if_visible(&self.egui_ctx);
             }
             // O(1) memoized check: only queries Win32 monitor bounds when DBD window or menu HWND changes,
             // keeping the Crosshair preview dimensions live even before Crosshair is enabled.
             let menu_raw = crate::glass_scene::menu_hwnd().map_or(0, |h| h.0 as isize);
             let hud_w = s.hud_window(dbd_win);
-            if self.last_cross_inputs != Some((hud_w, menu_raw)) {
-                self.last_cross_inputs = Some((hud_w, menu_raw));
+            let menu_epoch = hud_w.is_none().then(crate::glass_scene::menu_rect_epoch).unwrap_or(0);
+            if self.last_cross_inputs != Some((hud_w, menu_raw, menu_epoch)) {
+                self.last_cross_inputs = Some((hud_w, menu_raw, menu_epoch));
                 let cross_bounds = crosshair_target_bounds(hud_w, menu_raw);
                 if cross_bounds != self.prev_cross_bounds {
                     self.prev_cross_bounds = cross_bounds;
@@ -272,18 +275,31 @@ impl EngineState {
                     self.idle_capture_released = true;
                 }
             }
-            let game_rect = dbd_win.map(|w| {
-                (w, w.dpi(), s.cfg.hud_scale_pct, s.cfg.ui_scale_pct, s.cfg.map_ocr_lang_mode)
+            let game_rect = dbd_win.map(|w| super::GameGeomKey {
+                client: w,
+                dpi: w.dpi(),
+                hud_scale_pct: s.cfg.hud_scale_pct,
+                ui_scale_pct: s.cfg.ui_scale_pct,
+                map_ocr_lang_mode: s.cfg.map_ocr_lang_mode,
+                viewport_mode: s.cfg.game_viewport_mode,
+                render_w: s.cfg.game_render_width,
+                render_h: s.cfg.game_render_height,
+                crop_x: s.cfg.game_crop_x,
+                crop_y: s.cfg.game_crop_y,
+                crop_w: s.cfg.game_crop_w,
+                crop_h: s.cfg.game_crop_h,
+                custom_stretch: s.cfg.game_custom_stretch,
             });
             if game_rect != self.prev_game_rect {
                 s.hud_view = None;
                 self.next_view_probe = Instant::now();
                 self.view_probe_stable = 0;
+                self.view_probe_clear_streak = 0;
                 self.hud_miss_since = None;
                 self.weak_hud_since = None;
                 self.auto_start_gate = AutoStartGate::default();
-                if let Some((client, dpi, ..)) = game_rect {
-                    s.log_capture_geometry(client, dpi);
+                if let Some(geom) = game_rect {
+                    s.log_capture_geometry(geom.client, geom.dpi);
                 }
             }
             if dbd_win.is_none() {
@@ -446,26 +462,69 @@ impl EngineState {
         // Keep a 200ms post-release grace so closing-Tab frames / Tab `gpu_shadow` snapshots
         // never leak into HUD absence tracking, Pablo Chase detection, or Endgame/Map Intro OCR.
         let tab_covering_hud = self.last_tab_held.is_some_and(|held| held.elapsed() < Duration::from_millis(200));
+        let auto_bar_mode = self.shared.read_or_recover().cfg.game_viewport_mode == GameViewportMode::Auto;
         if let Some(wr) = dbd_win.filter(|w| {
-            dbd_fg && !tab_covering_hud && !bw_running && Instant::now() >= self.next_view_probe
-                && (i64::from(w.width) * 9 - i64::from(w.height) * 16).abs() > 72
+            auto_bar_mode
+                && dbd_fg
+                && !tab_covering_hud
+                && !bw_running
+                && Instant::now() >= self.next_view_probe
+                && is_non_16x9_rect(*w)
         }) {
-            let sample = self.capturer.capture_rect(wr.x, wr.y, wr.width, wr.height);
+            // DXGI-only capture: never falls back to all-black DX12 GDI on `NoChangeTimeout`!
+            let sample = self.capturer.capture_rect_for_view_probe(wr.x, wr.y, wr.width, wr.height);
             if sample.is_valid() && sample.captured_at.elapsed() <= Duration::from_millis(250) {
                 let mut s = self.shared.write_or_recover();
-                let viewport = wr.with_frame(&sample.into_game_view());
-                if viewport != s.hud_window(Some(wr)).unwrap_or(wr) {
-                    s.hud_view = (viewport != wr).then_some(viewport);
-                    s.invalidate_vision();
-                    s.log_capture_geometry(wr, wr.dpi());
-                    self.last_status_frame_at = None;
-                    self.auto_start_gate = AutoStartGate::default();
-                    self.view_probe_stable = 0;
+                let excluded = s.all_capture_included_overlay_rects();
+                let cropped = wr.with_frame(&sample.clone().into_game_view_masked(&excluded));
+                if cropped != wr {
+                    // Centered 16:9 black bars confirmed!
+                    self.view_probe_clear_streak = 0;
+                    if s.hud_view != Some(cropped) {
+                        s.hud_view = Some(cropped);
+                        s.invalidate_vision();
+                        s.log_capture_geometry(wr, wr.dpi());
+                        self.last_status_frame_at = None;
+                        self.auto_start_gate = AutoStartGate::default();
+                        self.view_probe_stable = 0;
+                        request_ui_repaint_if_visible(&self.egui_ctx);
+                    } else {
+                        self.view_probe_stable = self.view_probe_stable.saturating_add(1);
+                    }
+                } else if s.hud_view.is_some() {
+                    // Sticky hysteresis: NEVER wipe a confirmed 16:9 bar lock on a dark loading,
+                    // Nightfall, or fade frame! Only clear `hud_view` after 3 consecutive probes
+                    // showing genuine bright non-overlay gameplay content inside BOTH bar bands.
+                    if sample.bars_have_bright_content(&excluded) {
+                        self.view_probe_clear_streak = self.view_probe_clear_streak.saturating_add(1);
+                        if self.view_probe_clear_streak >= 3 {
+                            s.hud_view = None;
+                            s.invalidate_vision();
+                            s.log_capture_geometry(wr, wr.dpi());
+                            self.last_status_frame_at = None;
+                            self.auto_start_gate = AutoStartGate::default();
+                            self.view_probe_stable = 0;
+                            self.view_probe_clear_streak = 0;
+                            request_ui_repaint_if_visible(&self.egui_ctx);
+                        }
+                    } else {
+                        self.view_probe_clear_streak = 0;
+                        self.view_probe_stable = self.view_probe_stable.saturating_add(1);
+                    }
                 } else {
                     self.view_probe_stable = self.view_probe_stable.saturating_add(1);
                 }
             }
-            let next_delay = if self.view_probe_stable >= 3 { 4000 } else { 750 };
+            let has_lock = self.shared.read_or_recover().hud_view.is_some();
+            let next_delay = if !has_lock && self.view_probe_stable < 4 {
+                450
+            } else if self.view_probe_clear_streak > 0 {
+                500
+            } else if self.view_probe_stable >= 6 {
+                4000
+            } else {
+                1200
+            };
             self.next_view_probe = Instant::now() + Duration::from_millis(next_delay);
         }
         if let Some(wr) = dbd_win.filter(|_| dbd_fg && !bw_running) {
@@ -511,10 +570,33 @@ impl EngineState {
                 if let Some(since_press_ms) = probed_ms {
                     // Bypass DXGI's 25ms frame cache AND reject pre-Tab `gpu_shadow` frames
                     // captured before `VK_TAB` was pressed so Tab #1 NEVER scans a stale gameplay frame!
-                    let frame = self
-                        .capturer
-                        .capture_rect_fresh_after(wr.x, wr.y, wr.width, wr.height, self.tab_capture.pending_since)
-                        .into_game_view();
+                    let (vp, fallback_bar_crop, excluded_bars) = {
+                        let s = self.shared.read_or_recover();
+                        let vp = s
+                            .resolve_viewport(Some(wr))
+                            .unwrap_or_else(|| GameViewport::unstretched(wr));
+                        let need_fallback = s.cfg.game_viewport_mode == GameViewportMode::Auto
+                            && s.hud_view.is_none()
+                            && is_non_16x9_rect(wr);
+                        let excl = if need_fallback {
+                            s.all_capture_included_overlay_rects()
+                        } else {
+                            Vec::new()
+                        };
+                        (vp, need_fallback, excl)
+                    };
+                    let raw_tab = self.capturer.capture_rect_fresh_after(
+                        vp.phys.x,
+                        vp.phys.y,
+                        vp.phys.width,
+                        vp.phys.height,
+                        self.tab_capture.pending_since,
+                    );
+                    let frame = if fallback_bar_crop {
+                        raw_tab.into_game_view_masked(&excluded_bars)
+                    } else {
+                        vp.normalize_full_frame(raw_tab)
+                    };
                     let valid = frame.is_valid();
                     self.tab_capture.note_probe_result(now_tab, valid, tab_held);
                     if valid || since_press_ms >= 200 {

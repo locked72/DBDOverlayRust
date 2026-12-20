@@ -1254,3 +1254,54 @@ use super::timer::{ChaseBreakdown, ChaseEvent, ChaseResult, ChaseTimerState};
             assert_eq!(ev, ChaseEvent::None, "Ormond snow gen-repair must NOT false-start chase at step {step}: {diag:?}");
         }
     }
+
+    #[test]
+    fn pablo_65ms_unreadable_blink_preserves_first_hit_and_grab_ends_chase_immediately() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let healthy = hud_fixture(root, "live-hudslice-injured.png");
+        let mut injured = healthy.clone();
+        paste_hud_patch(&mut injured, &healthy.crop(100, 515, 56, 56), 100, 426);
+        let horns = ["left", "right"].map(|side| {
+            let png = image::open(root.join(format!("assets/ui/hud/chase_horn_{side}.png")))
+                .unwrap()
+                .to_luma8();
+            let data = png.pixels().flat_map(|p| [112 + p[0] / 2; 4]).collect();
+            Frame::from_bgra(png.width(), png.height(), data)
+        });
+        let with_horns = |portrait: &Frame, shift: usize| {
+            let mut frame = Frame::from_bgra(1920, 1080, vec![110; 1920 * 1080 * 4]);
+            paste_hud_patch(&mut frame, &portrait.crop(100, 426, 56, 56), 100, 426);
+            paste_hud_patch(&mut frame, &horns[0], 69 - shift, 448);
+            paste_hud_patch(&mut frame, &horns[1], 158 + shift, 448);
+            frame
+        };
+
+        let mut det = ChaseDetector::load(root);
+        let t0 = Instant::now();
+        let _ = det.update_with_health(&with_horns(&healthy, 0), 100, true, SurvivorHudStatus::Other, t0);
+        let _ = det.update_with_health(&with_horns(&healthy, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(80));
+        let (ev, _) = det.update_with_health(&with_horns(&healthy, 0), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(160));
+        assert_eq!(ev, ChaseEvent::Started);
+        assert_eq!(det.start_health, Some(LocalHealth::Healthy));
+
+        // 1. 4 frames (195ms) of unreadable portrait at 65ms cadence MUST NOT poison FirstHit tracking!
+        let flash = Frame::from_bgra(1920, 1080, [10, 20, 250, 255].repeat(1920 * 1080));
+        for i in 0..4u64 {
+            let _ = det.update_with_health(&flash, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(2000 + i * 65));
+        }
+        // Recovering Healthy + later taking hit -> records FirstHit cleanly!
+        for i in 0..3u64 {
+            let _ = det.update_with_health(&with_horns(&healthy, (i as usize % 2) * 3), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(2400 + i * 100));
+        }
+        for i in 0..3u64 {
+            let _ = det.update_with_health(&with_horns(&injured, (i as usize % 2) * 3), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(4000 + i * 100));
+        }
+        assert!(det.first_hit_at.is_some(), "brief 65ms unreadable blink must not lose FirstHit split");
+
+        // 2. Pallet/window/locker grab (Carried glyph, horns gone) ends chase immediately without waiting 10s!
+        let no_horns = healthy.clone();
+        let _ = det.update_with_health(&no_horns, 100, true, SurvivorHudStatus::Carried, t0 + Duration::from_millis(6000));
+        let (ev_grab, _) = det.update_with_health(&no_horns, 100, true, SurvivorHudStatus::Carried, t0 + Duration::from_millis(6160));
+        assert!(matches!(ev_grab, ChaseEvent::Ended(_)), "grabbed off vault/locker (Carried) must end chase immediately");
+        assert!(!det.in_chase);
+    }

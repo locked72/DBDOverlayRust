@@ -107,7 +107,24 @@ impl DbdSuiteApp {
                         let sh = self.shared.clone();
                         let provider: Arc<dyn Fn() -> Config + Send + Sync> =
                             Arc::new(move || sh.read_or_recover().cfg.clone());
-                        ctrl.start(provider, self.bw_catalog.clone(), self.bw_detector.clone());
+                        let sh_view = self.shared.clone();
+                        let view_hint: Arc<dyn Fn(WindowRect) -> Option<WindowRect> + Send + Sync> =
+                            Arc::new(move |wr| {
+                                sh_view.read_or_recover().hud_view.filter(|v| {
+                                    v.hwnd == wr.hwnd
+                                        && v.pid == wr.pid
+                                        && v.x >= wr.x
+                                        && v.y >= wr.y
+                                        && v.x + v.width <= wr.x + wr.width
+                                        && v.y + v.height <= wr.y + wr.height
+                                })
+                            });
+                        ctrl.start_with_view_hint(
+                            provider,
+                            Some(view_hint),
+                            self.bw_catalog.clone(),
+                            self.bw_detector.clone(),
+                        );
                     }
                 }
 

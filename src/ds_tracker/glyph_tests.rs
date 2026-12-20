@@ -258,3 +258,99 @@ fn carried_threshold_guards_pale_portraits_while_preserving_other_statuses() {
     assert_eq!(glyph_threshold_for(SurvivorHudStatus::Dying), GLYPH_THRESHOLD);
     assert_eq!(glyph_threshold_for(SurvivorHudStatus::Dead), GLYPH_THRESHOLD);
 }
+
+#[test]
+fn ds_detects_hooked_glyph_and_aligns_overlay_at_native_and_stretched_4x3() {
+    use crate::capture::{GameViewport, WindowRect};
+    use crate::vision::resize_bgra;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let det = HudGlyphDetector::load(&root.join("assets"));
+    let hooked_png = image::open(root.join("assets/ui/killer_hud/hooked.png"))
+        .unwrap()
+        .to_luma8();
+    let hooked_bgra: Vec<u8> = hooked_png
+        .pixels()
+        .flat_map(|p| [p[0], p[0], p[0], 255])
+        .collect();
+    let hooked_src = Frame::from_bgra(hooked_png.width(), hooked_png.height(), hooked_bgra);
+
+    // Build a synthetic 1440x1080 (4:3) frame where UE5 scales HUD by ui_ref_scale = 0.75
+    // and bottom-anchors portraits via hud_y_px_for_size!
+    let (lw, lh) = (1440u32, 1080u32);
+    let res_k = crate::cv_util::ui_ref_scale(lw as f32, lh as f32);
+    assert!((res_k - 0.75).abs() < 1e-4);
+    let mut f43 = Frame::from_bgra(lw, lh, vec![28u8; (lw * lh * 4) as usize]);
+    let px = (REF_PORTRAIT_X * res_k).round() as i32;
+    let py1 = crate::cv_util::hud_y_px_for_size(REF_PORTRAIT_Y[1], lw as f32, lh as f32, 100).round() as i32;
+    let gw = ((hooked_src.width as f32 * res_k).round() as u32).max(8);
+    let gh = ((hooked_src.height as f32 * res_k).round() as u32).max(8);
+    let glyph = resize_bgra(&hooked_src, gw, gh);
+    {
+        let dst = f43.bgra_mut();
+        let x0 = px - gw as i32 / 2;
+        let y0 = py1 - gh as i32 / 2;
+        for gy in 0..gh {
+            for gx in 0..gw {
+                let (b, g, r) = glyph.pixel_bgr(gx, gy);
+                if r > 40 {
+                    let tx = (x0 + gx as i32) as u32;
+                    let ty = (y0 + gy as i32) as u32;
+                    let off = ((ty * lw + tx) * 4) as usize;
+                    dst[off] = b;
+                    dst[off + 1] = g;
+                    dst[off + 2] = r;
+                    dst[off + 3] = 255;
+                }
+            }
+        }
+    }
+
+    // 1. Native 1440x1080 left HUD strip with viewport_size stamped
+    let vp_native = GameViewport::unstretched(WindowRect { hwnd: 0, pid: 0, x: 0, y: 0, width: 1440, height: 1080 });
+    let strip_native = vp_native.normalize_roi_frame(f43.crop(0, 0, 345, 1080), 0, 0, 345, 1080);
+    let (st_n, _, _, _) = det.scan_frame_with_strength_masked(&strip_native, 100, &[]);
+    assert_eq!(st_n[1], SurvivorHudStatus::Hooked, "native 4:3 (1440x1080) must detect Hooked on slot 1");
+
+    // 2. Stretched 1440x1080 -> 1920x1080 normalized back to logical 4:3 via GameViewport!
+    let stretched_full = resize_bgra(&f43, 1920, 1080);
+    let vp_st = GameViewport::new(
+        WindowRect { hwnd: 0, pid: 0, x: 0, y: 0, width: 1920, height: 1080 },
+        1440,
+        1080,
+    );
+    let (prx, pry, prw, prh) = vp_st.logical_to_phys_rect(0, 0, 345, 1080);
+    let norm_st = vp_st.normalize_roi_frame(stretched_full.crop(prx, pry, prw, prh), 0, 0, 345, 1080);
+    let (st_s, _, _, _) = det.scan_frame_with_strength_masked(&norm_st, 100, &[]);
+    assert_eq!(st_s[1], SurvivorHudStatus::Hooked, "stretched 4:3->16:9 normalized strip must detect Hooked");
+
+    // 3. DS overlay rendered for stretched 4:3 viewport aligns vertically with slot 0 at py0 = 610.5!
+    let mut cfg = Config::default();
+    cfg.ds_style = 0;
+    cfg.ds_position_mode = 0;
+    let mut slots = [DsSlotDisplay::default(); 4];
+    slots[0].active = true;
+    slots[0].remaining_sec = 45.0;
+    let (_pm_43, _ox_43, oy_43) = render_ds_overlay_vp(&cfg, &slots, Some(vp_st), 100, false, false).unwrap();
+    let vp_169 = GameViewport::unstretched(WindowRect { hwnd: 0, pid: 0, x: 0, y: 0, width: 1920, height: 1080 });
+    let (_pm_169, _ox_169, oy_169) = render_ds_overlay_vp(&cfg, &slots, Some(vp_169), 100, false, false).unwrap();
+    assert!(
+        oy_43 > oy_169 + 120,
+        "4:3 bottom-anchored DS overlay Y ({oy_43}) must sit ~156px lower than 16:9 ({oy_169})"
+    );
+}
+
+#[test]
+fn ds_manual_demo_survives_lobby_cleanup_and_clears_when_expired() {
+    let mut tr = DsTracker::new();
+    tr.toggle_demo(60);
+    assert!(tr.is_manual_or_demo_active());
+    assert!(!tr.has_any_match_state(), "demo mode alone must not look like stale match artifacts");
+    tr.clear_if_match_ended();
+    assert!(tr.is_manual_or_demo_active(), "Lobby cleanup must preserve active user Demo Mode");
+
+    // Expiring all slots clears manual_or_demo automatically
+    tr.clear_expired_slots(0b1111);
+    assert!(!tr.is_manual_or_demo_active());
+    assert!(!tr.any_active());
+}

@@ -2,7 +2,10 @@ mod profiles;
 #[cfg(test)]
 mod tests;
 
-pub use profiles::{HexFontStyle, ModeProfileId, ModeProfileSnapshot, StreakPortraitSet, UiLang, UiTheme};
+pub use profiles::{
+    GameViewportMode, HexFontStyle, ModeProfileId, ModeProfileSnapshot, StreakPortraitSet, UiLang,
+    UiTheme,
+};
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -42,6 +45,15 @@ pub struct Config {
     pub exclude_from_capture: bool,
     pub hud_scale_pct: i32, // 70..100 (90 or 100 recommended)
     pub ui_scale_pct: i32,  // 90 or 100
+    // Global game resolution / viewport geometry (not swapped by mode profiles)
+    pub game_viewport_mode: GameViewportMode,
+    pub game_render_width: i32,
+    pub game_render_height: i32,
+    pub game_crop_x: i32,
+    pub game_crop_y: i32,
+    pub game_crop_w: i32,
+    pub game_crop_h: i32,
+    pub game_custom_stretch: bool,
     pub accent_index: usize,
     pub use_square_font: bool,
     pub ui_theme: UiTheme,
@@ -164,6 +176,14 @@ impl Default for Config {
             exclude_from_capture: false,
             hud_scale_pct: 100,
             ui_scale_pct: 100,
+            game_viewport_mode: GameViewportMode::Auto,
+            game_render_width: 1440,
+            game_render_height: 1080,
+            game_crop_x: 0,
+            game_crop_y: 0,
+            game_crop_w: 0,
+            game_crop_h: 0,
+            game_custom_stretch: false,
             accent_index: 0,
             use_square_font: false,
             ui_theme: UiTheme::Graphite,
@@ -650,6 +670,12 @@ impl Config {
         }
         self.hud_scale_pct = self.hud_scale_pct.clamp(70, 100);
         self.ui_scale_pct = self.ui_scale_pct.clamp(70, 105);
+        self.game_render_width = self.game_render_width.clamp(640, 7680);
+        self.game_render_height = self.game_render_height.clamp(480, 4320);
+        self.game_crop_x = self.game_crop_x.clamp(0, 7680);
+        self.game_crop_y = self.game_crop_y.clamp(0, 4320);
+        self.game_crop_w = self.game_crop_w.clamp(0, 7680);
+        self.game_crop_h = self.game_crop_h.clamp(0, 4320);
         self.accent_index = self.accent_index.min(crate::onevone::PALETTE.len() - 1);
         self.map_ocr_lang_mode = self.map_ocr_lang_mode.clamp(0, 3);
         self.map_rotation = ((self.map_rotation % 360) + 360) % 360;

@@ -10,7 +10,8 @@ pub fn hex_overlay_position(
 ) -> (i32, i32) {
     // Leave room for the two in-game status columns. The wider OCR region
     // extends further left to read text and does not need a visual gutter.
-    let status_gutter = (height * hud_scale.clamp(65, 115) / 1000 + 8).min(width / 6);
+    let ref_h = (crate::cv_util::ui_ref_scale(width as f32, height as f32) * 1080.0).round() as i32;
+    let status_gutter = (ref_h * hud_scale.clamp(65, 115) / 1000 + 8).min(width / 6);
     (
         x + (width - status_gutter - panel_width as i32).max(0),
         y + (height * 56 / 100).min((height - panel_height as i32).max(0)),

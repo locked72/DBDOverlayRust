@@ -6,7 +6,7 @@ impl EngineState {
     pub(super) fn run_endgame_and_map_ocr(
         &mut self,
         tick: &TickInput,
-        viewport: WindowRect,
+        vp: GameViewport,
         ctx: &mut HudScanContext,
     ) {
         // Detect match end / lobby FIRST when full in-match HUD is absent, AND also
@@ -62,13 +62,19 @@ impl EngineState {
             let end_roi = match ctx.cached_end_roi.take() {
                 Some(roi) => roi,
                 None if !self.capturer.using_dxgi => {
-                    let ex = viewport.x + (viewport.width as f32 * 0.70) as i32;
-                    let ey = viewport.y + (viewport.height as f32 * 0.82) as i32;
-                    let ew = (viewport.width - (ex - viewport.x)).max(1);
-                    let eh = (viewport.height - (ey - viewport.y)).max(1);
-                    self.capturer.read_last_shadow_roi(ex, ey, ew, eh)
+                    let ex = (vp.logical_w as f32 * 0.70) as i32;
+                    let ey = (vp.logical_h as f32 * 0.82) as i32;
+                    let ew = (vp.logical_w - ex).max(1);
+                    let eh = (vp.logical_h - ey).max(1);
+                    let (px, py, pw, ph) = vp.logical_to_phys_rect(ex, ey, ew, eh);
+                    vp.normalize_roi_frame(self.capturer.read_last_shadow_roi(px, py, pw, ph), ex, ey, ew, eh)
                 }
                 None => Frame::empty(),
+            };
+            let dedup_window = if want_1v1_lobby_check {
+                Duration::from_millis(2200)
+            } else {
+                Duration::from_millis(2500)
             };
             if end_roi.is_valid()
                 && !roi_from_tab(&end_roi)
@@ -76,12 +82,6 @@ impl EngineState {
             {
                 self.last_endgame_scan = Instant::now();
                 let end_sig = roi_diff_signature(&end_roi);
-                // Never dedup away a 1v1 lobby-clear heartbeat that is close to expiring (`2200ms`).
-                let dedup_window = if want_1v1_lobby_check {
-                    Duration::from_millis(2200)
-                } else {
-                    Duration::from_millis(2500)
-                };
                 let end_unchanged = self.last_endgame_sig.is_some_and(|(ep, rev, sig, at)| {
                     ep == epoch.0 && rev == epoch.1 && sig == end_sig && at.elapsed() < dedup_window
                 });
@@ -106,44 +106,48 @@ impl EngineState {
                         self.last_endgame_sig = Some((epoch.0, epoch.1, end_sig, Instant::now()));
                         queue_endgame_sample(&self.ocr_tx, end_roi, 0, epoch);
                         endgame_queued = true;
-                    } else if ctx.menu_esc_bar {
-                        // Main Menu has an empty bottom-right corner (`QUIT [ESC]` sits bottom-left):
-                        // crop directly from the already-captured Left HUD frame (0 GPU cost on 16:9/16:10!),
-                        // falling back to shadow readback only if ultrawide extends past `left_hud`.
-                        let lx = viewport.x + (viewport.width as f32 * 0.025) as i32;
-                        let ly = viewport.y + (viewport.height as f32 * 0.89) as i32;
-                        let lw = (viewport.width as f32 * 0.19).round().max(80.0) as i32;
-                        let lh = (viewport.height - (ly - viewport.y)).max(1);
-                        let cropped_from_left = ctx.cached_left_hud.as_ref().and_then(|hud| {
-                            let dx = lx - hud.origin_x;
-                            let dy = ly - hud.origin_y;
-                            (dx >= 0
-                                && dy >= 0
-                                && dx + lw <= hud.width as i32
-                                && dy + lh <= hud.height as i32)
-                                .then(|| hud.crop(dx, dy, lw, lh))
-                        });
-                        let esc_roi = cropped_from_left
-                            .unwrap_or_else(|| self.capturer.read_last_shadow_roi(lx, ly, lw, lh));
-                        if esc_roi.is_valid()
-                            && !roi_from_tab(&esc_roi)
-                            && esc_roi.captured_at.elapsed() <= Duration::from_millis(400)
-                        {
-                            let esc_sig = roi_diff_signature(&esc_roi);
-                            let esc_unchanged = self.last_menu_esc_sig.is_some_and(|(ep, rev, sig, at)| {
-                                ep == epoch.0 && rev == epoch.1 && sig == esc_sig && at.elapsed() < dedup_window
-                            });
-                            if !esc_unchanged {
-                                self.last_menu_esc_sig = Some((epoch.0, epoch.1, esc_sig, Instant::now()));
-                                queue_endgame_sample(&self.ocr_tx, esc_roi, 0, epoch);
-                                endgame_queued = true;
-                            }
-                        }
-                    } else if !ctx.lobby_play_bar && !is_lobby_play_button_bar(&end_roi) {
+                    } else if !ctx.menu_esc_bar && !ctx.lobby_play_bar && !is_lobby_play_button_bar(&end_roi) {
                         // Do NOT stamp `last_endgame_sig` on a blank/black transition frame so a
                         // fading `"CONTINUE"` button is caught immediately on the next tick!
                         let mut s = self.shared.write_or_recover();
                         s.match_state.note_lobby_ocr_clear(epoch.0, end_roi.captured_at);
+                    }
+                }
+            }
+            // Main Menu `< QUIT [ESC]` bottom-left OCR runs independently of bottom-right `white_frac`
+            // and `end_unchanged` (routine news/settings/version pixels in bottom-right must NEVER
+            // shadow Main Menu lobby detection!).
+            if !endgame_queued && ctx.menu_esc_bar {
+                let lx = (vp.logical_w as f32 * 0.025) as i32;
+                let ly = (vp.logical_h as f32 * 0.89) as i32;
+                let lw = (vp.logical_w as f32 * 0.19).round().max(80.0) as i32;
+                let lh = (vp.logical_h - ly).max(1);
+                let cropped_from_left = ctx.cached_left_hud.as_ref().and_then(|hud| {
+                    let dx = (vp.phys.x + lx) - hud.origin_x;
+                    let dy = (vp.phys.y + ly) - hud.origin_y;
+                    (dx >= 0
+                        && dy >= 0
+                        && dx + lw <= hud.width as i32
+                        && dy + lh <= hud.height as i32)
+                        .then(|| hud.crop(dx, dy, lw, lh))
+                });
+                let esc_roi = cropped_from_left.unwrap_or_else(|| {
+                    let (px, py, pw, ph) = vp.logical_to_phys_rect(lx, ly, lw, lh);
+                    vp.normalize_roi_frame(self.capturer.read_last_shadow_roi(px, py, pw, ph), lx, ly, lw, lh)
+                });
+                if esc_roi.is_valid()
+                    && !roi_from_tab(&esc_roi)
+                    && esc_roi.captured_at.elapsed() <= Duration::from_millis(400)
+                {
+                    let esc_sig = roi_diff_signature(&esc_roi);
+                    let esc_unchanged = self.last_menu_esc_sig.is_some_and(|(ep, rev, sig, at)| {
+                        ep == epoch.0 && rev == epoch.1 && sig == esc_sig && at.elapsed() < dedup_window
+                    });
+                    if !esc_unchanged {
+                        self.last_endgame_scan = Instant::now();
+                        self.last_menu_esc_sig = Some((epoch.0, epoch.1, esc_sig, Instant::now()));
+                        queue_endgame_sample(&self.ocr_tx, esc_roi, 0, epoch);
+                        endgame_queued = true;
                     }
                 }
             }
@@ -153,6 +157,13 @@ impl EngineState {
         // Real DBD Match Start Map Intros NEVER display the `< BACK [ESC]` pill or crimson Lobby
         // `PLAY/READY` bar; gating automatic intro OCR prevents DBD's centered Tab scoreboard footer
         // (which overlaps `map_intro_region`) from falsely firing `confirm_new_map_intro` and wiping Pablo!
+        if self
+            .deferred_title
+            .as_ref()
+            .is_some_and(|(frame, ..)| frame.captured_at.elapsed() > Duration::from_secs(2))
+        {
+            self.deferred_title = None;
+        }
         let allow_auto_map_intro = !ctx.menu_esc_bar && !ctx.lobby_play_bar;
         if !endgame_queued && allow_auto_map_intro {
             if let Some((frame, mode, selection, epoch)) = self.deferred_title.take() {
@@ -183,17 +194,22 @@ impl EngineState {
         if ctx.do_ocr
             && (ctx.force_ocr || (allow_auto_map_intro && !endgame_queued))
             && !map_queued
-            && self.deferred_title.is_none()
+            && (ctx.force_ocr || self.deferred_title.is_none())
         {
+            if ctx.force_ocr {
+                self.deferred_title = None;
+            }
             let roi = if ctx.force_ocr {
                 // Manual Ctrl+F8 must bypass cached ROIs so the live screen is always scanned.
-                let (x, y, w, h) = crate::map_overlay::map_intro_region(viewport.width, viewport.height);
-                self.capturer.capture_rect_fresh(viewport.x + x, viewport.y + y, w, h)
+                let (x, y, w, h) = crate::map_overlay::map_intro_region(vp.logical_w, vp.logical_h);
+                let (px, py, pw, ph) = vp.logical_to_phys_rect(x, y, w, h);
+                vp.normalize_roi_frame(self.capturer.capture_rect_fresh(px, py, pw, ph), x, y, w, h)
             } else if let Some(cached) = ctx.cached_map_roi.take() {
                 cached
             } else if !self.capturer.using_dxgi {
-                let (x, y, w, h) = crate::map_overlay::map_intro_region(viewport.width, viewport.height);
-                self.capturer.read_last_shadow_roi(viewport.x + x, viewport.y + y, w, h)
+                let (x, y, w, h) = crate::map_overlay::map_intro_region(vp.logical_w, vp.logical_h);
+                let (px, py, pw, ph) = vp.logical_to_phys_rect(x, y, w, h);
+                vp.normalize_roi_frame(self.capturer.read_last_shadow_roi(px, py, pw, ph), x, y, w, h)
             } else {
                 // Probe window crossed during the 16ms async flight; skip without blocking or
                 // advancing `last_title_probe` so the next HUD tick enqueues `map_roi` cleanly!
@@ -273,7 +289,7 @@ impl EngineState {
     pub(super) fn run_hex_scan(
         &mut self,
         tick: &TickInput,
-        viewport: WindowRect,
+        vp: GameViewport,
         paired_hex_right: &mut Option<Frame>,
     ) {
         // Keep scanning the right side if the left HUD detector briefly loses the team.
@@ -310,17 +326,26 @@ impl EngineState {
                     return;
                 }
                 let right = paired_hex_right.take().unwrap_or_else(|| {
-                    let width = hex_strip_width(viewport.width, viewport.height);
-                    self.capturer
-                        .capture_hud_strip(viewport.x + viewport.width - width, viewport.y, width, viewport.height)
+                    let width = hex_strip_width(vp.logical_w, vp.logical_h);
+                    let lx = vp.logical_w - width;
+                    let (px, py, pw, ph) = vp.logical_to_phys_rect(lx, 0, width, vp.logical_h);
+                    vp.normalize_roi_frame(
+                        self.capturer.capture_hud_strip(px, py, pw, ph),
+                        lx,
+                        0,
+                        width,
+                        vp.logical_h,
+                    )
                 });
+                let own_hex_logical = own_hex_rect
+                    .map(|r| vp.phys_rect_to_logical_screen(r.0, r.1, r.2, r.3));
                 let verified_hud = self.last_verified_hex_hud.is_some_and(|at| {
                     right.captured_at.max(at).duration_since(right.captured_at.min(at)) <= Duration::from_millis(300)
                 });
                 let queued = if usable_hex_strip(&right) && !self.hex_busy.swap(true, Ordering::AcqRel) {
                     if self
                         .hex_tx
-                        .try_send((revision, right, scale, recent, verified_hud, needs_name, own_hex_rect))
+                        .try_send((revision, right, scale, recent, verified_hud, needs_name, own_hex_logical))
                         .is_ok()
                     {
                         true

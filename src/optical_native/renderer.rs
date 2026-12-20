@@ -55,6 +55,7 @@ pub struct NativeOpticalRenderer {
     /// (eliminates 50-250ms wallpaper CPU re-decode stall on every Alt-Tab!).
     pub(super) cached_wallpaper: Option<(String, SharpBackdrop)>,
     pub(super) excluded_failed: bool,
+    pub(super) excluded_unsupported: bool,
     pub(super) last_layer_rects: Vec<(String, [i32; 4])>,
     pub(super) scratch_instances: Vec<SurfaceInstance>,
     pub(super) scratch_clusters: Vec<[f32; 4]>,
@@ -389,6 +390,7 @@ impl NativeOpticalRenderer {
             layer_cache: BTreeMap::new(),
             cached_wallpaper: None,
             excluded_failed: false,
+            excluded_unsupported: false,
             last_layer_rects: Vec::new(),
             scratch_instances: Vec::with_capacity(16),
             scratch_clusters: Vec::with_capacity(8),
@@ -751,7 +753,9 @@ impl NativeOpticalRenderer {
         // 1. Update capture exclusion BEFORE showing or changing capture source.
         // Check SetWindowDisplayAffinity Result: if WDA_EXCLUDEFROMCAPTURE fails, NEVER allow
         // SourceKind::Screen (prevents hall-of-mirrors self-capture feedback loop!).
-        if self.excluded != Some(scene.excluded) {
+        if self.excluded != Some(scene.excluded)
+            && !(scene.excluded && self.excluded_unsupported)
+        {
             if !scene.excluded {
                 self.layer_cache.retain(|_, layer| layer.kind != SourceKind::Screen);
             }
@@ -767,13 +771,17 @@ impl NativeOpticalRenderer {
                 Err(e) => {
                     crate::log_step(&format!("Native optical SetWindowDisplayAffinity({}): {e}", scene.excluded));
                     if scene.excluded {
+                        self.excluded_unsupported = true;
+                        self.excluded = Some(false);
                         self.excluded_failed = true;
                         self.layer_cache.retain(|_, layer| layer.kind != SourceKind::Screen);
                     }
                 }
             }
         }
-        if self.excluded_failed && scene.layers.iter().any(|l| l.kind == SourceKind::Screen) {
+        if (self.excluded_failed || self.excluded_unsupported)
+            && scene.layers.iter().any(|l| l.kind == SourceKind::Screen)
+        {
             return (None, None, false);
         }
 

@@ -8,8 +8,8 @@ impl DbdSuiteApp {
             ui,
             lang.t("Настройки и бинды", "Settings & Keybinds"),
             lang.t(
-                "Язык, оформление, масштаб интерфейса DBD, позиции оверлеев и горячие клавиши",
-                "Language, theme, DBD UI/HUD scale, overlay positions, and global hotkeys",
+                "Язык, оформление, разрешение игры, масштаб интерфейса DBD, позиции оверлеев и хоткеи",
+                "Language, theme, game resolution/viewport, DBD UI/HUD scale, overlay positions, and hotkeys",
             ),
         );
         self.ui_updates(ui);
@@ -267,6 +267,211 @@ impl DbdSuiteApp {
                     .size(11.5)
                     .color(palette.muted),
                 );
+            });
+
+            ui.add_space(12.0);
+            glass_section(ui, "resolution");
+            section_label(ui, lang.t("РАЗРЕШЕНИЕ И ОБЛАСТЬ ИГРЫ", "GAME RESOLUTION & VIEWPORT"));
+            surface_card(ui, |ui| {
+                let mut vp_changed = false;
+                let detected_win = s.last_dbd_window;
+                let live_vp = s.resolve_viewport(detected_win);
+                // Live readout bar showing detected DBD client window -> active viewport -> logical render size
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if let (Some(client), Some(vp)) = (detected_win, live_vp) {
+                        status_dot(ui, STATUS_OK);
+                        ui.label(text_medium(
+                            lang.t("Активная геометрия:", "Active Geometry:"),
+                            12.2,
+                            palette.text,
+                        ));
+                        ui.label(
+                            RichText::new(vp.summary_text(client))
+                                .monospace()
+                                .size(11.6)
+                                .color(palette.accent),
+                        );
+                    } else {
+                        status_dot(ui, STATUS_IDLE);
+                        let idle_msg = if lang.is_en() {
+                            format!(
+                                "DBD not detected · Mode: {}",
+                                s.cfg.game_viewport_mode.short_label(lang)
+                            )
+                        } else {
+                            format!(
+                                "DBD не запущен · Режим: {}",
+                                s.cfg.game_viewport_mode.short_label(lang)
+                            )
+                        };
+                        ui.label(RichText::new(idle_msg).size(12.0).color(palette.muted));
+                    }
+                });
+                row_divider(ui);
+
+                ui.label(text_medium(
+                    lang.t("Режим соотношения сторон и полос", "Aspect Ratio & Black-Bar Mode"),
+                    13.2,
+                    palette.text,
+                ));
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    const MODES: [GameViewportMode; 5] = [
+                        GameViewportMode::Auto,
+                        GameViewportMode::Force16x9Bars,
+                        GameViewportMode::NativeFull,
+                        GameViewportMode::Stretched,
+                        GameViewportMode::Custom,
+                    ];
+                    for mode in MODES {
+                        let selected = s.cfg.game_viewport_mode == mode;
+                        let resp = filter_chip(ui, selected, mode.short_label(lang))
+                            .on_hover_text(mode.description(lang));
+                        if resp.clicked() && !selected {
+                            s.cfg.game_viewport_mode = mode;
+                            vp_changed = true;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(s.cfg.game_viewport_mode.description(lang))
+                        .size(11.5)
+                        .color(palette.muted),
+                );
+
+                if s.cfg.game_viewport_mode == GameViewportMode::Custom {
+                    row_divider(ui);
+                    setting_row(
+                        ui,
+                        lang.t("Активная область внутри окна DBD", "Active Crop Area Inside DBD Window"),
+                        Some(lang.t(
+                            "Смещение X, Y и размер W × H (0 = до края окна). Для 1920×1200 с полосами 16:9: X=0, Y=60, W=1920, H=1080",
+                            "Offset X, Y and size W × H (0 = full remaining edge). For 1920×1200 with 16:9 bars: X=0, Y=60, W=1920, H=1080",
+                        )),
+                        None,
+                        |ui| {
+                            if secondary_button(ui, lang.t("Сброс", "Reset"), Vec2::new(0.0, 24.0)).clicked() {
+                                s.cfg.game_crop_x = 0;
+                                s.cfg.game_crop_y = 0;
+                                s.cfg.game_crop_w = 0;
+                                s.cfg.game_crop_h = 0;
+                                vp_changed = true;
+                            }
+                            if secondary_button(ui, lang.t("Авто 16:9", "Auto 16:9"), Vec2::new(0.0, 24.0))
+                                .on_hover_text(lang.t(
+                                    "Заполнить центрированную область 16:9 для текущего окна DBD",
+                                    "Fill centered 16:9 area for the detected DBD window",
+                                ))
+                                .clicked()
+                            {
+                                let base = detected_win.unwrap_or(WindowRect {
+                                    x: 0,
+                                    y: 0,
+                                    width: 1920,
+                                    height: 1200,
+                                    hwnd: 0,
+                                    pid: 0,
+                                });
+                                let c169 = centered_16x9_rect(base);
+                                s.cfg.game_crop_x = (c169.x - base.x).max(0);
+                                s.cfg.game_crop_y = (c169.y - base.y).max(0);
+                                s.cfg.game_crop_w = c169.width;
+                                s.cfg.game_crop_h = c169.height;
+                                vp_changed = true;
+                            }
+                        },
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                        ui.label(RichText::new("X:").size(12.0).color(palette.secondary));
+                        if ui.add_sized([62.0, 24.0], egui::DragValue::new(&mut s.cfg.game_crop_x).range(0..=7680).suffix(" px")).changed() {
+                            vp_changed = true;
+                        }
+                        ui.label(RichText::new("Y:").size(12.0).color(palette.secondary));
+                        if ui.add_sized([62.0, 24.0], egui::DragValue::new(&mut s.cfg.game_crop_y).range(0..=4320).suffix(" px")).changed() {
+                            vp_changed = true;
+                        }
+                        ui.label(RichText::new("W:").size(12.0).color(palette.secondary));
+                        if ui.add_sized([68.0, 24.0], egui::DragValue::new(&mut s.cfg.game_crop_w).range(0..=7680).suffix(" px")).changed() {
+                            vp_changed = true;
+                        }
+                        ui.label(RichText::new("H:").size(12.0).color(palette.secondary));
+                        if ui.add_sized([68.0, 24.0], egui::DragValue::new(&mut s.cfg.game_crop_h).range(0..=4320).suffix(" px")).changed() {
+                            vp_changed = true;
+                        }
+                    });
+                    row_divider(ui);
+                    if setting_toggle_row(
+                        ui,
+                        lang.t("Растянутое разрешение внутри области", "Stretched Resolution Inside Crop"),
+                        Some(lang.t(
+                            "Включите, если внутри заданной области игра дополнительно растянута (например 4:3 поверх 16:9)",
+                            "Enable if the game is additionally stretched inside the cropped region (e.g. 4:3 stretched inside 16:9)",
+                        )),
+                        None,
+                        &mut s.cfg.game_custom_stretch,
+                    ) {
+                        vp_changed = true;
+                    }
+                }
+
+                let show_render_res = s.cfg.game_viewport_mode == GameViewportMode::Stretched
+                    || (s.cfg.game_viewport_mode == GameViewportMode::Custom && s.cfg.game_custom_stretch);
+                if show_render_res {
+                    row_divider(ui);
+                    setting_row(
+                        ui,
+                        lang.t("Внутреннее разрешение игры (W × H)", "In-Game Render Resolution (W × H)"),
+                        Some(lang.t(
+                            "Укажите разрешение, которое выставлено в DBD / драйвере (например 1440×1080, 1280×960, 1024×768, 1280×1024)",
+                            "Enter the resolution set in DBD / GPU driver (e.g. 1440×1080, 1280×960, 1024×768, 1280×1024)",
+                        )),
+                        None,
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if ui.add_sized([70.0, 24.0], egui::DragValue::new(&mut s.cfg.game_render_height).range(480..=4320)).changed() {
+                                vp_changed = true;
+                            }
+                            ui.label(RichText::new("×").size(13.0).color(palette.muted));
+                            if ui.add_sized([70.0, 24.0], egui::DragValue::new(&mut s.cfg.game_render_width).range(640..=7680)).changed() {
+                                vp_changed = true;
+                            }
+                        },
+                    );
+                    ui.add_space(6.0);
+                    const RES_PRESETS: &[(&str, i32, i32)] = &[
+                        ("1920×1080 (16:9)", 1920, 1080),
+                        ("1920×1200 (16:10)", 1920, 1200),
+                        ("1440×1080 (4:3)", 1440, 1080),
+                        ("1280×960 (4:3)", 1280, 960),
+                        ("1024×768 (4:3)", 1024, 768),
+                        ("1600×1200 (4:3)", 1600, 1200),
+                        ("1280×1024 (5:4)", 1280, 1024),
+                        ("1600×1080", 1600, 1080),
+                    ];
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        for &(label, pw, ph) in RES_PRESETS {
+                            let selected = s.cfg.game_render_width == pw && s.cfg.game_render_height == ph;
+                            if filter_chip(ui, selected, label).clicked() && !selected {
+                                s.cfg.game_render_width = pw;
+                                s.cfg.game_render_height = ph;
+                                vp_changed = true;
+                            }
+                        }
+                    });
+                }
+
+                if vp_changed {
+                    s.cfg.fix();
+                    s.hud_view = None;
+                    s.invalidate_vision();
+                    changed = true;
+                }
             });
 
             ui.add_space(14.0);

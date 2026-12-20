@@ -222,6 +222,6 @@ pub(crate) use detector::WebLayout;
 pub use planner::choose_next_node;
 #[cfg(test)]
 pub use planner::choose_next_node_ex;
-pub use preview::render_bloodweb_preview_lang;
+pub use preview::{project_scan_to_viewport, render_bloodweb_preview_lang};
 #[cfg(test)]
 pub use preview::render_bloodweb_preview;

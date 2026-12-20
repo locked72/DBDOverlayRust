@@ -47,6 +47,62 @@ pub enum StreakPortraitSet {
     Classic,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameViewportMode {
+    /// Forces a centered 16:9 active viewport inside the DBD window (0 ms, immune to overlays in bars).
+    Force16x9Bars,
+    /// Uses the full DBD window without bar cropping (native 16:10 / 4:3 / 5:4 / 21:9).
+    NativeFull,
+    /// Stretched custom resolution (e.g. 1440×1080, 1280×960, 1024×768, 1280×1024, 1600×1080):
+    /// un-stretches captured frames to square-pixel logical resolution for all detectors & Bloodweb.
+    Stretched,
+    /// Manual active viewport crop (`X, Y, W, H` inside the DBD client window), with optional stretch.
+    Custom,
+    /// Automatically crops centered 16:9 black bars (e.g. 1920×1200, 21:9, letterboxed 4:3)
+    /// while masking our own overlays and resisting dark loading screens.
+    #[default]
+    #[serde(other)]
+    Auto,
+}
+
+impl GameViewportMode {
+    pub fn short_label(self, lang: UiLang) -> &'static str {
+        match self {
+            Self::Auto => lang.t("Авто", "Auto"),
+            Self::Force16x9Bars => lang.t("16:9 полосы", "16:9 Bars"),
+            Self::NativeFull => lang.t("Весь экран", "Native Full"),
+            Self::Stretched => lang.t("Растянутое", "Stretched"),
+            Self::Custom => lang.t("Своё", "Custom"),
+        }
+    }
+
+    pub fn description(self, lang: UiLang) -> &'static str {
+        match self {
+            Self::Auto => lang.t(
+                "Автоматически обрезает чёрные полосы 16:9 (1920×1200, 2560×1600, 21:9, 4:3) и игнорирует оверлеи в полосах",
+                "Automatically detects centered 16:9 black bars (1920×1200, 2560×1600, 21:9, 4:3) while ignoring overlays in bars",
+            ),
+            Self::Force16x9Bars => lang.t(
+                "Всегда использует центрированную область 16:9 внутри окна DBD (например 1920×1080 внутри 1920×1200 с полосами по 60px)",
+                "Always uses the centered 16:9 area inside the DBD window (e.g. 1920×1080 inside 1920×1200 with 60px bars)",
+            ),
+            Self::NativeFull => lang.t(
+                "Использует всё окно DBD без обрезки полос (для нативных 16:10, 4:3, 5:4 или 21:9 без чёрных полос)",
+                "Uses the entire DBD client window without cropping bars (for native 16:10, 4:3, 5:4, or 21:9 without black bars)",
+            ),
+            Self::Stretched => lang.t(
+                "Для растянутых разрешений (4:3, 5:4, 1600×1080 и любых других): возвращает кадрам правильные пропорции для всех детекторов и Bloodweb",
+                "For stretched resolutions (4:3, 5:4, 1600×1080, or custom): restores square-pixel aspect ratio for all detectors and Bloodweb",
+            ),
+            Self::Custom => lang.t(
+                "Ручная область игры (X, Y, W, H внутри окна DBD) и опциональное внутреннее разрешение при растяжке",
+                "Manual active game area (X, Y, W, H inside the DBD window) with optional stretched internal resolution",
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HexFontStyle {

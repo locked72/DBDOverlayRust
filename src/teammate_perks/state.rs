@@ -126,6 +126,10 @@ impl TeammatePerksState {
         self.status = "Очищено — нажмите Tab в матче за выжившего".into();
     }
 
+    pub fn is_demo(&self) -> bool {
+        self.is_demo
+    }
+
     pub fn has_match_perks(&self) -> bool {
         !self.pending_rows.is_empty() || (!self.is_demo && self.any_assigned())
     }
@@ -353,14 +357,14 @@ impl TeammatePerksState {
         if self.all_teammates_assigned() {
             return false;
         }
-        let k = (frame.height as f32 / REF_H) * (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15);
+        let k = frame.ui_ref_scale() * (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15);
         let px = (HUD_PORTRAIT_X * k).round() as i32;
         let pr = (HUD_PORTRAIT_R * k).round().max(12.0) as i32;
         for slot in 0..4 {
             if occluded[slot] {
                 continue;
             }
-            let py = hud_y_px(HUD_PORTRAIT_Y[slot], frame.height as f32, hud_scale_pct).round() as i32;
+            let py = frame.hud_y_px(HUD_PORTRAIT_Y[slot], hud_scale_pct).round() as i32;
             if let Some(feat) = PortraitFeature::extract_portrait(frame, px, py, pr, true) {
                 let looks = &mut self.hud_portraits[slot];
                 if let Some(existing) = looks.iter().position(|p| p.similarity(&feat) >= 0.95) {
@@ -503,8 +507,12 @@ impl TeammatePerksState {
             };
         }
 
-        let prev_assigned_perks = self.hud_summary().0;
-        let prev_assigned_teammates = self.hud_summary().1;
+        let (prev_assigned_perks, prev_assigned_teammates) = if self.is_demo {
+            (0, 0)
+        } else {
+            let summary = self.hud_summary();
+            (summary.0, summary.1)
+        };
         let has_name_override = rows.iter().any(|r| r.name_slot.is_some());
 
         let retained: Vec<_> = rows.iter().map(|current| {
@@ -553,6 +561,7 @@ impl TeammatePerksState {
         let backup_complete = self.last_tab_read_complete;
         let backup_unresolved = self.unresolved_rows;
         let backup_status = self.status.clone();
+        let backup_is_demo = self.is_demo;
 
         let all_four_perks = rows.len() == 3 && rows.iter().all(|row| row.tiles.iter().all(Option::is_some));
         self.pending_rows = rows;
@@ -568,6 +577,7 @@ impl TeammatePerksState {
             self.last_tab_read_complete = backup_complete;
             self.unresolved_rows = backup_unresolved;
             self.status = backup_status;
+            self.is_demo = backup_is_demo;
             let (assigned_perks, assigned_teammates, hud_known_slots) = self.hud_summary();
             return TabApplySummary {
                 changed: false,

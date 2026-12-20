@@ -55,6 +55,23 @@ pub(super) fn roi_diff_signature(frame: &Frame) -> u64 {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct GameGeomKey {
+    pub(super) client: WindowRect,
+    pub(super) dpi: u32,
+    pub(super) hud_scale_pct: i32,
+    pub(super) ui_scale_pct: i32,
+    pub(super) map_ocr_lang_mode: i32,
+    pub(super) viewport_mode: GameViewportMode,
+    pub(super) render_w: i32,
+    pub(super) render_h: i32,
+    pub(super) crop_x: i32,
+    pub(super) crop_y: i32,
+    pub(super) crop_w: i32,
+    pub(super) crop_h: i32,
+    pub(super) custom_stretch: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum AsyncHudMode {
     PabloOnly,
     FullHud,
@@ -96,7 +113,7 @@ pub(super) struct EngineState {
     pub(super) hotkeys: HotkeyPoller,
     pub(super) cached_hotkeys: HashMap<String, String>,
     pub(super) last_alt_down_at: Option<Instant>,
-    pub(super) last_cross_inputs: Option<(Option<WindowRect>, isize)>,
+    pub(super) last_cross_inputs: Option<(Option<WindowRect>, isize, u64)>,
     pub(super) no_dbd_since: Option<Instant>,
     pub(super) idle_capture_released: bool,
     pub(super) dbd_fg_lost_at: Option<Instant>,
@@ -106,7 +123,7 @@ pub(super) struct EngineState {
     pub(super) prev_dbd_fg: bool,
     pub(super) prev_dbd_fg_for_overlays: bool,
     pub(super) prev_ui_visible: bool,
-    pub(super) prev_game_rect: Option<(WindowRect, u32, i32, i32, i32)>,
+    pub(super) prev_game_rect: Option<GameGeomKey>,
     pub(super) previous_game: Option<WindowRect>,
     pub(super) prev_cross_bounds: (i32, i32, i32, i32),
     pub(super) unfocused_since: Option<Instant>,
@@ -124,6 +141,7 @@ pub(super) struct EngineState {
     pub(super) seen_tab_revision: Option<TabRevision>,
     pub(super) next_view_probe: Instant,
     pub(super) view_probe_stable: u8,
+    pub(super) view_probe_clear_streak: u8,
 
     // Bloodweb preview coordination
     pub(super) preview_pending: bool,
@@ -137,7 +155,7 @@ pub(super) struct EngineState {
     // Periodic HUD / Pablo / DS / Teammate Perks state
     pub(super) last_hud_scan: Instant,
     pub(super) last_full_hud_scan: Instant,
-    pub(super) hud_async_inflight: Option<(WindowRect, Instant, AsyncHudMode)>,
+    pub(super) hud_async_inflight: Option<(GameViewport, Instant, AsyncHudMode)>,
     pub(super) fast_retry_used: bool,
     pub(super) prev_menu_esc_bar: bool,
     pub(super) last_pablo_frame_at: Option<Instant>,
@@ -251,6 +269,7 @@ impl EngineState {
             seen_tab_revision: None,
             next_view_probe: now,
             view_probe_stable: 0,
+            view_probe_clear_streak: 0,
             preview_pending: false,
             preview_generation: 0,
             preview_client: None,

@@ -17,7 +17,11 @@ impl BloodwebDetector {
         if !frame.is_valid() {
             return None;
         }
-        let view = frame.clone().into_game_view();
+        let view = if frame.viewport_size.is_some() {
+            frame.clone()
+        } else {
+            frame.clone().into_game_view()
+        };
         let dx = view.origin_x - frame.origin_x;
         let dy = view.origin_y - frame.origin_y;
         let frame = &view;

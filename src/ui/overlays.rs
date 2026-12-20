@@ -145,13 +145,15 @@ pub(in crate::ui) fn push_ds(
             && !s.match_state.hud_absent_for(MatchState::ESC_HUD_GRACE, now)
             && !s.ds.hud_hidden_for(MatchState::ESC_HUD_GRACE)
             && s.ds.has_visible_state();
-        if !edit && !studio && !hud_live && !active_grace {
+        let manual_or_demo = s.ds.is_manual_or_demo_active();
+        if !edit && !studio && !hud_live && !active_grace && !manual_or_demo {
             return None;
         }
-        crate::ds_tracker::render_ds_overlay_ex(
+        let active_vp = s.resolve_viewport(game);
+        crate::ds_tracker::render_ds_overlay_vp(
             &s.cfg,
             &ds_disp,
-            s.hud_window(game),
+            active_vp,
             eff_hud_scale,
             edit_ds,
             always_show_ds,
@@ -168,22 +170,27 @@ pub(in crate::ui) fn push_ds(
             );
         }
         if perks_visible && (s.cfg.tp_enabled || studio) && s.cfg.ds_position_mode != 2 {
+            let active_vp = s.resolve_viewport(game);
             let tp_enabled_eff = s.cfg.tp_enabled || s.cfg.teammate_perks.enabled || studio;
-            let tp_edit_eff = s.cfg.edit_mode || (studio && !s.cfg.tp_enabled);
-            let tp_bounds = crate::teammate_perks::teammate_perks_bounds_ex(
+            let tp_edit_eff = s.cfg.edit_mode || studio;
+            let tp_bounds = crate::teammate_perks::teammate_perks_bounds_vp(
                 &s.cfg,
                 &s.tp,
-                s.hud_window(game),
+                active_vp,
                 eff_hud_scale,
                 tp_enabled_eff,
                 tp_edit_eff,
             );
             if let Some((px, py, pw, ph)) = tp_bounds {
-                let (gx, _, gw, sh) = game_bounds(s.hud_window(game));
-                let hud_k = (sh as f32 / 1080.0) * (eff_hud_scale as f32 / 100.0).clamp(0.65, 1.15);
-                let portrait_x0 = gx + (84.0 * hud_k).round() as i32;
-                let portrait_x1 = gx + (174.0 * hud_k).round() as i32;
-                let right_of_names = gx + (crate::ds_tracker::REF_RIGHT_X * hud_k).round() as i32;
+                let (gx, _, gw, sh) = game_bounds(active_vp.map(|v| v.phys));
+                let (lw, lh) = active_vp.map_or((gw, sh), |v| (v.logical_w, v.logical_h));
+                let sx = gw.max(1) as f32 / lw.max(1) as f32;
+                let hud_kx = crate::cv_util::ui_ref_scale(lw as f32, lh as f32)
+                    * (eff_hud_scale as f32 / 100.0).clamp(0.65, 1.15)
+                    * sx;
+                let portrait_x0 = gx + (84.0 * hud_kx).round() as i32;
+                let portrait_x1 = gx + (174.0 * hud_kx).round() as i32;
+                let right_of_names = gx + (crate::ds_tracker::REF_RIGHT_X * hud_kx).round() as i32;
                 let (dw, dh) = (pm.width() as i32, pm.height() as i32);
                 let mut right = px + pw as i32 + 8;
                 // Never shove DS onto the survivor portrait column (`x = 84..174`): jump past portraits+names instead!
@@ -318,6 +325,7 @@ pub(in crate::ui) fn push_teammate_perks(
     let now = Instant::now();
     let hud_gone = !edit
         && !studio
+        && !s.tp.is_demo()
         && (s.match_state.is_confirmed_lobby()
             || s.match_state.hud_absent_for(MatchState::ESC_HUD_GRACE, now));
     if !allow_vis || hud_gone || !(s.cfg.tp_enabled || studio) {
@@ -337,7 +345,7 @@ pub(in crate::ui) fn push_teammate_perks(
         return tp_rects_update;
     }
 
-    let active_game = s.hud_window(game);
+    let active_vp = s.resolve_viewport(game);
     let tp_enabled_eff = s.cfg.tp_enabled || s.cfg.teammate_perks.enabled || studio;
     let tp_edit_eff = s.cfg.edit_mode || studio;
     let key = TpRenderKey {
@@ -351,7 +359,7 @@ pub(in crate::ui) fn push_teammate_perks(
         size_mode: s.cfg.tp_size_mode,
         position_mode: s.cfg.tp_position_mode,
         pos: (s.cfg.teammate_perks.x, s.cfg.teammate_perks.y, s.cfg.teammate_perks.scale),
-        game: active_game,
+        game: active_vp,
         desktop: virtual_screen_bounds(),
         hud_scale: eff_hud_scale,
         excl: s.cfg.exclude_from_capture,
@@ -359,10 +367,10 @@ pub(in crate::ui) fn push_teammate_perks(
     };
     if caches.tp_render_cache.as_ref().is_none_or(|(cached, _)| *cached != key) {
         let (rendered, surfaces) = crate::glass_scene::collect_optical(optical, || {
-            crate::teammate_perks::render_teammate_perks_overlay_ex(
+            crate::teammate_perks::render_teammate_perks_overlay_vp(
                 &s.cfg,
                 &s.tp,
-                active_game,
+                active_vp,
                 eff_hud_scale,
                 tp_enabled_eff,
                 tp_edit_eff,
@@ -424,7 +432,7 @@ pub(in crate::ui) fn push_map_overlay(
     host: &OverlayHost,
     allow_vis: bool,
     active_game: Option<WindowRect>,
-) {
+) -> Option<ScreenRect> {
     let studio = s.layout_studio_mode;
     let edit = s.any_edit_mode();
     let optical = s.optical_active();
@@ -464,6 +472,7 @@ pub(in crate::ui) fn push_map_overlay(
             caches.map_render_cache = Some((key, Arc::new(pixmap), x, y, surfaces));
         }
         let (_, pm, x, y, surfaces) = caches.map_render_cache.as_ref().expect("just rendered the map");
+        let rect = (!excl).then_some((*x, *y, pm.width() as i32, pm.height() as i32));
         host.push(OverlayUpdate {
             id: OverlayId::Map,
             visible: true,
@@ -474,9 +483,11 @@ pub(in crate::ui) fn push_map_overlay(
             exclude_from_capture: excl,
             surfaces: surfaces.clone(), pixmap: Some(Arc::clone(pm)),
         });
+        rect
     } else {
         caches.map_render_cache = None;
         host.push(OverlayUpdate { id: OverlayId::Map, visible: false, x: 0, y: 0, opacity: 255, edit_mode: edit, exclude_from_capture: excl, surfaces: Vec::new(), pixmap: None });
+        None
     }
 }
 
@@ -493,7 +504,7 @@ pub(in crate::ui) fn push_all_overlays(
     {
         shared.write_or_recover().overlays_dirty = false;
     }
-    let (ds_rects_upd, ds_expired_mask, tp_rects_upd, hex_rect_upd, cross_bounds_upd) = {
+    let (ds_rects_upd, ds_expired_mask, tp_rects_upd, hex_rect_upd, bar_rects_upd, cross_bounds_upd) = {
         let s = shared.read_or_recover();
         let studio = s.layout_studio_mode;
         let edit = s.any_edit_mode();
@@ -597,20 +608,35 @@ pub(in crate::ui) fn push_all_overlays(
         };
         let hex_rect_upd = (hex_rect_now != s.hex_overlay_rect).then_some(hex_rect_now);
 
+        let mut bar_rects: Vec<ScreenRect> = Vec::with_capacity(4);
         if allow_vis && (s.cfg.timer.enabled || studio) {
-            host.push(timer_overlay_update(&s, game));
+            let upd = timer_overlay_update(&s, game);
+            if !excl {
+                if let Some(pm) = upd.pixmap.as_ref() {
+                    bar_rects.push((upd.x, upd.y, pm.width() as i32, pm.height() as i32));
+                }
+            }
+            host.push(upd);
         } else {
             host.push(OverlayUpdate { id: OverlayId::Timer, visible: false, x: 0, y: 0, opacity: 255, edit_mode: edit, exclude_from_capture: excl, surfaces: Vec::new(), pixmap: None });
         }
 
         if allow_vis && (s.cfg.chase_timer.enabled || studio) {
-            host.push(pablo_overlay_update(&s, game));
+            let upd = pablo_overlay_update(&s, game);
+            if !excl {
+                if let Some(pm) = upd.pixmap.as_ref() {
+                    bar_rects.push((upd.x, upd.y, pm.width() as i32, pm.height() as i32));
+                }
+            }
+            host.push(upd);
         } else {
             host.push(OverlayUpdate { id: OverlayId::ChaseTimer, visible: false, x: 0, y: 0, opacity: 255, edit_mode: edit, exclude_from_capture: excl, surfaces: Vec::new(), pixmap: None });
         }
 
         let perks_vis = !tab_hides_perks || studio;
-        push_map_overlay(&s, caches, host, allow_vis, active_game);
+        if let Some(mrect) = push_map_overlay(&s, caches, host, allow_vis, active_game) {
+            bar_rects.push(mrect);
+        }
         let (ds_rects_upd, ds_expired_mask) = push_ds(&s, caches, host, allow_vis && perks_vis, game, perks_vis);
         let tp_rects_upd = push_teammate_perks(&s, caches, host, allow_vis && perks_vis, game);
 
@@ -660,6 +686,9 @@ pub(in crate::ui) fn push_all_overlays(
                 caches.streak_render_cache = Some((skey, Arc::new(image), x, y, surfaces));
             }
             let (_, pm, sx, sy, surfaces) = caches.streak_render_cache.as_ref().unwrap();
+            if !excl {
+                bar_rects.push((*sx, *sy, pm.width() as i32, pm.height() as i32));
+            }
             host.push(OverlayUpdate {
                 id: OverlayId::Streak,
                 visible: true,
@@ -738,9 +767,16 @@ pub(in crate::ui) fn push_all_overlays(
         } else {
             host.push(OverlayUpdate { id: OverlayId::BloodwebPreview, visible: false, x: 0, y: 0, opacity: 255, edit_mode: false, exclude_from_capture: true, surfaces: Vec::new(), pixmap: None });
         }
-        (ds_rects_upd, ds_expired_mask, tp_rects_upd, hex_rect_upd, cross_bounds_upd)
+        let bar_rects_upd = (bar_rects != s.bar_overlay_rects).then_some(bar_rects);
+        (ds_rects_upd, ds_expired_mask, tp_rects_upd, hex_rect_upd, bar_rects_upd, cross_bounds_upd)
     };
-    if ds_rects_upd.is_some() || ds_expired_mask != 0 || tp_rects_upd.is_some() || hex_rect_upd.is_some() || cross_bounds_upd.is_some() {
+    if ds_rects_upd.is_some()
+        || ds_expired_mask != 0
+        || tp_rects_upd.is_some()
+        || hex_rect_upd.is_some()
+        || bar_rects_upd.is_some()
+        || cross_bounds_upd.is_some()
+    {
         let mut s = shared.write_or_recover();
         if let Some(rects) = ds_rects_upd {
             s.ds_overlay_rects = rects;
@@ -753,6 +789,9 @@ pub(in crate::ui) fn push_all_overlays(
         }
         if let Some(rect) = hex_rect_upd {
             s.hex_overlay_rect = rect;
+        }
+        if let Some(rects) = bar_rects_upd {
+            s.bar_overlay_rects = rects;
         }
         if let Some(bounds) = cross_bounds_upd {
             s.crosshair_bounds = bounds;

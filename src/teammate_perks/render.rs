@@ -69,22 +69,22 @@ pub(super) struct PerksLayout {
     pub(super) step_y: f32,
 }
 
-pub fn teammate_perks_bounds_ex(
+pub fn teammate_perks_bounds_vp(
     cfg: &Config,
     state: &TeammatePerksState,
-    game: Option<crate::capture::WindowRect>,
+    vp: Option<crate::capture::GameViewport>,
     hud_scale_pct: i32,
     enabled_override: bool,
     edit_override: bool,
 ) -> Option<(i32, i32, u32, u32)> {
-    let layout = teammate_perks_layout_ex(cfg, state, game, hud_scale_pct, enabled_override, edit_override)?;
+    let layout = teammate_perks_layout_vp(cfg, state, vp, hud_scale_pct, enabled_override, edit_override)?;
     Some((layout.x, layout.y, layout.width, layout.height))
 }
 
-pub(super) fn teammate_perks_layout_ex(
+pub(super) fn teammate_perks_layout_vp(
     cfg: &Config,
     state: &TeammatePerksState,
-    game: Option<crate::capture::WindowRect>,
+    vp: Option<crate::capture::GameViewport>,
     hud_scale_pct: i32,
     enabled_override: bool,
     edit_override: bool,
@@ -92,37 +92,45 @@ pub(super) fn teammate_perks_layout_ex(
     if !enabled_override || !(state.any_assigned() || edit_override) {
         return None;
     }
-    let (gx, gy, sh) = game.map(|w| (w.x, w.y, w.height))
-        .unwrap_or_else(|| (0, 0, crate::capture::primary_screen_size().1));
+    let (gx, gy, gw, sh, lw, lh) = if let Some(v) = vp {
+        (v.phys.x, v.phys.y, v.phys.width, v.phys.height, v.logical_w, v.logical_h)
+    } else {
+        let (pw, ph) = crate::capture::primary_screen_size();
+        (0, 0, pw, ph, pw, ph)
+    };
     let (vx, vy, vw, vh) = crate::capture::virtual_screen_bounds();
-    let k = (sh as f32 / REF_H) * (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15);
+    let sx = gw.max(1) as f32 / lw.max(1) as f32;
+    let sy = sh.max(1) as f32 / lh.max(1) as f32;
+    let res_k = crate::cv_util::ui_ref_scale(lw as f32, lh as f32);
+    let hud_s = (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15);
+    let k = res_k * hud_s * sy;
+    let kx = res_k * hud_s * sx;
     let pitch = 88.5 * k;
     let horizontal_mode = cfg.tp_layout_mode == 0;
 
     let size = cfg.tp_size_mode.clamp(0, 2) as usize;
     let (diamond, stack_x, stack_y) = perk_layout_metrics(horizontal_mode, size, k);
+    let slot1_y = crate::cv_util::hud_y_px_for_size(HUD_PORTRAIT_Y[1], lw as f32, lh as f32, hud_scale_pct) * sy;
 
     let (cluster_w, total_h, def_x, def_y) = if horizontal_mode {
         let step_x = diamond + 4.0 * k;
         let cw = (step_x * 3.0 + diamond + 14.0).ceil() as u32;
         let th = (pitch * 2.0 + diamond + 16.0).ceil() as u32;
-        let dx = if cfg.tp_position_mode == 1 || cw as f32 > (HUD_PORTRAIT_X - 42.0) * k {
-            (HUD_RIGHT_X * k).round() as i32
+        let dx = if cfg.tp_position_mode == 1 || cw as f32 > (HUD_PORTRAIT_X - 42.0) * kx {
+            (HUD_RIGHT_X * kx).round() as i32
         } else {
-            ((HUD_PORTRAIT_X - 42.0) * k - cw as f32).round().max(4.0) as i32
+            ((HUD_PORTRAIT_X - 42.0) * kx - cw as f32).round().max(4.0) as i32
         };
-        let slot1_y = hud_y_px(HUD_PORTRAIT_Y[1], sh as f32, hud_scale_pct);
         let dy = (slot1_y - diamond * 0.5 - 8.0).round().max(2.0) as i32;
         (cw, th, dx, dy)
     } else {
         let cw = (stack_x * 2.0 + diamond + 10.0).ceil() as u32;
         let th = (pitch * 2.0 + stack_y * 2.0 + diamond + 14.0).ceil() as u32;
         let dx = if cfg.tp_position_mode == 1 {
-            (HUD_RIGHT_X * k).round() as i32
+            (HUD_RIGHT_X * kx).round() as i32
         } else {
-            (HUD_CLUSTER_X * k - cw as f32 * 0.5).round().max(2.0) as i32
+            (HUD_CLUSTER_X * kx - cw as f32 * 0.5).round().max(2.0) as i32
         };
-        let slot1_y = hud_y_px(HUD_PORTRAIT_Y[1], sh as f32, hud_scale_pct);
         let dy = (slot1_y - (stack_y + diamond * 0.5 + 7.0)).round().max(2.0) as i32;
         (cw, th, dx, dy)
     };
@@ -155,6 +163,7 @@ pub fn render_teammate_perks_overlay(
 }
 
 /// Zero-clone variant of `render_teammate_perks_overlay` taking explicit HUD scale / enable / edit overrides.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn render_teammate_perks_overlay_ex(
     cfg: &Config,
     state: &TeammatePerksState,
@@ -163,9 +172,28 @@ pub fn render_teammate_perks_overlay_ex(
     enabled_override: bool,
     edit_override: bool,
 ) -> Option<(Pixmap, i32, i32)> {
+    render_teammate_perks_overlay_vp(
+        cfg,
+        state,
+        game.map(crate::capture::GameViewport::unstretched),
+        hud_scale_pct,
+        enabled_override,
+        edit_override,
+    )
+}
+
+/// Viewport-aware Teammate Perks overlay renderer supporting 16:9, 16:10 letterboxed, native 4:3/5:4, and stretched resolutions.
+pub fn render_teammate_perks_overlay_vp(
+    cfg: &Config,
+    state: &TeammatePerksState,
+    vp: Option<crate::capture::GameViewport>,
+    hud_scale_pct: i32,
+    enabled_override: bool,
+    edit_override: bool,
+) -> Option<(Pixmap, i32, i32)> {
     let PerksLayout { x: ox, y: oy, width: cluster_w, height: total_h,
         scale: k, pitch, diamond, step_x: stack_x, step_y: stack_y } =
-        teammate_perks_layout_ex(cfg, state, game, hud_scale_pct, enabled_override, edit_override)?;
+        teammate_perks_layout_vp(cfg, state, vp, hud_scale_pct, enabled_override, edit_override)?;
     let horizontal_mode = cfg.tp_layout_mode == 0;
     let mut pm = Pixmap::new(cluster_w.max(16), total_h.max(16))?;
 

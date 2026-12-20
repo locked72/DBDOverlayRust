@@ -76,6 +76,7 @@ impl Default for DsSlotDisplay {
     }
 }
 
+#[cfg(test)]
 pub const REF_HEIGHT: f32 = crate::cv_util::REF_HUD_H;
 pub const REF_PORTRAIT_X: f32 = crate::cv_util::HUD_PORTRAIT_X;
 pub const REF_PORTRAIT_Y: [f32; 4] = crate::cv_util::HUD_PORTRAIT_Y;
@@ -127,6 +128,7 @@ pub struct DsTracker {
     pub(super) last_score: [f32; 4],
     pub(super) hud_hidden_since: Option<Instant>,
     pub(super) suppress_unhook_until: Option<Instant>,
+    pub(super) manual_or_demo: bool,
     pub(super) duration_sec: i32,
     pub hud_visible: bool,
     pub any_down_for_1v1: bool,
@@ -154,6 +156,7 @@ impl DsTracker {
             last_score: [0.0; 4],
             hud_hidden_since: None,
             suppress_unhook_until: None,
+            manual_or_demo: false,
             duration_sec: 60,
             hud_visible: false,
             any_down_for_1v1: false,
@@ -184,6 +187,7 @@ impl DsTracker {
         self.last_score = [0.0; 4];
         self.hud_hidden_since = None;
         self.suppress_unhook_until = None;
+        self.manual_or_demo = false;
         self.hud_visible = false;
         self.any_down_for_1v1 = false;
         self.any_new_down_for_1v1 = false;
@@ -214,6 +218,14 @@ impl DsTracker {
             self.ds_used[slot] = false;
             self.started_at[slot] = Some(Instant::now());
             self.stable[slot] = Some(SurvivorHudStatus::Other);
+            self.manual_or_demo = false;
+        }
+    }
+
+    pub fn trigger_manual_preview(&mut self, slot: usize) {
+        self.trigger_manual(slot);
+        if slot < 4 {
+            self.manual_or_demo = true;
         }
     }
 
@@ -223,6 +235,7 @@ impl DsTracker {
                 self.clear_slot_ds(slot);
                 self.ds_used[slot] = false;
             }
+            self.manual_or_demo = false;
         } else {
             let now = Instant::now();
             self.ds_used = [false; 4];
@@ -230,7 +243,38 @@ impl DsTracker {
             self.started_at[1] = now.checked_sub(std::time::Duration::from_secs(20));
             self.started_at[2] = now.checked_sub(std::time::Duration::from_secs(44));
             self.started_at[3] = now.checked_sub(std::time::Duration::from_secs(duration_sec as u64 + 2));
+            self.manual_or_demo = true;
         }
+    }
+
+    pub fn is_manual_or_demo_active(&self) -> bool {
+        self.manual_or_demo && self.any_active()
+    }
+
+    pub fn clear_if_match_ended(&mut self) {
+        if self.is_manual_or_demo_active() {
+            // Preserve active user-triggered Demo / manual 60s timers outside a match,
+            // clearing only live match tracking metadata.
+            self.candidate = [None; 4];
+            self.candidate_since = [None; 4];
+            self.count = [0; 4];
+            self.ds_used = [false; 4];
+            self.obsession_stable = None;
+            self.obsession_cand = None;
+            self.obsession_count = 0;
+            self.last_raw = [SurvivorHudStatus::Other; 4];
+            self.last_score = [0.0; 4];
+            self.hud_visible = false;
+            self.any_down_for_1v1 = false;
+            self.any_new_down_for_1v1 = false;
+            for slot in 0..4 {
+                if self.started_at[slot].is_none() {
+                    self.stable[slot] = None;
+                }
+            }
+            return;
+        }
+        self.clear();
     }
 
     #[allow(dead_code)]
@@ -299,10 +343,13 @@ impl DsTracker {
             // from destroying active 60s DS timers or spent `ds_used` flags mid-match.
             let hidden_since = *self.hud_hidden_since.get_or_insert(now);
             if now.saturating_duration_since(hidden_since) >= std::time::Duration::from_secs(12) {
-                self.stable = [None; 4];
-                for slot in 0..4 {
-                    self.clear_slot_ds(slot);
-                    self.ds_used[slot] = false;
+                if !self.is_manual_or_demo_active() {
+                    self.stable = [None; 4];
+                    for slot in 0..4 {
+                        self.clear_slot_ds(slot);
+                        self.ds_used[slot] = false;
+                    }
+                    self.manual_or_demo = false;
                 }
                 self.obsession_stable = None;
                 self.last_raw = [SurvivorHudStatus::Other; 4];
@@ -393,6 +440,7 @@ impl DsTracker {
                 let suppressed = self.suppress_unhook_until.is_some_and(|until| now < until);
                 if !self.ds_used[slot] && !suppressed {
                     self.started_at[slot] = Some(first_at);
+                    self.manual_or_demo = false;
                 }
                 continue;
             }
@@ -583,6 +631,9 @@ impl DsTracker {
                 self.clear_slot_ds(slot);
             }
         }
+        if !self.any_active() {
+            self.manual_or_demo = false;
+        }
     }
 
     #[cfg(test)]
@@ -618,6 +669,11 @@ impl DsTracker {
     /// True if DS carries ANY per-match state that should be wiped on Lobby/Endgame
     /// (including spent `ds_used` flags, latched slot statuses, or Obsession tracking).
     pub fn has_any_match_state(&self) -> bool {
+        if self.is_manual_or_demo_active() {
+            return self.ds_used.iter().any(|&used| used)
+                || self.obsession_stable.is_some()
+                || self.stable.iter().any(|s| matches!(s, Some(st) if *st != SurvivorHudStatus::Other));
+        }
         self.has_visible_state()
             || self.ds_used.iter().any(|&used| used)
             || self.stable.iter().any(|s| s.is_some())
@@ -679,7 +735,7 @@ mod render_tests;
 use self::glyphs::*;
 
 pub use glyphs::HudGlyphDetector;
-pub use render::render_ds_overlay_ex;
-pub(crate) use render::{obsession_bracket_score_masked, select_obsession_slot};
+pub use render::render_ds_overlay_vp;
 #[cfg(test)]
 pub use render::render_ds_overlay;
+pub(crate) use render::{obsession_bracket_score_masked, select_obsession_slot};

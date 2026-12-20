@@ -9,7 +9,7 @@ pub(super) type HexJob = (
     bool,
     Option<(i32, i32, i32, i32)>,
 );
-pub(super) type BwPreviewJob = (u64, Frame, Config);
+pub(super) type BwPreviewJob = (u64, Frame, GameViewport, Config);
 pub(super) type BwPreviewResult = (u64, Option<BloodwebPreview>);
 
 pub(super) fn spawn_hex_worker(
@@ -76,19 +76,6 @@ pub(super) fn spawn_hex_worker(
             } else {
                 HexSignal::Unavailable
             };
-            // 1. Commit fast icon presence IMMEDIATELY before running slow multi-language WinRT OCR
-            //    so >850ms OCR latency on `rising_edge` can NEVER break `present_streak`!
-            {
-                let mut s = shared.write_or_recover();
-                if current(&s)
-                    && frame.captured_at.elapsed() <= Duration::from_millis(1200)
-                    && s.hex.observe_positioned(frame.captured_at, signal, None)
-                {
-                    s.overlays_dirty = true;
-                    drop(s);
-                    request_ui_repaint_if_visible(&egui_ctx);
-                }
-            }
             let notice_roi = if rising_edge || visible || match_hud_recent {
                 Some(hex_notice_region(&frame))
             } else {
@@ -97,6 +84,23 @@ pub(super) fn spawn_hex_worker(
             let (has_toast_text, has_crimson_accent) = notice_roi
                 .as_ref()
                 .map_or((false, false), crate::hex_tracker::hex_notice_toast_profile);
+            // 1. Commit fast icon presence IMMEDIATELY before running slow multi-language WinRT OCR
+            //    so >850ms OCR latency on `rising_edge` can NEVER break `present_streak`!
+            //    When `notice_roi` has no toast text (`!has_toast_text`), pass `Some(&[])` so a
+            //    previously toast-revealed Hex clears `last_notice` and starts its 8s cleanse grace!
+            let empty_pages: [Vec<crate::vision::OcrLine>; 0] = [];
+            let cleared_toast = (notice_roi.is_some() && !has_toast_text).then_some(&empty_pages[..]);
+            {
+                let mut s = shared.write_or_recover();
+                if current(&s)
+                    && frame.captured_at.elapsed() <= Duration::from_millis(1200)
+                    && s.hex.observe_positioned(frame.captured_at, signal, cleared_toast)
+                {
+                    s.overlays_dirty = true;
+                    drop(s);
+                    request_ui_repaint_if_visible(&egui_ctx);
+                }
+            }
             if has_crimson_accent && !prev_has_crimson {
                 // Keep rising-edge priority latched until OCR actually runs (never lose it on a
                 // <250ms throttled frame right after a `+1250` gen / `+1000` totem white toast!).
@@ -230,7 +234,7 @@ pub(super) fn spawn_bw_preview_worker(
         let mut cached_gen = u64::MAX;
         let mut center_hint: Option<(i32, i32, i32)> = None;
         let mut center_layout: Option<crate::bloodweb::WebLayout> = None;
-        while let Ok((generation, frame, cfg)) = jobs.recv() {
+        while let Ok((generation, frame, vp, cfg)) = jobs.recv() {
             if generation != cached_gen {
                 cached_gen = generation;
                 center_hint = None;
@@ -251,12 +255,13 @@ pub(super) fn spawn_bw_preview_worker(
             }
             let preview = scan.center.map(|_| {
                 set_preview_route(&mut scan, &cfg);
+                let projected = project_scan_to_viewport(&scan, vp);
                 Arc::new((
-                    frame.origin_x,
-                    frame.origin_y,
-                    frame.width as i32,
-                    frame.height as i32,
-                    scan,
+                    vp.phys.x,
+                    vp.phys.y,
+                    vp.phys.width,
+                    vp.phys.height,
+                    projected,
                 ))
             });
             if results.send((generation, preview)).is_err() {

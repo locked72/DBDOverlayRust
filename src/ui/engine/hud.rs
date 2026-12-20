@@ -26,7 +26,11 @@ impl EngineState {
             return false;
         };
         let mut hud_overlays_dirty = false;
-        let viewport = self.shared.read_or_recover().hud_window(Some(wr)).unwrap_or(wr);
+        let vp = self
+            .shared
+            .read_or_recover()
+            .resolve_viewport(Some(wr))
+            .unwrap_or_else(|| GameViewport::unstretched(wr));
         // Sync live preview from BloodwebController while bot is actively running
         if tick.bw_running && tick.bw_preview_on {
             let prev = self
@@ -36,7 +40,10 @@ impl EngineState {
                 .lock_or_recover()
                 .last_preview
                 .clone()
-                .filter(|preview| (preview.0, preview.1, preview.2, preview.3) == (wr.x, wr.y, wr.width, wr.height));
+                .filter(|preview| {
+                    (preview.0, preview.1, preview.2, preview.3)
+                        == (vp.phys.x, vp.phys.y, vp.phys.width, vp.phys.height)
+                });
             let mut s = self.shared.write_or_recover();
             let changed = match (&prev, &s.bw_preview) {
                 (Some(next), Some(old)) => !Arc::ptr_eq(next, old),
@@ -62,7 +69,7 @@ impl EngineState {
         }
         let mut pre_captured: Option<(AsyncHudBatch, Instant, AsyncHudMode)> = None;
         if let Some((enq_vp, enq_at, mode)) = self.hud_async_inflight {
-            if enq_vp != viewport {
+            if enq_vp != vp {
                 self.hud_async_inflight = None;
                 self.capturer.clear_hud_async_pending();
             } else {
@@ -99,19 +106,18 @@ impl EngineState {
         {
             if let Some(mut ocr_ctx) = self.run_hud_scan(
                 tick,
-                wr,
-                viewport,
+                vp,
                 hud_interval,
                 pre_captured,
                 &mut paired_hex_right,
                 &mut hud_overlays_dirty,
             ) {
-                self.run_endgame_and_map_ocr(tick, viewport, &mut ocr_ctx);
+                self.run_endgame_and_map_ocr(tick, vp, &mut ocr_ctx);
             }
         }
 
         if self.hud_async_inflight.is_none() {
-            self.run_hex_scan(tick, viewport, &mut paired_hex_right);
+            self.run_hex_scan(tick, vp, &mut paired_hex_right);
         }
         hud_overlays_dirty
     }
@@ -120,8 +126,7 @@ impl EngineState {
     fn run_hud_scan(
         &mut self,
         tick: &TickInput,
-        wr: WindowRect,
-        viewport: WindowRect,
+        vp: GameViewport,
         hud_interval: u64,
         pre_captured: Option<(AsyncHudBatch, Instant, AsyncHudMode)>,
         paired_hex_right: &mut Option<Frame>,
@@ -255,10 +260,14 @@ impl EngineState {
             && self.last_bw_preview_scan.elapsed() >= Duration::from_millis(bw_preview_interval)
         {
             self.last_bw_preview_scan = Instant::now();
-            let frame = self.capturer.capture_rect(wr.x, wr.y, wr.width, wr.height);
+            let raw = self.capturer.capture_rect(vp.phys.x, vp.phys.y, vp.phys.width, vp.phys.height);
+            let frame = vp.normalize_full_frame(raw);
             if frame.is_valid() {
                 let cfg = self.shared.read_or_recover().cfg.clone();
-                self.preview_pending = self.preview_tx.try_send((self.preview_generation, frame, cfg)).is_ok();
+                self.preview_pending = self
+                    .preview_tx
+                    .try_send((self.preview_generation, frame, vp, cfg))
+                    .is_ok();
             }
         }
 
@@ -270,8 +279,15 @@ impl EngineState {
         if !need_hud_strip || tick.tab_covering_hud {
             self.last_hud_scan = Instant::now();
         } else {
-            let capture_w = hud_capture_width(viewport.width, viewport.height);
-            let left_rect = (viewport.x, viewport.y, capture_w, viewport.height);
+            let capture_w = hud_capture_width(vp.logical_w, vp.logical_h);
+            let pablo_w = pablo_capture_width(vp.logical_w, vp.logical_h);
+            let hex_w = hex_strip_width(vp.logical_w, vp.logical_h);
+            let end_lx = (vp.logical_w as f32 * 0.70) as i32;
+            let end_ly = (vp.logical_h as f32 * 0.82) as i32;
+            let end_lw = (vp.logical_w - end_lx).max(1);
+            let end_lh = (vp.logical_h - end_ly).max(1);
+            let (map_lx, map_ly, map_lw, map_lh) = crate::map_overlay::map_intro_region(vp.logical_w, vp.logical_h);
+            let left_rect = vp.logical_to_phys_rect(0, 0, capture_w, vp.logical_h);
             // Small lookahead prevents a 240ms Full HUD cadence (Pablo OFF) from skipping Hex
             // whenever WinRT OCR shifts `next_hex_scan` slightly past the HUD tick boundary.
             let hex_lookahead = if tick.fast_chase_scan {
@@ -314,34 +330,24 @@ impl EngineState {
                     AsyncHudMode::FullHud
                 };
                 let batch_left_rect = if mode == AsyncHudMode::PabloOnly {
-                    let pw = pablo_capture_width(viewport.width, viewport.height);
-                    (viewport.x, viewport.y, pw, viewport.height)
+                    vp.logical_to_phys_rect(0, 0, pablo_w, vp.logical_h)
                 } else {
                     left_rect
                 };
-                let right_rect = (mode == AsyncHudMode::FullHud && hex_due_now).then(|| {
-                    let hw = hex_strip_width(viewport.width, viewport.height);
-                    (viewport.x + viewport.width - hw, viewport.y, hw, viewport.height)
-                });
+                let right_rect = (mode == AsyncHudMode::FullHud && hex_due_now)
+                    .then(|| vp.logical_to_phys_rect(vp.logical_w - hex_w, 0, hex_w, vp.logical_h));
                 let want_end_roi = mode == AsyncHudMode::FullHud
                     && (want_1v1_lobby_check || in_confirmed_lobby || self.prev_menu_esc_bar || endgame_due_soon);
-                let end_rect = want_end_roi.then(|| {
-                    let ex = viewport.x + (viewport.width as f32 * 0.70) as i32;
-                    let ey = viewport.y + (viewport.height as f32 * 0.82) as i32;
-                    let ew = (viewport.width - (ex - viewport.x)).max(1);
-                    let eh = (viewport.height - (ey - viewport.y)).max(1);
-                    (ex, ey, ew, eh)
-                });
-                let map_rect = (mode == AsyncHudMode::FullHud && do_ocr && !force_ocr).then(|| {
-                    let (mx, my, mw, mh) = crate::map_overlay::map_intro_region(viewport.width, viewport.height);
-                    (viewport.x + mx, viewport.y + my, mw, mh)
-                });
+                let end_rect = want_end_roi
+                    .then(|| vp.logical_to_phys_rect(end_lx, end_ly, end_lw, end_lh));
+                let map_rect = (mode == AsyncHudMode::FullHud && do_ocr && !force_ocr)
+                    .then(|| vp.logical_to_phys_rect(map_lx, map_ly, map_lw, map_lh));
                 match self
                     .capturer
                     .enqueue_hud_batch_async(batch_left_rect, right_rect, end_rect, map_rect)
                 {
                     AsyncEnqueueResult::Enqueued => {
-                        self.hud_async_inflight = Some((viewport, Instant::now(), mode));
+                        self.hud_async_inflight = Some((vp, Instant::now(), mode));
                         self.fast_retry_used = false;
                         return None;
                     }
@@ -440,7 +446,7 @@ impl EngineState {
             if run_mode == AsyncHudMode::PabloOnly {
                 // Intermediate 65ms Pablo chase tick on the SAME unified zero-stall async queue
                 // (~16ms latency, 0% ring desync, live single-slot-0 glyph check <0.1ms!).
-                let frame = batch.left;
+                let frame = vp.normalize_roi_frame(batch.left, 0, 0, pablo_w, vp.logical_h);
                 let frame_at = Instant::now();
                 let fresh_pablo_frame =
                     frame.is_valid() && frame.captured_at.elapsed() <= Duration::from_millis(300);
@@ -453,7 +459,7 @@ impl EngineState {
                 let pablo_hud_visible = self.prev_hud_visible && !menu_esc_bar;
                 let (own_occluders, prev_hooked0) = if fresh_pablo_frame && !menu_esc_bar {
                     let s = self.shared.read_or_recover();
-                    (s.own_hud_occluders_for(&frame), s.ds.hooked_slots()[0])
+                    (s.own_hud_occluders_for(&frame, Some(vp)), s.ds.hooked_slots()[0])
                 } else {
                     (Vec::new(), false)
                 };
@@ -500,13 +506,20 @@ impl EngineState {
             } else {
                 self.last_full_hud_scan = scan_started_at;
                 if let Some(right) = batch.right {
+                    let right = vp.normalize_roi_frame(right, vp.logical_w - hex_w, 0, hex_w, vp.logical_h);
                     if right.is_valid() {
                         *paired_hex_right = Some(right.into_compact());
                     }
                 }
-                cached_end_roi = batch.end_roi.filter(Frame::is_valid);
-                cached_map_roi = batch.map_roi.filter(Frame::is_valid);
-                let frame = batch.left;
+                cached_end_roi = batch
+                    .end_roi
+                    .map(|r| vp.normalize_roi_frame(r, end_lx, end_ly, end_lw, end_lh))
+                    .filter(Frame::is_valid);
+                cached_map_roi = batch
+                    .map_roi
+                    .map(|r| vp.normalize_roi_frame(r, map_lx, map_ly, map_lw, map_lh))
+                    .filter(Frame::is_valid);
+                let frame = vp.normalize_roi_frame(batch.left, 0, 0, capture_w, vp.logical_h);
                 let frame_at = Instant::now();
                 let fresh_hud = frame.is_valid() && frame.captured_at.elapsed() <= Duration::from_millis(300);
                 let new_hud_sample = fresh_hud && self.last_status_frame_at.is_none_or(|at| frame.captured_at > at);
@@ -518,7 +531,7 @@ impl EngineState {
                     (
                         s.cfg.hud_scale_pct,
                         s.detected_hud_scale_pct.is_some(),
-                        s.own_hud_occluders_for(&frame),
+                        s.own_hud_occluders_for(&frame, Some(vp)),
                         s.ds.hooked_slots(),
                         s.timer.state != OneVOneState::Running || s.timer.auto_round_in_progress(),
                     )
@@ -536,11 +549,14 @@ impl EngineState {
                 // (ZERO blocking `ctx.Map(0)` in DXGI mode; GDI fallback only when DXGI is inactive).
                 if new_hud_sample && ((need_1v1 && timer_needs_lobby_check) || in_confirmed_lobby || menu_esc_bar) {
                     if cached_end_roi.is_none() && !self.capturer.using_dxgi {
-                        let ex = viewport.x + (viewport.width as f32 * 0.70) as i32;
-                        let ey = viewport.y + (viewport.height as f32 * 0.82) as i32;
-                        let ew = (viewport.width - (ex - viewport.x)).max(1);
-                        let eh = (viewport.height - (ey - viewport.y)).max(1);
-                        let roi = self.capturer.read_last_shadow_roi(ex, ey, ew, eh);
+                        let (px, py, pw, ph) = vp.logical_to_phys_rect(end_lx, end_ly, end_lw, end_lh);
+                        let roi = vp.normalize_roi_frame(
+                            self.capturer.read_last_shadow_roi(px, py, pw, ph),
+                            end_lx,
+                            end_ly,
+                            end_lw,
+                            end_lh,
+                        );
                         if roi.is_valid() {
                             cached_end_roi = Some(roi);
                         }
@@ -757,7 +773,7 @@ impl EngineState {
                                 && (s.latest_tp_hud.is_none() || self.last_tp_hud_copy.elapsed() >= Duration::from_millis(350))
                             {
                                 let rev = s.tab_revision();
-                                let h_scale = (frame.height as f32 / 1080.0)
+                                let h_scale = vp.ui_ref_scale()
                                     * (hud_scale as f32 / 100.0).clamp(0.65, 1.15);
                                 let name_band_x0 = (180.0 * h_scale).round() as i32;
                                 let name_band_x1 = (404.0 * h_scale).round() as i32;
@@ -776,14 +792,20 @@ impl EngineState {
                             }
                             let mut occluded = s.ds.occluded_slots();
                             if !own_occluders.is_empty() {
-                                let res_k = frame.height as f32 / 1080.0;
+                                let res_k = vp.ui_ref_scale();
                                 let hud_s = (hud_scale as f32 / 100.0).clamp(0.65, 1.15);
                                 let h_scale = res_k * hud_s;
                                 let px = (128.0 * h_scale).round() as i32;
                                 let pr = (28.0 * h_scale).round() as i32;
                                 const REF_Y: [f32; 4] = [454.0, 543.0, 630.0, 719.0];
                                 for slot in 0..4 {
-                                    let py = ((1075.0 - hud_s * (1075.0 - REF_Y[slot])) * res_k).round() as i32;
+                                    let py = crate::cv_util::hud_y_px_for_size(
+                                        REF_Y[slot],
+                                        vp.logical_w as f32,
+                                        vp.logical_h as f32,
+                                        hud_scale,
+                                    )
+                                    .round() as i32;
                                     if own_occluders.iter().any(|&(rx, ry, rw, rh)| {
                                         px - pr < rx + rw && px + pr > rx && py - pr < ry + rh && py + pr > ry
                                     }) {

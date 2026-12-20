@@ -364,3 +364,148 @@ fn dxgi_reset_and_live_present_tracking_recover_cleanly_after_alt_tab() {
     live.reset_dxgi();
     assert!(!live.frame_acquired);
 }
+
+#[test]
+fn letterbox_1920x1200_survives_overlays_reshade_edge_bleed_and_rtss() {
+    let (w, h) = (1920u32, 1200u32);
+    let make_frame = |bar_v: u8, active_v: u8| -> Frame {
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            let v = if (60..1140).contains(&y) { active_v } else { bar_v };
+            let row = (y as usize) * (w as usize) * 4;
+            for x in 0..w {
+                let i = row + (x as usize) * 4;
+                bgra[i] = v;
+                bgra[i + 1] = v;
+                bgra[i + 2] = v;
+                bgra[i + 3] = 255;
+            }
+        }
+        Frame::from_bgra_at(w, h, bgra, 0, 0, Instant::now())
+    };
+
+    // 1. 1920x1200 with 60px bars + our own 560px 1v1 Timer overlay in top bar + 1px edge bleed + RTSS FPS box (~18%)
+    let mut f = make_frame(0, 92);
+    {
+        let raw = f.bgra_mut();
+        // Simulated own 1v1 Timer at (680, 14, 560, 44) inside top black bar
+        for y in 14..58usize {
+            for x in 680..1240usize {
+                let i = (y * 1920 + x) * 4;
+                raw[i..i + 3].copy_from_slice(&[240, 220, 210]);
+            }
+        }
+        // Simulated unmasked third-party RTSS/Steam FPS counter in top-left corner (0..300, 0..56 = ~15.6%)
+        for y in 0..56usize {
+            for x in 0..300usize {
+                let i = (y * 1920 + x) * 4;
+                raw[i..i + 3].copy_from_slice(&[0, 255, 255]);
+            }
+        }
+        // 1px bright bleed along active border rows y=59 and y=1140
+        for y in [59usize, 1140usize] {
+            for x in 0..1920usize {
+                let i = (y * 1920 + x) * 4;
+                raw[i..i + 3].copy_from_slice(&[80, 80, 80]);
+            }
+        }
+    }
+    let own_overlays = [(680, 14, 560, 44)];
+    assert!(
+        !f.bars_have_bright_content(&own_overlays),
+        "black bars with masked own overlay + RTSS counter must NOT look like bright native game content"
+    );
+    let view = f.into_game_view_masked(&own_overlays);
+    assert_eq!((view.origin_x, view.origin_y, view.width, view.height), (0, 60, 1920, 1080));
+    assert_eq!(view.viewport_size, Some((1920, 1080)));
+
+    // 2. ReShade lifted-black bars (+28) at 1920x1200 with own overlay masked
+    let mut reshade = make_frame(28, 95);
+    {
+        let raw = reshade.bgra_mut();
+        for y in 14..58usize {
+            for x in 680..1240usize {
+                let i = (y * 1920 + x) * 4;
+                raw[i..i + 3].copy_from_slice(&[235, 235, 235]);
+            }
+        }
+    }
+    let rview = reshade.into_game_view_masked(&own_overlays);
+    assert_eq!((rview.origin_x, rview.origin_y, rview.width, rview.height), (0, 60, 1920, 1080));
+
+    // 3. Dark loading / Nightfall frame: bars_have_bright_content MUST be false so sticky hud_view is NOT wiped!
+    let dark_loading = make_frame(0, 6);
+    assert!(!dark_loading.bars_have_bright_content(&[]));
+
+    // 4. Genuine native 1920x1200 full-screen frame: bars_have_bright_content is true and frame is kept uncropped!
+    let native_full = make_frame(110, 115);
+    assert!(native_full.bars_have_bright_content(&[]));
+    let nview = native_full.into_game_view_masked(&[]);
+    assert_eq!((nview.origin_x, nview.origin_y, nview.width, nview.height), (0, 0, 1920, 1200));
+}
+
+#[test]
+fn game_viewport_modes_and_stretched_projections() {
+    use crate::config::{Config, GameViewportMode};
+
+    let client_1200 = WindowRect { hwnd: 1, pid: 2, x: 100, y: 40, width: 1920, height: 1200 };
+    assert!(is_non_16x9_rect(client_1200));
+    assert_eq!(
+        centered_16x9_rect(client_1200),
+        WindowRect { hwnd: 1, pid: 2, x: 100, y: 100, width: 1920, height: 1080 }
+    );
+
+    // 1. Force16x9Bars
+    let mut cfg = Config::default();
+    cfg.game_viewport_mode = GameViewportMode::Force16x9Bars;
+    let vp_bars = GameViewport::resolve(client_1200, &cfg, None);
+    assert_eq!(vp_bars.phys, WindowRect { hwnd: 1, pid: 2, x: 100, y: 100, width: 1920, height: 1080 });
+    assert!(!vp_bars.is_stretched());
+    assert_eq!((vp_bars.logical_w, vp_bars.logical_h), (1920, 1080));
+
+    // 2. NativeFull
+    cfg.game_viewport_mode = GameViewportMode::NativeFull;
+    let vp_native = GameViewport::resolve(client_1200, &cfg, Some(vp_bars.phys));
+    assert_eq!(vp_native.phys, client_1200);
+    assert!(!vp_native.is_stretched());
+
+    // 3. Stretched 4:3 (1440x1080 stretched onto 1920x1080)
+    let client_1080 = WindowRect { hwnd: 1, pid: 2, x: 0, y: 0, width: 1920, height: 1080 };
+    cfg.game_viewport_mode = GameViewportMode::Stretched;
+    cfg.game_render_width = 1440;
+    cfg.game_render_height = 1080;
+    let vp_st = GameViewport::resolve(client_1080, &cfg, None);
+    assert!(vp_st.is_stretched());
+    assert_eq!((vp_st.logical_w, vp_st.logical_h), (1440, 1080));
+    assert!((vp_st.scale_x() - (1920.0 / 1440.0)).abs() < 1e-4);
+    assert!((vp_st.scale_y() - 1.0).abs() < 1e-4);
+    assert_eq!(vp_st.logical_to_phys_pt(720, 540), (960, 540));
+    assert_eq!(vp_st.logical_to_phys_rect(0, 0, 345, 1080), (0, 0, 460, 1080));
+    let phys_ov = (0, 500, 160, 80);
+    let log_ov = vp_st.phys_rect_to_logical_screen(phys_ov.0, phys_ov.1, phys_ov.2, phys_ov.3);
+    assert_eq!(log_ov, (0, 500, 120, 80));
+
+    // Normalization stamps viewport_size both when stretched and when unstretched!
+    let raw_strip = Frame::from_bgra_at(460, 1080, vec![80; 460 * 1080 * 4], 0, 0, Instant::now());
+    let norm_strip = vp_st.normalize_roi_frame(raw_strip, 0, 0, 345, 1080);
+    assert_eq!((norm_strip.width, norm_strip.height), (345, 1080));
+    assert_eq!(norm_strip.viewport_size, Some((1440, 1080)));
+    assert!((norm_strip.ui_ref_scale() - 0.75).abs() < 1e-4);
+    // UE5 bottom-anchored HUD Y at 1440x1080 (res_k = 0.75): 1080 - 0.75*(5 + (1075 - 454)) = 610.5
+    assert!((norm_strip.hud_y_px(454.0, 100) - 610.5).abs() < 0.1);
+
+    // 4. Custom crop clamping + optional stretch
+    cfg.game_viewport_mode = GameViewportMode::Custom;
+    cfg.game_crop_x = 0;
+    cfg.game_crop_y = 60;
+    cfg.game_crop_w = 9999; // clamped to client width
+    cfg.game_crop_h = 1080;
+    cfg.game_custom_stretch = true;
+    cfg.game_render_width = 1280;
+    cfg.game_render_height = 960;
+    let vp_custom = GameViewport::resolve(client_1200, &cfg, None);
+    assert_eq!(vp_custom.phys, WindowRect { hwnd: 1, pid: 2, x: 100, y: 100, width: 1920, height: 1080 });
+    assert_eq!((vp_custom.logical_w, vp_custom.logical_h), (1280, 960));
+    assert!(vp_custom.is_stretched());
+    assert!((vp_custom.ui_ref_scale() - (1280.0 / 1920.0)).abs() < 1e-4);
+}

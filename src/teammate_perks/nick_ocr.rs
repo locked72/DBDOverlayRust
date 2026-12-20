@@ -491,12 +491,12 @@ pub(super) fn read_hud_slot_names(
     taken_hud_slots: u8,
     excluded_rects: &[(i32, i32, i32, i32)],
 ) -> Vec<Vec<String>> {
-    let scale = hud.height as f32 / REF_H * (hud_scale as f32 / 100.0).clamp(0.65, 1.15);
+    let scale = hud.ui_ref_scale() * (hud_scale as f32 / 100.0).clamp(0.65, 1.15);
     HUD_PORTRAIT_Y[1..].iter().enumerate().map(|(hi, &y)| {
         if taken_hud_slots & (1 << (hi + 1)) != 0 {
             return Vec::new();
         }
-        let y = hud_y_px(y, hud.height as f32, hud_scale);
+        let y = hud.hud_y_px(y, hud_scale);
         let rx0 = (184.0 * scale).round() as i32;
         let ry0 = (y + 3.0 * scale).round() as i32;
         let mut rx1 = rx0 + (216.0 * scale).round() as i32;

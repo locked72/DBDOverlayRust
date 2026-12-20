@@ -75,9 +75,20 @@ impl BloodwebController {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn start(
         &mut self,
         cfg_provider: Arc<dyn Fn() -> Config + Send + Sync>,
+        catalog: Arc<IconCatalog>,
+        detector: Arc<BloodwebDetector>,
+    ) {
+        self.start_with_view_hint(cfg_provider, None, catalog, detector);
+    }
+
+    pub fn start_with_view_hint(
+        &mut self,
+        cfg_provider: Arc<dyn Fn() -> Config + Send + Sync>,
+        view_hint: Option<Arc<dyn Fn(WindowRect) -> Option<WindowRect> + Send + Sync>>,
         catalog: Arc<IconCatalog>,
         detector: Arc<BloodwebDetector>,
     ) {
@@ -142,6 +153,9 @@ impl BloodwebController {
                 mouse: PhysicalMouse::new(),
                 win_ocr: None,
                 session: ControllerSession::new(Instant::now()),
+                view_hint,
+                auto_hud_view: None,
+                last_vp: None,
             };
             ctx.set_status("Готовлю скан паутины (F9 = СТОП)...");
 

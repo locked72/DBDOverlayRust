@@ -19,7 +19,7 @@ pub(super) const TAB_PORTRAIT_R: f32 = 31.0;
 pub(super) const TAB_BAND_X: [f32; 2] = [595.0, 715.0];
 pub(super) const TAB_BAND_DY: [f32; 2] = [-45.0, 25.0];
 
-use crate::cv_util::{hud_y_px, HUD_PORTRAIT_X, HUD_PORTRAIT_Y};
+use crate::cv_util::{HUD_PORTRAIT_X, HUD_PORTRAIT_Y};
 pub(super) const HUD_PORTRAIT_R: f32 = 36.0;
 pub(super) const HUD_CLUSTER_X: f32 = 48.0;
 pub(super) const HUD_RIGHT_X: f32 = 330.0;
@@ -215,7 +215,7 @@ pub use nick_ocr::{resolve_cached_tab_names_against_hud, TabReadAnalysis};
 pub use state::TeammatePerksState;
 #[cfg(test)]
 pub use tiles::perk_diamond_score;
-pub use render::{render_teammate_perks_overlay_ex, teammate_perks_bounds_ex};
+pub use render::{render_teammate_perks_overlay_vp, teammate_perks_bounds_vp};
 pub use scoreboard::analyze_tab_for_overlay;
 #[cfg(test)]
 pub use render::render_teammate_perks_overlay;

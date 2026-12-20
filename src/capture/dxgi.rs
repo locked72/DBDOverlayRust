@@ -553,7 +553,8 @@ impl ScreenCapturer {
                     if self.shadow_matches_latest_present() {
                         let roi = ((x - bounds.left) as u32, (y - bounds.top) as u32, w as u32, h as u32);
                         match self.readback_shadow_region(Some(roi), true) {
-                            Ok(f) => return f,
+                            Ok(f) if f.is_valid() => return f,
+                            Ok(_) => return Frame::empty(),
                             Err(code) => self.handle_dxgi_error(code),
                         }
                     } else {
@@ -563,8 +564,65 @@ impl ScreenCapturer {
                         let _ = self.maybe_recover_wedged_dxgi();
                         return capture_gdi_rect(x, y, w, h);
                     }
+                }
+                Ok(AcquireOutcome::Exhausted) => {
                     let _ = self.maybe_recover_wedged_dxgi();
                     return Frame::empty();
+                }
+                Err(code) => self.handle_dxgi_error(code),
+            }
+        }
+        capture_gdi_rect(x, y, w, h)
+    }
+
+    /// DXGI-preferred capture for `view_probe` (16:10 / 21:9 / 4:3 black-bar auto-detection):
+    /// NEVER falls back to GDI BitBlt on a healthy DXGI `NoChangeTimeout` (since GDI returns an
+    /// all-black image on DX12 fullscreen/MPO and would falsely fail `into_game_view_masked`).
+    pub fn capture_rect_for_view_probe(&mut self, x: i32, y: i32, w: i32, h: i32) -> Frame {
+        if w <= 0 || h <= 0 {
+            return Frame::empty();
+        }
+        if self.client_needs_gdi {
+            return capture_gdi_rect(x, y, w, h);
+        }
+        if let Some(ref cached) = self.last_frame {
+            if let Some(roi) = recent_roi(cached, x, y, w, h) {
+                return roi;
+            }
+        }
+        let Some(bounds) = self.output_for(x, y, w, h) else {
+            return capture_gdi_rect(x, y, w, h);
+        };
+        self.ensure_dxgi();
+        if self.dupl.is_some() {
+            match self.acquire_into_gpu_shadow(12) {
+                Ok(AcquireOutcome::NewFrame) => match self.readback_shadow_region(None, true) {
+                    Ok(full) => {
+                        let full = self.cache_dxgi_frame(full);
+                        let (dx, dy) = (x - full.origin_x, y - full.origin_y);
+                        if full.is_valid()
+                            && dx >= 0
+                            && dy >= 0
+                            && dx + w <= full.width as i32
+                            && dy + h <= full.height as i32
+                        {
+                            return full.crop(dx, dy, w, h);
+                        }
+                    }
+                    Err(code) => self.handle_dxgi_error(code),
+                },
+                Ok(AcquireOutcome::NoChangeTimeout) => {
+                    if self.shadow_matches_latest_present() {
+                        let roi = ((x - bounds.left) as u32, (y - bounds.top) as u32, w as u32, h as u32);
+                        match self.readback_shadow_region(Some(roi), true) {
+                            Ok(f) if f.is_valid() => return f,
+                            Ok(_) => return Frame::empty(),
+                            Err(code) => self.handle_dxgi_error(code),
+                        }
+                    } else {
+                        let _ = self.maybe_recover_wedged_dxgi();
+                        return Frame::empty();
+                    }
                 }
                 Ok(AcquireOutcome::Exhausted) => {
                     let _ = self.maybe_recover_wedged_dxgi();
@@ -655,8 +713,14 @@ impl ScreenCapturer {
                     if shadow_ok {
                         let roi = ((x - bounds.left) as u32, (y - bounds.top) as u32, w as u32, h as u32);
                         match self.readback_shadow_region(Some(roi), true) {
-                            Ok(f) => return f,
-                            Err(code) => self.handle_dxgi_error(code),
+                            Ok(f) if f.is_valid() => return f,
+                            Ok(_) => return Frame::empty(),
+                            Err(code) => {
+                                self.handle_dxgi_error(code);
+                                if min_fresh_after.is_some() {
+                                    return Frame::empty();
+                                }
+                            }
                         }
                     } else if min_fresh_after.is_none() {
                         // On static screens where `min_fresh_after` is unconstrained (e.g. manual Ctrl+F8 /
@@ -664,8 +728,9 @@ impl ScreenCapturer {
                         // one-shot GDI keeps captures working cleanly. When `min_fresh_after.is_some()`
                         // (e.g. Tab press), never fall back to an unverified pre-Tab GDI snapshot!
                         return capture_gdi_rect(x, y, w, h);
+                    } else {
+                        return Frame::empty();
                     }
-                    return Frame::empty();
                 }
                 Ok(AcquireOutcome::Exhausted) => {
                     return Frame::empty();
@@ -1064,12 +1129,14 @@ impl ScreenCapturer {
                         && self.gpu_shadow_at.is_some_and(|at| at.elapsed() <= Duration::from_millis(300))
                     {
                         match self.readback_shadow_pair(ra, rb) {
-                            Ok((fa, fb)) => return (fa, fb),
+                            Ok((fa, fb)) if fa.is_valid() && fb.is_valid() => return (fa, fb),
+                            Ok(_) => return (Frame::empty(), Frame::empty()),
                             Err(code) => self.handle_dxgi_error(code),
                         }
+                    } else {
+                        let _ = self.maybe_recover_wedged_dxgi();
+                        return (Frame::empty(), Frame::empty());
                     }
-                    let _ = self.maybe_recover_wedged_dxgi();
-                    return (Frame::empty(), Frame::empty());
                 }
                 Ok(AcquireOutcome::Exhausted) => {
                     let _ = self.maybe_recover_wedged_dxgi();
@@ -1103,12 +1170,14 @@ impl ScreenCapturer {
             return capture_gdi_rect(x, y, w, h);
         };
         if self.dupl.is_some()
-            && self.gpu_shadow.is_some()
+            && self.shadow_matches_latest_present()
             && self.gpu_shadow_at.is_some_and(|at| at.elapsed() <= Duration::from_millis(450))
         {
             let roi = ((x - bounds.left) as u32, (y - bounds.top) as u32, w as u32, h as u32);
             if let Ok(f) = self.readback_shadow_region(Some(roi), false) {
-                return f;
+                if f.is_valid() {
+                    return f;
+                }
             }
         }
         let fresh = self.capture_hud_strip(x, y, w, h);
@@ -1116,14 +1185,16 @@ impl ScreenCapturer {
             return fresh;
         }
         // Static loading/lobby/endgame screens can legitimately time out DXGI past 450ms;
-        // read back only the tight ROI from fresh VRAM shadow (or one-shot GDI on cold start)
-        // instead of stalling on an empty frame or allocating a full-desktop 8-33 MiB buffer.
-        if self.shadow_is_fresh() {
+        // read back only the tight ROI from verified VRAM shadow (or one-shot GDI if shadow is
+        // stale/older than async HUD presents) instead of returning `Frame::empty()`!
+        if self.shadow_matches_latest_present() {
             let roi = ((x - bounds.left) as u32, (y - bounds.top) as u32, w as u32, h as u32);
             if let Ok(f) = self.readback_shadow_region(Some(roi), false) {
-                return f;
+                if f.is_valid() {
+                    return f;
+                }
             }
-        } else if self.gpu_shadow.is_none() {
+        } else {
             return capture_gdi_rect(x, y, w, h);
         }
         fresh
@@ -1225,8 +1296,7 @@ impl ScreenCapturer {
                 // the acquired frame per IDXGIOutputDuplication::ReleaseFrame contract.
                 drop(resource.take());
                 let hit_budget = attempt + 1 >= max_tries
-                    || (timeout_ms > 0
-                        && deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(1));
+                    || (timeout_ms > 0 && Instant::now() >= deadline);
                 if hit_budget {
                     // Retain `self.frame_acquired = true` instead of releasing right before a
                     // retry sleep so Windows DWM stays in dirty-rect-only mode until the next poll!

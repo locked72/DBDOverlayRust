@@ -337,9 +337,14 @@ fn game_window_controls_automatic_perk_position() {
         let (same, mx, my) = render_teammate_perks_overlay(&cfg, &tp, Some(moved)).unwrap();
         assert_eq!((mx - x, my - y), (51, 64));
         assert_eq!(same.data(), pix.data());
-        let taller = WindowRect { height: 600, ..window };
-        let (large, _, _) = render_teammate_perks_overlay(&cfg, &tp, Some(taller)).unwrap();
+        let larger_16x9 = WindowRect { width: 1067, height: 600, ..window };
+        let (large, _, _) = render_teammate_perks_overlay(&cfg, &tp, Some(larger_16x9)).unwrap();
         assert!(large.height() > pix.height());
+        // Native 4:3 (800x600) preserves width-limited UE5 scale while shifting bottom-anchored Y downward
+        let taller_4x3 = WindowRect { height: 600, ..window };
+        let (same_4x3, _, y_4x3) = render_teammate_perks_overlay(&cfg, &tp, Some(taller_4x3)).unwrap();
+        assert_eq!(same_4x3.height(), pix.height());
+        assert!(y_4x3 > y + 100);
     }
     cfg.teammate_perks.x = vx + 35;
     cfg.teammate_perks.y = vy + 41;
@@ -1078,5 +1083,34 @@ fn dimmed_first_tab_fade_in_resolves_all_perks_without_false_positives() {
     assert_eq!(
         ana_empty.read_perks, 11,
         "empty perk slot in pair03 must remain empty (11 real perks, zero false positives)"
+    );
+}
+
+#[test]
+fn demo_mode_exits_cleanly_on_real_tab_read_and_preserves_demo_on_failed_tab() {
+    let mut tp = TeammatePerksState::new();
+    tp.toggle_demo();
+    assert!(tp.is_demo());
+    assert!(tp.any_assigned());
+
+    // 1. Failed Tab read (non-scoreboard blank frame) while in Demo Mode must roll back and keep Demo Mode!
+    let blank = Frame::from_bgra(1920, 1080, vec![20; 1920 * 1080 * 4]);
+    let failed_ana = analyze_tab_for_overlay(&blank, 100);
+    let _ = tp.apply_tab_analysis(failed_ana);
+    assert!(tp.is_demo(), "failed Tab read in Demo Mode must preserve Demo Mode on rollback");
+    assert!(tp.any_assigned());
+
+    // 2. Real Tab read while in Demo Mode must exit Demo Mode and bind all real teammate perks
+    //    (even if fewer than 12 perks are assigned — Demo tiles must NOT outvote real Tab reads!).
+    let real = sample("pair03");
+    tp.update_hud_portraits(&real, 100, [false; 4]);
+    let real_ana = analyze_tab_for_overlay(&real, 100);
+    let sum = tp.apply_tab_analysis(real_ana);
+    assert!(!tp.is_demo(), "real Tab read must exit Demo Mode");
+    assert_eq!(sum.assigned_teammates, 3);
+    assert_eq!(sum.assigned_perks, 11);
+    assert!(
+        tp.slots[1..].iter().flatten().all(|s| s.tiles.iter().flatten().all(|t| !t.demo)),
+        "no fake Demo tiles may remain after a real Tab read"
     );
 }

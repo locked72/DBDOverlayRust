@@ -177,7 +177,15 @@ fn window_state_path() -> Option<PathBuf> {
 
 pub fn load_normal_window_geometry() -> Option<WindowPlacementState> {
     let path = window_state_path()?;
-    load_normal_window_geometry_from(&path)
+    let state = load_normal_window_geometry_from(&path)?;
+    if let Ok(mut guard) = LAST_NORMAL_WINDOW.lock() {
+        *guard = Some(state);
+    }
+    Some(state)
+}
+
+pub fn menu_rect_epoch() -> u64 {
+    MENU_RECT_EPOCH.load(Ordering::Acquire)
 }
 
 pub(crate) fn load_normal_window_geometry_from(path: &Path) -> Option<WindowPlacementState> {
@@ -1160,5 +1168,21 @@ mod tests {
             Some(valid),
             "minimized 0x0 geometry must not overwrite previously persisted valid window bounds"
         );
+
+        // Seeding LAST_NORMAL_WINDOW (as load_normal_window_geometry() does on startup) and then
+        // recording maximized bounds must keep the saved normal width/height/pos!
+        {
+            let mut g = LAST_NORMAL_WINDOW.lock().unwrap();
+            *g = Some(valid);
+        }
+        record_normal_window_geometry(
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0)),
+            egui::Rect::from_min_size(egui::pos2(-8.0, -8.0), egui::vec2(1936.0, 1096.0)),
+            true,
+            1.0,
+        );
+        let saved = LAST_NORMAL_WINDOW.lock().unwrap().unwrap();
+        assert!(saved.maximized);
+        assert_eq!((saved.x, saved.y, saved.width, saved.height), (240.0, 120.0, 1180.0, 760.0));
     }
 }

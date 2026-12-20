@@ -1,3 +1,6 @@
+use crate::capture::{is_non_16x9_rect, GameViewport};
+use crate::config::GameViewportMode;
+
 use super::super::*;
 use super::fsm::{BloodwebPhase, ClickErrorAction, ControllerSession, LevelTransition};
 use super::BloodwebStatus;
@@ -49,6 +52,9 @@ pub(super) struct BwWorkerCtx {
     pub(super) mouse: PhysicalMouse,
     pub(super) win_ocr: Option<WinOcr>,
     pub(super) session: ControllerSession,
+    pub(super) view_hint: Option<Arc<dyn Fn(WindowRect) -> Option<WindowRect> + Send + Sync>>,
+    pub(super) auto_hud_view: Option<(WindowRect, Option<WindowRect>)>,
+    pub(super) last_vp: Option<GameViewport>,
 }
 
 impl BwWorkerCtx {
@@ -89,9 +95,62 @@ impl BwWorkerCtx {
         }
     }
 
-    fn set_preview(&self, wr: WindowRect, scan: BwScanSummary) {
+    fn resolve_viewport(&mut self, wr: WindowRect, cfg: &Config) -> GameViewport {
+        if cfg.game_viewport_mode != GameViewportMode::Auto {
+            self.auto_hud_view = None;
+            return GameViewport::resolve(wr, cfg, None);
+        }
+        if let Some(hv) = self.view_hint.as_ref().and_then(|f| f(wr)) {
+            return GameViewport::resolve(wr, cfg, Some(hv));
+        }
+        if !is_non_16x9_rect(wr) {
+            self.auto_hud_view = None;
+            return GameViewport::unstretched(wr);
+        }
+        if let Some((cached_wr, cached_hv)) = self.auto_hud_view {
+            if cached_wr == wr {
+                return GameViewport::resolve(wr, cfg, cached_hv);
+            }
+        }
+        let probe = self.capturer.capture_rect_for_view_probe(wr.x, wr.y, wr.width, wr.height);
+        if probe.is_valid() {
+            let bright_bars = probe.bars_have_bright_content(&[]);
+            let view = probe.into_game_view_masked(&[]);
+            if view.width != wr.width as u32 || view.height != wr.height as u32 {
+                let hv = WindowRect {
+                    x: view.origin_x,
+                    y: view.origin_y,
+                    width: view.width as i32,
+                    height: view.height as i32,
+                    hwnd: wr.hwnd,
+                    pid: wr.pid,
+                };
+                self.auto_hud_view = Some((wr, Some(hv)));
+                return GameViewport::resolve(wr, cfg, Some(hv));
+            } else if bright_bars {
+                self.auto_hud_view = Some((wr, None));
+                return GameViewport::unstretched(wr);
+            }
+        }
+        GameViewport::unstretched(wr)
+    }
+
+    fn capture_vp_fresh(&mut self, vp: GameViewport) -> Frame {
+        let raw = self
+            .capturer
+            .capture_rect_fresh(vp.phys.x, vp.phys.y, vp.phys.width, vp.phys.height);
+        vp.normalize_full_frame(raw)
+    }
+
+    fn set_preview(&self, vp: GameViewport, scan: BwScanSummary) {
         if let Ok(mut s) = self.status.lock() {
-            s.last_preview = Some(Arc::new((wr.x, wr.y, wr.width, wr.height, scan)));
+            s.last_preview = Some(Arc::new((
+                vp.phys.x,
+                vp.phys.y,
+                vp.phys.width,
+                vp.phys.height,
+                project_scan_to_viewport(&scan, vp),
+            )));
         }
     }
 
@@ -101,7 +160,7 @@ impl BwWorkerCtx {
         }
     }
 
-    fn park_cursor(&mut self, wr: WindowRect, dpi: u32) -> ParkOutcome {
+    fn park_cursor(&mut self, wr: WindowRect, vp: GameViewport, dpi: u32) -> ParkOutcome {
         if self.stop.load(Ordering::Relaxed) {
             return ParkOutcome::Stopped;
         }
@@ -109,7 +168,7 @@ impl BwWorkerCtx {
             let _ = self.mouse.release();
             return ParkOutcome::FocusLost;
         }
-        let rest = bloodweb_cursor_rest(wr);
+        let rest = bloodweb_cursor_rest(vp.phys);
         match self.mouse.move_to(rest.0, rest.1) {
             Ok(()) => ParkOutcome::Ok,
             Err(error) => {
@@ -218,7 +277,7 @@ impl BwWorkerCtx {
     /// (~50-105ms), then runs exact full icon matching ONCE on the final settled frame!
     fn handle_settle_new_level(
         &mut self,
-        wr: WindowRect,
+        vp: GameViewport,
         cfg: &Config,
         frame: &mut Frame,
         scan: &mut BwScanSummary,
@@ -257,7 +316,7 @@ impl BwWorkerCtx {
             if self.sleep_stop(wait_ms) {
                 return Some(PhaseFlow::BreakRun);
             }
-            let sf = self.capturer.capture_rect_fresh(wr.x, wr.y, wr.width, wr.height);
+            let sf = self.capture_vp_fresh(vp);
             if !sf.is_valid() {
                 continue;
             }
@@ -336,9 +395,9 @@ impl BwWorkerCtx {
     fn handle_prestige(
         &mut self,
         wr: WindowRect,
+        vp: GameViewport,
         dpi: u32,
         cfg: &Config,
-        frame: &Frame,
         scan: &BwScanSummary,
         c: (i32, i32, i32),
     ) -> PhaseFlow {
@@ -352,7 +411,7 @@ impl BwWorkerCtx {
         if !same_game_window(wr, dpi) {
             return PhaseFlow::ContinueLoop;
         }
-        let fresh = self.capturer.capture_rect_fresh(wr.x, wr.y, wr.width, wr.height);
+        let fresh = self.capture_vp_fresh(vp);
         let confirmed = fresh.is_valid()
             && fresh.captured_at.elapsed() <= Duration::from_millis(450)
             && self.detector.confirm_prestige_normalized(&fresh, c);
@@ -381,14 +440,13 @@ impl BwWorkerCtx {
         self.session.nodes_bought += u32::from(self.session.level.pending_final_purchase);
         self.session.level.pending_final_purchase = false;
         self.sync_counters();
-        self.set_preview(wr, scan.clone());
+        self.set_preview(vp, scan.clone());
         self.set_status(format!(
             "Повышаю Престиж (ур. 50, попытка {})...",
             self.session.prestige_retries + 1
         ));
 
-        let sx = frame.origin_x + c.0;
-        let sy = frame.origin_y + c.1;
+        let (sx, sy) = vp.logical_to_phys_pt(c.0, c.1);
         // DBD Level 50 Prestige hold is ~1.4-1.8s (and hovering zooms the medallion up ~1.65x!).
         // Hold at least 1400ms on attempt 0 (full 2400ms on retry with early release disabled!),
         // use a generous 3.0x ROI so the hovered 1.65x wreath isn't clipped, and require 3
@@ -404,12 +462,13 @@ impl BwWorkerCtx {
         let mut prestige_gone_streak = 0u8;
         let mut last_prestige_seq = 0u64;
         let p_half = (c.2 as f32 * 3.0).round().max(110.0) as i32;
-        let p_rx = (sx - p_half).max(wr.x);
-        let p_ry = (sy - p_half).max(wr.y);
-        let p_rw = ((sx + p_half).min(wr.x + wr.width) - p_rx).max(1);
-        let p_rh = ((sy + p_half).min(wr.y + wr.height) - p_ry).max(1);
-        let p_lcx = sx - p_rx;
-        let p_lcy = sy - p_ry;
+        let p_lx = (c.0 - p_half).clamp(0, vp.logical_w.saturating_sub(1));
+        let p_ly = (c.1 - p_half).clamp(0, vp.logical_h.saturating_sub(1));
+        let p_lw = ((c.0 + p_half).min(vp.logical_w) - p_lx).max(1);
+        let p_lh = ((c.1 + p_half).min(vp.logical_h) - p_ly).max(1);
+        let (p_rx, p_ry, p_rw, p_rh) = vp.logical_to_phys_rect(p_lx, p_ly, p_lw, p_lh);
+        let p_lcx = c.0 - p_lx;
+        let p_lcy = c.1 - p_ly;
         let capturer = &mut self.capturer;
         let detector = &self.detector;
         let click_res = self.mouse.hold_click_reactive(
@@ -424,11 +483,12 @@ impl BwWorkerCtx {
                     return false;
                 }
                 last_prestige_probe = Instant::now();
-                let pf = capturer.capture_roi_nonblocking(p_rx, p_ry, p_rw, p_rh, None);
-                if !pf.is_valid() || (pf.present_seq != 0 && pf.present_seq == last_prestige_seq) {
+                let raw_pf = capturer.capture_roi_nonblocking(p_rx, p_ry, p_rw, p_rh, None);
+                if !raw_pf.is_valid() || (raw_pf.present_seq != 0 && raw_pf.present_seq == last_prestige_seq) {
                     return false;
                 }
-                last_prestige_seq = pf.present_seq;
+                last_prestige_seq = raw_pf.present_seq;
+                let pf = vp.normalize_roi_frame(raw_pf, p_lx, p_ly, p_lw, p_lh);
                 if frame_mean_luma(&pf) > 4.0 && !detector.prestige_present_in_roi(&pf, p_lcx, p_lcy, c.2) {
                     prestige_gone_streak = prestige_gone_streak.saturating_add(1);
                     prestige_gone_streak >= 3
@@ -447,16 +507,15 @@ impl BwWorkerCtx {
                 // Allow +-20px tolerance around both centers and up to 400ms fade-out grace!
                 let vcx = wr.x + wr.width / 2;
                 let vcy = wr.y + wr.height / 2;
-                let gview = frame.clone().into_game_view();
-                let gcx = gview.origin_x + (gview.width as i32) / 2;
-                let gcy = gview.origin_y + (gview.height as i32) / 2;
+                let gcx = vp.phys.x + vp.phys.width / 2;
+                let gcy = vp.phys.y + vp.phys.height / 2;
                 let recentered_to_viewport = PhysicalMouse::position().is_some_and(|(mx, my)| {
                     ((mx - vcx).abs() <= 20 && (my - vcy).abs() <= 20)
                         || ((mx - gcx).abs() <= 20 && (my - gcy).abs() <= 20)
                 });
                 if recentered_to_viewport && hold_started.elapsed() >= Duration::from_millis(650) {
                     for _ in 0..4 {
-                        let pf = self.capturer.capture_rect_fresh(wr.x, wr.y, wr.width, wr.height);
+                        let pf = self.capture_vp_fresh(vp);
                         if pf.is_valid()
                             && frame_mean_luma(&pf) > 4.0
                             && !self.detector.confirm_prestige_normalized(&pf, c)
@@ -479,7 +538,7 @@ impl BwWorkerCtx {
         self.session.reset_input_errors();
 
         if !prestige_committed_via_recenter {
-            match self.park_cursor(wr, dpi) {
+            match self.park_cursor(wr, vp, dpi) {
                 ParkOutcome::Ok => {}
                 ParkOutcome::FocusLost => return PhaseFlow::ContinueLoop,
                 ParkOutcome::Stopped => return PhaseFlow::BreakRun,
@@ -493,7 +552,7 @@ impl BwWorkerCtx {
             if self.sleep_stop(260) {
                 return PhaseFlow::BreakRun;
             }
-            let pf = self.capturer.capture_rect_fresh(wr.x, wr.y, wr.width, wr.height);
+            let pf = self.capture_vp_fresh(vp);
             if pf.is_valid() && !self.detector.confirm_prestige_normalized(&pf, c) {
                 break;
             }
@@ -503,19 +562,26 @@ impl BwWorkerCtx {
 
     /// Handles frames with no Bloodweb center: dismisses Prestige reward modal OK buttons (with OCR
     /// throttling + multi-modal persistence) and enforces phase-scoped missing-center stall limits.
-    fn handle_missing_center(&mut self, wr: WindowRect, dpi: u32, cfg: &Config, frame: &Frame) -> PhaseFlow {
+    fn handle_missing_center(
+        &mut self,
+        wr: WindowRect,
+        vp: GameViewport,
+        dpi: u32,
+        cfg: &Config,
+        frame: &Frame,
+    ) -> PhaseFlow {
         self.clear_preview();
         let now = Instant::now();
         let exceeded = self.session.on_missing_center(now);
 
         if self.session.should_probe_reward_modal(cfg.bw_auto_prestige, now) {
             self.session.last_reward_ocr_at = now;
-            let ocr = self.win_ocr.get_or_insert_with(WinOcr::new);
             let fresh = if frame.is_valid() && frame.captured_at.elapsed() <= Duration::from_millis(350) {
                 frame.clone()
             } else {
-                self.capturer.capture_rect_fresh(wr.x, wr.y, wr.width, wr.height)
+                self.capture_vp_fresh(vp)
             };
+            let ocr = self.win_ocr.get_or_insert_with(WinOcr::new);
             let allow_titleless_ok = self.session.allow_titleless_reward_ok(now);
             if let Some((ok_x, ok_y)) = (fresh.is_valid()
                 && fresh.captured_at.elapsed() <= Duration::from_millis(450))
@@ -523,10 +589,11 @@ impl BwWorkerCtx {
                 .flatten()
                 .filter(|_| fresh.captured_at.elapsed() <= Duration::from_millis(3500))
             {
+                let (ok_sx, ok_sy) = vp.logical_to_phys_pt(ok_x, ok_y);
                 self.set_status("Нажимаю OK на окне награды Престижа...");
                 if let Err(e) = self.mouse.hold_click(
-                    fresh.origin_x + ok_x,
-                    fresh.origin_y + ok_y,
+                    ok_sx,
+                    ok_sy,
                     135,
                     &self.stop,
                     || same_game_window(wr, dpi),
@@ -534,12 +601,15 @@ impl BwWorkerCtx {
                     return self.handle_click_err(&e, 240);
                 }
                 self.session.reset_input_errors();
-                match self.park_cursor(wr, dpi) {
+                match self.park_cursor(wr, vp, dpi) {
                     ParkOutcome::Ok => {}
                     ParkOutcome::FocusLost => return PhaseFlow::ContinueLoop,
                     ParkOutcome::Stopped => return PhaseFlow::BreakRun,
                 }
-                self.session.on_reward_ok_clicked(Instant::now());
+                if self.session.on_reward_ok_clicked(Instant::now()) {
+                    self.stop_with("Остановлено: Bloodweb не найден на экране");
+                    return PhaseFlow::BreakRun;
+                }
                 return if self.sleep_stop(450) {
                     PhaseFlow::BreakRun
                 } else {
@@ -568,9 +638,11 @@ impl BwWorkerCtx {
 
     /// Executes reactive purchase of a selected Available node, confirms via fast ROI polling,
     /// detects last-node level-up/Entity completion, and handles +160ms preferred-node retry.
+    #[allow(clippy::too_many_arguments)]
     fn handle_buy_node(
         &mut self,
         wr: WindowRect,
+        vp: GameViewport,
         dpi: u32,
         cfg: &Config,
         frame: &Frame,
@@ -588,21 +660,19 @@ impl BwWorkerCtx {
         scan.chosen_id = Some(node_id);
         scan.route = route;
         scan.reason = reason.clone();
-        self.set_preview(wr, scan.clone());
+        self.set_preview(vp, scan.clone());
 
         let (tx, ty, tr) = {
             let target = &scan.nodes[node_id];
             (target.x, target.y, target.radius)
         };
-        let sx = frame.origin_x + tx;
-        let sy = frame.origin_y + ty;
+        let (sx, sy) = vp.logical_to_phys_pt(tx, ty);
         let half = (tr * 2).max(24);
-        let left = (tx - half).max(0);
-        let top = (ty - half).max(0);
-        let roi_w = ((tx + half).min(frame.width as i32) - left).max(1);
-        let roi_h = ((ty + half).min(frame.height as i32) - top).max(1);
-        let roi_x = frame.origin_x + left;
-        let roi_y = frame.origin_y + top;
+        let left = (tx - half).clamp(0, vp.logical_w.saturating_sub(1));
+        let top = (ty - half).clamp(0, vp.logical_h.saturating_sub(1));
+        let roi_w = ((tx + half).min(vp.logical_w) - left).max(1);
+        let roi_h = ((ty + half).min(vp.logical_h) - top).max(1);
+        let (roi_x, roi_y, p_roi_w, p_roi_h) = vp.logical_to_phys_rect(left, top, roi_w, roi_h);
         let local_tx = tx - left;
         let local_ty = ty - top;
 
@@ -610,9 +680,10 @@ impl BwWorkerCtx {
         let confirmed_available = if frame.captured_at.elapsed() <= Duration::from_millis(150) {
             true
         } else {
-            let sample = self
+            let raw_sample = self
                 .capturer
-                .capture_roi_fresh(roi_x, roi_y, roi_w, roi_h, Some(frame.captured_at));
+                .capture_roi_fresh(roi_x, roi_y, p_roi_w, p_roi_h, Some(frame.captured_at));
+            let sample = vp.normalize_roi_frame(raw_sample, left, top, roi_w, roi_h);
             sample.is_valid()
                 && sample.captured_at.elapsed() <= Duration::from_millis(250)
                 && {
@@ -637,7 +708,7 @@ impl BwWorkerCtx {
         self.session.level.confirm_stall = 0;
         self.set_status(format!("Покупаю: {reason} ({tx},{ty})"));
 
-        let retry_tol = (14.0 * (wr.height as f32 / 1080.0)).round().max(14.0) as i32;
+        let retry_tol = (14.0 * vp.ui_ref_scale()).round().max(14.0) as i32;
         let is_retry = self
             .session
             .level
@@ -660,11 +731,14 @@ impl BwWorkerCtx {
             &self.stop,
             || same_game_window(wr, dpi),
             || {
-                let probe = capturer.capture_roi_nonblocking(roi_x, roi_y, roi_w, roi_h, None);
-                if !probe.is_valid() || (probe.present_seq != 0 && probe.present_seq == last_probe_seq) {
+                let raw_probe = capturer.capture_roi_nonblocking(roi_x, roi_y, p_roi_w, p_roi_h, None);
+                if !raw_probe.is_valid()
+                    || (raw_probe.present_seq != 0 && raw_probe.present_seq == last_probe_seq)
+                {
                     return false;
                 }
-                last_probe_seq = probe.present_seq;
+                last_probe_seq = raw_probe.present_seq;
+                let probe = vp.normalize_roi_frame(raw_probe, left, top, roi_w, roi_h);
                 if BloodwebDetector::purchase_ring_complete_roi(&probe, local_tx, local_ty, tr) {
                     hold_red_streak = hold_red_streak.saturating_add(1);
                     hold_red_streak >= 2
@@ -681,7 +755,7 @@ impl BwWorkerCtx {
         self.session.reset_input_errors();
 
         let click_done_at = Instant::now();
-        match self.park_cursor(wr, dpi) {
+        match self.park_cursor(wr, vp, dpi) {
             ParkOutcome::Ok => {}
             ParkOutcome::FocusLost => return PhaseFlow::ContinueLoop,
             ParkOutcome::Stopped => return PhaseFlow::BreakRun,
@@ -690,15 +764,13 @@ impl BwWorkerCtx {
         // Fast subregion ROI purchase confirmation (22-65ms on normal frames, early-exits ONLY when
         // the Bloodweb center itself also vanishes on a level-up — never during mid-level purchase flash VFX!).
         let center_roi_box = scan.center.map(|(cx, cy, cr)| {
-            let csx = frame.origin_x + cx;
-            let csy = frame.origin_y + cy;
             let chalf = (cr as f32 * 1.85).round().max(64.0) as i32;
-            let c_rx = (csx - chalf).max(wr.x);
-            let c_ry = (csy - chalf).max(wr.y);
-            let c_rw = ((csx + chalf).min(wr.x + wr.width) - c_rx).max(1);
-            let c_rh = ((csy + chalf).min(wr.y + wr.height) - c_ry).max(1);
-            let gv = frame.clone().into_game_view();
-            (c_rx, c_ry, c_rw, c_rh, cr, gv.width.max(1), gv.height.max(1))
+            let c_lx = (cx - chalf).clamp(0, vp.logical_w.saturating_sub(1));
+            let c_ly = (cy - chalf).clamp(0, vp.logical_h.saturating_sub(1));
+            let c_lw = ((cx + chalf).min(vp.logical_w) - c_lx).max(1);
+            let c_lh = ((cy + chalf).min(vp.logical_h) - c_ly).max(1);
+            let (c_rx, c_ry, c_rw, c_rh) = vp.logical_to_phys_rect(c_lx, c_ly, c_lw, c_lh);
+            (c_lx, c_ly, c_lw, c_lh, c_rx, c_ry, c_rw, c_rh, cr)
         });
         let mut confirmed = false;
         let mut any_valid_roi = false;
@@ -715,15 +787,16 @@ impl BwWorkerCtx {
             if !same_game_window(wr, dpi) {
                 return PhaseFlow::ContinueLoop;
             }
-            let mut after_roi = self
+            let mut raw_after = self
                 .capturer
-                .capture_roi_fresh(roi_x, roi_y, roi_w, roi_h, Some(click_done_at));
-            if !after_roi.is_valid()
+                .capture_roi_fresh(roi_x, roi_y, p_roi_w, p_roi_h, Some(click_done_at));
+            if !raw_after.is_valid()
                 && !any_valid_roi
                 && ((early_confirmed && probe_i >= 1) || probe_i + 1 == delays.len())
             {
-                after_roi = self.capturer.read_last_shadow_roi(roi_x, roi_y, roi_w, roi_h);
+                raw_after = self.capturer.read_last_shadow_roi(roi_x, roi_y, p_roi_w, p_roi_h);
             }
+            let after_roi = vp.normalize_roi_frame(raw_after, left, top, roi_w, roi_h);
             if after_roi.is_valid() {
                 any_valid_roi = true;
                 if BloodwebDetector::purchase_confirmed_roi(&after_roi, local_tx, local_ty, tr) {
@@ -733,14 +806,15 @@ impl BwWorkerCtx {
                 let (red, gold) = BloodwebDetector::ring_fractions(&after_roi, local_tx, local_ty, tr);
                 let st = node_ring_state(red, gold);
                 let center_visible = if st != BwNodeState::Available && probe_i >= 1 {
-                    center_roi_box.and_then(|(c_rx, c_ry, c_rw, c_rh, cr, vw, vh)| {
-                        let c_roi = self.capturer.read_last_shadow_roi(c_rx, c_ry, c_rw, c_rh);
+                    center_roi_box.and_then(|(c_lx, c_ly, c_lw, c_lh, c_rx, c_ry, c_rw, c_rh, cr)| {
+                        let raw_c = self.capturer.read_last_shadow_roi(c_rx, c_ry, c_rw, c_rh);
+                        let c_roi = vp.normalize_roi_frame(raw_c, c_lx, c_ly, c_lw, c_lh);
                         c_roi.is_valid().then(|| {
                             self.detector.center_present_in_roi(
                                 &c_roi,
                                 cr,
-                                vw,
-                                vh,
+                                vp.logical_w.max(1) as u32,
+                                vp.logical_h.max(1) as u32,
                                 self.session.center_layout,
                                 cfg.ui_scale_pct,
                             )
@@ -764,7 +838,7 @@ impl BwWorkerCtx {
 
         self.session.level.pending_final_purchase = false;
         if !confirmed {
-            let after_frame = self.capturer.capture_rect_fresh(wr.x, wr.y, wr.width, wr.height);
+            let after_frame = self.capture_vp_fresh(vp);
             if after_frame.is_valid() {
                 let (next, lay) = self.detector.scan_with_layout_hint_ex(
                     &after_frame,
@@ -814,12 +888,13 @@ impl BwWorkerCtx {
 
     /// Executes verified Center Auto-Buy: double-checks priorities on a fresh scan, holds the center
     /// reactively, tracks L49-50 sweep progress up to 6s, and auto-detects P0 locked Center Auto-Buy.
+    #[allow(clippy::too_many_arguments)]
     fn handle_center_autobuy(
         &mut self,
         wr: WindowRect,
+        vp: GameViewport,
         dpi: u32,
         cfg: &Config,
-        frame: &Frame,
         scan: &mut BwScanSummary,
         avail_cnt: usize,
         purch_cnt: usize,
@@ -828,7 +903,7 @@ impl BwWorkerCtx {
             return PhaseFlow::ContinueLoop;
         };
         let (cx, cy, cr) = center_info;
-        let rest = bloodweb_cursor_rest(wr);
+        let rest = bloodweb_cursor_rest(vp.phys);
 
         let has_priorities =
             !cfg.current_priorities().is_empty() || cfg.bw_prefer_events || cfg.bw_prefer_any_perk;
@@ -839,7 +914,7 @@ impl BwWorkerCtx {
             if !near_cursor(PhysicalMouse::position(), rest, 6) || !same_game_window(wr, dpi) {
                 return PhaseFlow::ContinueLoop;
             }
-            let confirm_frame = self.capturer.capture_rect_fresh(wr.x, wr.y, wr.width, wr.height);
+            let confirm_frame = self.capture_vp_fresh(vp);
             let (confirm_scan, lay) = self.detector.scan_with_layout_hint(
                 &confirm_frame,
                 &self.catalog,
@@ -870,21 +945,20 @@ impl BwWorkerCtx {
         scan.chosen_id = Some(0);
         scan.route = vec![0];
         scan.reason = "Центр: Авто-добор паутины".into();
-        self.set_preview(wr, scan.clone());
+        self.set_preview(vp, scan.clone());
         self.set_status("Нажимаю центр (Авто-покупка остатка паутины)...");
 
-        let sx = frame.origin_x + cx;
-        let sy = frame.origin_y + cy;
+        let (sx, sy) = vp.logical_to_phys_pt(cx, cy);
         let hold_max = cfg.bw_hold_ms.clamp(240, 420);
         let center_hold_started = Instant::now();
         let mut last_center_probe = center_hold_started;
         let c_half = (cr as f32 * 1.85).round().max(64.0) as i32;
-        let c_rx = (sx - c_half).max(wr.x);
-        let c_ry = (sy - c_half).max(wr.y);
-        let c_rw = ((sx + c_half).min(wr.x + wr.width) - c_rx).max(1);
-        let c_rh = ((sy + c_half).min(wr.y + wr.height) - c_ry).max(1);
-        let game_view = frame.clone().into_game_view();
-        let (view_w, view_h) = (game_view.width.max(1), game_view.height.max(1));
+        let c_lx = (cx - c_half).clamp(0, vp.logical_w.saturating_sub(1));
+        let c_ly = (cy - c_half).clamp(0, vp.logical_h.saturating_sub(1));
+        let c_lw = ((cx + c_half).min(vp.logical_w) - c_lx).max(1);
+        let c_lh = ((cy + c_half).min(vp.logical_h) - c_ly).max(1);
+        let (c_rx, c_ry, c_rw, c_rh) = vp.logical_to_phys_rect(c_lx, c_ly, c_lw, c_lh);
+        let (view_w, view_h) = (vp.logical_w.max(1) as u32, vp.logical_h.max(1) as u32);
         let layout_snap = self.session.center_layout;
         let ui_scale = cfg.ui_scale_pct;
         let capturer = &mut self.capturer;
@@ -901,7 +975,8 @@ impl BwWorkerCtx {
                     return false;
                 }
                 last_center_probe = Instant::now();
-                let pf = capturer.capture_roi_nonblocking(c_rx, c_ry, c_rw, c_rh, Some(center_hold_started));
+                let raw_pf = capturer.capture_roi_nonblocking(c_rx, c_ry, c_rw, c_rh, Some(center_hold_started));
+                let pf = vp.normalize_roi_frame(raw_pf, c_lx, c_ly, c_lw, c_lh);
                 pf.is_valid()
                     && !detector.center_present_in_roi(&pf, cr, view_w, view_h, layout_snap, ui_scale)
             },
@@ -911,7 +986,7 @@ impl BwWorkerCtx {
         }
         self.session.reset_input_errors();
 
-        match self.park_cursor(wr, dpi) {
+        match self.park_cursor(wr, vp, dpi) {
             ParkOutcome::Ok => {}
             ParkOutcome::FocusLost => return PhaseFlow::ContinueLoop,
             ParkOutcome::Stopped => return PhaseFlow::BreakRun,
@@ -926,7 +1001,7 @@ impl BwWorkerCtx {
             if self.sleep_stop(wait_ms) {
                 return PhaseFlow::BreakRun;
             }
-            let check_frame = self.capturer.capture_rect_fresh(wr.x, wr.y, wr.width, wr.height);
+            let check_frame = self.capture_vp_fresh(vp);
             if !check_frame.is_valid() {
                 continue;
             }
@@ -1014,7 +1089,7 @@ impl BwWorkerCtx {
                 if !same_game_window(wr, dpi) {
                     break;
                 }
-                let sf = self.capturer.capture_rect_fresh(wr.x, wr.y, wr.width, wr.height);
+                let sf = self.capture_vp_fresh(vp);
                 if !sf.is_valid() {
                     continue;
                 }
@@ -1105,12 +1180,19 @@ impl BwWorkerCtx {
                 continue;
             };
             self.capturer.set_game_client(Some(wr));
+            let vp = self.resolve_viewport(wr, &cfg);
+            if self.last_vp.is_some_and(|prev| prev != vp) {
+                self.session.center_hint = None;
+                self.session.center_layout = None;
+                self.session.level.cached_level = None;
+            }
+            self.last_vp = Some(vp);
             let dpi = wr.dpi();
-            let rest = bloodweb_cursor_rest(wr);
+            let rest = bloodweb_cursor_rest(vp.phys);
 
             // Clear any tooltip already open when started or resumed (6px DPI rounding tolerance!).
             if !near_cursor(PhysicalMouse::position(), rest, 6) {
-                match self.park_cursor(wr, dpi) {
+                match self.park_cursor(wr, vp, dpi) {
                     ParkOutcome::Ok => {
                         if self.sleep_stop(60) {
                             break;
@@ -1121,7 +1203,7 @@ impl BwWorkerCtx {
                 }
             }
 
-            let mut frame = self.capturer.capture_rect_fresh(wr.x, wr.y, wr.width, wr.height);
+            let mut frame = self.capture_vp_fresh(vp);
             if !frame.is_valid() || frame.captured_at.elapsed() > Duration::from_millis(450) {
                 self.session.watchdog.capture_stalls += 1;
                 if self.session.watchdog.capture_stalls >= 24 {
@@ -1144,7 +1226,7 @@ impl BwWorkerCtx {
             }
 
             let Some(center) = scan.center else {
-                if self.handle_missing_center(wr, dpi, &cfg, &frame) == PhaseFlow::BreakRun {
+                if self.handle_missing_center(wr, vp, dpi, &cfg, &frame) == PhaseFlow::BreakRun {
                     break;
                 }
                 continue;
@@ -1155,7 +1237,7 @@ impl BwWorkerCtx {
             self.session.watchdog.on_center_seen(is_prestige, avail_cnt);
 
             if is_prestige {
-                if self.handle_prestige(wr, dpi, &cfg, &frame, &scan, center) == PhaseFlow::BreakRun {
+                if self.handle_prestige(wr, vp, dpi, &cfg, &scan, center) == PhaseFlow::BreakRun {
                     break;
                 }
                 continue;
@@ -1165,7 +1247,7 @@ impl BwWorkerCtx {
                 self.session.level.cached_level = None;
                 self.session.watchdog.no_avail_stalls += 1;
                 let limit = self.session.no_avail_stall_limit();
-                self.set_preview(wr, scan);
+                self.set_preview(vp, scan);
                 self.set_status(if self.session.watchdog.no_avail_stalls >= limit {
                     "Остановлено: нет подтверждённых доступных узлов"
                 } else {
@@ -1193,7 +1275,7 @@ impl BwWorkerCtx {
 
             if !self.session.level.settled {
                 if let Some(flow) = self.handle_settle_new_level(
-                    wr,
+                    vp,
                     &cfg,
                     &mut frame,
                     &mut scan,
@@ -1259,13 +1341,13 @@ impl BwWorkerCtx {
             }
 
             if let Some((node_id, route, reason)) = decision {
-                if self.handle_buy_node(wr, dpi, &cfg, &frame, &mut scan, node_id, route, reason, purch_cnt)
+                if self.handle_buy_node(wr, vp, dpi, &cfg, &frame, &mut scan, node_id, route, reason, purch_cnt)
                     == PhaseFlow::BreakRun
                 {
                     break;
                 }
             } else if self.session.can_use_center_autobuy(&cfg, avail_cnt) {
-                if self.handle_center_autobuy(wr, dpi, &cfg, &frame, &mut scan, avail_cnt, purch_cnt)
+                if self.handle_center_autobuy(wr, vp, dpi, &cfg, &mut scan, avail_cnt, purch_cnt)
                     == PhaseFlow::BreakRun
                 {
                     break;

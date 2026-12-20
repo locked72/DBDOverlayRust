@@ -702,3 +702,26 @@ fn hex_notice_toast_profile_scales_across_720p_1440p_4k_and_dark_maroon_untimed_
         "real dark-maroon untimed Cursed ring paired with white toast text must flag crimson accent"
     );
 }
+
+#[test]
+fn toast_only_hex_clears_after_toast_fades_when_empty_notice_observed() {
+    let mut tracker = HexTracker::default();
+    let t0 = Instant::now();
+    // Toast-only reveal (e.g. Hex: Face the Darkness / Plaything before/without Cursed icon)
+    let pages = vec![vec![
+        crate::vision::OcrLine { text: "CURSED".into(), bounds: (10.0, 10.0, 140.0, 32.0) },
+        crate::vision::OcrLine { text: "HEX: RUIN".into(), bounds: (10.0, 36.0, 190.0, 60.0) },
+    ]];
+    assert!(tracker.observe_positioned(t0, HexSignal::AbsentWithHud, Some(&pages)));
+    assert!(tracker.is_active());
+
+    // Once the toast fades out, passing `Some(&[])` clears `last_notice` so the 8s / 24-frame cleanse timer works!
+    for i in 1..=26u64 {
+        let ts = t0 + Duration::from_millis(i * 360);
+        let _ = tracker.observe_positioned(ts, HexSignal::AbsentWithHud, Some(&[]));
+    }
+    assert!(
+        !tracker.is_active(),
+        "toast-only Hex (seen_icon=false) must clear after >=8s and >=24 absent HUD ticks once toast fades"
+    );
+}

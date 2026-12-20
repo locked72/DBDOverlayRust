@@ -252,10 +252,30 @@ pub fn render_ds_overlay(cfg: &Config, slots: &[DsSlotDisplay; 4], game: Option<
 }
 
 /// Zero-clone variant of `render_ds_overlay` taking explicit HUD scale / edit / always-show overrides.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn render_ds_overlay_ex(
     cfg: &Config,
     slots: &[DsSlotDisplay; 4],
     game: Option<crate::capture::WindowRect>,
+    hud_scale_pct: i32,
+    edit_override: bool,
+    always_show_slots: bool,
+) -> Option<(Pixmap, i32, i32)> {
+    render_ds_overlay_vp(
+        cfg,
+        slots,
+        game.map(crate::capture::GameViewport::unstretched),
+        hud_scale_pct,
+        edit_override,
+        always_show_slots,
+    )
+}
+
+/// Viewport-aware DS overlay renderer supporting 16:9, 16:10 letterboxed, native 4:3/5:4, and stretched resolutions.
+pub fn render_ds_overlay_vp(
+    cfg: &Config,
+    slots: &[DsSlotDisplay; 4],
+    vp: Option<crate::capture::GameViewport>,
     hud_scale_pct: i32,
     edit_override: bool,
     always_show_slots: bool,
@@ -267,20 +287,28 @@ pub fn render_ds_overlay_ex(
         return None;
     }
 
-    let (gx, gy, _, sh) = crate::capture::game_bounds(game);
+    let (gx, gy, gw, sh, lw, lh) = if let Some(v) = vp {
+        (v.phys.x, v.phys.y, v.phys.width, v.phys.height, v.logical_w, v.logical_h)
+    } else {
+        let (x, y, w, h) = crate::capture::game_bounds(None);
+        (x, y, w, h, w, h)
+    };
     let (vx, vy, vw, vh) = crate::capture::virtual_screen_bounds();
-    let res_k = sh as f32 / REF_HEIGHT;
+    let sx = gw.max(1) as f32 / lw.max(1) as f32;
+    let sy = sh.max(1) as f32 / lh.max(1) as f32;
+    let res_k = crate::cv_util::ui_ref_scale(lw as f32, lh as f32);
     let hud_s = (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15);
-    let hud_k = res_k * hud_s;
+    let hud_k = res_k * hud_s * sy;
+    let hud_kx = res_k * hud_s * sx;
     let user_k = (cfg.ds.scale as f32 / 100.0).clamp(0.6, 1.8);
     let pitch = 88.5 * hud_k;
-    let slot0_y = (1075.0 - hud_s * (1075.0 - REF_PORTRAIT_Y[0])) * res_k;
+    let slot0_y = crate::cv_util::hud_y_px_for_size(REF_PORTRAIT_Y[0], lw as f32, lh as f32, hud_scale_pct) * sy;
 
     let base_rad = (31.0 * hud_k * user_k).min(pitch * 0.44);
     let eff_rad = if cfg.ds_style == 0 && cfg.ds_position_mode == 0 {
         // Keep left-of-portraits diamond cleanly to the left of the survivor portrait circle (`x = 84..172`)
         // even when DS scale is boosted to 140-180% so it never overlaps portraits or self-occludes HUD scans.
-        base_rad.min(34.0 * hud_k)
+        base_rad.min(34.0 * hud_kx)
     } else {
         base_rad
     };
@@ -295,10 +323,10 @@ pub fn render_ds_overlay_ex(
         let w = (eff_rad * 2.0 + 14.0 * draw_k_global).ceil().max(56.0) as u32;
         let h = (pitch * 3.0 + diamond_margin_top + diamond_margin_bot).ceil() as u32;
         let default_x = match cfg.ds_position_mode {
-            1 => (REF_RIGHT_X * hud_k - w as f32 * 0.5).round() as i32,
+            1 => (REF_RIGHT_X * hud_kx - w as f32 * 0.5).round() as i32,
             _ => {
-                let left_x = (REF_LEFT_X * hud_k - w as f32 * 0.5).round().max(3.0) as i32;
-                let max_right = (85.0 * hud_k).round() as i32;
+                let left_x = (REF_LEFT_X * hud_kx - w as f32 * 0.5).round().max(3.0) as i32;
+                let max_right = (85.0 * hud_kx).round() as i32;
                 if left_x + w as i32 > max_right {
                     (max_right - w as i32).max(2)
                 } else {
@@ -316,8 +344,8 @@ pub fn render_ds_overlay_ex(
         let w = (192.0 * hud_k * user_k).ceil().max(134.0) as u32;
         let h = (pitch * 3.0 + cap_margin * 2.0).ceil() as u32;
         let default_x = match cfg.ds_position_mode {
-            1 => (REF_RIGHT_X * hud_k).round() as i32,
-            _ => (REF_RIGHT_X * hud_k).round() as i32,
+            1 => (REF_RIGHT_X * hud_kx).round() as i32,
+            _ => (REF_RIGHT_X * hud_kx).round() as i32,
         };
         let default_y = (slot0_y - cap_margin).round().max(4.0) as i32;
         let custom = cfg.ds_position_mode == 2 && !(cfg.ds.x == -1 && cfg.ds.y == -1);

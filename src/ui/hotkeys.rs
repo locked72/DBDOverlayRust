@@ -16,7 +16,19 @@ pub(in crate::ui) fn handle_hotkey(
                 let sh = shared.clone();
                 let provider: Arc<dyn Fn() -> Config + Send + Sync> =
                     Arc::new(move || sh.read_or_recover().cfg.clone());
-                ctrl.start(provider, bw_catalog.clone(), bw_detector.clone());
+                let sh_view = shared.clone();
+                let view_hint: Arc<dyn Fn(WindowRect) -> Option<WindowRect> + Send + Sync> =
+                    Arc::new(move |wr| {
+                        sh_view.read_or_recover().hud_view.filter(|v| {
+                            v.hwnd == wr.hwnd
+                                && v.pid == wr.pid
+                                && v.x >= wr.x
+                                && v.y >= wr.y
+                                && v.x + v.width <= wr.x + wr.width
+                                && v.y + v.height <= wr.y + wr.height
+                        })
+                    });
+                ctrl.start_with_view_hint(provider, Some(view_hint), bw_catalog.clone(), bw_detector.clone());
             }
         }
         "bw_stop" => {

@@ -1,5 +1,6 @@
 mod dxgi;
 mod frame;
+mod viewport;
 mod window;
 
 #[cfg(test)]
@@ -9,6 +10,7 @@ pub use dxgi::{AsyncEnqueueResult, AsyncHudBatch, AsyncHudReadback, ScreenCaptur
 #[cfg(test)]
 pub(self) use dxgi::{capture_gdi_rect, recent_roi};
 pub use frame::Frame;
+pub use viewport::{centered_16x9_rect, is_non_16x9_rect, GameViewport};
 pub use window::{
     crosshair_target_bounds, find_dbd_window, focus_dbd_window, game_bounds,
     get_window_client_rect, is_dbd_foreground, primary_screen_size, virtual_screen_bounds,

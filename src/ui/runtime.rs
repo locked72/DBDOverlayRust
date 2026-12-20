@@ -113,7 +113,7 @@ pub(in crate::ui) struct TpRenderKey {
     pub(in crate::ui) size_mode: i32,
     pub(in crate::ui) position_mode: i32,
     pub(in crate::ui) pos: (i32, i32, i32),
-    pub(in crate::ui) game: Option<WindowRect>,
+    pub(in crate::ui) game: Option<GameViewport>,
     pub(in crate::ui) desktop: (i32, i32, i32, i32),
     pub(in crate::ui) hud_scale: i32,
     pub(in crate::ui) excl: bool,
@@ -293,6 +293,7 @@ pub struct SharedRuntime {
     pub(in crate::ui) tp_overlay_rects: Vec<(i32, i32, i32, i32)>,
     pub(in crate::ui) ds_overlay_rects: Vec<(i32, i32, i32, i32)>,
     pub(in crate::ui) hex_overlay_rect: Option<(i32, i32, i32, i32)>,
+    pub(in crate::ui) bar_overlay_rects: Vec<(i32, i32, i32, i32)>,
     pub chase_detector: ChaseDetector,
     pub diag_log: DiagLog,
     pub map_catalog: MapCatalog,
@@ -309,6 +310,7 @@ pub struct SharedRuntime {
     pub bw_preview: Option<BloodwebPreview>,
     pub bulk_dl: BulkDownloadState,
     pub(in crate::ui) hud_view: Option<WindowRect>,
+    pub(in crate::ui) last_dbd_window: Option<WindowRect>,
     pub(in crate::ui) detected_hud_scale_pct: Option<i32>,
     pub(in crate::ui) vision_revision: u64,
     pub(in crate::ui) hex_revision: u64,
@@ -350,6 +352,7 @@ impl SharedRuntime {
             tp_overlay_rects: Vec::new(),
             ds_overlay_rects: Vec::new(),
             hex_overlay_rect: None,
+            bar_overlay_rects: Vec::new(),
             chase_detector: ChaseDetector::load(root),
             diag_log: DiagLog::new(),
             map_catalog,
@@ -366,6 +369,7 @@ impl SharedRuntime {
             bw_preview: None,
             bulk_dl: BulkDownloadState::default(),
             hud_view: None,
+            last_dbd_window: None,
             detected_hud_scale_pct: None,
             vision_revision: 0,
             hex_revision: 0,
@@ -547,7 +551,7 @@ impl SharedRuntime {
                 self.overlays_dirty |= self.hex.clear();
                 self.hex_revision = self.hex_revision.wrapping_add(1);
                 self.tp.clear_if_match_ended();
-                self.ds.clear();
+                self.ds.clear_if_match_ended();
                 self.timer.cancel_auto_round_on_match_end();
                 self.stop_pablo_detection();
                 self.schedule_pablo_post_match_clear(ended_at);
@@ -581,27 +585,58 @@ impl SharedRuntime {
             && self.vision_revision == rev.vision_revision
     }
 
-    pub(in crate::ui) fn hud_window(&self, game: Option<WindowRect>) -> Option<WindowRect> {
+    pub(in crate::ui) fn resolve_viewport(&self, game: Option<WindowRect>) -> Option<GameViewport> {
         game.map(|w| {
-            self.hud_view.filter(|view| {
-                view.hwnd == w.hwnd && view.pid == w.pid
-                    && view.x >= w.x && view.y >= w.y
+            let auto_view = self.hud_view.filter(|view| {
+                view.hwnd == w.hwnd
+                    && view.pid == w.pid
+                    && view.x >= w.x
+                    && view.y >= w.y
                     && view.x + view.width <= w.x + w.width
                     && view.y + view.height <= w.y + w.height
-            }).unwrap_or(w)
+            });
+            GameViewport::resolve(w, &self.cfg, auto_view)
         })
+    }
+
+    pub(in crate::ui) fn hud_window(&self, game: Option<WindowRect>) -> Option<WindowRect> {
+        self.resolve_viewport(game).map(|vp| vp.phys)
+    }
+
+    /// Returns screen rectangles of ALL currently visible capture-included overlays (Timer, Pablo,
+    /// Map, Winstreak, DS, Teammate Perks, Hex) so black-bar `view_probe` never deadlocks on our own UI!
+    pub(in crate::ui) fn all_capture_included_overlay_rects(&self) -> Vec<(i32, i32, i32, i32)> {
+        if self.cfg.exclude_from_capture {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(
+            self.bar_overlay_rects.len()
+                + self.tp_overlay_rects.len()
+                + self.ds_overlay_rects.len()
+                + usize::from(self.hex_overlay_rect.is_some()),
+        );
+        out.extend_from_slice(&self.bar_overlay_rects);
+        out.extend_from_slice(&self.tp_overlay_rects);
+        out.extend_from_slice(&self.ds_overlay_rects);
+        if let Some(hr) = self.hex_overlay_rect {
+            out.push(hr);
+        }
+        out
     }
 
     /// Returns frame-local padded rects of our own currently visible capture-included HUD overlays
     /// (Teammate Perks & DS) so HUD scanning, portrait sampling, and nickname OCR never read our own UI!
-    pub(in crate::ui) fn own_hud_occluders_for(&self, frame: &Frame) -> Vec<(i32, i32, i32, i32)> {
+    pub(in crate::ui) fn own_hud_occluders_for(&self, frame: &Frame, vp: Option<GameViewport>) -> Vec<(i32, i32, i32, i32)> {
         if self.cfg.exclude_from_capture || !frame.is_valid() {
             return Vec::new();
         }
         let mut out = Vec::with_capacity(self.tp_overlay_rects.len() + self.ds_overlay_rects.len());
         let fw = frame.width as i32;
         let fh = frame.height as i32;
-        for &rect in self.tp_overlay_rects.iter().chain(self.ds_overlay_rects.iter()) {
+        for &raw_rect in self.tp_overlay_rects.iter().chain(self.ds_overlay_rects.iter()) {
+            let rect = vp.map_or(raw_rect, |v| {
+                v.phys_rect_to_logical_screen(raw_rect.0, raw_rect.1, raw_rect.2, raw_rect.3)
+            });
             let x0 = (rect.0 - frame.origin_x - 2).clamp(0, fw);
             let y0 = (rect.1 - frame.origin_y - 2).clamp(0, fh);
             let x1 = (rect.0 + rect.2 - frame.origin_x + 2).clamp(0, fw);
@@ -615,16 +650,18 @@ impl SharedRuntime {
 
     pub(in crate::ui) fn log_capture_geometry(&mut self, client: WindowRect, dpi: u32) {
         if self.cfg.diag_log_enabled {
-            let viewport = self.hud_window(Some(client)).unwrap_or(client);
+            let vp = self
+                .resolve_viewport(Some(client))
+                .unwrap_or_else(|| GameViewport::unstretched(client));
             self.diag_log.record_geometry(crate::diag_log::CaptureGeometry {
                 client,
-                viewport,
+                viewport: vp.phys,
                 dpi,
                 hud_pct: self.cfg.hud_scale_pct,
                 ui_pct: self.cfg.ui_scale_pct,
-                left_hud_width: hud_capture_width(viewport.width, viewport.height),
-                right_hud_width: hex_strip_width(viewport.width, viewport.height),
-                map_region: crate::map_overlay::map_intro_region(viewport.width, viewport.height),
+                left_hud_width: hud_capture_width(vp.logical_w, vp.logical_h),
+                right_hud_width: hex_strip_width(vp.logical_w, vp.logical_h),
+                map_region: crate::map_overlay::map_intro_region(vp.logical_w, vp.logical_h),
             });
         }
     }

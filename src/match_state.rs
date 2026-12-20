@@ -177,7 +177,6 @@ impl MatchState {
         matches!(self.phase, MatchPhase::Lobby { .. })
     }
 
-    #[cfg(test)]
     pub fn in_match_hud_visible(&self) -> bool {
         matches!(self.phase, MatchPhase::InMatch { .. })
     }
@@ -578,16 +577,39 @@ impl MatchState {
     /// Returns `true` when this call exited `Lobby` or `HudAbsent` into `InMatch`.
     pub fn note_tab_match_confirmed(&mut self, now: Instant) -> bool {
         self.tp_last_tab_at = Some(now);
-        let exited_hidden = matches!(self.phase, MatchPhase::Lobby { .. } | MatchPhase::HudAbsent { .. });
-        if matches!(self.phase, MatchPhase::Lobby { .. } | MatchPhase::HudAbsent { .. } | MatchPhase::Unknown) {
-            self.post_unfocus_probe = None;
-            self.phase = MatchPhase::InMatch {
-                entered_at: now,
-                hud_kind: MatchHudKind::Generic,
-                recent_gap: None,
-            };
+        match self.phase {
+            MatchPhase::Lobby { .. } => {
+                self.post_unfocus_probe = None;
+                self.phase = MatchPhase::InMatch {
+                    entered_at: now,
+                    hud_kind: MatchHudKind::Generic,
+                    recent_gap: None,
+                };
+                true
+            }
+            MatchPhase::HudAbsent { absent_since, .. } => {
+                // Preserve `recent_gap` and `post_unfocus_probe` identically to `observe_hud` so a
+                // quick Tab tap right on Match B spawn never suppresses missed-endgame intro cleanup!
+                let recent_gap = (now.saturating_duration_since(absent_since) >= Self::MIN_HUD_GAP)
+                    .then_some((absent_since, now));
+                self.phase = MatchPhase::InMatch {
+                    entered_at: now,
+                    hud_kind: MatchHudKind::Generic,
+                    recent_gap,
+                };
+                true
+            }
+            MatchPhase::Unknown => {
+                self.post_unfocus_probe = None;
+                self.phase = MatchPhase::InMatch {
+                    entered_at: now,
+                    hud_kind: MatchHudKind::Generic,
+                    recent_gap: None,
+                };
+                false
+            }
+            MatchPhase::InMatch { .. } => false,
         }
-        exited_hidden
     }
 
     /// Accepts a map OCR frame from the current epoch, OR a Match B intro captured right after
@@ -886,5 +908,26 @@ mod tests {
         assert!(!ms.has_recent_new_match_gap(back_at + Duration::from_secs(2)));
         assert!(!ms.is_new_match_intro(back_at + Duration::from_secs(2)));
         assert!(!ms.needs_intro_cleanup_probe(false, true, back_at + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn note_tab_match_confirmed_from_hud_absent_preserves_new_match_gap() {
+        let t0 = Instant::now();
+        let mut ms = MatchState::new(None);
+        ms.observe_hud(Some(HudObservation::strong_4v1()), false, t0);
+        // Match A -> Match B gap of 25s (missed endgame, HUD absent)
+        let absent_at = t0 + Duration::from_secs(40);
+        ms.observe_hud(None, false, absent_at);
+        // Player taps Tab right on Match B spawn BEFORE strong 4v1 HUD restores:
+        let tab_at = absent_at + Duration::from_secs(25);
+        assert!(ms.note_tab_match_confirmed(tab_at));
+        assert!(
+            ms.has_recent_new_match_gap(tab_at + Duration::from_secs(1)),
+            "note_tab_match_confirmed from HudAbsent must preserve recent_gap!"
+        );
+        assert!(
+            ms.is_new_match_intro(tab_at + Duration::from_secs(2)),
+            "delayed Match B map intro after early spawn Tab must still trigger cleanup!"
+        );
     }
 }

@@ -20,14 +20,18 @@ use eframe::egui;
 use egui::{Color32, ColorImage, CornerRadius, RichText, Stroke, TextureHandle, Vec2};
 
 use crate::bloodweb::{
-    choose_next_node, render_bloodweb_preview_lang, BloodwebController, BloodwebDetector, BloodwebPreview,
-    BwNodeState, BwScanSummary, CatalogItem, IconCatalog, normalize_catalog_search,
+    choose_next_node, project_scan_to_viewport, render_bloodweb_preview_lang, BloodwebController,
+    BloodwebDetector, BloodwebPreview, BwNodeState, BwScanSummary, CatalogItem, IconCatalog,
+    normalize_catalog_search,
 };
 use crate::capture::{
-    crosshair_target_bounds, find_dbd_window, game_bounds, is_dbd_foreground,
-    virtual_screen_bounds, Frame, ScreenCapturer, WindowRect,
+    centered_16x9_rect, crosshair_target_bounds, find_dbd_window, game_bounds, is_dbd_foreground,
+    is_non_16x9_rect, virtual_screen_bounds, Frame, GameViewport, ScreenCapturer, WindowRect,
 };
-use crate::config::{Config, ModeProfileId, ModeProfileSnapshot, StreakPortraitSet, UiLang, UiTheme, HOTKEY_LIST};
+use crate::config::{
+    Config, GameViewportMode, ModeProfileId, ModeProfileSnapshot, StreakPortraitSet, UiLang,
+    UiTheme, HOTKEY_LIST,
+};
 use crate::diag_log::{DiagLog, TabDiagEntry, TabOutcome};
 use crate::ds_tracker::{DsTracker, HudGlyphDetector, SurvivorHudStatus};
 use crate::hex_tracker::{hex_notice_region, hex_overlay_position, hex_strip_width, usable_hex_strip, HexDetector, HexSignal, HexTracker};

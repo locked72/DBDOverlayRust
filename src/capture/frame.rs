@@ -2,6 +2,17 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Instant;
 
+#[derive(Debug, Clone, Copy)]
+struct BarLineStats {
+    sample_count: usize,
+    dark_count: usize,
+    p15: u8,
+    p50: u8,
+    p75: u8,
+    p80: u8,
+    mean: u8,
+}
+
 #[derive(Debug, Clone)]
 pub struct Frame {
     pub width: u32,
@@ -17,6 +28,10 @@ pub struct Frame {
     /// Allows callers (e.g. Bloodweb settle & reactive hold probes) to distinguish genuine new
     /// GPU presents from unchanged `WAIT_TIMEOUT` shadow reads while keeping `captured_at` live!
     pub present_seq: u64,
+    /// Optional logical game viewport `(width, height)` for narrow HUD strips captured from a
+    /// `< 16:9` (e.g. 4:3 / 5:4) or stretched viewport so detectors compute exact UE5 `ui_ref_scale`
+    /// and bottom-anchored `hud_y_px_for_size`.
+    pub viewport_size: Option<(u32, u32)>,
 }
 
 impl Frame {
@@ -31,6 +46,7 @@ impl Frame {
             origin_y: 0,
             captured_at: Instant::now(),
             present_seq: 0,
+            viewport_size: None,
         }
     }
 
@@ -69,7 +85,36 @@ impl Frame {
             origin_y,
             captured_at,
             present_seq: 0,
+            viewport_size: None,
         }
+    }
+
+    /// Logical UE5 UI reference scale (`min(w / 1920, h / 1080)`).
+    /// Uses stamped `viewport_size`, full landscape frame `(width, height)`, or legacy `height / 1080`
+    /// for standalone narrow HUD strips in unit tests.
+    #[inline]
+    pub fn ui_ref_scale(&self) -> f32 {
+        if let Some((vw, vh)) = self.viewport_size {
+            crate::cv_util::ui_ref_scale(vw as f32, vh as f32)
+        } else if self.width > self.height {
+            crate::cv_util::ui_ref_scale(self.width as f32, self.height as f32)
+        } else {
+            self.height as f32 / crate::cv_util::REF_HUD_H
+        }
+    }
+
+    /// Bottom-anchored UE5 HUD Y coordinate in pixels inside this frame.
+    /// Identical to `cv_util::hud_y_px` for `>= 16:9` viewports and exact for native/stretched `< 16:9` (4:3, 5:4, 16:10).
+    #[inline]
+    pub fn hud_y_px(&self, ref_y: f32, hud_scale_pct: i32) -> f32 {
+        let (vw, vh) = if let Some((vw, vh)) = self.viewport_size {
+            (vw as f32, vh as f32)
+        } else if self.width > self.height {
+            (self.width as f32, self.height as f32)
+        } else {
+            return crate::cv_util::hud_y_px(ref_y, self.height as f32, hud_scale_pct);
+        };
+        crate::cv_util::hud_y_px_for_size(ref_y, vw, vh, hud_scale_pct)
     }
 
     pub fn is_valid(&self) -> bool {
@@ -132,6 +177,7 @@ impl Frame {
             self.captured_at,
         );
         out.present_seq = self.present_seq;
+        out.viewport_size = self.viewport_size;
         out
     }
 
@@ -236,7 +282,9 @@ impl Frame {
                 imax > out_max.saturating_add(14) || imean > out_max.saturating_add(10)
             });
         if outside_is_bar && interior_active {
-            self.crop(0, top as i32, self.width as i32, active_h as i32)
+            let mut out = self.crop(0, top as i32, self.width as i32, active_h as i32);
+            out.viewport_size = Some((client_width.max(1) as u32, active_h.max(1) as u32));
+            out
         } else {
             self
         }
@@ -246,68 +294,185 @@ impl Frame {
     /// Resilient to ReShade Levels/Gamma/Curves presets that lift black bars slightly above 10.
     /// The returned view retains its desktop origin and capture timestamp.
     pub fn into_game_view(self) -> Self {
-        if !self.is_valid() {
+        self.into_game_view_masked(&[])
+    }
+
+    /// Overlay-aware centered 16:9 black-bar detector:
+    /// - Skips pixels inside `excluded_screen_rects` (our own capture-included overlays such as
+    ///   1v1 Timer, Pablo, Map, Winstreak) so they NEVER deadlock bar detection on 1920×1200!
+    /// - Uses 48 samples per line + trimmed quantiles (`p75`/`p15`) so even third-party overlays
+    ///   (Steam/RTSS/Discord/NVIDIA FPS counters occupying up to 25% of a bar) cannot break detection.
+    /// - Insets probe lines `(margin / 6).clamp(2, 8)` away from active edges to avoid 1px bleed.
+    pub fn into_game_view_masked(self, excluded_screen_rects: &[(i32, i32, i32, i32)]) -> Self {
+        let Some((vertical, start, end, fitted)) = self.centered_16x9_axis() else {
             return self;
+        };
+        let (w, h) = (self.width, self.height);
+        let axis = if vertical { w } else { h };
+        let inset = (start / 6).clamp(2, 8).min(start.saturating_sub(1).max(1));
+        let top_a = (start / 2).min(start.saturating_sub(1));
+        let top_b = start.saturating_sub(inset);
+        let bot_a = (end + inset).min(axis - 1);
+        let bot_b = (axis - inset).max(end).min(axis - 1);
+        let top_lines = [top_a, top_b];
+        let bot_lines = [bot_a, bot_b];
+
+        let mut top_stats = Vec::with_capacity(2);
+        for at in top_lines {
+            if let Some(st) = self.sample_bar_line(vertical, at, excluded_screen_rects) {
+                top_stats.push(st);
+            }
+        }
+        let mut bot_stats = Vec::with_capacity(2);
+        for at in bot_lines {
+            if let Some(st) = self.sample_bar_line(vertical, at, excluded_screen_rects) {
+                bot_stats.push(st);
+            }
+        }
+        if top_stats.is_empty() || bot_stats.is_empty() {
+            return self;
+        }
+        let all_out: Vec<BarLineStats> = top_stats.into_iter().chain(bot_stats).collect();
+        // Pure black bars: >= 75% of unmasked pixels on every bar line are <= 12 (survives RTSS/Steam/Discord).
+        let pure_bars = all_out.iter().all(|s| s.dark_count * 4 >= s.sample_count * 3);
+        let bar_p15 = all_out.iter().map(|s| s.p15).min().unwrap_or(255);
+        let bar_p75 = all_out.iter().map(|s| s.p75).max().unwrap_or(255);
+        let flat_lifted_bars = bar_p75 <= 44 && bar_p75.saturating_sub(bar_p15) <= 12;
+        if !pure_bars && !flat_lifted_bars {
+            return self;
+        }
+        let bar_ceiling = if pure_bars { 12u8 } else { bar_p75 };
+        let inside = [start + fitted / 4, start + fitted / 2, start + fitted * 3 / 4];
+        let inside_distinct = inside
+            .into_iter()
+            .filter(|&at| {
+                self.sample_bar_line(vertical, at, excluded_screen_rects)
+                    .is_some_and(|st| {
+                        if pure_bars {
+                            st.dark_count * 10 < st.sample_count * 9
+                                || st.p80 > bar_ceiling.saturating_add(16)
+                                || st.mean > bar_ceiling.saturating_add(8)
+                        } else {
+                            st.p80 > bar_ceiling.saturating_add(14)
+                                || st.mean > bar_ceiling.saturating_add(8)
+                        }
+                    })
+            })
+            .count()
+            >= 2;
+        if inside_distinct {
+            let mut out = if vertical {
+                self.crop(start as i32, 0, fitted as i32, h as i32)
+            } else {
+                self.crop(0, start as i32, w as i32, fitted as i32)
+            };
+            out.viewport_size = Some((out.width, out.height));
+            out
+        } else {
+            self
+        }
+    }
+
+    /// Returns `true` ONLY when BOTH bar bands (top & bottom for 16:10/4:3, or left & right for 21:9)
+    /// clearly show bright non-overlay active game content — used by sticky `view_probe` hysteresis so
+    /// dark loading / Nightfall / fade frames NEVER wipe a confirmed `hud_view` back to `None`!
+    pub fn bars_have_bright_content(&self, excluded_screen_rects: &[(i32, i32, i32, i32)]) -> bool {
+        let Some((vertical, start, end, _fitted)) = self.centered_16x9_axis() else {
+            return false;
+        };
+        let axis = if vertical { self.width } else { self.height };
+        let inset = (start / 6).clamp(2, 8).min(start.saturating_sub(1).max(1));
+        let top_at = (start / 2).min(start.saturating_sub(1));
+        let bot_at = (end + (axis - end) / 2).min(axis.saturating_sub(1)).max(end.min(axis - 1));
+        let top_inner = start.saturating_sub(inset);
+        let bot_inner = (end + inset).min(axis - 1);
+        let band_bright = |lines: [u32; 2]| -> bool {
+            lines.into_iter().any(|at| {
+                self.sample_bar_line(vertical, at, excluded_screen_rects)
+                    .is_some_and(|st| {
+                        st.p50 > 46 || (st.p75 > 58 && st.p75.saturating_sub(st.p15) > 16)
+                    })
+            })
+        };
+        band_bright([top_at, top_inner]) && band_bright([bot_at, bot_inner])
+    }
+
+    fn centered_16x9_axis(&self) -> Option<(bool, u32, u32, u32)> {
+        if !self.is_valid() {
+            return None;
         }
         let (w, h) = (self.width, self.height);
         let fitted_w = (u64::from(h) * 16 + 4) / 9;
         let fitted_h = (u64::from(w) * 9 + 8) / 16;
         let vertical = (w as u64) > fitted_w + 8;
-        let (axis, length, fitted) = if vertical {
-            (w, h, fitted_w as u32)
+        let (axis, fitted) = if vertical {
+            (w, fitted_w as u32)
         } else if (h as u64) > fitted_h + 8 {
-            (h, w, fitted_h as u32)
+            (h, fitted_h as u32)
         } else {
-            return self;
+            return None;
         };
         let start = (axis - fitted) / 2;
-        let end = start + fitted;
-        let sample_line = |at: u32| -> (usize, u8, u8, u8) {
-            let mut dark_pure = 0usize;
-            let mut min_v = 255u8;
-            let mut max_v = 0u8;
-            let mut sum = 0u32;
-            for i in 0..24 {
-                let along = (length - 1) * (2 * i + 1) / 48;
-                let (x, y) = if vertical { (at, along) } else { (along, at) };
-                let (b, g, r) = self.pixel_bgr(x, y);
-                let v = b.max(g).max(r);
-                if v <= 10 {
-                    dark_pure += 1;
-                }
-                min_v = min_v.min(v);
-                max_v = max_v.max(v);
-                sum += u32::from(v);
-            }
-            (dark_pure, min_v, max_v, (sum / 24) as u8)
-        };
-        let outside = [start / 2, start - 2, end + 1, axis - 2];
-        let inside = [start + fitted / 4, start + fitted / 2, start + fitted * 3 / 4];
-        let out_samples: Vec<_> = outside.into_iter().map(sample_line).collect();
-        let pure_bars = out_samples.iter().all(|&(dp, _, _, _)| dp >= 22);
-        let out_min = out_samples.iter().map(|s| s.1).min().unwrap_or(255);
-        let out_max = out_samples.iter().map(|s| s.2).max().unwrap_or(255);
-        let flat_lifted_bars = out_max <= 42 && out_max.saturating_sub(out_min) <= 10;
-        let inside_distinct = inside
-            .into_iter()
-            .filter(|&at| {
-                let (dp, _, imax, imean) = sample_line(at);
-                if pure_bars {
-                    dp < 22
-                } else {
-                    imax > out_max.saturating_add(16) || imean > out_max.saturating_add(10)
-                }
-            })
-            .count() >= 2;
-        if (pure_bars || flat_lifted_bars) && inside_distinct {
-            if vertical {
-                self.crop(start as i32, 0, fitted as i32, h as i32)
-            } else {
-                self.crop(0, start as i32, w as i32, fitted as i32)
-            }
-        } else {
-            self
+        if start < 4 {
+            return None;
         }
+        let end = start + fitted;
+        Some((vertical, start, end, fitted))
+    }
+
+    fn sample_bar_line(
+        &self,
+        vertical: bool,
+        at: u32,
+        excluded_screen_rects: &[(i32, i32, i32, i32)],
+    ) -> Option<BarLineStats> {
+        let length = if vertical { self.height } else { self.width };
+        if length == 0 {
+            return None;
+        }
+        const SAMPLES: u32 = 48;
+        const PAD: i32 = 4;
+        let mut vals = Vec::with_capacity(SAMPLES as usize);
+        let mut dark_count = 0usize;
+        let mut sum = 0u32;
+        for i in 0..SAMPLES {
+            let along = (length - 1) * (2 * i + 1) / (2 * SAMPLES);
+            let (x, y) = if vertical { (at, along) } else { (along, at) };
+            let sx = self.origin_x + x as i32;
+            let sy = self.origin_y + y as i32;
+            let excluded = excluded_screen_rects.iter().any(|&(rx, ry, rw, rh)| {
+                rw > 0
+                    && rh > 0
+                    && sx >= rx - PAD
+                    && sx < rx + rw + PAD
+                    && sy >= ry - PAD
+                    && sy < ry + rh + PAD
+            });
+            if excluded {
+                continue;
+            }
+            let (b, g, r) = self.pixel_bgr(x, y);
+            let v = b.max(g).max(r);
+            if v <= 12 {
+                dark_count += 1;
+            }
+            sum += u32::from(v);
+            vals.push(v);
+        }
+        let n = vals.len();
+        if n < 8 {
+            return None;
+        }
+        vals.sort_unstable();
+        Some(BarLineStats {
+            sample_count: n,
+            dark_count,
+            p15: vals[n * 15 / 100],
+            p50: vals[n / 2],
+            p75: vals[(n * 75 / 100).min(n - 1)],
+            p80: vals[(n * 80 / 100).min(n - 1)],
+            mean: (sum / n as u32) as u8,
+        })
     }
 
     #[inline]
@@ -331,6 +496,9 @@ impl Frame {
         let cw = x1 - x0;
         let ch = y1 - y0;
         let offset_bytes = self.offset_bytes + (y0 as usize) * self.stride_bytes + (x0 as usize) * 4;
+        let viewport_size = self.viewport_size.or_else(|| {
+            (ch == self.height && self.width > self.height).then_some((self.width, self.height))
+        });
         Frame {
             width: cw,
             height: ch,
@@ -341,6 +509,7 @@ impl Frame {
             origin_y: self.origin_y + y0 as i32,
             captured_at: self.captured_at,
             present_seq: self.present_seq,
+            viewport_size,
         }
     }
 }

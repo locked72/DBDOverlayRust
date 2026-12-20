@@ -169,13 +169,19 @@ impl BloodwebDetector {
         ui_scale_pct: i32,
         match_icons: bool,
     ) -> (BwScanSummary, Option<WebLayout>) {
-        let view = frame.clone().into_game_view();
+        let view = if frame.viewport_size.is_some() {
+            frame.clone()
+        } else {
+            frame.clone().into_game_view()
+        };
         let dx = view.origin_x - frame.origin_x;
         let dy = view.origin_y - frame.origin_y;
+        let ref_scale = crate::cv_util::ui_ref_scale(view.width as f32, view.height as f32);
         let normalized;
-        let input = if view.height > 1100 {
-            let w = ((view.width as f32 * 1080.0 / view.height as f32).round() as u32).max(1);
-            normalized = resize_bgra(&view, w, 1080);
+        let input = if ref_scale > 1.02 {
+            let w = ((view.width as f32 / ref_scale).round() as u32).max(1);
+            let h = ((view.height as f32 / ref_scale).round() as u32).max(1);
+            normalized = resize_bgra(&view, w, h);
             &normalized
         } else {
             &view

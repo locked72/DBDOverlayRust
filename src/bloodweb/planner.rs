@@ -145,8 +145,13 @@ pub fn choose_next_node_ex(
             }
             if let Some(ref iid) = node.icon_id {
                 if let Some(&rank) = prio_rank.get(iid.as_str()) {
-                    let d = dist[node.id];
-                    let unreachable = d == usize::MAX && node.state != BwNodeState::Available;
+                    let raw_d = dist[node.id];
+                    let unreachable = raw_d == usize::MAX && node.state != BwNodeState::Available;
+                    let d = if node.state == BwNodeState::Available && raw_d == usize::MAX {
+                        100
+                    } else {
+                        raw_d
+                    };
                     if let Some((sid, chain)) = resolve_toward(node) {
                         let cand = (
                             unreachable,

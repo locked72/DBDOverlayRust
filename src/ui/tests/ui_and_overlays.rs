@@ -753,6 +753,86 @@ fn startup_update_modal_supports_download_later_and_dismiss_per_version() {
 }
 
 #[test]
+fn settings_viewport_section_renders_cleanly_in_ru_and_en_across_modes() {
+    let ctx = egui::Context::default();
+    let mut cfg = Config::default();
+    cfg.game_viewport_mode = GameViewportMode::Stretched;
+    cfg.game_render_width = 1440;
+    cfg.game_render_height = 1080;
+    cfg.fix();
+    assert_eq!(cfg.game_render_width, 1440);
+    assert_eq!(cfg.game_render_height, 1080);
+
+    // Verify serde round-trip preserves new global viewport fields and defaults missing fields cleanly.
+    let json = serde_json::to_string(&cfg).unwrap();
+    let parsed: Config = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed.game_viewport_mode, GameViewportMode::Stretched);
+    assert_eq!((parsed.game_render_width, parsed.game_render_height), (1440, 1080));
+    let legacy: Config = serde_json::from_str("{}").unwrap();
+    assert_eq!(legacy.game_viewport_mode, GameViewportMode::Auto);
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    configure_theme(&ctx, UiTheme::Graphite);
+    let mut shared = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+    shared.last_dbd_window = Some(WindowRect { hwnd: 1, pid: 2, x: 0, y: 0, width: 1920, height: 1200 });
+    let shared = Arc::new(RwLock::new(shared));
+    let mut app = DbdSuiteApp {
+        root: root.clone(),
+        tab: Tab::Settings,
+        shared: shared.clone(),
+        bw_catalog: Arc::new(IconCatalog::load(&root)),
+        bw_detector: Arc::new(BloodwebDetector::load(&root)),
+        bw_ctrl: Arc::new(Mutex::new(BloodwebController::new())),
+        bw_search: String::new(),
+        bw_killer_search: String::new(),
+        bw_cat_filter: "all".into(),
+        bw_drag_idx: None,
+        map_search: String::new(),
+        streak_char_search: String::new(),
+        icon_textures: HashMap::new(),
+        icon_decodes_this_frame: 0,
+        map_preview_tex: None,
+        editing_hotkey: None,
+        hotkey_buf: String::new(),
+        hotkey_just_opened: false,
+        last_save: Instant::now(),
+        dirty_cfg: false,
+        save_err_retries: 0,
+        updater: crate::updater::Updater::new(crate::updater::Status::Idle),
+        update_startup: None,
+        update_prompt_deferred: false,
+        update_modal_downloading: false,
+        confirm_profile_reset: None,
+    };
+    let mut frame = eframe::Frame::_new_kittest();
+    let size = egui::vec2(860.0, 580.0);
+    for lang in [UiLang::Ru, UiLang::En] {
+        for theme in [UiTheme::Graphite, UiTheme::LiquidGlass] {
+            for mode in [
+                GameViewportMode::Auto,
+                GameViewportMode::Force16x9Bars,
+                GameViewportMode::NativeFull,
+                GameViewportMode::Stretched,
+                GameViewportMode::Custom,
+            ] {
+                {
+                    let mut s = shared.write_or_recover();
+                    s.cfg.ui_lang = lang;
+                    s.cfg.ui_theme = theme;
+                    s.cfg.game_viewport_mode = mode;
+                }
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+                assert!(!out.shapes.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "renders visual UI previews when UI_PREVIEW_DIR is set"]
 fn render_visual_redesign_previews() {
     let out_dir = PathBuf::from(

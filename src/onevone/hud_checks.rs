@@ -12,11 +12,11 @@ pub fn killer_match_hud_visible(frame: &Frame, hud_scale_pct: i32) -> bool {
     static HOOK_COUNTER_LEGACY: LazyLock<Option<NccTemplate>> = LazyLock::new(|| {
         NccTemplate::from_png_bytes(include_bytes!("../../assets/ui/hud/killer-hook-counter.png"))
     });
-    let res_scale = frame.height as f32 / 1080.0;
+    let res_scale = frame.ui_ref_scale();
     let hud_scale = (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15);
     let scale = res_scale * hud_scale;
     let x = (125.0 * scale).round() as i32;
-    let y = ((1075.0 - (1075.0 - 828.0) * hud_scale) * res_scale).round() as i32;
+    let y = frame.hud_y_px(828.0, hud_scale_pct).round() as i32;
     let half_w = (26.0 * scale).round() as i32;
     let half_h = (30.0 * scale).round() as i32;
     let region = frame.crop(x - half_w, y - half_h, 2 * half_w, 2 * half_h);
@@ -318,9 +318,9 @@ pub fn is_menu_esc_bar(left_hud: &Frame) -> bool {
     if !left_hud.is_valid() || left_hud.width < 120 || left_hud.height < 360 {
         return false;
     }
-    let res_k = left_hud.height as f32 / 1080.0;
+    let res_k = left_hud.ui_ref_scale();
     let rx0 = (48.0 * res_k).round() as i32;
-    let ry0 = (955.0 * res_k).round() as i32;
+    let ry0 = (left_hud.height as f32 - 125.0 * res_k).round().max(0.0) as i32;
     let rw = (260.0 * res_k).round().max(40.0) as i32;
     let rh = (96.0 * res_k).round().max(24.0) as i32;
     let roi = left_hud.crop(rx0, ry0, rw, rh);

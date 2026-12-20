@@ -3,12 +3,10 @@ use std::time::{Duration, Instant};
 
 use crate::capture::Frame;
 use crate::diag_log::{PabloDiagSample, PabloOutcome};
-use crate::ds_tracker::{SurvivorHudStatus, REF_HEIGHT, REF_PORTRAIT_X, REF_PORTRAIT_Y};
+use crate::ds_tracker::{SurvivorHudStatus, REF_PORTRAIT_X, REF_PORTRAIT_Y};
 use crate::vision::{match_template_ncc, resize_bgra, GrayImage, NccTemplate};
 
 use super::timer::{ChaseBreakdown, ChaseEvent, ChaseResult};
-
-use crate::cv_util::hud_y_px;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum LocalHealth {
@@ -68,9 +66,9 @@ pub(super) fn local_survivor_health(frame: &Frame, hud_scale_pct: i32, glyph: Su
 
     const SIZE: usize = 56;
     const CENTER: i32 = SIZE as i32 / 2;
-    let k = frame.height as f32 / REF_HEIGHT * (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15);
+    let k = frame.ui_ref_scale() * (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15);
     let cx = (REF_PORTRAIT_X * k).round() as i32;
-    let cy = hud_y_px(REF_PORTRAIT_Y[0], frame.height as f32, hud_scale_pct).round() as i32;
+    let cy = frame.hud_y_px(REF_PORTRAIT_Y[0], hud_scale_pct).round() as i32;
     let half = (CENTER as f32 * k).round().max(8.0) as i32;
     let patch = frame.crop(cx - half, cy - half, half * 2, half * 2);
     if patch.width as i32 != half * 2 || patch.height as i32 != half * 2 || !patch.is_valid() {
@@ -165,7 +163,7 @@ pub struct ChaseDetector {
     pub(super) hud_hidden_since: Option<Instant>,
     health: HealthConfirmation,
     pub(super) start_health: Option<LocalHealth>,
-    unreadable_streak: u8,
+    unreadable_since: Option<Instant>,
     uncertain_mid_chase: bool,
     pub(super) first_hit_at: Option<Instant>,
 }
@@ -208,7 +206,7 @@ impl ChaseDetector {
             hud_hidden_since: None,
             health: HealthConfirmation::default(),
             start_health: None,
-            unreadable_streak: 0,
+            unreadable_since: None,
             uncertain_mid_chase: false,
             first_hit_at: None,
         }
@@ -269,7 +267,7 @@ impl ChaseDetector {
         self.horn_history.clear();
         self.prev_was_obsession = false;
         self.start_health = None;
-        self.unreadable_streak = 0;
+        self.unreadable_since = None;
         self.uncertain_mid_chase = false;
         self.first_hit_at = None;
         result
@@ -300,7 +298,7 @@ impl ChaseDetector {
         let right = self.horn_right.as_ref()?;
         let reach = (72.0 * k).round().max(20.0) as i32;
         let cx = (REF_PORTRAIT_X * k).round() as i32;
-        let cy = hud_y_px(REF_PORTRAIT_Y[0], frame.height as f32, hud_scale_pct).round() as i32;
+        let cy = frame.hud_y_px(REF_PORTRAIT_Y[0], hud_scale_pct).round() as i32;
         let patch = frame.crop(cx - reach, cy - reach, reach * 2, reach * 2);
         if !patch.is_valid() { return None; }
         let norm = resize_bgra(&patch, 144, 144);
@@ -552,7 +550,7 @@ impl ChaseDetector {
             }
             return (ChaseEvent::None, self.unsampled_diag(hud_visible, PabloOutcome::RejectedInvalidFrame));
         }
-        let res_k = frame.height as f32 / REF_HEIGHT;
+        let res_k = frame.ui_ref_scale();
         let hud_s = (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15);
         let horns = self.sample_own_horns(frame, hud_scale_pct, res_k * hud_s);
         // A strong, aligned pair at the local survivor's slot (or continuing horns mid-chase) is itself HUD evidence.
@@ -584,6 +582,17 @@ impl ChaseDetector {
                 self.status = format!("Падение — погоня завершена ({:.1}с)", result.total_sec);
                 return (ChaseEvent::Ended(result), self.unsampled_diag(true, PabloOutcome::EndedDown));
             }
+            if confirmed == LocalHealth::Unavailable && !strong_geometry {
+                // Grabbed off pallet/window/locker/gen or Moried (`Carried`/`Hooked`/`Dead` without
+                // seeing `Dying` first): end the chase immediately instead of counting 10s on shoulder!
+                let result = self.stop_chase(None).unwrap();
+                self.status = format!("Захват/крюк — погоня завершена ({:.1}с)", result.total_sec);
+                return (ChaseEvent::Ended(result), self.unsampled_diag(true, PabloOutcome::EndedDown));
+            }
+            if confirmed == LocalHealth::Healthy {
+                // Confirmed Healthy after an unreadable blink proves no hit happened during the gap.
+                self.uncertain_mid_chase = false;
+            }
             if confirmed == LocalHealth::Injured
                 && self.start_health == Some(LocalHealth::Healthy)
                 && self.first_hit_at.is_none()
@@ -595,14 +604,19 @@ impl ChaseDetector {
         }
 
         if self.in_chase && self.start_health == Some(LocalHealth::Healthy) && self.first_hit_at.is_none() {
+            if self.health.current(now) == Some(LocalHealth::Healthy) {
+                self.uncertain_mid_chase = false;
+            }
             if health.is_none() {
-                self.unreadable_streak = self.unreadable_streak.saturating_add(1);
-                if self.unreadable_streak >= 3 {
+                let since = *self.unreadable_since.get_or_insert(now);
+                // Wall-clock >= 450ms gap (independent of 65ms vs 160ms poll rate so a brief
+                // ~250ms hit-splash animation over the portrait never permanently wipes breakdowns!).
+                if now.saturating_duration_since(since) >= Duration::from_millis(450) {
                     // A wound visible after this gap cannot tell us when the player was hit.
                     self.uncertain_mid_chase = true;
                 }
             } else {
-                self.unreadable_streak = 0;
+                self.unreadable_since = None;
             }
         }
 
@@ -837,7 +851,7 @@ impl ChaseDetector {
                 self.chase_duration_sec = 0.0;
                 self.start_health = confirmed_health
                     .filter(|&h| Some(h) == health && matches!(h, LocalHealth::Healthy | LocalHealth::Injured));
-                self.unreadable_streak = 0;
+                self.unreadable_since = None;
                 self.uncertain_mid_chase = false;
                 self.first_hit_at = None;
                 event = ChaseEvent::Started;

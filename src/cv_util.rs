@@ -1,7 +1,8 @@
 //! Shared DBD HUD geometry and bit-exact computer-vision primitives used across
 //! `bloodweb`, `teammate_perks`, `ds_tracker`, and `memes`.
 
-/// Canonical 1080p reference height for Dead by Daylight HUD coordinates.
+/// Canonical 1080p reference dimensions for Dead by Daylight HUD coordinates.
+pub const REF_HUD_W: f32 = 1920.0;
 pub const REF_HUD_H: f32 = 1080.0;
 /// Bottom-anchored HUD origin in 1080p coordinates (DBD scales HUD upwards from `y = 1075`).
 pub const HUD_BOTTOM_ANCHOR_Y: f32 = 1075.0;
@@ -16,12 +17,29 @@ pub fn hud_scale_factor(hud_scale_pct: i32) -> f32 {
     (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15)
 }
 
-/// Exact DBD bottom-anchored HUD Y coordinate in physical pixels at any resolution & HUD scale.
+/// UE5 DPI reference scale relative to 1920×1080:
+/// - 16:9 & ultrawide (`aspect >= 16/9`): equals `screen_h / 1080.0` (bit-exact with legacy formula)
+/// - `< 16:9` (16:10 native, 4:3, 5:4): constrained by `screen_w / 1920.0` so UI widgets do not overflow!
+#[inline]
+pub fn ui_ref_scale(screen_w: f32, screen_h: f32) -> f32 {
+    (screen_w / REF_HUD_W).min(screen_h / REF_HUD_H).max(0.25)
+}
+
+/// Exact DBD bottom-anchored HUD Y coordinate in physical pixels at 16:9 / ultrawide resolutions.
 #[inline]
 pub fn hud_y_px(ref_y: f32, screen_h: f32, hud_scale_pct: i32) -> f32 {
     let hud_s = hud_scale_factor(hud_scale_pct);
     let y_1080 = HUD_BOTTOM_ANCHOR_Y - hud_s * (HUD_BOTTOM_ANCHOR_Y - ref_y);
     y_1080 * (screen_h / REF_HUD_H)
+}
+
+/// Exact DBD bottom-anchored HUD Y coordinate at ANY resolution (including `< 16:9` such as 4:3, 5:4,
+/// and native 16:10). Identical to `hud_y_px` whenever `screen_w / screen_h >= 16/9`.
+#[inline]
+pub fn hud_y_px_for_size(ref_y: f32, screen_w: f32, screen_h: f32, hud_scale_pct: i32) -> f32 {
+    let res_k = ui_ref_scale(screen_w, screen_h);
+    let hud_s = hud_scale_factor(hud_scale_pct);
+    screen_h - res_k * ((REF_HUD_H - HUD_BOTTOM_ANCHOR_Y) + hud_s * (HUD_BOTTOM_ANCHOR_Y - ref_y))
 }
 
 /// Fast Rec.601 integer BT.601 luma approximation `(29*B + 150*G + 77*R) >> 8`.

@@ -166,10 +166,10 @@ impl BloodwebDetector {
                     let prev_ev = updated[idx].is_event;
                     let prev_perk = updated[idx].is_perk;
                     match_single_node_icon(frame, &mut updated[idx], base_r, eff_layout, &feats);
-                    // Trust the full-brightness match whenever it identifies an icon (dimmed Locked
-                    // crops can mis-match a wrong glyph with an inflated score); only keep `prev_id`
-                    // if the bright rematch returned `None` due to a transient frame artifact.
-                    if prev_id.is_some() && updated[idx].icon_id.is_none() {
+                    // Trust the full-brightness match whenever it identifies an icon OR positively
+                    // confirms a Perk via `NodeBadge::PerkTier` (dimmed Locked perks can fall below
+                    // the bright-tick threshold and falsely match a catalog add-on/item).
+                    if prev_id.is_some() && updated[idx].icon_id.is_none() && !updated[idx].is_perk {
                         updated[idx].icon_id = prev_id;
                         updated[idx].icon_name = prev_name;
                         updated[idx].icon_score = prev_sc;
@@ -913,8 +913,14 @@ pub(in crate::bloodweb) fn match_single_node_icon(
                     if (phase == 0) != is_same_rar {
                         continue;
                     }
-                    // Allow slight headroom for the 16x16 ZNCC shading adjustment (+0.035 max) + rarity bonus
-                    let min_needed = (best_sc - 0.065).max(0.66);
+                    // Allow headroom for the 16x16 ZNCC shading adjustment (+0.035 max) + rarity bonus
+                    // (+0.025 max), AND on Pass 1 keep an extra 0.04 margin so near-tied sibling
+                    // runner-ups still update `pass_second` and trigger Pass 2 disambiguation!
+                    let min_needed = if pass_i == 0 {
+                        (best_sc - 0.105).max(0.66)
+                    } else {
+                        (best_sc - 0.065).max(0.66)
+                    };
                     let dice = best_dice_score(&gvec, &gbn, gnorm, &f.vec, &f.dilated_block_norms, f.norm_sq, min_needed);
                     if dice == 0.0 {
                         continue;

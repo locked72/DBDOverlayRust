@@ -272,7 +272,14 @@ impl BloodwebDetector {
         }
 
         let comps = connected_components(&red_mask, dw, dh);
-        let base_scale = if is_wide || h > 1100 { h as f32 / 1080.0 } else { 1.0 };
+        let ref_scale = crate::cv_util::ui_ref_scale(w as f32, h as f32);
+        let base_scale = if aspect >= 1.20 && w >= 800 && h >= 540 {
+            ref_scale
+        } else if h > 1100 {
+            h as f32 / 1080.0
+        } else {
+            1.0
+        };
         let pane_x_modern = w as f32 * if is_wide { 0.354 } else { 0.5 };
         let pane_y_modern = h as f32 * 0.491;
         let pane_x_legacy = w as f32 * if is_wide { 0.356 } else { 0.5 };
@@ -656,18 +663,19 @@ impl BloodwebDetector {
         }
         let w = frame.width;
         let h = frame.height;
-        // Primary pass: native 1080p (or downscaled 1440p/4K). Works for 1080p+ and cropped 1080p frames.
-        let primary_shrink = if h > 1100 {
-            (1080.0 / h as f32).clamp(0.4, 1.0)
+        let ref_scale = crate::cv_util::ui_ref_scale(w as f32, h as f32);
+        // Primary pass: native 1080p / 1920x1200 (or downscaled 1440p/1600p/4K). Works for 1080p+ and cropped 1080p frames.
+        let primary_shrink = if ref_scale > 1.02 {
+            (1.0 / ref_scale).clamp(0.4, 1.0)
         } else {
             1.0
         };
         if let Some(found) = self.find_center_with_shrink(gray, w, h, primary_shrink, hint, hint_layout, ui_scale_pct) {
             return Some(found);
         }
-        // Fallback pass for 720p/900p/1050p displays (upscale to 1080p reference when primary 1:1 didn't match)
-        if (540..1060).contains(&h) && (w as f32 / h as f32) >= 1.50 {
-            let up_shrink = (1080.0 / h as f32).clamp(1.02, 1.8);
+        // Fallback pass for sub-1080p and <16:9 displays (720p/900p/1050p, 4:3 1440x1080/1280x960/1024x768, 5:4 1280x1024, 1600x1080)
+        if w >= 800 && h >= 540 && (w as f32 / h as f32) >= 1.20 && ref_scale < 0.98 {
+            let up_shrink = (1.0 / ref_scale).clamp(1.02, 2.0);
             return self.find_center_with_shrink(gray, w, h, up_shrink, hint, hint_layout, ui_scale_pct);
         }
         None
@@ -679,13 +687,19 @@ impl BloodwebDetector {
         if !frame.is_valid() {
             return false;
         }
-        let view = frame.clone().into_game_view();
+        let view = if frame.viewport_size.is_some() {
+            frame.clone()
+        } else {
+            frame.clone().into_game_view()
+        };
         let dx = view.origin_x - frame.origin_x;
         let dy = view.origin_y - frame.origin_y;
+        let ref_scale = crate::cv_util::ui_ref_scale(view.width as f32, view.height as f32);
         let normalized;
-        let input = if view.height > 1100 {
-            let w = ((view.width as f32 * 1080.0 / view.height as f32).round() as u32).max(1);
-            normalized = resize_bgra(&view, w, 1080);
+        let input = if ref_scale > 1.02 {
+            let w = ((view.width as f32 / ref_scale).round() as u32).max(1);
+            let h = ((view.height as f32 / ref_scale).round() as u32).max(1);
+            normalized = resize_bgra(&view, w, h);
             &normalized
         } else {
             &view
@@ -716,7 +730,11 @@ impl BloodwebDetector {
         if !frame.is_valid() {
             return false;
         }
-        let view = frame.clone().into_game_view();
+        let view = if frame.viewport_size.is_some() {
+            frame.clone()
+        } else {
+            frame.clone().into_game_view()
+        };
         let dx = view.origin_x - frame.origin_x;
         let dy = view.origin_y - frame.origin_y;
         let (hx, hy, hr) = (hint.0 - dx, hint.1 - dy, hint.2);
@@ -729,10 +747,15 @@ impl BloodwebDetector {
             return false;
         }
         let patch = view.crop(x0, y0, cw, ch);
-        let scale_to_1080 = if view.height > 1100 {
-            (1080.0 / view.height as f32).clamp(0.4, 1.0)
-        } else if (540..1060).contains(&view.height) && (view.width as f32 / view.height as f32) >= 1.50 {
-            (1080.0 / view.height as f32).clamp(1.02, 1.8)
+        let ref_scale = crate::cv_util::ui_ref_scale(view.width as f32, view.height as f32);
+        let scale_to_1080 = if ref_scale > 1.02 {
+            (1.0 / ref_scale).clamp(0.4, 1.0)
+        } else if view.width >= 800
+            && view.height >= 540
+            && (view.width as f32 / view.height.max(1) as f32) >= 1.20
+            && ref_scale < 0.98
+        {
+            (1.0 / ref_scale).clamp(1.02, 2.0)
         } else {
             1.0
         };
@@ -806,10 +829,15 @@ impl BloodwebDetector {
         if !roi.is_valid() || roi.width < 32 || roi.height < 32 {
             return false;
         }
-        let scale_to_1080 = if full_h > 1100 {
-            (1080.0 / full_h as f32).clamp(0.4, 1.0)
-        } else if (540..1060).contains(&full_h) && (full_w as f32 / full_h.max(1) as f32) >= 1.50 {
-            (1080.0 / full_h as f32).clamp(1.02, 1.8)
+        let ref_scale = crate::cv_util::ui_ref_scale(full_w as f32, full_h as f32);
+        let scale_to_1080 = if ref_scale > 1.02 {
+            (1.0 / ref_scale).clamp(0.4, 1.0)
+        } else if full_w >= 800
+            && full_h >= 540
+            && (full_w as f32 / full_h.max(1) as f32) >= 1.20
+            && ref_scale < 0.98
+        {
+            (1.0 / ref_scale).clamp(1.02, 2.0)
         } else {
             1.0
         };

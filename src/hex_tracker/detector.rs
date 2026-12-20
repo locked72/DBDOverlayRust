@@ -5,8 +5,9 @@ use super::aliases::is_hex_status_header;
 
 pub fn hex_strip_width(client_width: i32, client_height: i32) -> i32 {
     // Wide enough for long localized Hex names (e.g. "ПОРЧА: НИКОМУ НЕ СКРЫТЬСЯ ОТ СМЕРТИ",
-    // German/French/Spanish titles) across 70%..105% HUD scales.
-    (client_height * 54 / 100).clamp(1, client_width.max(1))
+    // German/French/Spanish titles) across 70%..105% HUD scales, scaling properly on <16:9 (4:3/5:4).
+    let ref_h = crate::cv_util::ui_ref_scale(client_width as f32, client_height as f32) * 1080.0;
+    ((ref_h * 0.54).floor() as i32).clamp(1, client_width.max(1))
 }
 
 /// A solid black or blank DXGI/GDI frame cannot confirm that a status is gone.
@@ -190,14 +191,15 @@ impl HexDetector {
     }
 
     fn visible_at_scale(&self, strip: &Frame, hud_scale: i32) -> bool {
-        let hud_height = strip.height as f32 * (hud_scale as f32 / 100.0).clamp(0.65, 1.15);
+        let ref_h = strip.ui_ref_scale() * 1080.0;
+        let hud_height = ref_h * (hud_scale as f32 / 100.0).clamp(0.65, 1.15);
         let factor = 720.0 / hud_height;
         let small_hud = hud_height < 820.0;
         let glyph_white: u8 = if small_hud { 112 } else { 140 };
         let (w, h) = (strip.width as i32, strip.height as i32);
-        // Rightmost 17% of height covers both DBD status columns up to 115% HUD scale while
+        // Rightmost 17% of reference HUD height covers both DBD status columns up to 115% HUD scale while
         // excluding 3D world geometry (red generators) and Bloodpoint text labels!
-        let icon_w = (h * 17 / 100).clamp(1, w);
+        let icon_w = ((ref_h * 0.17).floor() as i32).clamp(1, w);
         let area = strip.crop(w - icon_w, h * 5 / 100, icon_w, h * 72 / 100);
         if !area.is_valid() {
             return false;

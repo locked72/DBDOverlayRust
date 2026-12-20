@@ -1670,3 +1670,115 @@ fn refresh_cached_web_tracks_shrunk_purchased_and_locked_sweep_nodes() {
         "Locked node bought & shrunk during rapid Center Auto-Buy sweep must transition to Purchased!"
     );
 }
+
+#[test]
+fn reward_ok_clicks_are_bounded_and_planner_prefers_available_priority_over_locked_copy() {
+    // 1. ControllerSession PostPrestigeWait OK click cap prevents infinite OK-click loops
+    let t0 = Instant::now();
+    let mut session = ControllerSession::new(t0);
+    session.on_prestige_committed(t0);
+    assert!(session.allow_titleless_reward_ok(t0 + Duration::from_secs(2)));
+    for i in 1..=7 {
+        let should_stop = session.on_reward_ok_clicked(t0 + Duration::from_secs(2 + i));
+        assert!(!should_stop, "click #{i} should continue while dismissing multi-modal Prestige rewards");
+        if i >= 4 {
+            assert!(
+                !session.allow_titleless_reward_ok(t0 + Duration::from_secs(2 + i)),
+                "titleless OK fallback must disable after 4 clicks"
+            );
+        }
+    }
+    assert!(
+        session.on_reward_ok_clicked(t0 + Duration::from_secs(12)),
+        "8th reward OK click without seeing Bloodweb must abort infinite OK loop"
+    );
+
+    // 2. Planner must choose an immediately Available priority item even if its spoke was missed,
+    //    instead of routing through a multi-hop Locked copy!
+    let mk = |id, x, y, state, rarity: &str, icon_id: Option<&str>| BwNode {
+        id, x, y, radius: 28, ring: 1, state,
+        icon_id: icon_id.map(str::to_string), icon_name: icon_id.unwrap_or("").into(),
+        icon_score: if icon_id.is_some() { 0.9 } else { 0.0 },
+        rarity: rarity.into(), is_perk: false, is_event: false,
+        gold_score: if state == BwNodeState::Available { 1.0 } else { 0.0 },
+        red_score: 0.0,
+    };
+    let scan = BwScanSummary {
+        center: Some((500, 500, 40)),
+        nodes: vec![
+            mk(0, 500, 500, BwNodeState::Center, "center", None),
+            mk(1, 420, 420, BwNodeState::Available, "brown", None),
+            mk(2, 340, 340, BwNodeState::Locked, "purple", Some("prio_item")),
+            mk(3, 620, 420, BwNodeState::Available, "purple", Some("prio_item")), // spoke to 0 missed!
+        ],
+        edges: vec![(0, 1), (1, 2)],
+        chosen_id: None, route: vec![], reason: String::new(),
+    };
+    let mut cfg = Config::default();
+    cfg.bw_role = "survivor".into();
+    cfg.bw_priority_mode = 0;
+    cfg.bw_use_center_node = false;
+    cfg.bw_priorities_by_char.insert(cfg.char_key(), vec!["prio_item".into()]);
+    let (step, _, _) = choose_next_node(&scan, &cfg, &HashSet::new()).unwrap();
+    assert_eq!(
+        step, 3,
+        "immediately Available unlinked priority copy must beat 2-hop Locked copy!"
+    );
+}
+
+#[test]
+fn bloodweb_center_detects_at_4x3_5x4_and_1920x1200_resolutions() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let path = root.join("tests/fixtures/bloodweb/10_3_0_level14.png");
+    let mut img = image::open(path).unwrap().into_rgba8();
+    let (sw, sh) = img.dimensions();
+    for p in img.pixels_mut() {
+        p.0.swap(0, 2);
+    }
+    let src_1080 = Frame::from_bgra(sw, sh, img.into_raw());
+    let detector = BloodwebDetector::load(root);
+    let catalog = IconCatalog::load(root);
+
+    // 1. Native <16:9 resolutions (UE5 scales Bloodweb by ui_ref_scale = min(w/1920, h/1080) with centered content)
+    for (tw, th, label) in [
+        (1440u32, 1080u32, "1440x1080 (4:3)"),
+        (1024u32, 768u32, "1024x768 (4:3)"),
+        (1280u32, 1024u32, "1280x1024 (5:4)"),
+    ] {
+        let k = crate::cv_util::ui_ref_scale(tw as f32, th as f32);
+        let scaled_w = ((sw as f32 * k).round() as u32).min(tw);
+        let scaled_h = ((sh as f32 * k).round() as u32).min(th);
+        let scaled = resize_bgra(&src_1080, scaled_w, scaled_h);
+        let mut canvas = Frame::from_bgra(tw, th, vec![18u8; (tw * th * 4) as usize]);
+        let ox = (tw - scaled_w) / 2;
+        let oy = (th - scaled_h) / 2;
+        {
+            let dst = canvas.bgra_mut();
+            for y in 0..scaled_h {
+                let srow = scaled.row_bytes(y);
+                let doff = (((oy + y) * tw + ox) * 4) as usize;
+                dst[doff..doff + (scaled_w as usize) * 4].copy_from_slice(srow);
+            }
+        }
+        canvas.viewport_size = Some((tw, th));
+        let (scan, _) = detector.scan_with_layout_hint_ex(&canvas, &catalog, "survivor", "", None, None, 100, false);
+        assert!(
+            scan.center.is_some(),
+            "Bloodweb center must detect cleanly at {label} (got nodes={})",
+            scan.nodes.len()
+        );
+    }
+
+    // 2. Letterboxed 1920x1200 (60px top/bottom black bars around 1920x1080)
+    let mut f1200 = Frame::from_bgra(1920, 1200, vec![0u8; 1920 * 1200 * 4]);
+    {
+        let dst = f1200.bgra_mut();
+        for y in 0..1080u32 {
+            let srow = src_1080.row_bytes(y);
+            let doff = ((y + 60) as usize) * 1920 * 4;
+            dst[doff..doff + 1920 * 4].copy_from_slice(srow);
+        }
+    }
+    let (scan_1200, _) = detector.scan_with_layout_hint_ex(&f1200, &catalog, "survivor", "", None, None, 100, false);
+    assert!(scan_1200.center.is_some(), "1920x1200 letterboxed Bloodweb must detect center");
+}

@@ -1,5 +1,30 @@
 use super::*;
 
+/// Projects logical Bloodweb coordinates back to physical desktop viewport pixels for Debug Preview
+/// when playing on a stretched custom resolution (e.g. 1440×1080 stretched to 1920×1080 or 1920×1200).
+pub fn project_scan_to_viewport(scan: &BwScanSummary, vp: crate::capture::GameViewport) -> BwScanSummary {
+    if !vp.is_stretched() {
+        return scan.clone();
+    }
+    let sx = vp.scale_x();
+    let sy = vp.scale_y();
+    let sr = sx.min(sy);
+    let mut out = scan.clone();
+    if let Some((cx, cy, r)) = out.center {
+        out.center = Some((
+            (cx as f32 * sx).round() as i32,
+            (cy as f32 * sy).round() as i32,
+            (r as f32 * sr).round().max(12.0) as i32,
+        ));
+    }
+    for n in &mut out.nodes {
+        n.x = (n.x as f32 * sx).round() as i32;
+        n.y = (n.y as f32 * sy).round() as i32;
+        n.radius = (n.radius as f32 * sr).round().max(10.0) as i32;
+    }
+    out
+}
+
 /// Renders the Bloodweb Scanner Debug Preview overlay:
 /// - Semi-transparent outer rings (at r * 1.28 so they NEVER overlap the 0.86..1.22*r detection annulus!)
 /// - Green = target/chosen next step, Yellow = available, Red = purchased, Gray = locked, Indigo = center

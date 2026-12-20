@@ -246,19 +246,17 @@ impl HudGlyphDetector {
         if !frame.is_valid() {
             return None;
         }
-        let res_k = frame.height as f32 / REF_HEIGHT;
+        let res_k = frame.ui_ref_scale();
         let hud_s = (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15);
         let h_scale = res_k * hud_s;
         let px = (REF_PORTRAIT_X * h_scale).round() as i32;
-        let anchor_y = 1075.0f32;
 
         let mut scores = [0.0f32; 4];
         const OBS_HALF: f32 = 48.0;
         const OBS_SIZE: u32 = 96;
         let obs_half = (OBS_HALF * h_scale).round().max(12.0) as i32;
         for slot in 0..4 {
-            let py_1080 = anchor_y - hud_s * (anchor_y - REF_PORTRAIT_Y[slot]);
-            let py = (py_1080 * res_k).round() as i32;
+            let py = frame.hud_y_px(REF_PORTRAIT_Y[slot], hud_scale_pct).round() as i32;
             let patch_raw = frame.crop(px - obs_half, py - obs_half, obs_half * 2, obs_half * 2);
             if !patch_raw.is_valid() {
                 continue;
@@ -296,18 +294,17 @@ impl HudGlyphDetector {
                 .iter()
                 .any(|&(rx, ry, rw, rh)| fx >= rx && fx < rx + rw && fy >= ry && fy < ry + rh)
         };
-        let res_k = frame.height as f32 / REF_HEIGHT;
+        let res_k = frame.ui_ref_scale();
         let hud_s = (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15);
         let h_scale = res_k * hud_s;
-        let anchor_y = 1075.0f32;
         let half = (PATCH_HALF as f32 * h_scale).round().max(10.0) as i32;
         let px = (REF_PORTRAIT_X * h_scale).round() as i32;
         let v_step = (3.0 * h_scale).round().clamp(2.0, 5.0) as u32;
 
         // 1 + 2. Check bottom-anchored lone-survivor slot (`REF_PORTRAIT_Y[3]`) first, then `REF_PORTRAIT_Y[0]`.
         let slot_matched = [3usize, 0usize].into_iter().any(|slot| {
-            let py_1080 = anchor_y - hud_s * (anchor_y - REF_PORTRAIT_Y[slot]);
-            let py = (py_1080 * res_k).round() as i32;
+            let py_f = frame.hud_y_px(REF_PORTRAIT_Y[slot], hud_scale_pct);
+            let py = py_f.round() as i32;
             let patch_raw = frame.crop(px - half, py - half, half * 2, half * 2);
             if !patch_raw.is_valid() {
                 return false;
@@ -356,7 +353,7 @@ impl HudGlyphDetector {
 
             let nx0 = (178.0 * h_scale).round() as i32;
             let nw = (108.0 * h_scale).round().max(24.0) as i32;
-            let ny = ((py_1080 + 13.0 * hud_s) * res_k).round() as i32;
+            let ny = (py_f + 13.0 * h_scale).round() as i32;
             let nh = (26.0 * h_scale).round().max(8.0) as i32;
             let strip = frame.crop(nx0, ny - nh / 2, nw, nh);
             if !strip.is_valid() {
@@ -420,8 +417,7 @@ impl HudGlyphDetector {
         //    at `x = 65..195, y = 788..868` in 1080p) must exhibit crisp HUD icon/digit strokes!
         let gx0 = (65.0 * h_scale).round() as i32;
         let gw = (130.0 * h_scale).round().max(32.0) as i32;
-        let gy_1080 = anchor_y - hud_s * (anchor_y - 828.0);
-        let gy = (gy_1080 * res_k).round() as i32;
+        let gy = frame.hud_y_px(828.0, hud_scale_pct).round() as i32;
         let gh = (76.0 * h_scale).round().max(24.0) as i32;
         let gen_roi = frame.crop(gx0, gy - gh / 2, gw, gh);
         if !gen_roi.is_valid() {
@@ -502,14 +498,12 @@ impl HudGlyphDetector {
         if !frame.is_valid() {
             return SurvivorHudStatus::Other;
         }
-        let res_k = frame.height as f32 / REF_HEIGHT;
+        let res_k = frame.ui_ref_scale();
         let hud_s = (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15);
         let h_scale = res_k * hud_s;
         let half = (PATCH_HALF as f32 * h_scale).round().max(10.0) as i32;
         let px = (REF_PORTRAIT_X * h_scale).round() as i32;
-        let anchor_y = 1075.0f32;
-        let py_1080 = anchor_y - hud_s * (anchor_y - REF_PORTRAIT_Y[0]);
-        let py = (py_1080 * res_k).round() as i32;
+        let py = frame.hud_y_px(REF_PORTRAIT_Y[0], hud_scale_pct).round() as i32;
         let patch_raw = frame.crop(px - half, py - half, half * 2, half * 2);
         if !patch_raw.is_valid() {
             return SurvivorHudStatus::Other;
@@ -564,13 +558,13 @@ impl HudGlyphDetector {
         let mask_opt = allowed_vec.as_deref();
         let (mut st, sc, mut hooked_sc) = self.classify_patch_masked_with_floor(&patch, mask_opt, 0.27);
         if st == SurvivorHudStatus::Other {
-            let (rst, rsc, rhook) = self.classify_patch_reshade_fallback_masked(
+            let (rst, _rsc, rhook) = self.classify_patch_reshade_fallback_masked(
                 &patch,
                 mask_opt,
                 sc >= 0.30 || hooked_sc >= 0.28 || prev_hooked,
             );
             hooked_sc = hooked_sc.max(rhook);
-            if rst != SurvivorHudStatus::Other && rsc > sc {
+            if rst != SurvivorHudStatus::Other {
                 st = rst;
             }
         }
@@ -604,12 +598,11 @@ impl HudGlyphDetector {
                 .any(|&(rx, ry, rw, rh)| x0 < rx + rw && x0 + w > rx && y0 < ry + rh && y0 + h > ry)
         };
 
-        let res_k = frame.height as f32 / REF_HEIGHT;
+        let res_k = frame.ui_ref_scale();
         let hud_s = (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15);
         let h_scale = res_k * hud_s;
         let half = (PATCH_HALF as f32 * h_scale).round().max(10.0) as i32;
         let px = (REF_PORTRAIT_X * h_scale).round() as i32;
-        let anchor_y = 1075.0f32;
 
         let mut bright_names = 0u8;
         let mut gray_names = 0u8;
@@ -619,8 +612,8 @@ impl HudGlyphDetector {
         let mut portrait_slots = 0u8;
         let v_step = (3.0 * h_scale).round().clamp(2.0, 5.0) as u32;
         for slot in 0..4 {
-            let py_1080 = anchor_y - hud_s * (anchor_y - REF_PORTRAIT_Y[slot]);
-            let py = (py_1080 * res_k).round() as i32;
+            let py_f = frame.hud_y_px(REF_PORTRAIT_Y[slot], hud_scale_pct);
+            let py = py_f.round() as i32;
             let patch_x0 = px - half;
             let patch_y0 = py - half;
             let patch_raw = frame.crop(patch_x0, patch_y0, half * 2, half * 2);
@@ -738,7 +731,7 @@ impl HudGlyphDetector {
                             sc >= 0.30 || hooked_sc >= 0.28 || prev_hooked[slot],
                         );
                         hooked_sc = hooked_sc.max(rhook);
-                        if rst != SurvivorHudStatus::Other && rsc > sc {
+                        if rst != SurvivorHudStatus::Other {
                             st = rst;
                             sc = rsc;
                         }
@@ -758,7 +751,7 @@ impl HudGlyphDetector {
             // Keeping width at 108px avoids Bloodweb nodes (`x >= 295`) and post-match TOTAL columns (`x >= 310`).
             let nx0 = (178.0 * h_scale).round() as i32;
             let nw = (108.0 * h_scale).round().max(24.0) as i32;
-            let ny = ((py_1080 + 13.0 * hud_s) * res_k).round() as i32;
+            let ny = (py_f + 13.0 * h_scale).round() as i32;
             let nh = (26.0 * h_scale).round().max(8.0) as i32;
             let ny0 = ny - nh / 2;
             let strip = frame.crop(nx0, ny0, nw, nh);
@@ -1067,7 +1060,8 @@ impl HudGlyphDetector {
             }
         }
         let mut best_st = SurvivorHudStatus::Other;
-        let mut best_sc = 0.0f32;
+        let mut best_accepted_sc = 0.0f32;
+        let mut best_raw_sc = 0.0f32;
         let mut best_hooked_sc = 0.0f32;
         for (i, mask) in masks.iter().enumerate() {
             if (i > 0 && masks[i - 1] == *mask) || mask.iter().all(|&row| row == 0) {
@@ -1078,24 +1072,29 @@ impl HudGlyphDetector {
                 if let Some(binary) = &template.binary {
                     // ReShade fallback only accepts `>= 0.62` (non-Hooked) or `>= 0.48` (Hooked hold),
                     // so pruning below `0.45` is 100% exact for all callers and skips ~90% of windows!
+                    // IMPORTANT: prune against `best_accepted_sc` (NEVER a rejected `Carried` score in 0.62..0.70!).
                     let floor = if *status == SurvivorHudStatus::Hooked {
                         best_hooked_sc.max(0.45)
                     } else {
-                        best_sc.max(0.45)
+                        best_accepted_sc.max(0.45)
                     };
                     let score = binary.best_score(mask, floor);
                     if *status == SurvivorHudStatus::Hooked {
                         best_hooked_sc = best_hooked_sc.max(score);
                     }
-                    if score > best_sc {
-                        best_sc = score;
-                        if score >= (glyph_threshold_for(*status) + 0.04) {
-                            best_st = *status;
-                        }
+                    best_raw_sc = best_raw_sc.max(score);
+                    if score >= (glyph_threshold_for(*status) + 0.04) && score > best_accepted_sc {
+                        best_accepted_sc = score;
+                        best_st = *status;
                     }
                 }
             }
         }
+        let best_sc = if best_st != SurvivorHudStatus::Other {
+            best_accepted_sc
+        } else {
+            best_raw_sc
+        };
         (best_st, best_sc, best_hooked_sc)
     }
 
@@ -1122,7 +1121,8 @@ impl HudGlyphDetector {
     ) -> (SurvivorHudStatus, f32, f32) {
         let inside_mask = allowed.unwrap_or(&self.inside_circle);
         let mut best_st = SurvivorHudStatus::Other;
-        let mut best_sc = 0.0f32;
+        let mut best_accepted_sc = 0.0f32;
+        let mut best_raw_sc = 0.0f32;
         let mut best_hooked_sc = 0.0f32;
 
         let mut masks = [[0u128; PATCH_SIDE]; GLYPH_WHITE_LEVELS.len()];
@@ -1149,10 +1149,12 @@ impl HudGlyphDetector {
             for (status, template) in &self.templates {
                 let Some(template) = template else { continue };
                 let score = if let Some(binary) = &template.binary {
+                    // Never prune against a rejected `Carried` score (`0.58..0.66`): only accepted
+                    // matches raise the search floor for other glyphs!
                     let floor = if *status == SurvivorHudStatus::Hooked {
                         best_hooked_sc.max(min_floor)
                     } else {
-                        best_sc.max(min_floor)
+                        best_accepted_sc.max(min_floor)
                     };
                     binary.best_score(mask, floor)
                 } else {
@@ -1170,15 +1172,19 @@ impl HudGlyphDetector {
                 if *status == SurvivorHudStatus::Hooked {
                     best_hooked_sc = best_hooked_sc.max(score);
                 }
-                if score > best_sc {
-                    best_sc = score;
-                    if score >= glyph_threshold_for(*status) {
-                        best_st = *status;
-                    }
+                best_raw_sc = best_raw_sc.max(score);
+                if score >= glyph_threshold_for(*status) && score > best_accepted_sc {
+                    best_accepted_sc = score;
+                    best_st = *status;
                 }
             }
         }
 
+        let best_sc = if best_st != SurvivorHudStatus::Other {
+            best_accepted_sc
+        } else {
+            best_raw_sc
+        };
         (best_st, best_sc, best_hooked_sc)
     }
 }

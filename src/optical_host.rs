@@ -70,8 +70,8 @@ impl OpticalHost {
         self.overlays_excluded_confirmed.store(ok, Ordering::Release);
     }
 
-    pub fn mark_excluded_unsupported(&self) {
-        self.excluded_unsupported.store(true, Ordering::Release);
+    pub fn mark_excluded_unsupported(&self) -> bool {
+        !self.excluded_unsupported.swap(true, Ordering::AcqRel)
     }
 
     fn screen_capture_safe(&self, excluded: bool) -> bool {
@@ -693,8 +693,9 @@ impl OpticalHost {
                 crate::optical_native::mark_scene_dirty();
             },
             || {
-                self.mark_excluded_unsupported();
-                crate::optical_native::mark_scene_dirty();
+                if self.mark_excluded_unsupported() {
+                    crate::optical_native::mark_scene_dirty();
+                }
             },
             Self::keep_below_overlays,
         );

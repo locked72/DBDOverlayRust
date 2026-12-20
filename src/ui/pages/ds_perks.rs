@@ -125,7 +125,11 @@ impl DbdSuiteApp {
                                     };
                                     if secondary_button(ui, &run_btn, Vec2::new(0.0, 24.0)).clicked() {
                                         s.cfg.ds.enabled = true;
-                                        s.ds.trigger_manual(i);
+                                        if s.match_state.in_match_hud_visible() {
+                                            s.ds.trigger_manual(i);
+                                        } else {
+                                            s.ds.trigger_manual_preview(i);
+                                        }
                                         s.overlays_dirty = true;
                                         changed = true;
                                     }

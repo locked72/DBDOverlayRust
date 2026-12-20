@@ -92,6 +92,7 @@ pub(in crate::bloodweb) struct ControllerSession {
     pub(in crate::bloodweb) center_layout: Option<WebLayout>,
     pub(in crate::bloodweb) prestige_retries: u32,
     pub(in crate::bloodweb) prestige_clicked_at: Option<Instant>,
+    pub(in crate::bloodweb) reward_ok_clicks: u32,
     pub(in crate::bloodweb) last_reward_ocr_at: Instant,
     pub(in crate::bloodweb) miss_center_frames: u32,
     pub(in crate::bloodweb) consecutive_input_errors: u32,
@@ -112,6 +113,7 @@ impl ControllerSession {
             center_layout: None,
             prestige_retries: 0,
             prestige_clicked_at: None,
+            reward_ok_clicks: 0,
             last_reward_ocr_at: now - Duration::from_secs(5),
             miss_center_frames: 0,
             consecutive_input_errors: 0,
@@ -132,6 +134,7 @@ impl ControllerSession {
         self.center_layout = None;
         self.prestige_retries = 0;
         self.prestige_clicked_at = None;
+        self.reward_ok_clicks = 0;
         self.miss_center_frames = 0;
         self.center_autobuy_permanently_unavailable = false;
         self.center_unavail_levels = 0;
@@ -175,6 +178,7 @@ impl ControllerSession {
     ) -> LevelTransition {
         self.center_hint = Some(center);
         self.prestige_retries = 0;
+        self.reward_ok_clicks = 0;
         if self.phase == BloodwebPhase::PostPrestigeWait {
             self.center_autobuy_permanently_unavailable = false;
             self.center_unavail_levels = 0;
@@ -211,23 +215,32 @@ impl ControllerSession {
         self.prestige_retries += 1;
         self.phase = BloodwebPhase::PostPrestigeWait;
         self.prestige_clicked_at = Some(now);
+        self.reward_ok_clicks = 0;
         self.center_autobuy_permanently_unavailable = false;
         self.center_unavail_levels = 0;
         self.level.reset_for_new_level(false);
         self.watchdog.on_prestige_clicked(now);
     }
 
-    pub(in crate::bloodweb) fn on_reward_ok_clicked(&mut self, now: Instant) {
+    /// Records a Reward Modal OK click. Returns `true` if consecutive OK clicks exceeded the safety
+    /// cap (prevents infinite clicking on a non-reward error modal or false bottom-right `"OK"` match).
+    pub(in crate::bloodweb) fn on_reward_ok_clicked(&mut self, now: Instant) -> bool {
+        const MAX_CONSECUTIVE_REWARD_OK_CLICKS: u32 = 8;
+        self.reward_ok_clicks = self.reward_ok_clicks.saturating_add(1);
         // Keep `PostPrestigeWait` active until a normal Level 1 web center actually appears so
-        // multi-modal P1-P9 rewards and fade-in clicks all clear cleanly!
+        // multi-modal P1-P9 rewards and fade-in clicks all clear cleanly, but DO NOT endlessly
+        // renew `prestige_clicked_at` for titleless OK matching!
         self.phase = BloodwebPhase::PostPrestigeWait;
-        self.prestige_clicked_at = Some(now);
         self.prestige_retries = 0;
-        self.watchdog.on_reward_ok_clicked(now);
+        if self.reward_ok_clicks <= 6 {
+            self.watchdog.on_reward_ok_clicked(now);
+        }
+        self.reward_ok_clicks >= MAX_CONSECUTIVE_REWARD_OK_CLICKS
     }
 
     pub(in crate::bloodweb) fn should_probe_reward_modal(&self, auto_prestige: bool, now: Instant) -> bool {
         auto_prestige
+            && self.reward_ok_clicks < 8
             && now.saturating_duration_since(self.last_reward_ocr_at) >= Duration::from_millis(220)
             && (self.phase == BloodwebPhase::PostPrestigeWait
                 || (self.miss_center_frames >= 6 && self.miss_center_frames % 4 == 2))
@@ -235,6 +248,7 @@ impl ControllerSession {
 
     pub(in crate::bloodweb) fn allow_titleless_reward_ok(&self, now: Instant) -> bool {
         self.phase == BloodwebPhase::PostPrestigeWait
+            && self.reward_ok_clicks < 4
             && self
                 .prestige_clicked_at
                 .is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_secs(22))

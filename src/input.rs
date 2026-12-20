@@ -528,12 +528,13 @@ impl HotkeyPoller {
             }
             let down = if !key_down {
                 false
-            } else if id == "bw_stop" && !has_mod {
-                // Emergency STOP (e.g. bare F9) triggers even if Ctrl/Shift/Alt is held!
-                true
             } else if !has_mod && self.suppressed_vks.contains(&combo.vk) {
-                // Base key was already used in a modified chord (e.g. Ctrl+F8) and hasn't been released yet
+                // Base key was already used in an explicitly bound modified chord (e.g. Ctrl+F8 / Ctrl+F9)
+                // and hasn't been released yet — suppress bare trigger including bare `bw_stop` (`F9`).
                 false
+            } else if id == "bw_stop" && !has_mod {
+                // Emergency STOP (e.g. bare F9) still triggers with unbound modifiers (e.g. Shift+F9 / Alt+F9)!
+                true
             } else {
                 c_down == combo.ctrl && a_down == combo.alt && s_down == combo.shift
             };
@@ -627,5 +628,33 @@ mod tests {
         assert!(poll(&[f5]).is_empty());
         assert!(poll(&[shift]).is_empty());
         assert_eq!(poll(&[shift, f5]), ["t_main"]);
+    }
+
+    #[test]
+    fn ctrl_f9_does_not_simultaneously_fire_bare_bw_stop_f9() {
+        let mut poller = HotkeyPoller::new();
+        let bindings = HashMap::from([
+            ("bw_stop".into(), "F9".into()),
+            ("tp_toggle".into(), "Ctrl+F9".into()),
+        ]);
+        poller.ensure_parsed(&bindings);
+
+        let ctrl = VK_CONTROL.0 as i32;
+        let shift = VK_SHIFT.0 as i32;
+        let f9 = 0x78;
+
+        // 1. Pressing Ctrl+F9 must ONLY fire `tp_toggle`, NEVER `bw_stop`!
+        let f1 = poller.poll_with(|vk| vk == ctrl || vk == f9);
+        assert_eq!(f1, vec!["tp_toggle".to_string()]);
+
+        // 2. Releasing Ctrl slightly before F9 must STILL suppress bare `bw_stop`!
+        let f2 = poller.poll_with(|vk| vk == f9);
+        assert!(f2.is_empty(), "releasing Ctrl before F9 must not trigger bw_stop: {f2:?}");
+
+        // 3. After full key release, bare F9 and Shift+F9 still trigger emergency `bw_stop`.
+        assert!(poller.poll_with(|_| false).is_empty());
+        assert_eq!(poller.poll_with(|vk| vk == f9), vec!["bw_stop".to_string()]);
+        assert!(poller.poll_with(|_| false).is_empty());
+        assert_eq!(poller.poll_with(|vk| vk == shift || vk == f9), vec!["bw_stop".to_string()]);
     }
 }
