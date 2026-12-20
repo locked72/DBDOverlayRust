@@ -1057,3 +1057,26 @@ fn render_visual_redesign_previews() {
         img.save(out_dir.join(file)).unwrap();
     }
 }
+
+#[test]
+fn viewport_geometry_recording_never_deadlocks_inside_update_frame() {
+    let ctx = egui::Context::default();
+    let size = egui::vec2(1060.0, 710.0);
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+        ..Default::default()
+    };
+    let vp = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+    vp.inner_rect = Some(egui::Rect::from_min_size(egui::pos2(120.0, 80.0), size));
+    vp.outer_rect = Some(egui::Rect::from_min_size(
+        egui::pos2(112.0, 50.0),
+        egui::vec2(1076.0, 748.0),
+    ));
+    vp.maximized = Some(false);
+    vp.native_pixels_per_point = Some(1.25);
+
+    // Must complete cleanly without re-entering egui::Context's write lock!
+    let _ = ctx.run(input, |ctx| {
+        crate::ui::app_shell::record_viewport_geometry(ctx);
+    });
+}

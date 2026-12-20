@@ -1,5 +1,22 @@
 use super::*;
 
+pub(in crate::ui) fn record_viewport_geometry(ctx: &egui::Context) {
+    // Read `i.pixels_per_point` directly from `InputState` — calling `ctx.pixels_per_point()`
+    // inside `ctx.input(...)` re-enters `egui::Context`'s non-reentrant write lock and deadlocks
+    // the UI thread on frame 0 before `eframe` ever shows the window!
+    if let Some((inner, outer, maximized, dpi_scale)) = ctx.input(|i| {
+        let vp = i.viewport();
+        Some((
+            vp.inner_rect?,
+            vp.outer_rect?,
+            vp.maximized == Some(true),
+            i.pixels_per_point,
+        ))
+    }) {
+        crate::glass_scene::record_normal_window_geometry(inner, outer, maximized, dpi_scale);
+    }
+}
+
 impl eframe::App for DbdSuiteApp {
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
         [0.0; 4]
@@ -156,17 +173,7 @@ impl eframe::App for DbdSuiteApp {
             }
             return;
         }
-        ctx.input(|i| {
-            let vp = i.viewport();
-            if let (Some(inner), Some(outer)) = (vp.inner_rect, vp.outer_rect) {
-                crate::glass_scene::record_normal_window_geometry(
-                    inner,
-                    outer,
-                    vp.maximized == Some(true),
-                    ctx.pixels_per_point(),
-                );
-            }
-        });
+        record_viewport_geometry(ctx);
 
         if palette.glass {
             crate::glass_scene::begin();
