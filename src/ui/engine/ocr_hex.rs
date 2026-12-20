@@ -130,9 +130,14 @@ impl EngineState {
                             && esc_roi.captured_at.elapsed() <= Duration::from_millis(400)
                         {
                             let esc_sig = roi_diff_signature(&esc_roi);
-                            self.last_endgame_sig = Some((epoch.0, epoch.1, esc_sig, Instant::now()));
-                            queue_endgame_sample(&self.ocr_tx, esc_roi, 0, epoch);
-                            endgame_queued = true;
+                            let esc_unchanged = self.last_menu_esc_sig.is_some_and(|(ep, rev, sig, at)| {
+                                ep == epoch.0 && rev == epoch.1 && sig == esc_sig && at.elapsed() < dedup_window
+                            });
+                            if !esc_unchanged {
+                                self.last_menu_esc_sig = Some((epoch.0, epoch.1, esc_sig, Instant::now()));
+                                queue_endgame_sample(&self.ocr_tx, esc_roi, 0, epoch);
+                                endgame_queued = true;
+                            }
                         }
                     } else if !ctx.lobby_play_bar && !is_lobby_play_button_bar(&end_roi) {
                         // Do NOT stamp `last_endgame_sig` on a blank/black transition frame so a

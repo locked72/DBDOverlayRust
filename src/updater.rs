@@ -277,11 +277,12 @@ fn parse_release(release: GitHubRelease, current: &Version) -> Result<Option<Rel
     }
     Ok(Some(Release {
         version,
+        // Keep enough raw characters for full bilingual RU+EN release notes before UI language filtering.
         notes: release
             .body
             .unwrap_or_default()
             .chars()
-            .take(1600)
+            .take(8192)
             .collect(),
         size: asset.size,
         url: format!("{REPO}/releases/download/{tag}/{ASSET}"),
@@ -947,6 +948,20 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(newer.version, Version::new(4, 10, 0));
+
+        // Bilingual notes >1600 chars must survive parse_release intact so EN notes aren't truncated before lang filter.
+        let mut long_rel = release("v4.10.0");
+        let long_body = format!(
+            "## 🇷🇺 Что нового в v4.10.0\n{}\n---\n## 🇬🇧 What's New in v4.10.0\n- **English marker** — intact.",
+            "- **Пункт** — подробное описание изменения в русском блоке.\n".repeat(32)
+        );
+        assert!(long_body.chars().count() > 2000);
+        long_rel.body = Some(long_body);
+        let parsed_long = parse_release(long_rel, &installed).unwrap().unwrap();
+        assert!(
+            parsed_long.notes.contains("English marker"),
+            "parse_release must preserve bilingual English notes past 1600 chars"
+        );
         assert!(parse_release(release("V4.10.0"), &installed)
             .unwrap()
             .is_some());

@@ -94,7 +94,7 @@ pub(in crate::ui) use workers::{
 };
 #[cfg(test)]
 pub(in crate::ui) use workers::{
-    apply_tab_map, queue_endgame_ocr, spawn_ocr_worker_with, OcrJob,
+    apply_tab_map, queue_endgame_ocr, should_defer_slow_ocr, spawn_ocr_worker_with, OcrJob,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -35,6 +35,7 @@ pub(super) fn spawn_hex_worker(
         let mut last_notice_read: Option<((u64, u64, u64), Instant)> = None;
         let mut last_notice_sig: Option<u64> = None;
         let mut prev_has_crimson = false;
+        let mut crimson_pending = false;
         let mut empty_white_ocr_streak: u8 = 0;
         let mut last_revision = None;
         let mut prev_visible = false;
@@ -50,6 +51,7 @@ pub(super) fn spawn_hex_worker(
                 last_revision = Some(revision);
                 prev_visible = false;
                 prev_has_crimson = false;
+                crimson_pending = false;
                 empty_white_ocr_streak = 0;
                 last_notice_sig = None;
             }
@@ -95,7 +97,13 @@ pub(super) fn spawn_hex_worker(
             let (has_toast_text, has_crimson_accent) = notice_roi
                 .as_ref()
                 .map_or((false, false), crate::hex_tracker::hex_notice_toast_profile);
-            let crimson_rising = has_crimson_accent && !prev_has_crimson;
+            if has_crimson_accent && !prev_has_crimson {
+                // Keep rising-edge priority latched until OCR actually runs (never lose it on a
+                // <250ms throttled frame right after a `+1250` gen / `+1000` totem white toast!).
+                crimson_pending = true;
+            } else if !has_crimson_accent {
+                crimson_pending = false;
+            }
             prev_has_crimson = has_crimson_accent;
             if !has_toast_text || visible || needs_name || has_crimson_accent {
                 empty_white_ocr_streak = 0;
@@ -103,10 +111,10 @@ pub(super) fn spawn_hex_worker(
             // When Cursed icon is active/unnamed or a crimson toast accent just appeared, run fast 240-420ms OCR.
             // Steady crimson accents re-check every 1500ms; persistent pure-white prompts (such as
             // `(M1) KILLER'S POWER` in the top-right corner with moving 3D foliage behind them)
-            // back off smoothly (1800 -> 3500 -> 6000ms) while crimson Hex toasts immediately reset to 250ms!
+            // back off smoothly (1600 -> 2600 -> 3500ms) while crimson Hex toasts immediately fire at 250ms!
             let throttle_ms = if needs_name {
                 240
-            } else if crimson_rising {
+            } else if crimson_pending {
                 250
             } else if visible {
                 420
@@ -114,9 +122,9 @@ pub(super) fn spawn_hex_worker(
                 1500
             } else {
                 match empty_white_ocr_streak {
-                    0 => 1800,
-                    1 => 3500,
-                    _ => 6000,
+                    0 => 1600,
+                    1 => 2600,
+                    _ => 3500,
                 }
             };
             let notice_sig = if has_toast_text {
@@ -142,10 +150,11 @@ pub(super) fn spawn_hex_worker(
                 || (has_toast_text
                     && (visible || match_hud_recent)
                     && throttle_ok
-                    && (needs_name || crimson_rising || toast_changed))
+                    && (needs_name || crimson_pending || toast_changed))
                 || slow_name_fallback_ok;
             if should_ocr {
                 if let Some(ref roi) = notice_roi {
+                    crimson_pending = false;
                     last_notice_read = Some((revision, frame.captured_at));
                     last_notice_sig = notice_sig;
                     // `ru_en = false` enables ALL installed Windows OCR languages (RU & EN checked first
@@ -153,12 +162,11 @@ pub(super) fn spawn_hex_worker(
                     let ocr_eng = ocr.get_or_insert_with(WinOcr::new);
                     // Keep Pass 2 (raw BGRA) active whenever `has_crimson_accent` is true so bright
                     // maps (Ormond/Eyrie/Dead Sands) never drop a crimson Hex toast if Pass 1 mask is empty!
-                    let skip_raw_if_empty = !visible && !needs_name && !has_crimson_accent;
                     let mask_only = !visible && !needs_name && !has_crimson_accent;
                     let mut lines = ocr_eng.recognize_positioned_until_opt(
                         roi,
                         false,
-                        skip_raw_if_empty,
+                        false,
                         mask_only,
                         |page| crate::hex_tracker::HexTracker::page_resolves_hex_name(signal, page),
                     );

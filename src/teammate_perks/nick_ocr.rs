@@ -19,6 +19,10 @@ impl TabReadAnalysis {
             Some(TabOutcome::NoScoreboardFit | TabOutcome::InsufficientBands)
         )
     }
+
+    pub fn is_killer_scoreboard(&self) -> bool {
+        self.failure == Some(TabOutcome::KillerBandRejected)
+    }
 }
 
 pub(super) fn normalize_ocr_nick(s: &str) -> String {

@@ -504,7 +504,17 @@ pub(in crate::ui) fn select_update_notes_for_lang(notes: &str, lang: UiLang) -> 
         let lower = trimmed.to_lowercase();
         if trimmed.starts_with('#') {
             let heading_l = lower.trim_start_matches('#').trim();
-            if heading_l.contains("installation") || heading_l.contains("установка") {
+            // Match dedicated installation footer headings (e.g. `### 📦 Installation / Установка`),
+            // without accidentally swallowing feature subsections like `### Установка обновлений`.
+            let clean_heading = heading_l.trim_matches(|c: char| !c.is_alphanumeric());
+            if matches!(
+                clean_heading,
+                "installation"
+                    | "install"
+                    | "установка"
+                    | "installation / установка"
+                    | "установка / installation"
+            ) {
                 current = Section::Footer;
                 continue;
             }
@@ -513,7 +523,11 @@ pub(in crate::ui) fn select_update_notes_for_lang(notes: &str, lang: UiLang) -> 
                 has_ru = true;
                 continue;
             }
-            if heading_l.contains("what's new") || heading_l.contains("whats new") || trimmed.contains("🇬🇧") {
+            if heading_l.contains("what's new")
+                || heading_l.contains("what\u{2019}s new")
+                || heading_l.contains("whats new")
+                || trimmed.contains("🇬🇧")
+            {
                 current = Section::En;
                 has_en = true;
                 continue;
@@ -530,8 +544,14 @@ pub(in crate::ui) fn select_update_notes_for_lang(notes: &str, lang: UiLang) -> 
         }
     }
 
-    let chosen = if has_ru && has_en {
-        if lang.is_en() { &en_lines } else { &ru_lines }
+    let chosen = if lang.is_en() {
+        if has_en && !en_lines.is_empty() {
+            &en_lines
+        } else if has_ru && !ru_lines.is_empty() {
+            &ru_lines
+        } else {
+            &common_lines
+        }
     } else if has_ru && !ru_lines.is_empty() {
         &ru_lines
     } else if has_en && !en_lines.is_empty() {
@@ -539,7 +559,7 @@ pub(in crate::ui) fn select_update_notes_for_lang(notes: &str, lang: UiLang) -> 
     } else {
         &common_lines
     };
-    chosen.join("\n").trim().to_owned()
+    chosen.join("\n").trim().chars().take(2400).collect()
 }
 
 fn render_update_notes(ui: &mut egui::Ui, notes: &str, palette: UiPalette) {
@@ -552,7 +572,8 @@ fn render_update_notes(ui: &mut egui::Ui, notes: &str, palette: UiPalette) {
             continue;
         }
         if let Some(heading) = line
-            .strip_prefix("### ")
+            .strip_prefix("#### ")
+            .or_else(|| line.strip_prefix("### "))
             .or_else(|| line.strip_prefix("## "))
             .or_else(|| line.strip_prefix("# "))
         {

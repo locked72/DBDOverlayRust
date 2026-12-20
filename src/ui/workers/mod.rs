@@ -11,7 +11,7 @@ pub(in crate::ui) use ocr_worker::{
 pub(in crate::ui) use ocr_worker::{queue_endgame_ocr, spawn_ocr_worker_with};
 pub(in crate::ui) use tab_worker::{LazyHudNameJob, TabCapture, TabJob, TabRevision, TabWorker};
 #[cfg(test)]
-pub(in crate::ui) use tab_worker::apply_tab_map;
+pub(in crate::ui) use tab_worker::{apply_tab_map, should_defer_slow_ocr};
 
 pub(in crate::ui) fn hud_capture_width(window_width: i32, window_height: i32) -> i32 {
     // HUD name detection reaches x=398 at 1080p, and scales up to 115%.

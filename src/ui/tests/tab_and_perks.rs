@@ -960,3 +960,102 @@ fn first_tab_burst_cadence_and_partial_frame_upgrade_on_same_press() {
         "mature post-release >=120ms frame must replace early <120ms mid-fade frame without being clobbered by later closed-Tab frames"
     );
 }
+
+#[test]
+fn tab_worker_does_not_defer_map_ocr_on_second_toggle_tab_press_or_killer_scoreboard() {
+    let rev = TabRevision {
+        match_epoch: 1,
+        perk_generation: 0,
+        vision_revision: 0,
+    };
+    // Same-press early (<220ms) partial survivor frame with a fresher same-press probe queued -> defer.
+    assert!(should_defer_slow_ocr(6, false, 65, 1, rev, Some((1, rev))));
+    // Press #2 (closing Toggle-Tab!) on the same revision MUST NEVER defer Press #1!
+    assert!(!should_defer_slow_ocr(8, false, 65, 1, rev, Some((2, rev))));
+    // Killer scoreboard (0 survivor perks) MUST NEVER defer Map OCR!
+    assert!(!should_defer_slow_ocr(0, true, 65, 1, rev, Some((1, rev))));
+    // Mature >=220ms frame or full 12-perk frame MUST NEVER defer!
+    assert!(!should_defer_slow_ocr(11, false, 220, 1, rev, Some((1, rev))));
+    assert!(!should_defer_slow_ocr(12, false, 65, 1, rev, Some((1, rev))));
+
+    // End-to-end TabWorker check with Midwich tab fixture whenever Windows OCR packs are available.
+    if crate::vision::WinOcr::new().installed_languages().is_empty() {
+        return;
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = Config::default();
+    cfg.tp_enabled = true;
+    cfg.map.enabled = true;
+    cfg.map_detect_on_tab = true;
+    let rt = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
+    let shared = Arc::new(RwLock::new(rt));
+
+    let img = image::open(root.join("tests/fixtures/map-ocr/midwich-tab.png"))
+        .unwrap()
+        .into_rgba8();
+    let (w, h) = img.dimensions();
+    let mut bgra = img.into_raw();
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    let real_tab = Frame::from_bgra(w, h, bgra);
+    let blank = Frame::from_bgra(1920, 1080, vec![12u8; 1920 * 1080 * 4]);
+
+    let (blk_tx, blk_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_bg = Arc::clone(&calls);
+
+    let worker = TabWorker::spawn_with(shared.clone(), egui::Context::default(), move |f, sc| {
+        let n = calls_bg.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            let _ = blk_tx.send(());
+            let _ = go_rx.recv_timeout(Duration::from_secs(2));
+            let mut a = crate::teammate_perks::analyze_tab_for_overlay(f, sc);
+            a.read_perks = 8;
+            a
+        } else {
+            crate::teammate_perks::analyze_tab_for_overlay(f, sc)
+        }
+    });
+
+    let (rev, gen_id) = {
+        let s = shared.read_or_recover();
+        (s.tab_revision(), s.map_requests.generation)
+    };
+    let mut tab_open = real_tab;
+    tab_open.captured_at = Instant::now();
+    worker.submit(
+        TabJob {
+            revision: rev,
+            map_generation: Some(gen_id),
+            map_ocr_lang_mode: 0,
+            press_seq: 1,
+            since_press_ms: 65,
+            ui_scale_pct: 100,
+            frame: tab_open,
+        },
+        true,
+    );
+    blk_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let mut tab_close = blank;
+    tab_close.captured_at = Instant::now();
+    worker.submit(
+        TabJob {
+            revision: rev,
+            map_generation: Some(gen_id),
+            map_ocr_lang_mode: 0,
+            press_seq: 2,
+            since_press_ms: 35,
+            ui_scale_pct: 100,
+            frame: tab_close,
+        },
+        false,
+    );
+    go_tx.send(()).unwrap();
+    assert!(worker.wait_until_idle(Duration::from_secs(8)));
+    assert!(
+        shared.read_or_recover().match_state.map_read_for_match,
+        "Press #1 open-scoreboard Map OCR must NOT be deferred/dropped when Press #2 closes Toggle-Tab"
+    );
+}

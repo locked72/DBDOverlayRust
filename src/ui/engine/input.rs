@@ -140,26 +140,6 @@ impl EngineState {
             }
             (s.hotkey_editing, s.cfg.only_when_dbd_active, s.any_edit_mode())
         };
-        // Auto-minimize the main settings window ONCE when the user actively switches INTO
-        // fullscreen DBD covering the same monitor, completely removing the hidden WGL/Acrylic
-        // surface from DWM composition during gameplay. Never minimizes while DBD runs in the
-        // background, during Alt+Tab, in windowed mode, on a second monitor, or in Edit Mode.
-        if !dbd_fg || dbd_win.is_none() {
-            self.dbd_fg_entered_at = None;
-            self.dbd_fg_session_minimized = false;
-        } else {
-            let entered = *self.dbd_fg_entered_at.get_or_insert_with(Instant::now);
-            if !self.dbd_fg_session_minimized
-                && !alt_down
-                && !any_edit_mode
-                && !hk_editing
-                && entered.elapsed() >= Duration::from_millis(120)
-                && crate::glass_scene::menu_hwnd().is_some()
-            {
-                self.dbd_fg_session_minimized = true;
-                crate::glass_scene::minimize_menu_if_covered_by_fullscreen(dbd_win);
-            }
-        }
         let fired = self.hotkeys.poll(&self.cached_hotkeys);
         let emergency_stop = fired.iter().any(|key| key == "bw_stop");
         let mut any_hotkey_fired = emergency_stop;
@@ -182,6 +162,38 @@ impl EngineState {
         }
         if any_hotkey_fired {
             request_ui_repaint_if_visible(&self.egui_ctx);
+        }
+
+        let bw_running = self.bw_ctrl.lock_or_recover().is_running();
+        // Auto-minimize the main settings window ONCE when the user actively switches INTO
+        // fullscreen DBD covering the same monitor, completely removing the hidden WGL/Acrylic
+        // surface from DWM composition during gameplay. Never minimizes while DBD runs in the
+        // background, during/right after Alt+Tab, in windowed mode, on a second monitor, in Edit
+        // Mode, or while Auto Bloodweb is active. Only latches `dbd_fg_session_minimized` when
+        // minimization actually succeeds so boot-splash or Alt+Enter -> fullscreen transitions work!
+        if !dbd_fg || dbd_win.is_none() {
+            self.dbd_fg_entered_at = None;
+            self.dbd_fg_session_minimized = false;
+            self.last_auto_min_check = None;
+        } else if let Some(wr) = dbd_win {
+            let entered = *self.dbd_fg_entered_at.get_or_insert_with(Instant::now);
+            let retry_due = self.last_auto_min_check.is_none_or(|(prev_wr, at)| {
+                prev_wr != wr || at.elapsed() >= Duration::from_millis(250)
+            });
+            if !self.dbd_fg_session_minimized
+                && retry_due
+                && !alt_recent
+                && !any_edit_mode
+                && !hk_editing
+                && !bw_running
+                && entered.elapsed() >= Duration::from_millis(120)
+                && crate::glass_scene::menu_hwnd().is_some()
+            {
+                self.last_auto_min_check = Some((wr, Instant::now()));
+                if crate::glass_scene::minimize_menu_if_covered_by_fullscreen(Some(wr)) {
+                    self.dbd_fg_session_minimized = true;
+                }
+            }
         }
 
         {
@@ -244,6 +256,7 @@ impl EngineState {
                     self.prev_hud_visible = false;
                     self.prev_1v1_match_hud = false;
                     self.last_endgame_sig = None;
+                    self.last_menu_esc_sig = None;
                     self.last_intro_sig = None;
                 }
             }
@@ -279,6 +292,7 @@ impl EngineState {
                 self.prev_hud_visible = false;
                 self.prev_1v1_match_hud = false;
                 self.last_endgame_sig = None;
+                self.last_menu_esc_sig = None;
                 self.last_intro_sig = None;
             }
             if dbd_fg_for_overlays != self.prev_dbd_fg_for_overlays {
@@ -296,6 +310,7 @@ impl EngineState {
                 self.last_status_frame_at = None;
                 self.last_verified_hex_hud = None;
                 self.last_endgame_sig = None;
+                self.last_menu_esc_sig = None;
                 self.last_intro_sig = None;
                 s.match_state.on_focus_change(dbd_fg_for_overlays, Instant::now());
                 if !dbd_fg_for_overlays {
@@ -420,15 +435,17 @@ impl EngineState {
             self.last_tab_held = Some(Instant::now());
             self.tab_hides_perks = true;
         } else if self.tab_hides_perks
+            && self.tab_capture.pending_since.is_none()
             && self.last_tab_held.is_some_and(|at| at.elapsed() >= Duration::from_millis(150))
         {
-            // Safety fallback: prevent teammate perks from staying hidden if HUD scan misses after Tab closes.
+            // Safety fallback: prevent teammate perks from staying hidden if HUD scan misses after
+            // Tab closes, WITHOUT re-showing perks on top of the open Toggle-Tab scoreboard while
+            // post-release `TabCapture` probing is still actively running!
             self.tab_hides_perks = false;
         }
         // Keep a 200ms post-release grace so closing-Tab frames / Tab `gpu_shadow` snapshots
         // never leak into HUD absence tracking, Pablo Chase detection, or Endgame/Map Intro OCR.
         let tab_covering_hud = self.last_tab_held.is_some_and(|held| held.elapsed() < Duration::from_millis(200));
-        let bw_running = self.bw_ctrl.lock_or_recover().is_running();
         if let Some(wr) = dbd_win.filter(|w| {
             dbd_fg && !tab_covering_hud && !bw_running && Instant::now() >= self.next_view_probe
                 && (i64::from(w.width) * 9 - i64::from(w.height) * 16).abs() > 72

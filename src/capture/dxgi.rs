@@ -556,9 +556,11 @@ impl ScreenCapturer {
                             Ok(f) => return f,
                             Err(code) => self.handle_dxgi_error(code),
                         }
-                    } else if self.gpu_shadow.is_none() {
-                        // Fresh DXGI session on a completely static desktop has no initial present yet:
-                        // return a one-shot GDI snapshot without tearing down `self.dupl`.
+                    } else {
+                        // On static screens where DXGI either has no shadow yet OR async HUD scans
+                        // advanced `present_seq` without copying full `gpu_shadow`, return a one-shot
+                        // GDI snapshot without tearing down `self.dupl` or returning `Frame::empty()`.
+                        let _ = self.maybe_recover_wedged_dxgi();
                         return capture_gdi_rect(x, y, w, h);
                     }
                     let _ = self.maybe_recover_wedged_dxgi();
@@ -656,9 +658,11 @@ impl ScreenCapturer {
                             Ok(f) => return f,
                             Err(code) => self.handle_dxgi_error(code),
                         }
-                    } else if self.gpu_shadow.is_none() || min_fresh_after.is_none() {
-                        // On static screens where async HUD scans advanced `present_seq` without copying
-                        // full `gpu_shadow`, one-shot GDI keeps manual Ctrl+F8 / Bloodweb working cleanly.
+                    } else if min_fresh_after.is_none() {
+                        // On static screens where `min_fresh_after` is unconstrained (e.g. manual Ctrl+F8 /
+                        // Bloodweb) and async HUD scans advanced `present_seq` without updating `gpu_shadow`,
+                        // one-shot GDI keeps captures working cleanly. When `min_fresh_after.is_some()`
+                        // (e.g. Tab press), never fall back to an unverified pre-Tab GDI snapshot!
                         return capture_gdi_rect(x, y, w, h);
                     }
                     return Frame::empty();
@@ -817,15 +821,15 @@ impl ScreenCapturer {
                 ));
             }
         }
-        // When releasing a deferred DXGI frame or polling active gameplay, allow up to 10 ms
-        // (one full 120 FPS frame = 8.33 ms) so DWM delivers the accumulated dirty surface and
-        // we immediately re-acquire `frame_acquired = true` instead of timing out at 2 ms and
-        // sitting unowned through a 24 ms retry gap (where DWM copies every game frame!).
+        // When releasing a deferred DXGI frame or polling active gameplay, allow up to 17 ms
+        // (covers both 120+ FPS and 60 FPS = 16.67 ms frames) so DWM delivers the accumulated
+        // surface and we immediately re-acquire `frame_acquired = true` instead of timing out into
+        // an unowned retry gap. Static screens (`>250ms` since last present) drop immediately to 1 ms!
         let recent_present = self
             .last_live_present_at
             .is_some_and(|at| at.elapsed() < Duration::from_millis(250));
         let timeout_ms = if self.frame_acquired || recent_present {
-            10
+            17
         } else {
             1
         };
@@ -1188,10 +1192,14 @@ impl ScreenCapturer {
             let rem_ms = if timeout_ms == 0 {
                 0
             } else {
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis()
-                    .min(timeout_ms as u128) as u32
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    0
+                } else {
+                    // Ceiling sub-millisecond remainders to 1 ms so we never drop into a 0ms wait
+                    // while budget still remains.
+                    rem.as_millis().max(1).min(timeout_ms as u128) as u32
+                }
             };
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             resource = None;
@@ -1217,7 +1225,8 @@ impl ScreenCapturer {
                 // the acquired frame per IDXGIOutputDuplication::ReleaseFrame contract.
                 drop(resource.take());
                 let hit_budget = attempt + 1 >= max_tries
-                    || (timeout_ms > 0 && Instant::now() >= deadline);
+                    || (timeout_ms > 0
+                        && deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(1));
                 if hit_budget {
                     // Retain `self.frame_acquired = true` instead of releasing right before a
                     // retry sleep so Windows DWM stays in dirty-rect-only mode until the next poll!

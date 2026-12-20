@@ -473,12 +473,39 @@ pub fn hex_notice_toast_profile(roi: &Frame) -> (bool, bool) {
     if !roi.is_valid() || roi.width < 16 || roi.height < 16 {
         return (false, false);
     }
-    let step_y = 2usize;
-    let step_x = 2usize;
+    // Scale sampling stride & thresholds proportionally with `roi.height` (496px at 1080p) so
+    // 720p, 1080p, 1440p, and 4K all sample the same virtual toast density (~44px@1080p window).
+    let res_k = (roi.height as f32 / 496.0).clamp(0.5, 2.5);
+    let step_y = (2.0 * res_k).round().clamp(1.0, 4.0) as usize;
+    let step_x = step_y;
+    let edge_dy = step_y.min((roi.height as usize / 4).max(1));
+    let eff_k = res_k / (step_y as f32 / 2.0);
+    let area_k = eff_k * eff_k;
+
     let sampled_cols = (roi.width as usize).div_ceil(step_x).max(1);
     let right_icon_x = (roi.width as usize) * 74 / 100;
-    // Sliding vertical window (~44px = 22 sampled rows) to require text strokes to concentrate in
-    // a real horizontal toast band rather than scattered snow/lamp pixels across 500px of screen!
+    let right_sampled_cols = (roi.width as usize)
+        .saturating_sub(right_icon_x)
+        .div_ceil(step_x)
+        .max(1);
+    let row_min_edges = (4.0 * eff_k).round().clamp(3.0, 6.0) as u16;
+    let row_min_trans = (6.0 * eff_k).round().clamp(4.0, 8.0) as u16;
+    let row_min_red_px = (8.0 * eff_k).round().clamp(5.0, 12.0) as usize;
+    let row_min_red_trans = (8.0 * eff_k).round().clamp(6.0, 12.0) as u16;
+
+    let min_white_rows = (4.0 * eff_k).round().clamp(3.0, 6.0) as u32;
+    let min_white_edges = (26.0 * area_k).round().clamp(16.0, 48.0) as u32;
+    let min_white_trans = (34.0 * area_k).round().clamp(22.0, 64.0) as u32;
+    let min_soft_rows = (2.0 * eff_k).round().clamp(2.0, 4.0) as u32;
+    let min_soft_edges = (14.0 * area_k).round().clamp(10.0, 28.0) as u32;
+    let min_soft_trans = (18.0 * area_k).round().clamp(14.0, 36.0) as u32;
+    let min_red_rows = (3.0 * eff_k).round().clamp(2.0, 5.0) as u32;
+    let min_red_trans = (24.0 * area_k).round().clamp(16.0, 44.0) as u32;
+    let min_right_red = (14.0 * area_k).round().max(10.0) as u32;
+    let max_right_red = (520.0 * area_k).round().max(320.0) as u32;
+
+    // Sliding vertical window (~44px@1080p = 22 sampled rows) to require text strokes to concentrate
+    // in a real horizontal toast band rather than scattered snow/lamp pixels across 500px of screen!
     const WIN_ROWS: usize = 22;
     let mut ring_edges = [0u16; WIN_ROWS];
     let mut ring_trans = [0u16; WIN_ROWS];
@@ -496,10 +523,11 @@ pub fn hex_notice_toast_profile(roi: &Frame) -> (bool, bool) {
     let mut has_white_text = false;
     let mut has_crimson_accent = false;
 
-    for y in (2..roi.height as usize - 2).step_by(step_y) {
+    let y_end = (roi.height as usize).saturating_sub(edge_dy);
+    for y in (edge_dy..y_end).step_by(step_y) {
         let row = roi.row_bytes(y as u32);
-        let row_up = roi.row_bytes((y - 2) as u32);
-        let row_dn = roi.row_bytes((y + 2) as u32);
+        let row_up = roi.row_bytes((y - edge_dy) as u32);
+        let row_dn = roi.row_bytes((y + edge_dy) as u32);
         let mut row_edges = 0u16;
         let mut row_bright_px = 0usize;
         let mut row_ink_trans = 0u16;
@@ -507,19 +535,31 @@ pub fn hex_notice_toast_profile(roi: &Frame) -> (bool, bool) {
         let mut row_red_px = 0usize;
         let mut row_red_trans = 0u16;
         let mut prev_red_ink = false;
-        let mut row_right_red = 0u16;
+        let mut row_right_icon = 0u16;
         for x in (0..roi.width as usize).step_by(step_x) {
             let off = x * 4;
             let (b, g, r) = (row[off], row[off + 1], row[off + 2]);
             let min_c = b.min(g).min(r);
             let max_c = b.max(g).max(r);
             let gb = g.max(b);
-            let is_red = r >= 135 && r >= gb.saturating_add(50) && g <= 115 && b <= 115;
+            // Match both rich crimson text/badges AND semi-transparent red headers over bright snow/sky.
+            let is_red = (r >= 135 && r >= gb.saturating_add(50) && g <= 115 && b <= 115)
+                || (r >= 165 && r >= gb.saturating_add(42) && g <= 145 && b <= 145);
+            // Match DBD's dark-maroon untimed status rings (Cursed / Oblivious / Blindness, `r ≈ 45..134`)
+            // strictly inside the right-hand notification icon column (`x >= 74%`).
+            let is_right_maroon = x >= right_icon_x
+                && !is_red
+                && r >= 40
+                && r >= gb.saturating_add(18)
+                && g <= 65
+                && b <= 65;
             if is_red {
                 row_red_px += 1;
                 if x >= right_icon_x {
-                    row_right_red = row_right_red.saturating_add(1);
+                    row_right_icon = row_right_icon.saturating_add(1);
                 }
+            } else if is_right_maroon {
+                row_right_icon = row_right_icon.saturating_add(1);
             }
             if is_red != prev_red_ink {
                 row_red_trans = row_red_trans.saturating_add(1);
@@ -541,14 +581,15 @@ pub fn hex_notice_toast_profile(roi: &Frame) -> (bool, bool) {
             }
         }
         let not_bright_flood = row_bright_px * 100 <= sampled_cols * 55;
-        let is_text_row = u8::from(not_bright_flood && row_edges >= 4 && row_ink_trans >= 6);
+        let is_text_row = u8::from(not_bright_flood && row_edges >= row_min_edges && row_ink_trans >= row_min_trans);
         let eff_edges = if is_text_row != 0 { row_edges } else { 0 };
         let eff_trans = if is_text_row != 0 { row_ink_trans } else { 0 };
 
         let not_red_blob = row_red_px * 100 <= sampled_cols * 42;
-        let is_red_text_row = u8::from(not_red_blob && row_red_px >= 8 && row_red_trans >= 8);
+        let not_right_flood = usize::from(row_right_icon) * 100 <= right_sampled_cols * 75;
+        let is_red_text_row = u8::from(not_red_blob && row_red_px >= row_min_red_px && row_red_trans >= row_min_red_trans);
         let eff_red_trans = if is_red_text_row != 0 { row_red_trans } else { 0 };
-        let eff_right_red = if not_red_blob { row_right_red } else { 0 };
+        let eff_right_red = if not_red_blob && not_right_flood { row_right_icon } else { 0 };
 
         win_edges = win_edges.saturating_sub(u32::from(ring_edges[ring_i])) + u32::from(eff_edges);
         win_trans = win_trans.saturating_sub(u32::from(ring_trans[ring_i])) + u32::from(eff_trans);
@@ -565,15 +606,19 @@ pub fn hex_notice_toast_profile(roi: &Frame) -> (bool, bool) {
         ring_right_red[ring_i] = eff_right_red;
         ring_i = (ring_i + 1) % WIN_ROWS;
 
-        let white_band = win_active_rows >= 4 && win_edges >= 26 && win_trans >= 34;
-        let soft_white_band = win_active_rows >= 3 && win_edges >= 18 && win_trans >= 24;
-        let red_header = win_red_rows >= 3 && win_red_trans >= 24;
+        let white_band = win_active_rows >= min_white_rows
+            && win_edges >= min_white_edges
+            && win_trans >= min_white_trans;
+        let soft_white_band = win_active_rows >= min_soft_rows
+            && win_edges >= min_soft_edges
+            && win_trans >= min_soft_trans;
+        let red_header = win_red_rows >= min_red_rows && win_red_trans >= min_red_trans;
         if white_band {
             has_white_text = true;
         }
         // Right-side DBD status toast icons sit alongside or just beside the white toast text:
-        // accept a crimson status icon next to either a full or dimmed/short white text band.
-        if (white_band || soft_white_band) && win_right_red >= 16 && win_right_red <= 320 {
+        // accept a crimson or dark-maroon status icon next to either a full or dimmed/short white text band.
+        if (white_band || soft_white_band) && win_right_red >= min_right_red && win_right_red <= max_right_red {
             has_white_text = true;
             has_crimson_accent = true;
         }

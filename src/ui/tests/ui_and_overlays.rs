@@ -641,6 +641,35 @@ fn startup_update_modal_supports_download_later_and_dismiss_per_version() {
         }
     }
 
+    // Verify subsection headings containing "Установка"/"Installation", curly apostrophe "What’s New",
+    // and empty-EN fallback work without silently discarding release bullets.
+    let edge_notes = concat!(
+        "## 🇷🇺 Что нового в v4.6.4\n",
+        "### Установка обновлений\n",
+        "- **Исправлен апдейтер** — секция после подзаголовка не пропадает.\n",
+        "---\n",
+        "## What\u{2019}s New in v4.6.4\n",
+        "### Update Installation Fixes\n",
+        "- **Updater fixed** — bullets after installation-worded subheadings stay visible.\n",
+        "---\n",
+        "### 📦 Installation / Установка\n",
+        "1. Unzip and run.\n",
+        "SHA-256: ABCD\n"
+    );
+    let ru_filtered = crate::ui::pages::select_update_notes_for_lang(edge_notes, UiLang::Ru);
+    let en_filtered = crate::ui::pages::select_update_notes_for_lang(edge_notes, UiLang::En);
+    assert!(ru_filtered.contains("Исправлен апдейтер"));
+    assert!(!ru_filtered.contains("Unzip and run"));
+    assert!(en_filtered.contains("Updater fixed"));
+    assert!(!en_filtered.contains("Unzip and run"));
+    assert!(!en_filtered.contains("Исправлен апдейтер"));
+
+    let empty_en_notes = "## 🇷🇺 Что нового\n- **Русский пункт**\n---\n## 🇬🇧 What's New\n";
+    assert!(
+        crate::ui::pages::select_update_notes_for_lang(empty_en_notes, UiLang::En).contains("Русский пункт"),
+        "empty English section must fall back to non-empty Russian notes instead of blank output"
+    );
+
     // 2. Clicking "Позже" hides for this session without persisting dismissed_update_version
     {
         let mut s = app.shared.write_or_recover();

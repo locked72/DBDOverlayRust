@@ -994,11 +994,11 @@ impl NativeOpticalRenderer {
                 entry.last_used = now;
                 if let Some(wgc) = entry.wgc.as_mut() {
                     wgc.set_cursor_enabled(cursor_owner_idx == Some(idx));
-                    // Cap steady fullscreen game capture to <=120 Hz (8.33 ms = 83_333 × 100ns) so
-                    // 240/360 Hz displays don't generate redundant 232+ Hz DirectComposition flip
-                    // storms against 120 FPS gameplay, while keeping Edit Mode drags uncapped (0)!
+                    // Cap steady fullscreen game capture to ~120 Hz (7.5 ms = 75_000 × 100ns leaves
+                    // 0.83 ms VBlank jitter margin on 120/240 Hz panels to prevent 120↔60/80 Hz
+                    // phase beating while still cutting 240/360 Hz DComp flips in half!).
                     let min_interval_100ns = if fullscreen_game_steady && !recently_moved {
-                        83_333
+                        75_000
                     } else {
                         0
                     };

@@ -6,6 +6,7 @@ impl eframe::App for DbdSuiteApp {
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        crate::glass_scene::save_normal_window_geometry_if_dirty();
         crate::ui_lens_gl::shutdown(gl);
         self.bw_ctrl.lock_or_recover().shutdown();
         let (saver, cfg, needs_flush) = {
@@ -147,6 +148,7 @@ impl eframe::App for DbdSuiteApp {
             self.shared.write_or_recover().hotkey_editing = false;
         }
         if minimized {
+            crate::glass_scene::save_normal_window_geometry_if_dirty();
             if self.dirty_cfg {
                 self.shared.write_or_recover().save_config();
                 self.dirty_cfg = false;
@@ -154,6 +156,17 @@ impl eframe::App for DbdSuiteApp {
             }
             return;
         }
+        ctx.input(|i| {
+            let vp = i.viewport();
+            if let (Some(inner), Some(outer)) = (vp.inner_rect, vp.outer_rect) {
+                crate::glass_scene::record_normal_window_geometry(
+                    inner,
+                    outer,
+                    vp.maximized == Some(true),
+                    ctx.pixels_per_point(),
+                );
+            }
+        });
 
         if palette.glass {
             crate::glass_scene::begin();

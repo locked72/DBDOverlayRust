@@ -1,8 +1,9 @@
 //! Physical geometry reported by native overlay painters, plus native Windows DWM Acrylic
 //! backdrop management for the main settings window (0 ms startup blur, 0 px drag lag).
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, AtomicI8, AtomicIsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -12,7 +13,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -105,6 +106,173 @@ static MENU_TOUCHED_TOP_SNAP: AtomicBool = AtomicBool::new(false);
 static MENU_SNAP_PAUSED: AtomicBool = AtomicBool::new(false);
 static MENU_BG_OCCLUDED: AtomicBool = AtomicBool::new(false);
 static MENU_RECT_CACHE: Mutex<Option<RECT>> = Mutex::new(None);
+static MENU_RECT_EPOCH: AtomicU64 = AtomicU64::new(0);
+static LAST_NORMAL_WINDOW: Mutex<Option<WindowPlacementState>> = Mutex::new(None);
+static WINDOW_STATE_DIRTY: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowPlacementState {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+    #[serde(default = "default_window_dpi_scale")]
+    pub dpi_scale: f32,
+}
+
+fn default_window_dpi_scale() -> f32 {
+    1.0
+}
+
+impl WindowPlacementState {
+    pub fn is_valid_size(&self) -> bool {
+        self.width.is_finite()
+            && self.height.is_finite()
+            && self.width >= 860.0
+            && self.height >= 580.0
+            && self.width <= 7680.0
+            && self.height <= 4320.0
+    }
+
+    pub fn is_valid_position(&self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.x > -10_000.0
+            && self.y > -10_000.0
+            && self.x < 16_000.0
+            && self.y < 16_000.0
+    }
+
+    pub fn is_on_active_monitor(&self) -> bool {
+        if !self.is_valid_position() {
+            return false;
+        }
+        let scale = if self.dpi_scale.is_finite() && (0.5..=4.0).contains(&self.dpi_scale) {
+            self.dpi_scale
+        } else {
+            (unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() } as f32 / 96.0).clamp(0.5, 4.0)
+        };
+        let probe = POINT {
+            x: ((self.x + 48.0) * scale).round() as i32,
+            y: ((self.y + 24.0) * scale).round() as i32,
+        };
+        unsafe { !MonitorFromPoint(probe, MONITOR_DEFAULTTONULL).is_invalid() }
+    }
+}
+
+fn window_state_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join("DBD Overlay Suite/data/window.json"))
+    }
+}
+
+pub fn load_normal_window_geometry() -> Option<WindowPlacementState> {
+    let path = window_state_path()?;
+    load_normal_window_geometry_from(&path)
+}
+
+pub(crate) fn load_normal_window_geometry_from(path: &Path) -> Option<WindowPlacementState> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let state: WindowPlacementState = serde_json::from_str(&raw).ok()?;
+    state.is_valid_size().then_some(state)
+}
+
+pub fn record_normal_window_geometry(
+    inner: egui::Rect,
+    outer: egui::Rect,
+    maximized: bool,
+    dpi_scale: f32,
+) {
+    let w = inner.width();
+    let h = inner.height();
+    let x = outer.min.x;
+    let y = outer.min.y;
+    let scale = if dpi_scale.is_finite() && (0.5..=4.0).contains(&dpi_scale) {
+        dpi_scale
+    } else {
+        1.0
+    };
+    let candidate = WindowPlacementState {
+        x,
+        y,
+        width: w,
+        height: h,
+        maximized,
+        dpi_scale: scale,
+    };
+    if !candidate.is_valid_size() || !candidate.is_valid_position() {
+        return;
+    }
+    if let Ok(mut guard) = LAST_NORMAL_WINDOW.lock() {
+        let next = if maximized {
+            if let Some(prev) = *guard {
+                WindowPlacementState {
+                    maximized: true,
+                    dpi_scale: scale,
+                    ..prev
+                }
+            } else {
+                WindowPlacementState {
+                    x,
+                    y,
+                    width: 1060.0,
+                    height: 710.0,
+                    maximized: true,
+                    dpi_scale: scale,
+                }
+            }
+        } else {
+            candidate
+        };
+        if *guard != Some(next) {
+            *guard = Some(next);
+            WINDOW_STATE_DIRTY.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+pub fn save_normal_window_geometry_if_dirty() {
+    if !WINDOW_STATE_DIRTY.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let Some(path) = window_state_path() else {
+        return;
+    };
+    let state = LAST_NORMAL_WINDOW.lock().ok().and_then(|g| *g);
+    if let Some(state) = state {
+        let _ = save_normal_window_geometry_to(&path, state);
+    }
+}
+
+pub(crate) fn save_normal_window_geometry_to(
+    path: &Path,
+    state: WindowPlacementState,
+) -> std::io::Result<()> {
+    if !state.is_valid_size() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let body = serde_json::to_string(&state)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, body)?;
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(path);
+        std::fs::rename(&tmp, path)?;
+    }
+    Ok(())
+}
 static WCA_STATE_LOCK: Mutex<Option<bool>> = Mutex::new(None);
 static OPTICAL_WAKE_EVENT: OnceLock<Mutex<Option<std::sync::Arc<crate::optical_native::WakeEvent>>>> = OnceLock::new();
 static OPTICAL_WAKE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -258,6 +426,7 @@ unsafe extern "system" fn menu_snap_wnd_proc(
             }
         }
         WM_WINDOWPOSCHANGED => {
+            MENU_RECT_EPOCH.fetch_add(1, Ordering::AcqRel);
             if let Ok(mut cache) = MENU_RECT_CACHE.lock() {
                 *cache = None;
             }
@@ -272,6 +441,7 @@ unsafe extern "system" fn menu_snap_wnd_proc(
         WM_EXITSIZEMOVE => {
             MENU_IN_MOVESIZE.store(false, Ordering::Relaxed);
             MENU_TOUCHED_TOP_SNAP.store(false, Ordering::Relaxed);
+            MENU_RECT_EPOCH.fetch_add(1, Ordering::AcqRel);
             if let Ok(mut cache) = MENU_RECT_CACHE.lock() {
                 *cache = None;
             }
@@ -366,6 +536,7 @@ pub fn sync_menu_capture_affinity(excluded: bool) {
 unsafe fn cached_menu_rect(hwnd: HWND) -> Option<RECT> {
     let cached_r = MENU_RECT_CACHE.lock().ok().and_then(|g| *g);
     cached_r.or_else(|| {
+        let epoch_before = MENU_RECT_EPOCH.load(Ordering::Acquire);
         let mut r = RECT::default();
         let ok = DwmGetWindowAttribute(
             hwnd,
@@ -376,8 +547,12 @@ unsafe fn cached_menu_rect(hwnd: HWND) -> Option<RECT> {
         .is_ok()
             || GetWindowRect(hwnd, &mut r).is_ok();
         if ok && r.right > r.left && r.bottom > r.top {
-            if let Ok(mut cache) = MENU_RECT_CACHE.lock() {
-                *cache = Some(r);
+            if MENU_RECT_EPOCH.load(Ordering::Acquire) == epoch_before {
+                if let Ok(mut cache) = MENU_RECT_CACHE.lock() {
+                    if MENU_RECT_EPOCH.load(Ordering::Acquire) == epoch_before {
+                        *cache = Some(r);
+                    }
+                }
             }
             Some(r)
         } else {
@@ -950,5 +1125,40 @@ mod tests {
         assert!(!covers_surfaces(&win, &[half_sliced_top]));
         assert!(!covers_surfaces(&win, &[half_sliced_left]));
         assert!(!covers_surfaces(&win, &[inside, outside]));
+    }
+
+    #[test]
+    fn window_placement_state_rejects_minimized_geometry_and_persists_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("window.json");
+        let valid = WindowPlacementState {
+            x: 240.0,
+            y: 120.0,
+            width: 1180.0,
+            height: 760.0,
+            maximized: false,
+            dpi_scale: 1.25,
+        };
+        assert!(valid.is_valid_size() && valid.is_valid_position());
+        save_normal_window_geometry_to(&path, valid).unwrap();
+        assert_eq!(load_normal_window_geometry_from(&path), Some(valid));
+
+        // Iconic Windows geometry (`0x0` at `-32000, -32000`) must NEVER validate or overwrite saved geometry!
+        let minimized = WindowPlacementState {
+            x: -32000.0,
+            y: -32000.0,
+            width: 0.0,
+            height: 0.0,
+            maximized: false,
+            dpi_scale: 1.0,
+        };
+        assert!(!minimized.is_valid_size());
+        assert!(!minimized.is_valid_position());
+        save_normal_window_geometry_to(&path, minimized).unwrap();
+        assert_eq!(
+            load_normal_window_geometry_from(&path),
+            Some(valid),
+            "minimized 0x0 geometry must not overwrite previously persisted valid window bounds"
+        );
     }
 }

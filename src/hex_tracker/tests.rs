@@ -599,3 +599,106 @@ fn hex_notice_prefilter_rejects_sky_snow_red_auras_and_accepts_text_toasts() {
         "dimmed short 70%-scale Hex toast with right-side crimson icon must trigger full OCR"
     );
 }
+
+#[test]
+fn hex_notice_toast_profile_scales_across_720p_1440p_4k_and_dark_maroon_untimed_ring() {
+    // 1. 720p, 1440p, and 4K scaled white toast + filled crimson badge (115% HUD scale) must all return (true, true).
+    for &(label, client_h, filled) in &[
+        ("720p hollow", 720u32, false),
+        ("1440p filled", 1440u32, true),
+        ("4K hollow", 2160u32, false),
+        ("4K filled", 2160u32, true),
+    ] {
+        let k = client_h as f32 / 1080.0;
+        let w = (580.0 * k).round() as u32;
+        let h = (496.0 * k).round() as u32;
+        let mut buf = vec![26u8; (w * h * 4) as usize];
+        // Draw 6 scaled white uppercase letters
+        for ch in 0..6u32 {
+            let lx0 = ((320.0 + ch as f32 * 16.0) * k).round() as u32;
+            let lw = (10.0 * k).round().max(4.0) as u32;
+            let ly0 = (180.0 * k).round() as u32;
+            let lh = (16.0 * k).round().max(8.0) as u32;
+            let bar = (3.0 * k).round().max(1.0) as u32;
+            for y in ly0..(ly0 + lh).min(h) {
+                for x in lx0..(lx0 + lw).min(w) {
+                    let stroke = y < ly0 + bar || y + bar >= ly0 + lh || x < lx0 + bar;
+                    if stroke {
+                        let off = ((y * w + x) * 4) as usize;
+                        buf[off] = 232;
+                        buf[off + 1] = 234;
+                        buf[off + 2] = 238;
+                        buf[off + 3] = 255;
+                    }
+                }
+            }
+        }
+        // Draw right-side crimson icon at 115% HUD scale (r_out = 22 * 1.15 * k)
+        let cx = (485.0 * k).round() as i32;
+        let cy = (188.0 * k).round() as i32;
+        let r_out = (22.0 * 1.15 * k).round() as i32;
+        let r_in = if filled { 0 } else { (16.0 * 1.15 * k).round() as i32 };
+        for y in (cy - r_out).max(0)..=(cy + r_out).min(h as i32 - 1) {
+            for x in (cx - r_out).max(0)..=(cx + r_out).min(w as i32 - 1) {
+                let d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+                if d2 <= r_out * r_out && d2 >= r_in * r_in {
+                    let off = ((y as u32 * w + x as u32) * 4) as usize;
+                    buf[off] = 24;
+                    buf[off + 1] = 28;
+                    buf[off + 2] = 205;
+                    buf[off + 3] = 255;
+                }
+            }
+        }
+        assert_eq!(
+            hex_notice_toast_profile(&Frame::from_bgra(w, h, buf)),
+            (true, true),
+            "scaled Hex toast ({label}) must detect both white text and crimson accent"
+        );
+    }
+
+    // 2. Real dark-maroon untimed Cursed ring from `cursed-and-other-statuses.png` next to white text -> (true, true)!
+    let screenshot = image::load_from_memory(include_bytes!(
+        "../../tests/fixtures/pablo/cursed-and-other-statuses.png"
+    ))
+    .unwrap()
+    .into_rgba8();
+    let (w, h) = (580u32, 496u32);
+    let mut buf = vec![24u8; (w * h * 4) as usize];
+    for ch in 0..6u32 {
+        let lx0 = 330 + ch * 16;
+        for y in 180..196u32 {
+            for x in lx0..(lx0 + 10) {
+                let stroke = y < 183 || y >= 193 || x < lx0 + 3;
+                if stroke {
+                    let off = ((y * w + x) * 4) as usize;
+                    buf[off] = 235;
+                    buf[off + 1] = 235;
+                    buf[off + 2] = 238;
+                    buf[off + 3] = 255;
+                }
+            }
+        }
+    }
+    for y in 12..58u32 {
+        for x in 42..90u32 {
+            let dx = x as i32 - 66;
+            let dy = y as i32 - 35;
+            if dx * dx + dy * dy <= 24 * 24 {
+                let p = *screenshot.get_pixel(x, y);
+                let tx = 445 + (x - 42);
+                let ty = 165 + (y - 12);
+                let off = ((ty * w + tx) * 4) as usize;
+                buf[off] = p[2];
+                buf[off + 1] = p[1];
+                buf[off + 2] = p[0];
+                buf[off + 3] = 255;
+            }
+        }
+    }
+    assert_eq!(
+        hex_notice_toast_profile(&Frame::from_bgra(w, h, buf)),
+        (true, true),
+        "real dark-maroon untimed Cursed ring paired with white toast text must flag crimson accent"
+    );
+}
