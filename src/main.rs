@@ -195,29 +195,23 @@ fn main() -> eframe::Result<()> {
         .filter(|path| path.is_absolute())
         .map(|path| path.join("DBD Overlay Suite/data/app.ron"));
     let saved_win = glass_scene::load_normal_window_geometry();
-    let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_title(format!("DBD Overlay Suite — Rust Edition v{}", updater::VERSION))
-        .with_transparent(true)
-        .with_inner_size(
-            saved_win.map_or([1060.0, 710.0], |w| [w.width, w.height]),
-        )
-        .with_min_inner_size([860.0, 580.0]);
-    if let Some(w) = saved_win {
-        if w.is_on_active_monitor() {
-            viewport = viewport.with_position([w.x, w.y]);
-        }
-        if w.maximized {
-            viewport = viewport.with_maximized(true);
-        }
-    }
-    // Disable eframe's built-in window persistence (`persist_window: false`) because on Windows
-    // an iconic/minimized window (including auto-minimized behind fullscreen DBD) reports
-    // `0x0` size and `(-32000, -32000)` position, corrupting `app.ron` on close or autosave.
-    // Non-minimized geometry is tracked and persisted safely via `glass_scene::window.json`.
+    let viewport = glass_scene::apply_saved_window_geometry(
+        eframe::egui::ViewportBuilder::default()
+            .with_title(format!("DBD Overlay Suite — Rust Edition v{}", updater::VERSION))
+            .with_transparent(true),
+        saved_win,
+    );
+    // Disable eframe's built-in window persistence (`persist_window: false`) AND re-apply our
+    // validated geometry inside `window_builder` (which runs AFTER `eframe::load_window_settings`),
+    // because eframe 0.31 still loads stale/poisoned `"window"` entries from legacy `app.ron`
+    // (`0x0` at `-32000,-32000` -> `64x64` at `0,0`) even when `persist_window` is `false`!
     let options = eframe::NativeOptions {
         viewport,
         persistence_path,
         persist_window: false,
+        window_builder: Some(Box::new(move |vb| {
+            glass_scene::apply_saved_window_geometry(vb, saved_win)
+        })),
         ..Default::default()
     };
 

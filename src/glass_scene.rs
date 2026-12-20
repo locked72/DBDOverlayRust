@@ -190,8 +190,30 @@ pub fn menu_rect_epoch() -> u64 {
 
 pub(crate) fn load_normal_window_geometry_from(path: &Path) -> Option<WindowPlacementState> {
     let raw = std::fs::read_to_string(path).ok()?;
-    let state: WindowPlacementState = serde_json::from_str(&raw).ok()?;
+    let state: WindowPlacementState = serde_json::from_str(raw.trim_start_matches('\u{FEFF}')).ok()?;
     state.is_valid_size().then_some(state)
+}
+
+/// Applies our validated `window.json` placement (or clean `1060×710` defaults) to an
+/// `egui::ViewportBuilder`. Invoked from `NativeOptions::window_builder` so it runs **after**
+/// `eframe`'s `load_window_settings(storage)`, which in `eframe 0.31` still loads legacy/corrupt
+/// `"window"` entries from `app.ron` (e.g. `0×0` at `-32000,-32000` clamped to `64×64` at `0,0`)
+/// even when `persist_window: false`!
+pub fn apply_saved_window_geometry(
+    mut vb: egui::ViewportBuilder,
+    saved: Option<WindowPlacementState>,
+) -> egui::ViewportBuilder {
+    let valid = saved.filter(WindowPlacementState::is_valid_size);
+    let (w, h) = valid.map_or((1060.0, 710.0), |s| (s.width, s.height));
+    vb = vb
+        .with_inner_size([w, h])
+        .with_min_inner_size([860.0, 580.0])
+        .with_fullscreen(false)
+        .with_maximized(valid.is_some_and(|s| s.maximized));
+    vb.position = valid
+        .filter(WindowPlacementState::is_on_active_monitor)
+        .map(|s| egui::pos2(s.x, s.y));
+    vb
 }
 
 pub fn record_normal_window_geometry(
@@ -1184,5 +1206,33 @@ mod tests {
         let saved = LAST_NORMAL_WINDOW.lock().unwrap().unwrap();
         assert!(saved.maximized);
         assert_eq!((saved.x, saved.y, saved.width, saved.height), (240.0, 120.0, 1180.0, 760.0));
+
+        // UTF-8 BOM-prefixed window.json must still load cleanly.
+        let bom_path = dir.path().join("window_bom.json");
+        std::fs::write(
+            &bom_path,
+            format!("\u{FEFF}{}", serde_json::to_string(&valid).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(load_normal_window_geometry_from(&bom_path), Some(valid));
+
+        // Poisoned eframe ViewportBuilder (legacy `app.ron` with `0x0` -> clamped `64x64` at `0,0`)
+        // must be completely overridden by `apply_saved_window_geometry`!
+        let poisoned = egui::ViewportBuilder::default()
+            .with_inner_size([64.0, 64.0])
+            .with_position([0.0, 0.0])
+            .with_fullscreen(true)
+            .with_maximized(true);
+        let clean_default = apply_saved_window_geometry(poisoned.clone(), None);
+        assert_eq!(clean_default.inner_size, Some(egui::vec2(1060.0, 710.0)));
+        assert_eq!(clean_default.min_inner_size, Some(egui::vec2(860.0, 580.0)));
+        assert_eq!(clean_default.position, None);
+        assert_eq!(clean_default.fullscreen, Some(false));
+        assert_eq!(clean_default.maximized, Some(false));
+
+        let clean_saved = apply_saved_window_geometry(poisoned, Some(valid));
+        assert_eq!(clean_saved.inner_size, Some(egui::vec2(1180.0, 760.0)));
+        assert_eq!(clean_saved.fullscreen, Some(false));
+        assert_eq!(clean_saved.maximized, Some(false));
     }
 }
