@@ -25,19 +25,64 @@ pub(super) fn open_windows_language_settings() {
         .spawn();
 }
 
-/// Renders a crisp amber warning box whenever Windows OCR packs are missing (or the chosen
-/// `lang_mode_filter` language is absent), with 1-click Language Settings, PowerShell copy,
-/// and live OCR reload so users never wonder why Map or Hex auto-detection isn't firing.
+/// Renders a live progress or actionable fallback banner whenever OCR is downloading,
+/// missing both Windows OCR and cached built-in models, or missing the selected RU/EN language.
+/// Returns `true` when the user clicked the 1-click button to download/retry built-in offline OCR.
 pub(super) fn draw_ocr_missing_banner(
     ui: &mut crate::ui::egui::Ui,
     s: &mut crate::ui::SharedRuntime,
     lang: crate::config::UiLang,
     lang_mode_filter: Option<i32>,
-) {
+) -> bool {
     use crate::ui::*;
+    use crate::vision::BuiltinOcrStatus;
     if !s.ocr_initialized {
-        return;
+        return false;
     }
+    let palette = ui_palette(ui);
+
+    // 1. Live non-blocking download progress for automatic Built-in Offline OCR (no UAC needed!).
+    if let BuiltinOcrStatus::Downloading { done_bytes, total_bytes } = &s.ocr_builtin_status {
+        let total = (*total_bytes).max(1);
+        let frac = (*done_bytes as f32 / total as f32).clamp(0.0, 1.0);
+        let done_mb = *done_bytes as f64 / (1024.0 * 1024.0);
+        let total_mb = total as f64 / (1024.0 * 1024.0);
+        ui.add_space(8.0);
+        egui::Frame::new()
+            .fill(Color32::from_rgba_unmultiplied(59, 130, 246, 18))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(59, 130, 246, 100)))
+            .corner_radius(CornerRadius::same(R_CONTROL))
+            .inner_margin(egui::Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.label(text_semibold(
+                    lang.t(
+                        "Загрузка встроенного офлайн OCR (RU + EN)…",
+                        "Downloading built-in offline OCR (RU + EN)…",
+                    ),
+                    12.5,
+                    palette.accent,
+                ));
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{:.1} / {:.1} {} — {}",
+                        done_mb,
+                        total_mb,
+                        lang.t("МБ", "MB"),
+                        lang.t(
+                            "включится автоматически, без прав администратора и перезапуска",
+                            "activates automatically, no admin rights or restart needed",
+                        )
+                    ))
+                    .size(11.5)
+                    .color(palette.secondary),
+                );
+                ui.add_space(5.0);
+                ui.add(egui::ProgressBar::new(frac).desired_height(6.0));
+            });
+        return false;
+    }
+
     let no_packs = s.ocr_languages.is_empty();
     let missing_en = !no_packs
         && lang_mode_filter == Some(2)
@@ -46,14 +91,17 @@ pub(super) fn draw_ocr_missing_banner(
         && lang_mode_filter == Some(3)
         && !s.ocr_languages.iter().any(|t| t.to_ascii_lowercase().starts_with("ru"));
     if !no_packs && !missing_en && !missing_ru {
-        return;
+        return false;
     }
 
-    let palette = ui_palette(ui);
+    let dl_err = match &s.ocr_builtin_status {
+        BuiltinOcrStatus::Failed(e) => Some(e.as_str()),
+        _ => None,
+    };
     let title = if no_packs {
         lang.t(
-            "В Windows не установлены языковые пакеты OCR",
-            "No Windows OCR language packs installed",
+            "OCR ещё не готов (нет пакетов Windows OCR)",
+            "OCR not ready yet (no Windows OCR packs installed)",
         )
     } else if missing_en {
         lang.t(
@@ -67,17 +115,31 @@ pub(super) fn draw_ocr_missing_banner(
         )
     };
     let desc = if no_packs {
-        lang.t(
-            "Из-за этого автодетект карт и названий порч не может читать текст с экрана. Установите OCR-пакеты (en-US / ru-RU) в Параметрах Windows или через PowerShell от имени администратора, затем нажмите «Перепроверить OCR».",
-            "Without Windows OCR packs, automatic Map and Hex name recognition cannot read screen text. Install en-US / ru-RU OCR packs in Windows Settings or via Admin PowerShell, then click 'Re-check OCR'.",
-        )
+        if let Some(err) = dl_err {
+            format!(
+                "{} ({err})",
+                lang.t(
+                    "Не удалось автоматически скачать встроенный офлайн OCR (9.8 МБ). Проверьте интернет и нажмите «Повторить загрузку», либо установите пакеты Windows OCR.",
+                    "Could not auto-download built-in offline OCR (9.8 MB). Check your internet and click 'Retry Download', or install Windows OCR packs.",
+                )
+            )
+        } else {
+            lang.t(
+                "Можно в 1 клик скачать встроенный офлайн OCR (RU + EN, 9.8 МБ, без прав администратора) или установить языковые пакеты Windows OCR.",
+                "Download built-in offline OCR in 1 click (RU + EN, 9.8 MB, no admin rights) or install Windows OCR language packs.",
+            )
+            .to_string()
+        }
     } else {
         lang.t(
-            "Переключите «Языки OCR» на «Все» или установите нужный языковой пакет Windows OCR.",
-            "Switch 'OCR Languages' to 'All' or install the matching Windows OCR language pack.",
+            "Скачайте встроенный офлайн OCR (RU + EN, 9.8 МБ, без прав админа) или переключите «Языки OCR» на «Все».",
+            "Download built-in offline OCR (RU + EN, 9.8 MB, no admin rights) or switch 'OCR Languages' to 'All'.",
         )
+        .to_string()
     };
 
+    let dl_failed = dl_err.is_some();
+    let mut trigger_builtin_dl = false;
     ui.add_space(8.0);
     egui::Frame::new()
         .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 20))
@@ -90,6 +152,14 @@ pub(super) fn draw_ocr_missing_banner(
             ui.label(RichText::new(desc).size(11.5).color(palette.secondary));
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
+                let dl_lbl = if dl_failed {
+                    lang.t("Повторить загрузку (9.8 МБ)", "Retry Download (9.8 MB)")
+                } else {
+                    lang.t("Скачать встроенный OCR (9.8 МБ)", "Download Built-in OCR (9.8 MB)")
+                };
+                if primary_button(ui, dl_lbl, Vec2::new(0.0, 26.0)).clicked() {
+                    trigger_builtin_dl = true;
+                }
                 if secondary_button(
                     ui,
                     lang.t("Языки Windows", "Windows Language Settings"),
@@ -125,4 +195,5 @@ pub(super) fn draw_ocr_missing_banner(
                 }
             });
         });
+    trigger_builtin_dl
 }

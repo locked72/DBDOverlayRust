@@ -108,15 +108,34 @@ pub(in crate::ui) fn spawn_ocr_worker(
 ) -> std::sync::mpsc::SyncSender<OcrJob> {
     spawn_ocr_worker_inner(shared, egui_ctx, |shared, egui_ctx| {
         let win_ocr = WinOcr::new();
+        let needs_dl = win_ocr.needs_builtin_download();
         {
             let mut s = shared.write_or_recover();
             s.ocr_languages = win_ocr.installed_languages();
+            s.ocr_using_builtin = win_ocr.is_using_builtin();
+            s.ocr_builtin_status = crate::vision::builtin_ocr_status();
             s.ocr_initialized = true;
-            s.ocr_status = if s.ocr_languages.is_empty() {
-                "Внимание: не найдены языковые пакеты Windows OCR".into()
-            } else {
+            s.ocr_status = if win_ocr.has_native_windows_ocr() {
                 format!("Готов (WinRT OCR: {})", s.ocr_languages.join(", "))
+            } else if win_ocr.is_using_builtin() {
+                "Готов (Встроенный OCR: RU + EN)".into()
+            } else if let crate::vision::BuiltinOcrStatus::Downloading { done_bytes, total_bytes } =
+                &s.ocr_builtin_status
+            {
+                let done_mb = *done_bytes as f64 / (1024.0 * 1024.0);
+                let total_mb = (*total_bytes).max(1) as f64 / (1024.0 * 1024.0);
+                format!(
+                    "Загрузка встроенного OCR (RU+EN): {:.1} / {:.1} МБ…",
+                    done_mb, total_mb
+                )
+            } else if let crate::vision::BuiltinOcrStatus::Failed(err) = &s.ocr_builtin_status {
+                format!("Ошибка загрузки встроенного OCR: {err}")
+            } else {
+                "Загрузка встроенного OCR (RU+EN)…".into()
             };
+        }
+        if needs_dl {
+            SharedRuntime::start_builtin_ocr_download_bg(shared, egui_ctx, false);
         }
         egui_ctx.request_repaint();
         move |frame: &Frame, lang_mode: i32| win_ocr.recognize_frame_with_mode(frame, lang_mode)

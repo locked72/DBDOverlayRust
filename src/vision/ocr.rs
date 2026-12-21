@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::capture::Frame;
 use windows::core::HSTRING;
 use windows::Globalization::Language;
@@ -5,6 +7,7 @@ use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::DataWriter;
 
+use super::builtin_ocr::{self, BuiltinOcrEngine};
 use super::resize_bgra;
 
 /// Native WinRT Windows.Media.Ocr
@@ -12,6 +15,7 @@ use super::resize_bgra;
 ///   (supports English, Russian, German, French, Spanish, Polish, etc. seamlessly!)
 /// - Forces opaque alpha = 255 on BGRA buffers (fixes blank transparent frames from GDI GetDIBits!)
 /// - Runs dual-pass OCR on DBD map title ROIs: high-contrast white-text mask (for noisy 3D backgrounds) + raw BGRA!
+#[derive(Debug, Clone)]
 pub struct OcrLine {
     pub text: String,
     pub bounds: (f32, f32, f32, f32), // left, top, right, bottom in frame pixels
@@ -19,6 +23,7 @@ pub struct OcrLine {
 
 pub struct WinOcr {
     engines: Vec<(String, OcrEngine)>,
+    builtin: Option<Arc<BuiltinOcrEngine>>,
     max_dim: u32,
     // COM init/uninit must be paired on the same thread.
     apartment: Option<std::marker::PhantomData<std::rc::Rc<()>>>,
@@ -126,16 +131,50 @@ impl WinOcr {
             }
         }
 
-        Self { engines, max_dim, apartment }
+        // Hybrid fallback: when native Windows OCR has zero language packs (e.g. stripped/LTSC/AtlasOS/ReviOS
+        // Windows or fresh Windows 11 without Language.OCR) — OR if the user previously downloaded the built-in
+        // offline RU+EN models — attach the process-wide shared Pure-Rust RTen PaddleOCR engine (~15 ms load).
+        let builtin = if engines.is_empty() {
+            builtin_ocr::get_or_load_cached()
+        } else {
+            builtin_ocr::try_get_ready().or_else(builtin_ocr::get_or_load_cached)
+        };
+
+        Self { engines, builtin, max_dim, apartment }
+    }
+
+    pub fn has_native_windows_ocr(&self) -> bool {
+        !self.engines.is_empty()
+    }
+
+    pub fn is_using_builtin(&self) -> bool {
+        self.engines.is_empty() && self.active_builtin().is_some()
+    }
+
+    pub fn needs_builtin_download(&self) -> bool {
+        self.engines.is_empty() && self.active_builtin().is_none()
+    }
+
+    fn active_builtin(&self) -> Option<Arc<BuiltinOcrEngine>> {
+        self.builtin.clone().or_else(builtin_ocr::try_get_ready)
     }
 
     pub fn installed_languages(&self) -> Vec<String> {
-        self.engines.iter().map(|(t, _)| t.clone()).collect()
+        let mut langs: Vec<String> = self.engines.iter().map(|(t, _)| t.clone()).collect();
+        if self.active_builtin().is_some() {
+            for tag in ["ru-RU", "en-US"] {
+                let prefix = &tag[..2];
+                if !langs.iter().any(|t| t.to_ascii_lowercase().starts_with(prefix)) {
+                    langs.push(tag.to_string());
+                }
+            }
+        }
+        langs
     }
 
     /// `lang_mode`: 0 = All installed (RU+EN+...), 1 = RU + EN only, 2 = EN only, 3 = RU only
     pub fn recognize_frame_with_mode(&self, frame: &Frame, lang_mode: i32) -> Vec<String> {
-        if self.engines.is_empty() || !frame.is_valid() {
+        if !frame.is_valid() {
             return Vec::new();
         }
         let selected: Vec<&OcrEngine> = self
@@ -152,6 +191,23 @@ impl WinOcr {
             })
             .map(|(_, e)| e)
             .collect();
+        // If native Windows OCR is absent OR lacks the explicitly requested EN/RU language while
+        // the built-in offline RU+EN engine is ready, use the built-in Pure-Rust PaddleOCR engine!
+        let missing_requested_native =
+            self.engines.is_empty() || ((lang_mode == 2 || lang_mode == 3) && selected.is_empty());
+        if missing_requested_native {
+            if let Some(builtin) = self.active_builtin() {
+                let mut lines = builtin.recognize_frame(frame);
+                if lines.is_empty() {
+                    let mask_frame = Self::build_white_text_mask(frame, self.max_dim);
+                    lines = builtin.recognize_frame(&mask_frame);
+                }
+                return lines;
+            }
+            if self.engines.is_empty() {
+                return Vec::new();
+            }
+        }
         let active: Vec<&OcrEngine> = if selected.is_empty() {
             self.engines.iter().map(|(_, e)| e).collect()
         } else {
@@ -182,7 +238,7 @@ impl WinOcr {
     /// Single-pass OCR on a pre-binarized high-contrast frame (black ink on white paper, opaque alpha=255).
     /// Skips redundant `build_white_text_mask` pass (2x faster for enhanced HUD/Tab nickname strips).
     pub fn recognize_prepared_with_mode(&self, frame: &Frame, lang_mode: i32) -> Vec<String> {
-        if self.engines.is_empty() || !frame.is_valid() {
+        if !frame.is_valid() {
             return Vec::new();
         }
         let selected: Vec<&OcrEngine> = self
@@ -199,6 +255,16 @@ impl WinOcr {
             })
             .map(|(_, e)| e)
             .collect();
+        let missing_requested_native =
+            self.engines.is_empty() || ((lang_mode == 2 || lang_mode == 3) && selected.is_empty());
+        if missing_requested_native {
+            if let Some(builtin) = self.active_builtin() {
+                return builtin.recognize_prepared(frame);
+            }
+            if self.engines.is_empty() {
+                return Vec::new();
+            }
+        }
         let active: Vec<&OcrEngine> = if selected.is_empty() {
             self.engines.iter().map(|(_, e)| e).collect()
         } else {
@@ -266,6 +332,47 @@ impl WinOcr {
             .map(|(_, e)| e)
             .collect();
         if active.is_empty() {
+            if let Some(builtin) = self.active_builtin() {
+                let mut pages = Vec::new();
+                // PaddleOCR DBNet+SVTR performs best directly on natural color BGRA frames.
+                let raw_page = builtin.recognize_positioned(frame);
+                if !raw_page.is_empty() {
+                    let stop = on_page(&raw_page);
+                    pages.push(raw_page);
+                    if stop {
+                        return pages;
+                    }
+                }
+                if mask_only {
+                    return pages;
+                }
+                if skip_raw_if_mask_empty && pages.is_empty() {
+                    return pages;
+                }
+                if pages.is_empty() {
+                    let (mask_frame, mask_scale) =
+                        Self::build_text_mask_with_scale(frame, true, self.max_dim);
+                    let inv = 1.0 / mask_scale.max(0.01);
+                    let mask_page: Vec<OcrLine> = builtin
+                        .recognize_positioned(&mask_frame)
+                        .into_iter()
+                        .map(|mut l| {
+                            l.bounds = (
+                                l.bounds.0 * inv,
+                                l.bounds.1 * inv,
+                                l.bounds.2 * inv,
+                                l.bounds.3 * inv,
+                            );
+                            l
+                        })
+                        .collect();
+                    if !mask_page.is_empty() {
+                        let _ = on_page(&mask_page);
+                        pages.push(mask_page);
+                    }
+                }
+                return pages;
+            }
             return Vec::new();
         }
 

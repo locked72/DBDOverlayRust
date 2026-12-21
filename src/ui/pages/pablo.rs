@@ -5,6 +5,7 @@ impl DbdSuiteApp {
         let palette = ui_palette(ui);
         let lang = current_lang(ui.ctx());
         let mut changed = false;
+        let mut trigger_builtin_ocr_dl = false;
         page_header(
             ui,
             "Pablo",
@@ -125,8 +126,10 @@ impl DbdSuiteApp {
                     s.hex_revision = s.hex_revision.wrapping_add(1);
                     changed = true;
                 }
-                if s.cfg.pablo_hex_tracker {
-                    super::draw_ocr_missing_banner(ui, &mut s, lang, None);
+                if s.cfg.pablo_hex_tracker
+                    && super::draw_ocr_missing_banner(ui, &mut s, lang, None)
+                {
+                    trigger_builtin_ocr_dl = true;
                 }
                 row_divider(ui);
                 setting_row(
@@ -164,6 +167,9 @@ impl DbdSuiteApp {
                     );
                 }
             });
+        }
+        if trigger_builtin_ocr_dl {
+            SharedRuntime::start_builtin_ocr_download_bg(&self.shared, ui.ctx(), true);
         }
         if changed {
             self.mark_dirty();

@@ -238,6 +238,8 @@ pub fn localize_status(msg: &str, lang: UiLang) -> String {
         "Оптическое стекло готово" => return "Optical glass ready".into(),
         "Ожидание кадра WGC..." => return "Waiting for WGC frame…".into(),
         "Готов (Windows WinRT OCR)" => return "Ready (Windows WinRT OCR)".into(),
+        "Готов (Встроенный OCR: RU + EN)" => return "Ready (Built-in OCR: RU + EN)".into(),
+        "Загрузка встроенного OCR (RU+EN)…" => return "Downloading built-in OCR (RU+EN)…".into(),
         "Окно DBD не найдено. Запустите игру." => return "DBD window not found. Launch the game.".into(),
         "Ожидаю кадр для распознавания карты…" => return "Waiting for a frame to recognize the map…".into(),
         "Переключитесь в DBD в течение 15 секунд для распознавания карты." => {
@@ -349,6 +351,8 @@ pub fn localize_status(msg: &str, lang: UiLang) -> String {
         ("Ошибка отрисовки оверлея", "Overlay draw error"),
         ("Ошибка сохранения настроек: ", "Failed to save settings: "),
         ("Готов (WinRT OCR: ", "Ready (WinRT OCR: "),
+        ("Загрузка встроенного OCR (RU+EN): ", "Downloading built-in OCR (RU+EN): "),
+        ("Ошибка загрузки встроенного OCR: ", "Built-in OCR download failed: "),
         ("OCR (WinRT): ", "OCR (WinRT): "),
         ("OCR: найдена карта ", "OCR: detected map "),
         ("Карта ", "Map "),

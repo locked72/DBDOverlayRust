@@ -16,6 +16,7 @@ impl DbdSuiteApp {
         let mut pick_file: Option<String> = None;
         let mut refresh_index = false;
         let mut start_bulk_creator: Option<String> = None;
+        let mut trigger_builtin_ocr_dl = false;
 
         {
             let mut s = self.shared.write_or_recover();
@@ -53,26 +54,45 @@ impl DbdSuiteApp {
                 });
 
                 ui.add_space(6.0);
-                let langs_str = if !s.ocr_initialized {
-                    lang.t("инициализация...", "initializing...").to_string()
+                let (ocr_label, langs_str, status_color) = if !s.ocr_initialized {
+                    (
+                        "OCR",
+                        lang.t("инициализация...", "initializing...").to_string(),
+                        palette.secondary,
+                    )
+                } else if s.ocr_using_builtin {
+                    (
+                        lang.t("Встроенный OCR", "Built-in OCR"),
+                        s.ocr_languages.join(", "),
+                        palette.secondary,
+                    )
+                } else if let crate::vision::BuiltinOcrStatus::Downloading { .. } =
+                    s.ocr_builtin_status
+                {
+                    (
+                        "OCR",
+                        lang.t("загрузка моделей...", "downloading models...").to_string(),
+                        palette.accent,
+                    )
                 } else if s.ocr_languages.is_empty() {
-                    lang.t("не установлен", "not installed").to_string()
+                    (
+                        "Windows OCR",
+                        lang.t("не установлен", "not installed").to_string(),
+                        STATUS_WARN,
+                    )
                 } else {
-                    s.ocr_languages.join(", ")
-                };
-                let status_color = if s.ocr_initialized && s.ocr_languages.is_empty() {
-                    STATUS_WARN
-                } else {
-                    palette.secondary
+                    ("Windows OCR", s.ocr_languages.join(", "), palette.secondary)
                 };
                 let ocr_disp = crate::i18n::localize_status(&s.ocr_status, lang);
                 ui.label(
-                    RichText::new(format!("{}  ·  Windows OCR: [{}]", ocr_disp, langs_str))
+                    RichText::new(format!("{}  ·  {}: [{}]", ocr_disp, ocr_label, langs_str))
                         .size(11.5)
                         .color(status_color),
                 );
                 let ocr_mode = s.cfg.map_ocr_lang_mode;
-                super::draw_ocr_missing_banner(ui, &mut s, lang, Some(ocr_mode));
+                if super::draw_ocr_missing_banner(ui, &mut s, lang, Some(ocr_mode)) {
+                    trigger_builtin_ocr_dl = true;
+                }
             });
 
             ui.add_space(14.0);
@@ -509,6 +529,9 @@ impl DbdSuiteApp {
                     crate::ui::notify_ui_repaint_if_visible();
                 });
             }
+        }
+        if trigger_builtin_ocr_dl {
+            SharedRuntime::start_builtin_ocr_download_bg(&self.shared, ctx, true);
         }
         if let Some(fp) = pick_file {
             self.select_map_async(fp);

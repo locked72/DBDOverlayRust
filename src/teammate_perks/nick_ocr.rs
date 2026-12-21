@@ -372,7 +372,7 @@ pub(super) fn read_tab_nick_lines(region: &Frame, ocr: &WinOcr) -> Vec<String> {
                 out.push(extra);
             }
         }
-        if !has_ping_name(&out) {
+        if !has_ping_name(&out) && !ocr.is_using_builtin() {
             // Also try all installed OCR languages (e.g. CJK nicknames like `Dancer帝`) on enhanced strip!
             if enhanced.is_valid() {
                 for extra in ocr.recognize_prepared_with_mode(&enhanced, 0) {
@@ -471,14 +471,14 @@ pub(super) fn read_hud_nick_lines(region: &Frame, ocr: &WinOcr) -> Vec<String> {
             push_unique(&mut out, ocr.recognize_prepared_with_mode(&snow, 1));
         }
     }
-    if !has_usable(&out) && mean_luma >= 125 {
+    if !has_usable(&out) && mean_luma >= 125 && !ocr.is_using_builtin() {
         // CJK / non-Latin nicknames over bright snow: try all installed OCR languages on snow-enhanced strip!
         let snow = enhance_hud_name_snow_for_ocr(region, false);
         if snow.is_valid() {
             push_unique(&mut out, ocr.recognize_prepared_with_mode(&snow, 0));
         }
     }
-    if !has_usable(&out) {
+    if !has_usable(&out) && !ocr.is_using_builtin() {
         push_unique(&mut out, ocr.recognize_frame(&scaled));
     }
     out

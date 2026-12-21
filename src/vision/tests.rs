@@ -31,3 +31,81 @@ fn sequential_cross_thread_winocr_init_drop_never_invalidates_factory_cache() {
         .expect("WinOcr thread must not crash or panic");
     }
 }
+
+#[test]
+fn merge_horizontal_lines_joins_same_row_words_and_keeps_stacked_lines_separate() {
+    let lines = vec![
+        OcrLine { text: "today".into(), bounds: (928.0, 52.0, 973.0, 65.0) },
+        OcrLine { text: "HEX: PENTIMENTO".into(), bounds: (291.0, 77.0, 441.0, 98.0) },
+        OcrLine { text: "no comp".into(), bounds: (850.0, 50.0, 925.0, 66.0) },
+        OcrLine { text: "CURSED".into(), bounds: (400.0, 49.0, 476.0, 71.0) },
+    ];
+    let merged = builtin_ocr::merge_horizontal_lines(lines);
+    assert_eq!(merged.len(), 3);
+    assert_eq!(merged[0].text, "CURSED");
+    assert_eq!(merged[1].text, "no comp today");
+    assert_eq!(merged[2].text, "HEX: PENTIMENTO");
+}
+
+#[test]
+fn builtin_ocr_reads_real_dbd_pentimento_and_midwich_when_models_cached() {
+    let Some(engine) = builtin_ocr::get_or_load_cached() else {
+        return;
+    };
+    let to_frame = |bytes: &[u8]| -> crate::capture::Frame {
+        let img = image::load_from_memory(bytes).unwrap().into_rgba8();
+        let (w, h) = img.dimensions();
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for p in img.pixels() {
+            bgra.extend_from_slice(&[p[2], p[1], p[0], 255]);
+        }
+        crate::capture::Frame::from_bgra(w, h, bgra)
+    };
+
+    // 1. Real 2026 Patch 10.3 Pentimento toast over bright red map -> resolves HexTracker "Pentimento"!
+    let pent_strip = to_frame(include_bytes!(
+        "../../tests/fixtures/pablo/patch2026-pentimento-redmap.jpg"
+    ));
+    let notice = crate::hex_tracker::hex_notice_region(&pent_strip);
+    let page = engine.recognize_positioned(&notice);
+    let mut tracker = crate::hex_tracker::HexTracker::default();
+    assert!(
+        crate::hex_tracker::HexTracker::page_resolves_hex_name(
+            crate::hex_tracker::HexSignal::Present,
+            &page,
+        ),
+        "Built-in offline OCR must resolve CURSED + HEX: PENTIMENTO from real 2026 screenshot: {page:?}"
+    );
+    assert!(
+        tracker.observe_positioned(
+            std::time::Instant::now(),
+            crate::hex_tracker::HexSignal::Present,
+            Some(&[page]),
+        ) && tracker.is_active()
+            && !tracker.needs_name(),
+        "HexTracker must record resolved Pentimento name from built-in OCR"
+    );
+
+    // 2. Real Midwich intro & Tab footer -> exact map name!
+    let mid_title = to_frame(include_bytes!(
+        "../../tests/fixtures/map-ocr/midwich-reported-title.png"
+    ));
+    let intro_lines = engine.recognize_frame(&mid_title);
+    assert!(
+        intro_lines
+            .iter()
+            .any(|l| l.to_ascii_uppercase().contains("MIDWICH")),
+        "Built-in OCR failed to read Midwich intro: {intro_lines:?}"
+    );
+
+    let mid_tab = to_frame(include_bytes!(
+        "../../tests/fixtures/map-ocr/midwich-tab.png"
+    ));
+    let tab_lines = engine.recognize_frame(&mid_tab);
+    assert!(
+        tab_lines
+            .iter()
+            .any(|l| l.to_ascii_uppercase().contains("MIDWICH")),
+        "Built-in OCR failed to read Midwich Tab footer: {tab_lines:?}"
+    );
+}

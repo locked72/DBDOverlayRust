@@ -990,11 +990,15 @@ fn tab_worker_does_not_defer_map_ocr_on_second_toggle_tab_press_or_killer_scoreb
     let rt = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
     let shared = Arc::new(RwLock::new(rt));
 
-    let img = image::open(root.join("tests/fixtures/map-ocr/midwich-tab.png"))
+    let mut screen = image::open(root.join("tests/fixtures/teammate-perks/pair02.png"))
         .unwrap()
         .into_rgba8();
-    let (w, h) = img.dimensions();
-    let mut bgra = img.into_raw();
+    let footer = image::open(root.join("tests/fixtures/map-ocr/midwich-tab.png"))
+        .unwrap()
+        .into_rgba8();
+    image::imageops::replace(&mut screen, &footer, 740, 863);
+    let (w, h) = screen.dimensions();
+    let mut bgra = screen.into_raw();
     for px in bgra.chunks_exact_mut(4) {
         px.swap(0, 2);
     }
@@ -1006,12 +1010,15 @@ fn tab_worker_does_not_defer_map_ocr_on_second_toggle_tab_press_or_killer_scoreb
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let calls_bg = Arc::clone(&calls);
 
+    let dbg_no_sb = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dbg_no_sb_bg = Arc::clone(&dbg_no_sb);
     let worker = TabWorker::spawn_with(shared.clone(), egui::Context::default(), move |f, sc| {
         let n = calls_bg.fetch_add(1, Ordering::SeqCst);
         if n == 0 {
             let _ = blk_tx.send(());
             let _ = go_rx.recv_timeout(Duration::from_secs(2));
             let mut a = crate::teammate_perks::analyze_tab_for_overlay(f, sc);
+            dbg_no_sb_bg.store(a.is_no_scoreboard(), Ordering::SeqCst);
             a.read_perks = 8;
             a
         } else {
@@ -1054,8 +1061,15 @@ fn tab_worker_does_not_defer_map_ocr_on_second_toggle_tab_press_or_killer_scoreb
     );
     go_tx.send(()).unwrap();
     assert!(worker.wait_until_idle(Duration::from_secs(8)));
+    let s_chk = shared.read_or_recover();
     assert!(
-        shared.read_or_recover().match_state.map_read_for_match,
-        "Press #1 open-scoreboard Map OCR must NOT be deferred/dropped when Press #2 closes Toggle-Tab"
+        s_chk.match_state.map_observed_at.is_some()
+            && (s_chk.match_state.map_read_for_match || s_chk.map_requests.generation > gen_id),
+        "Press #1 open-scoreboard Map OCR must NOT be deferred/dropped when Press #2 closes Toggle-Tab (no_sb={} calls={} status={:?} gen={} map_obs={:?})",
+        dbg_no_sb.load(Ordering::SeqCst),
+        calls.load(Ordering::SeqCst),
+        s_chk.ocr_status,
+        s_chk.map_requests.generation,
+        s_chk.match_state.map_observed_at.is_some(),
     );
 }

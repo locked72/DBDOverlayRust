@@ -20,6 +20,8 @@ tiny-skia = "0.11"
 tempfile = "3"
 ab_glyph = "0.2"
 native-tls = "0.2"
+rten = "0.28"
+rten-tensor = "0.28"
 ureq = { version = "2", default-features = false, features = ["native-tls", "json"] }
 windows = { version = "0.58", features = [
     "Win32_Foundation",
