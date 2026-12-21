@@ -6,7 +6,7 @@ $env:PATH = "$(Join-Path $PSScriptRoot '.cargo\bin');$(Join-Path $env:USERPROFIL
 
 if ((rustc -vV) -match '^host: x86_64-pc-windows-gnu$') {
     $sysroot = rustc --print sysroot
-    $env:PATH = "$(Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-gnu\bin\gcc-ld');$env:PATH"
+    $env:PATH = "$(Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-gnu\bin\gcc-ld');$(Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-gnu\bin');$env:PATH"
 }
 
 if ($Test) {
@@ -28,7 +28,8 @@ cargo build --release --locked --offline
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $dest = Join-Path $PSScriptRoot "DBDOverlaySuite.exe"
-$built = "target\release\DBDOverlaySuite.exe"
+$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
+$built = Join-Path $targetDir "release\DBDOverlaySuite.exe"
 if (!(Test-Path -LiteralPath $dest) -or
     (Get-FileHash -LiteralPath $built).Hash -ne (Get-FileHash -LiteralPath $dest).Hash) {
     Copy-Item -LiteralPath $built -Destination $dest -Force
