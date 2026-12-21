@@ -106,7 +106,11 @@ impl EngineState {
                         self.last_endgame_sig = Some((epoch.0, epoch.1, end_sig, Instant::now()));
                         queue_endgame_sample(&self.ocr_tx, end_roi, 0, epoch);
                         endgame_queued = true;
-                    } else if !ctx.menu_esc_bar && !ctx.lobby_play_bar && !is_lobby_play_button_bar(&end_roi) {
+                    } else if !ctx.menu_esc_bar
+                        && !ctx.lobby_play_bar
+                        && !is_lobby_play_button_bar(&end_roi)
+                        && !is_post_match_continue_bar(&end_roi)
+                    {
                         // Do NOT stamp `last_endgame_sig` on a blank/black transition frame so a
                         // fading `"CONTINUE"` button is caught immediately on the next tick!
                         let mut s = self.shared.write_or_recover();

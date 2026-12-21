@@ -548,13 +548,13 @@ pub fn hex_notice_toast_profile(roi: &Frame) -> (bool, bool) {
             let is_red = (r >= 135 && r >= gb.saturating_add(50) && g <= 115 && b <= 115)
                 || (r >= 165 && r >= gb.saturating_add(42) && g <= 145 && b <= 145);
             // Match DBD's dark-maroon untimed status rings (Cursed / Oblivious / Blindness, `r ≈ 45..134`)
-            // strictly inside the right-hand notification icon column (`x >= 74%`).
+            // strictly inside the right-hand notification icon column (`x >= 74%`), including over bright maps.
             let is_right_maroon = x >= right_icon_x
                 && !is_red
                 && r >= 40
                 && r >= gb.saturating_add(18)
-                && g <= 65
-                && b <= 65;
+                && ((g <= 65 && b <= 65)
+                    || (g <= 98 && b <= 98 && u32::from(r.saturating_sub(gb)) * 100 >= u32::from(r) * 28));
             if is_red {
                 row_red_px += 1;
                 if x >= right_icon_x {

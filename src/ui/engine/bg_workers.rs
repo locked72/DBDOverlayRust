@@ -31,6 +31,7 @@ pub(super) fn spawn_hex_worker(
         // Initialize WinRT OCR lazily on the first Hex toast notice so users without Hex Tracker
         // (or before any Hex appears) pay 0 MB RAM and 0 ms startup cost.
         let mut ocr: Option<WinOcr> = None;
+        let mut seen_ocr_reload_gen: u64 = 0;
         let mut last_frame = None;
         let mut last_notice_read: Option<((u64, u64, u64), Instant)> = None;
         let mut last_notice_sig: Option<u64> = None;
@@ -163,6 +164,11 @@ pub(super) fn spawn_hex_worker(
                     last_notice_sig = notice_sig;
                     // `ru_en = false` enables ALL installed Windows OCR languages (RU & EN checked first
                     // with immediate early-exit once a Hex name resolves, falling back to DE/FR/ES/JA/KO/ZH/TH!).
+                    let cur_reload = shared.read_or_recover().ocr_reload_gen;
+                    if cur_reload != seen_ocr_reload_gen {
+                        seen_ocr_reload_gen = cur_reload;
+                        ocr = None;
+                    }
                     let ocr_eng = ocr.get_or_insert_with(WinOcr::new);
                     // Keep Pass 2 (raw BGRA) active whenever `has_crimson_accent` is true so bright
                     // maps (Ormond/Eyrie/Dead Sands) never drop a crimson Hex toast if Pass 1 mask is empty!

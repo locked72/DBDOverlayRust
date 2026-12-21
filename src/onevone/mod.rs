@@ -5,7 +5,9 @@ mod render;
 #[cfg(test)]
 mod tests;
 
-pub use hud_checks::{is_lobby_play_button_bar, is_menu_esc_bar, killer_match_hud_visible};
+pub use hud_checks::{
+    is_lobby_play_button_bar, is_menu_esc_bar, is_post_match_continue_bar, killer_match_hud_visible,
+};
 pub use logic::{AutoStartGate, OneVOneLogic, OneVOneState};
 #[cfg(test)]
 #[allow(unused_imports)]

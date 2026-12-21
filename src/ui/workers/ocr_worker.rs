@@ -44,6 +44,7 @@ pub(in crate::ui) enum OcrJob {
         #[allow(dead_code)]
         vision_revision: u64,
     },
+    Reload,
 }
 
 pub(in crate::ui) fn queue_map_ocr(
@@ -105,11 +106,12 @@ pub(in crate::ui) fn spawn_ocr_worker(
     shared: Arc<RwLock<SharedRuntime>>,
     egui_ctx: egui::Context,
 ) -> std::sync::mpsc::SyncSender<OcrJob> {
-    spawn_ocr_worker_with(shared, egui_ctx, |shared, egui_ctx| {
+    spawn_ocr_worker_inner(shared, egui_ctx, |shared, egui_ctx| {
         let win_ocr = WinOcr::new();
         {
             let mut s = shared.write_or_recover();
             s.ocr_languages = win_ocr.installed_languages();
+            s.ocr_initialized = true;
             s.ocr_status = if s.ocr_languages.is_empty() {
                 "Внимание: не найдены языковые пакеты Windows OCR".into()
             } else {
@@ -121,6 +123,7 @@ pub(in crate::ui) fn spawn_ocr_worker(
     })
 }
 
+#[cfg(test)]
 pub(in crate::ui) fn spawn_ocr_worker_with<Init, Rec>(
     shared: Arc<RwLock<SharedRuntime>>,
     egui_ctx: egui::Context,
@@ -130,35 +133,74 @@ where
     Init: FnOnce(&Arc<RwLock<SharedRuntime>>, &egui::Context) -> Rec + Send + 'static,
     Rec: Fn(&Frame, i32) -> Vec<String>,
 {
+    let mut init_opt = Some(init);
+    spawn_ocr_worker_inner(shared, egui_ctx, move |shared, egui_ctx| {
+        init_opt.take().map(|f| f(shared, egui_ctx))
+    })
+}
+
+fn spawn_ocr_worker_inner<Init, Rec>(
+    shared: Arc<RwLock<SharedRuntime>>,
+    egui_ctx: egui::Context,
+    mut make_recognizer: Init,
+) -> std::sync::mpsc::SyncSender<OcrJob>
+where
+    Init: FnMut(&Arc<RwLock<SharedRuntime>>, &egui::Context) -> Rec + Send + 'static,
+    Rec: OcrRecognizer,
+{
     let (tx, rx) = std::sync::mpsc::sync_channel::<OcrJob>(8);
     std::thread::spawn(move || {
         crate::set_background_thread_priority(true);
-        let recognize = init(&shared, &egui_ctx);
+        let mut recognize = make_recognizer(&shared, &egui_ctx);
         // Bounded 3-slot coalescing queue: zero unbounded frame accumulation while keeping
         // manual Ctrl+F8 top priority and alternating Endgame <-> Auto-Map so neither starves the other!
+        let mut pending_reload = false;
         let mut pending_manual: Option<OcrJob> = None;
         let mut pending_endgame: Option<OcrJob> = None;
         let mut pending_auto_map: Option<OcrJob> = None;
         let mut last_was_endgame = false;
 
         let ingest = |job: OcrJob,
+                          pending_reload: &mut bool,
                           pending_manual: &mut Option<OcrJob>,
                           pending_endgame: &mut Option<OcrJob>,
                           pending_auto_map: &mut Option<OcrJob>| match job {
+            OcrJob::Reload => *pending_reload = true,
             OcrJob::Map { force_ocr: true, .. } => *pending_manual = Some(job),
             OcrJob::Endgame { .. } => *pending_endgame = Some(job),
             OcrJob::Map { force_ocr: false, .. } => *pending_auto_map = Some(job),
         };
 
         loop {
-            if pending_manual.is_none() && pending_endgame.is_none() && pending_auto_map.is_none() {
+            if !pending_reload
+                && pending_manual.is_none()
+                && pending_endgame.is_none()
+                && pending_auto_map.is_none()
+            {
                 match rx.recv() {
-                    Ok(job) => ingest(job, &mut pending_manual, &mut pending_endgame, &mut pending_auto_map),
+                    Ok(job) => ingest(
+                        job,
+                        &mut pending_reload,
+                        &mut pending_manual,
+                        &mut pending_endgame,
+                        &mut pending_auto_map,
+                    ),
                     Err(_) => break,
                 }
             }
             while let Ok(job) = rx.try_recv() {
-                ingest(job, &mut pending_manual, &mut pending_endgame, &mut pending_auto_map);
+                ingest(
+                    job,
+                    &mut pending_reload,
+                    &mut pending_manual,
+                    &mut pending_endgame,
+                    &mut pending_auto_map,
+                );
+            }
+            if pending_reload {
+                pending_reload = false;
+                recognize = make_recognizer(&shared, &egui_ctx);
+                continue;
             }
             // Priority:
             // 1. Manual Ctrl+F8 Map ALWAYS runs first.
@@ -189,7 +231,7 @@ where
                     vision_revision,
                     force_ocr,
                 } => {
-                    let lines = recognize(&frame, lang_mode);
+                    let lines = recognize.recognize(&frame, lang_mode);
                     let (pref, allowed, primary) = {
                         let mut s = shared.write_or_recover();
                         let wants_map = s.cfg.map.enabled && s.cfg.map_auto_detect;
@@ -225,7 +267,7 @@ where
                             Frame::empty()
                         };
                         if intro.is_valid() {
-                            recognize(&intro, lang_mode)
+                            recognize.recognize(&intro, lang_mode)
                         } else {
                             Vec::new()
                         }
@@ -321,7 +363,7 @@ where
                     match_epoch,
                     vision_revision: _,
                 } => {
-                    let lines = recognize(&frame, lang_mode);
+                    let lines = recognize.recognize(&frame, lang_mode);
                     if is_endgame_ocr(&lines) {
                         let mut s = shared.write_or_recover();
                         if !s.match_state.accepts_endgame_ocr(match_epoch, frame.captured_at) {
@@ -341,9 +383,27 @@ where
                         s.match_state.note_lobby_ocr_clear(match_epoch, frame.captured_at);
                     }
                 }
+                OcrJob::Reload => {}
             }
         }
     });
     tx
+}
+
+trait OcrRecognizer {
+    fn recognize(&self, frame: &Frame, lang_mode: i32) -> Vec<String>;
+}
+
+impl<F: Fn(&Frame, i32) -> Vec<String>> OcrRecognizer for F {
+    fn recognize(&self, frame: &Frame, lang_mode: i32) -> Vec<String> {
+        self(frame, lang_mode)
+    }
+}
+
+#[cfg(test)]
+impl<F: Fn(&Frame, i32) -> Vec<String>> OcrRecognizer for Option<F> {
+    fn recognize(&self, frame: &Frame, lang_mode: i32) -> Vec<String> {
+        self.as_ref().map_or_else(Vec::new, |f| f(frame, lang_mode))
+    }
 }
 

@@ -53,17 +53,26 @@ impl DbdSuiteApp {
                 });
 
                 ui.add_space(6.0);
-                let langs_str = if s.ocr_languages.is_empty() {
+                let langs_str = if !s.ocr_initialized {
                     lang.t("инициализация...", "initializing...").to_string()
+                } else if s.ocr_languages.is_empty() {
+                    lang.t("не установлен", "not installed").to_string()
                 } else {
                     s.ocr_languages.join(", ")
+                };
+                let status_color = if s.ocr_initialized && s.ocr_languages.is_empty() {
+                    STATUS_WARN
+                } else {
+                    palette.secondary
                 };
                 let ocr_disp = crate::i18n::localize_status(&s.ocr_status, lang);
                 ui.label(
                     RichText::new(format!("{}  ·  Windows OCR: [{}]", ocr_disp, langs_str))
                         .size(11.5)
-                        .color(palette.secondary),
+                        .color(status_color),
                 );
+                let ocr_mode = s.cfg.map_ocr_lang_mode;
+                super::draw_ocr_missing_banner(ui, &mut s, lang, Some(ocr_mode));
             });
 
             ui.add_space(14.0);

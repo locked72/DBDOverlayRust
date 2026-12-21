@@ -281,6 +281,7 @@ impl TabWorker {
             crate::set_background_thread_priority(false);
             let (lock, cvar) = &*queue_bg;
             let mut ocr: Option<WinOcr> = None;
+            let mut seen_ocr_reload_gen: u64 = 0;
             let mut prewarm_pending = prewarm_ocr;
             let prewarm_at = Instant::now() + Duration::from_millis(1200);
             let mut map_press_seq = None;
@@ -348,6 +349,11 @@ impl TabWorker {
                 let job = match item {
                     WorkItem::Tab(job) => job,
                     WorkItem::LazyHud(lazy) => {
+                        let cur_reload = shared_bg.read_or_recover().ocr_reload_gen;
+                        if cur_reload != seen_ocr_reload_gen {
+                            seen_ocr_reload_gen = cur_reload;
+                            ocr = None;
+                        }
                         if lazy.hud.captured_at.elapsed() <= Duration::from_millis(1200) {
                             let matched = crate::teammate_perks::resolve_cached_tab_names_against_hud(
                                 &lazy.tab_names,
@@ -378,6 +384,11 @@ impl TabWorker {
                     }
                 };
 
+                let cur_reload = shared_bg.read_or_recover().ocr_reload_gen;
+                if cur_reload != seen_ocr_reload_gen {
+                    seen_ocr_reload_gen = cur_reload;
+                    ocr = None;
+                }
                 let mut repaint = false;
                 if map_press_seq != Some(job.press_seq) {
                     map_press_seq = Some(job.press_seq);

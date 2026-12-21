@@ -211,7 +211,7 @@ pub(super) const HEX_PERKS_MULTI: &[(&str, &str, &[&str])] = &[
         "The Third Seal",
         "Третья печать",
         &[
-            "third seal",
+            "third seal", "the 3rd seal", "3rd seal",
             // RU / UK
             "третья печать", "третя печатка",
             // DE, FR, ES, IT, PT, PL, TR
@@ -460,6 +460,7 @@ pub(super) fn is_hex_status_header(text: &str) -> bool {
             | "oblivious"
             | "забывчивость"
             | "blindness"
+            | "blinded"
             | "слепота"
             | "undetectable"
             | "незаметность"

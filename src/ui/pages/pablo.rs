@@ -125,6 +125,9 @@ impl DbdSuiteApp {
                     s.hex_revision = s.hex_revision.wrapping_add(1);
                     changed = true;
                 }
+                if s.cfg.pablo_hex_tracker {
+                    super::draw_ocr_missing_banner(ui, &mut s, lang, None);
+                }
                 row_divider(ui);
                 setting_row(
                     ui,

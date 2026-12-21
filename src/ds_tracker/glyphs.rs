@@ -390,7 +390,11 @@ impl HudGlyphDetector {
                         let dn = ((u16::from(db) * 29 + u16::from(dg) * 150 + u16::from(dr) * 77) >> 8) as u8;
                         let bright_tone = (min_c >= 96 && chroma <= 65) || (luma >= 104 && chroma <= 82);
                         if (bright_tone && luma >= up.saturating_add(24) && luma >= dn.saturating_add(24))
-                            || (luma <= 155 && up >= luma.saturating_add(22) && dn >= luma.saturating_add(22))
+                            || (luma <= 155
+                                && up >= 135
+                                && dn >= 135
+                                && up >= luma.saturating_add(22)
+                                && dn >= luma.saturating_add(22))
                         {
                             edge_px += 1;
                         }
@@ -439,7 +443,11 @@ impl HudGlyphDetector {
                 let up = ((u16::from(ub) * 29 + u16::from(ug) * 150 + u16::from(ur) * 77) >> 8) as u8;
                 let dn = ((u16::from(db) * 29 + u16::from(dg) * 150 + u16::from(dr) * 77) >> 8) as u8;
                 if ((min_c >= 120 && chroma <= 65) && luma >= up.saturating_add(24) && luma >= dn.saturating_add(24))
-                    || (luma <= 140 && up >= luma.saturating_add(22) && dn >= luma.saturating_add(22))
+                    || (luma <= 140
+                        && up >= 135
+                        && dn >= 135
+                        && up >= luma.saturating_add(22)
+                        && dn >= luma.saturating_add(22))
                 {
                     g_edges += 1;
                 }
@@ -813,10 +821,14 @@ impl HudGlyphDetector {
                             {
                                 is_edge = true;
                             } else if luma <= 155
+                                && bg_above >= 135
+                                && bg_below >= 135
                                 && bg_above >= luma.saturating_add(22)
                                 && bg_below >= luma.saturating_add(22)
                             {
                                 // Dark drop-shadow stroke on sunlit desert/snow + ReShade backgrounds!
+                                // Require genuinely bright backdrop (`>= 135`) so pitch-black Post-Match
+                                // Scoreboard borders never spoof survivor nickname text edges!
                                 is_edge = true;
                             }
                         }

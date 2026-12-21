@@ -541,6 +541,47 @@ fn winter_killer_lobby_sidebar_icons_and_snow_never_trigger_strong_hud() {
         !det.has_single_survivor_hud(&winter_lobby, 100, &[]),
         "Off-center Winter Lobby sidebar icons MUST NOT trigger has_single_survivor_hud!"
     );
+
+    // Dark-on-dark Post-Match Scoreboard borders (dark grass + dark divider lines, ZERO bright letters)
+    // MUST NOT spoof strong HUD or bottom-left generator counter edges!
+    let mut dark_scoreboard = vec![68u8; 460 * 1080 * 4];
+    let set_sb = |buf: &mut [u8], x: usize, y: usize, v: u8| {
+        let i = (y * 460 + x) * 4;
+        buf[i] = v;
+        buf[i + 1] = v;
+        buf[i + 2] = v;
+        buf[i + 3] = 255;
+    };
+    for &cy in &[454usize, 543, 630, 719] {
+        // Dark crest circle centered at x=128
+        for dy in -24i32..=24 {
+            for dx in -24i32..=24 {
+                if dx * dx + dy * dy <= 22 * 22 {
+                    let v = if ((dx + dy) & 4) == 0 { 115 } else { 32 };
+                    set_sb(&mut dark_scoreboard, (128 + dx) as usize, (cy as i32 + dy) as usize, v);
+                }
+            }
+        }
+        // Dark horizontal border grooves inside x=178..286 (luma 22 against luma 68 -> NOT sunlit snow!)
+        for y in (cy + 4..cy + 24).step_by(5) {
+            for x in 178..286 {
+                set_sb(&mut dark_scoreboard, x, y, 22);
+            }
+        }
+    }
+    // Dark grass blades at bottom-left y=790..866 (luma 24 against luma 68, zero white generator strokes)
+    for y in (795..860).step_by(6) {
+        for x in 70..190 {
+            set_sb(&mut dark_scoreboard, x, y, 24);
+        }
+    }
+    let sb_frame = Frame::from_bgra(460, 1080, dark_scoreboard);
+    let (_, _, _, sb_strong) = det.scan_frame_with_strength_masked(&sb_frame, 100, &[]);
+    assert!(!sb_strong, "Dark-on-dark scoreboard divider lines must NOT spoof strong_in_match_hud");
+    assert!(
+        !det.has_single_survivor_hud(&sb_frame, 100, &[]),
+        "Dark grass blades at bottom-left must NOT spoof 1v1 single-survivor generator counter"
+    );
 }
 
 #[test]

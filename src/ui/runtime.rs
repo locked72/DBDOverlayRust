@@ -318,6 +318,8 @@ pub struct SharedRuntime {
     pub dbd_running: bool,
     pub dbd_foreground: bool,
     pub ocr_languages: Vec<String>,
+    pub ocr_initialized: bool,
+    pub ocr_reload_gen: u64,
     pub ocr_status: String,
     pub force_ocr_now: bool,
     pub(in crate::ui) manual_ocr_at: Option<Instant>,
@@ -377,6 +379,8 @@ impl SharedRuntime {
             dbd_running: false,
             dbd_foreground: false,
             ocr_languages: Vec::new(),
+            ocr_initialized: false,
+            ocr_reload_gen: 0,
             ocr_status: "Готов (Windows WinRT OCR)".into(),
             force_ocr_now: false,
             manual_ocr_at: None,
@@ -690,6 +694,12 @@ impl SharedRuntime {
             },
             self.cfg.clone(),
         )
+    }
+
+    pub(in crate::ui) fn request_ocr_reload(&mut self) {
+        self.ocr_reload_gen = self.ocr_reload_gen.wrapping_add(1);
+        self.ocr_initialized = false;
+        self.ocr_status = "Перепроверяю пакеты Windows OCR...".into();
     }
 
     pub(in crate::ui) fn request_manual_ocr(&mut self, now: Instant) {

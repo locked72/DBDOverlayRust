@@ -120,6 +120,9 @@ fn standard_two_line_cursed_plus_hex_prefix_and_all_languages_resolve_names() {
     };
     // Regression for the #1 bug: DBD renders "CURSED" on line 0 and "HEX: RUIN" on line 1.
     assert_eq!(parse_reveal("CURSED", Some("HEX: RUIN")), Some("Погибель (Ruin)"));
+    assert_eq!(parse_reveal("CURSED", Some("HEX: THE THIRD SEAL")), Some("The Third Seal"));
+    assert_eq!(parse_reveal("BLINDNESS", Some("HEX: THE THIRD SEAL")), Some("The Third Seal"));
+    assert_eq!(parse_reveal("BLINDED", Some("HEX: THE 3RD SEAL")), Some("The Third Seal"));
     assert_eq!(parse_reveal("ПРОКЛЯТИЕ", Some("ПОРЧА: НЕ-СМЕРТЬ")), Some("Undying"));
     assert_eq!(parse_reveal("ПРОКЛЯТИЕ", Some("ПОРЧА: БЛАГОВОЛЕНИЕ КРОВИ")), Some("Blood Favour"));
     assert_eq!(parse_reveal("ПРОКЛЯТИЕ", Some("ПОРЧА: ЛИК МРАКА")), Some("Face the Darkness"));

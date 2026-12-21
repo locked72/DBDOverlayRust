@@ -1,7 +1,7 @@
 use std::sync::LazyLock;
 
 use crate::capture::Frame;
-use crate::vision::{match_template_ncc, resize_bgra, GrayImage, NccTemplate};
+use crate::vision::{connected_components, match_template_ncc, resize_bgra, GrayImage, NccTemplate};
 
 /// The killer's hook counter can confirm a live HUD in a one-survivor match,
 /// where the general HUD check sees only a single dim nickname.
@@ -304,15 +304,237 @@ pub fn is_lobby_play_button_bar(bottom_right: &Frame) -> bool {
                     return true;
                 }
             }
+            // Path C: Survivor/Killer Lobby `READY` split button (crimson brush stroke with white
+            // `READY`/`PLAY` text on the LEFT, paired with a dark right-hand tally-mark box).
+            let min_run_ready_left = ((ref_w * 20) / 100).max(24);
+            if best_run >= min_run_ready_left
+                && inner_tot >= 32
+                && inner_red * 100 >= inner_tot * 38
+                && inner_white >= 5
+                && inner_white * 100 <= inner_tot * 38
+            {
+                // Count horizontal white text transitions inside the crimson left brush so a solid
+                // white perk glyph icon inside a glowing red perk diamond cannot match.
+                let mut inner_trans = 0u32;
+                let mut iy = y0;
+                while iy < y0 + bar_h {
+                    let mut prev_w = false;
+                    let mut ix = ix0;
+                    while ix < ix1 {
+                        let (b, g, r) = bottom_right.pixel_bgr(ix as u32, iy as u32);
+                        let is_w = is_bright_label(b, g, r);
+                        if is_w && !prev_w {
+                            inner_trans += 1;
+                        }
+                        prev_w = is_w;
+                        ix += 1;
+                    }
+                    iy += 2;
+                }
+                let right_x0 = best_end;
+                let right_x1 = (best_end + bar_h * 6).min(x1);
+                if inner_trans >= 14 && right_x1 > right_x0 + 24 {
+                    let mut r_dark = 0u32;
+                    let mut r_white = 0u32;
+                    let mut r_tot = 0u32;
+                    let mut rx = right_x0;
+                    while rx < right_x1 {
+                        let mut ry = y0;
+                        while ry < y0 + bar_h {
+                            let (b, g, r) = bottom_right.pixel_bgr(rx as u32, ry as u32);
+                            if is_bright_label(b, g, r) {
+                                r_white += 1;
+                            } else if is_dark_button(b, g, r) {
+                                r_dark += 1;
+                            }
+                            r_tot += 1;
+                            ry += 2;
+                        }
+                        rx += col_step;
+                    }
+                    let margin_red_low_c = |my: usize| -> bool {
+                        if my >= h {
+                            return true;
+                        }
+                        let mut mr = 0u32;
+                        let mut mt = 0u32;
+                        let mut mx = best_start;
+                        while mx < right_x1 {
+                            let (b, g, r) = bottom_right.pixel_bgr(mx as u32, my as u32);
+                            if is_crimson(b, g, r) {
+                                mr += 1;
+                            }
+                            mt += 1;
+                            mx += col_step;
+                        }
+                        mt == 0 || mr * 100 < mt * 18
+                    };
+                    let above_y = y0.saturating_sub((bar_h / 2).max(6));
+                    let below_y = (y0 + bar_h + (bar_h / 2).max(6)).min(h.saturating_sub(1));
+                    if r_tot >= 40
+                        && r_dark * 100 >= r_tot * 48
+                        && r_white * 100 <= r_tot * 32
+                        && margin_red_low_c(above_y)
+                        && margin_red_low_c(below_y)
+                    {
+                        return true;
+                    }
+                }
+            }
         }
         y0 += y_step;
     }
     false
 }
 
-/// Instant (< 0.05 ms) zero-OCR detector for DBD's unmistakable bottom-left `< QUIT [ESC]` /
-/// `< BACK [ESC]` menu navigation pill present in the Main Menu, Play Submenu, Killer/Survivor
-/// Lobbies, Custom Game, Bloodweb, Loadout, Store, and Pause Menu — NEVER in live gameplay!
+/// Instant (< 0.1 ms) zero-OCR detector for DBD's Post-Match Tally / Scoreboard bottom-right
+/// `CONTINUE |` / `ПРОДОЛЖИТЬ |` button (dark bordered box with wide crisp white label and a
+/// narrow vertical crimson accent bar at its right inner edge).
+/// Distinguishes `CONTINUE` (`text_span >= 62px@1080p`, `trans >= 95`) from the narrow 4-letter
+/// mid-match pause `QUIT |` (`~44px`, `~83`) AND callers additionally require `!menu_esc_bar`!
+pub fn is_post_match_continue_bar(bottom_right: &Frame) -> bool {
+    if !bottom_right.is_valid() || bottom_right.width < 120 || bottom_right.height < 60 {
+        return false;
+    }
+    let w = bottom_right.width as usize;
+    let h = bottom_right.height as usize;
+    // Anchor scale to bottom-right ROI height (`195px` at 1080p) so 720p..4K & ultrawide match cleanly.
+    let res_k = (h as f32 / 195.0).clamp(0.5, 2.5);
+
+    let is_accent_red = |b: u8, g: u8, r: u8| -> bool {
+        let rg = r.saturating_sub(g);
+        let gb = g.saturating_sub(b);
+        r >= 80 && rg >= 35 && r >= b.saturating_add(35) && u32::from(gb) * 3 <= u32::from(rg)
+    };
+    let is_bright_text = |b: u8, g: u8, r: u8| -> bool {
+        let min_c = b.min(g).min(r);
+        let max_c = b.max(g).max(r);
+        min_c >= 150 && max_c - min_c <= 50
+    };
+
+    let x_start = (w * 52) / 100;
+    let x_end = w.saturating_sub((6.0 * res_k).round().max(3.0) as usize);
+    let y_start = (h * 35) / 100;
+    let y_end = (h * 92) / 100;
+    let min_bar_h = (16.0 * res_k).round().max(8.0) as usize;
+    let max_bar_h = (46.0 * res_k).round().max(22.0) as usize;
+    let max_bar_w = (14.0 * res_k).round().max(6.0) as usize;
+    let box_w = (172.0 * res_k).round().max(64.0) as usize;
+    let bar_gap = (5.0 * res_k).round().max(2.0) as usize;
+    let min_span_x = (62.0 * res_k).round().max(24.0) as usize;
+    let min_trans = (95.0 * res_k).round().max(40.0) as u32;
+
+    let mut x = x_start;
+    while x < x_end {
+        let mut best_run = 0usize;
+        let mut ry0 = 0usize;
+        let mut ry1 = 0usize;
+        let mut cur_run = 0usize;
+        let mut cur_y0 = y_start;
+        for y in y_start..y_end {
+            let (b, g, r) = bottom_right.pixel_bgr(x as u32, y as u32);
+            if is_accent_red(b, g, r) {
+                if cur_run == 0 {
+                    cur_y0 = y;
+                }
+                cur_run += 1;
+                if cur_run > best_run {
+                    best_run = cur_run;
+                    ry0 = cur_y0;
+                    ry1 = y;
+                }
+            } else {
+                cur_run = 0;
+            }
+        }
+        if best_run >= min_bar_h && best_run <= max_bar_h {
+            // Confirm this vertical crimson stripe is genuinely narrow (`<= max_bar_w`, not a red wall/bar)
+            // and vertically bounded (non-red cleanly above and below).
+            let mid_y = (ry0 + ry1) / 2;
+            let mut bar_left = x;
+            while bar_left > x_start
+                && x - bar_left <= max_bar_w
+                && {
+                    let (b, g, r) = bottom_right.pixel_bgr((bar_left - 1) as u32, mid_y as u32);
+                    is_accent_red(b, g, r)
+                }
+            {
+                bar_left -= 1;
+            }
+            let mut bar_right = x;
+            while bar_right + 1 < w
+                && bar_right - bar_left <= max_bar_w
+                && {
+                    let (b, g, r) = bottom_right.pixel_bgr((bar_right + 1) as u32, mid_y as u32);
+                    is_accent_red(b, g, r)
+                }
+            {
+                bar_right += 1;
+            }
+            let bar_w = bar_right - bar_left + 1;
+            let above_y = ry0.saturating_sub((8.0 * res_k).round().max(4.0) as usize);
+            let below_y = (ry1 + (8.0 * res_k).round().max(4.0) as usize).min(h - 1);
+            let (ab, ag, ar) = bottom_right.pixel_bgr(x as u32, above_y as u32);
+            let (bb, bg, br) = bottom_right.pixel_bgr(x as u32, below_y as u32);
+            if bar_w <= max_bar_w && !is_accent_red(ab, ag, ar) && !is_accent_red(bb, bg, br) {
+                let bx1 = bar_left.saturating_sub(bar_gap);
+                let bx0 = bar_left.saturating_sub(box_w);
+                if bx1 > bx0 + min_span_x {
+                    let mut dark = 0u32;
+                    let mut white = 0u32;
+                    let mut red_in_box = 0u32;
+                    let mut tot = 0u32;
+                    let mut trans = 0u32;
+                    let mut min_wx = bx1;
+                    let mut max_wx = bx0;
+                    for y in ry0..=ry1 {
+                        let row = bottom_right.row_bytes(y as u32);
+                        let mut prev_w = false;
+                        for xx in bx0..bx1 {
+                            let off = xx * 4;
+                            let (b, g, r) = (row[off], row[off + 1], row[off + 2]);
+                            let is_w = is_bright_text(b, g, r);
+                            if is_w {
+                                white += 1;
+                                if !prev_w {
+                                    trans += 1;
+                                }
+                                min_wx = min_wx.min(xx);
+                                max_wx = max_wx.max(xx);
+                            } else if is_accent_red(b, g, r) {
+                                red_in_box += 1;
+                            } else if b.max(g).max(r) <= 68 {
+                                dark += 1;
+                            }
+                            prev_w = is_w;
+                            tot += 1;
+                        }
+                    }
+                    let text_span = if max_wx >= min_wx { max_wx - min_wx + 1 } else { 0 };
+                    if tot >= 400
+                        && dark * 100 >= tot * 55
+                        && red_in_box * 100 <= tot * 5
+                        && white * 1000 >= tot * 50
+                        && white * 100 <= tot * 32
+                        && trans >= min_trans
+                        && text_span >= min_span_x
+                    {
+                        return true;
+                    }
+                }
+            }
+            x = bar_right + 2;
+            continue;
+        }
+        x += 1;
+    }
+    false
+}
+
+/// Instant (< 0.08 ms) zero-OCR detector for DBD's unmistakable bottom-left `< QUIT [ESC]` /
+/// `< BACK [ESC]` / `< LEAVE PARTY [ESC]` menu navigation pill present in the Main Menu, Play
+/// Submenu, Killer/Survivor Lobbies, Friends Panel, Custom Game, Bloodweb, Loadout, Store, and
+/// Pause Menu — NEVER in live gameplay!
 /// Runs directly on the already-captured left HUD strip (works across all languages and 70..115% UI scales).
 pub fn is_menu_esc_bar(left_hud: &Frame) -> bool {
     if !left_hud.is_valid() || left_hud.width < 120 || left_hud.height < 360 {
@@ -341,88 +563,161 @@ pub fn is_menu_esc_bar(left_hud: &Frame) -> bool {
         min_c >= 160 && max_c - min_c <= 48
     };
 
-    // 1. Reject red-flooded scenes (e.g. RPD red carpet / bright flames covering bottom-left).
+    // 1. Build a compact red mask & reject solid red-flooded scenes (e.g. RPD red carpet covering bottom-left).
+    let mut red_mask = vec![0u8; w * h];
     let mut total_red = 0u32;
-    let mut chev_cnt = 0u32;
-    let mut chev_x0 = w;
-    let mut chev_x1 = 0usize;
-    let mut chev_y0 = h;
-    let mut chev_y1 = 0usize;
-    let left_limit = (w * 42) / 100;
     for y in 0..h {
         let row = roi.row_bytes(y as u32);
+        let row_off = y * w;
         for x in 0..w {
             let off = x * 4;
             if is_chevron_red(row[off], row[off + 1], row[off + 2]) {
+                red_mask[row_off + x] = 1;
                 total_red += 1;
-                if x < left_limit {
-                    chev_cnt += 1;
-                    chev_x0 = chev_x0.min(x);
-                    chev_x1 = chev_x1.max(x);
-                    chev_y0 = chev_y0.min(y);
-                    chev_y1 = chev_y1.max(y);
-                }
             }
         }
     }
     let total_px = (w * h).max(1) as u32;
-    if total_red * 100 > total_px * 14 {
+    if total_red == 0 || total_red * 100 > total_px * 45 {
         return false;
     }
 
-    // 2. Verify a compact crimson `<` chevron cluster exists on the left side of the pill.
+    let comps = connected_components(&red_mask, w as u32, h as u32);
+    let left_limit = (w * 42) / 100;
     let min_chev_px = (28.0 * res_k * res_k).round().max(10.0) as u32;
     let max_chev_w = (30.0 * res_k).round().max(10.0) as usize;
     let min_chev_h = (10.0 * res_k).round().max(5.0) as usize;
     let max_chev_h = (42.0 * res_k).round().max(16.0) as usize;
-    if chev_cnt < min_chev_px || chev_x1 < chev_x0 || chev_y1 < chev_y0 {
-        return false;
-    }
-    let cw = chev_x1 - chev_x0 + 1;
-    let ch = chev_y1 - chev_y0 + 1;
-    if cw < 3 || cw > max_chev_w || ch < min_chev_h || ch > max_chev_h {
-        return false;
-    }
-
-    // 3. Immediately right of the `<` chevron (`QUIT [ESC]` / `BACK [ESC]` / `ВЫХОД [ESC]` / `НАЗАД [ESC]`):
-    //    require BOTH a dark translucent pill backdrop AND crisp white UI text strokes!
     let pad_y = (5.0 * res_k).round().max(2.0) as usize;
-    let pill_y0 = chev_y0.saturating_sub(pad_y);
-    let pill_y1 = (chev_y1 + pad_y + 1).min(h);
-    let pill_x0 = (chev_x1 + 2).min(w);
-    let pill_x1 = (chev_x1 + (165.0 * res_k).round().max(48.0) as usize).min(w);
-    if pill_x1 <= pill_x0 + 20 || pill_y1 <= pill_y0 + 8 {
-        return false;
-    }
 
-    let mut pill_dark = 0u32;
-    let mut pill_white = 0u32;
-    let mut pill_tot = 0u32;
-    let mut white_transitions = 0u32;
-    for y in pill_y0..pill_y1 {
-        let row = roi.row_bytes(y as u32);
-        let mut prev_w = false;
-        for x in pill_x0..pill_x1 {
-            let off = x * 4;
-            let (b, g, r) = (row[off], row[off + 1], row[off + 2]);
-            let is_w = is_bright_text(b, g, r);
-            if is_w {
-                pill_white += 1;
-                if !prev_w {
-                    white_transitions += 1;
+    // 2. Path A: Standard compact crimson `<` chevron cluster immediately left of a dark translucent
+    //    pill with crisp white UI text (`QUIT [ESC]` / `BACK [ESC]` / `LEAVE PARTY [ESC]` / `НАЗАД [ESC]`).
+    //    Using connected components prevents campfire embers or red `!` badges above the pill from
+    //    merging into the `<` chevron's bounding box!
+    for c in &comps {
+        let cw = c.width() as usize;
+        let ch = c.height() as usize;
+        if (c.min_x as usize) >= left_limit
+            || c.area < min_chev_px
+            || cw < 3
+            || cw > max_chev_w
+            || ch < min_chev_h
+            || ch > max_chev_h
+        {
+            continue;
+        }
+        let pill_y0 = (c.min_y as usize).saturating_sub(pad_y);
+        let pill_y1 = (c.max_y as usize + pad_y + 1).min(h);
+        let pill_x0 = (c.max_x as usize + 2).min(w);
+        let pill_x1 = (c.max_x as usize + (165.0 * res_k).round().max(48.0) as usize).min(w);
+        if pill_x1 <= pill_x0 + 20 || pill_y1 <= pill_y0 + 8 {
+            continue;
+        }
+        let mut pill_dark = 0u32;
+        let mut pill_white = 0u32;
+        let mut pill_tot = 0u32;
+        let mut white_transitions = 0u32;
+        for y in pill_y0..pill_y1 {
+            let row = roi.row_bytes(y as u32);
+            let mut prev_w = false;
+            for x in pill_x0..pill_x1 {
+                let off = x * 4;
+                let (b, g, r) = (row[off], row[off + 1], row[off + 2]);
+                let is_w = is_bright_text(b, g, r);
+                if is_w {
+                    pill_white += 1;
+                    if !prev_w {
+                        white_transitions += 1;
+                    }
+                } else if b.max(g).max(r) <= 72 {
+                    pill_dark += 1;
                 }
-            } else if b.max(g).max(r) <= 72 {
-                pill_dark += 1;
+                prev_w = is_w;
+                pill_tot += 1;
             }
-            prev_w = is_w;
-            pill_tot += 1;
+        }
+        if pill_tot >= 120
+            && pill_dark * 100 >= pill_tot * 38
+            && pill_white * 1000 >= pill_tot * 35
+            && pill_white * 100 <= pill_tot * 42
+            && white_transitions >= 18
+        {
+            return true;
         }
     }
-    if pill_tot < 120 {
-        return false;
+
+    // 3. Path B: Glowing red-brush `< BACK [ESC]` / `< QUIT [ESC]` button (Friends Panel & hovered
+    //    ESC button), where a horizontally bounded crimson brush stroke spans behind the white label
+    //    with clean non-red margins above and below.
+    let min_glow_w = (90.0 * res_k).round().max(36.0) as usize;
+    let min_glow_h = (20.0 * res_k).round().max(10.0) as usize;
+    let max_glow_h = (60.0 * res_k).round().max(26.0) as usize;
+    let min_glow_area = (1200.0 * res_k * res_k).round().max(240.0) as u32;
+    let margin_pad = (8.0 * res_k).round().max(4.0) as usize;
+    for c in &comps {
+        let cw = c.width() as usize;
+        let ch = c.height() as usize;
+        let cy0 = c.min_y as usize;
+        let cy1 = c.max_y as usize;
+        let cx0 = c.min_x as usize;
+        let cx1 = c.max_x as usize;
+        if cx0 >= left_limit
+            || c.area < min_glow_area
+            || cw < min_glow_w
+            || ch < min_glow_h
+            || ch > max_glow_h
+            || cy0 < (h * 6) / 100
+            || cy1 >= (h * 94) / 100
+        {
+            continue;
+        }
+        let row_red_low = |ry: usize| -> bool {
+            let mut rr = 0u32;
+            let mut rt = 0u32;
+            for x in cx0..=cx1 {
+                if red_mask[ry * w + x] != 0 {
+                    rr += 1;
+                }
+                rt += 1;
+            }
+            rt == 0 || rr * 100 < rt * 20
+        };
+        let above_y = cy0.saturating_sub(margin_pad);
+        let below_y = (cy1 + margin_pad).min(h - 1);
+        if !row_red_low(above_y) || !row_red_low(below_y) {
+            continue;
+        }
+        let mut box_red = 0u32;
+        let mut box_white = 0u32;
+        let mut box_tot = 0u32;
+        let mut white_transitions = 0u32;
+        for y in cy0..=cy1 {
+            let row = roi.row_bytes(y as u32);
+            let mut prev_w = false;
+            for x in cx0..=cx1 {
+                let off = x * 4;
+                let (b, g, r) = (row[off], row[off + 1], row[off + 2]);
+                let is_w = is_bright_text(b, g, r);
+                if is_w {
+                    box_white += 1;
+                    if !prev_w {
+                        white_transitions += 1;
+                    }
+                } else if red_mask[y * w + x] != 0 {
+                    box_red += 1;
+                }
+                prev_w = is_w;
+                box_tot += 1;
+            }
+        }
+        if box_tot >= 400
+            && box_red * 100 >= box_tot * 28
+            && box_white * 1000 >= box_tot * 35
+            && box_white * 100 <= box_tot * 38
+            && white_transitions >= 28
+        {
+            return true;
+        }
     }
-    pill_dark * 100 >= pill_tot * 38
-        && pill_white * 1000 >= pill_tot * 35
-        && pill_white * 100 <= pill_tot * 42
-        && white_transitions >= 18
+    false
 }

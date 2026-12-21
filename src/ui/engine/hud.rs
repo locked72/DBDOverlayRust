@@ -286,6 +286,7 @@ impl EngineState {
         let mut cached_map_roi: Option<Frame> = None;
         let mut cached_left_hud: Option<Frame> = None;
         let mut lobby_play_bar = false;
+        let mut post_match_continue_bar = false;
         let mut menu_esc_bar = false;
         if !need_hud_strip || tick.tab_covering_hud {
             self.last_hud_scan = Instant::now();
@@ -327,7 +328,9 @@ impl EngineState {
                 && !hex_due_now
                 && !in_confirmed_lobby
                 && !do_ocr
-                && !endgame_due_soon;
+                && !endgame_due_soon
+                && self.lobby_bar_streak == 0
+                && self.continue_bar_streak == 0;
 
             // Phase 1: if no async batch has landed yet, enqueue a single unified non-blocking
             // DXGI copy for BOTH Pablo-only (1 ROI) and Full HUD (up to 4 ROIs: left, right,
@@ -348,7 +351,13 @@ impl EngineState {
                 let right_rect = (mode == AsyncHudMode::FullHud && hex_due_now)
                     .then(|| vp.logical_to_phys_rect(vp.logical_w - hex_w, 0, hex_w, vp.logical_h));
                 let want_end_roi = mode == AsyncHudMode::FullHud
-                    && (want_1v1_lobby_check || in_confirmed_lobby || self.prev_menu_esc_bar || endgame_due_soon);
+                    && (want_1v1_lobby_check
+                        || in_confirmed_lobby
+                        || self.prev_menu_esc_bar
+                        || endgame_due_soon
+                        || (!has_strong_match_hud && need_endgame_watch)
+                        || self.lobby_bar_streak > 0
+                        || self.continue_bar_streak > 0);
                 let end_rect = want_end_roi
                     .then(|| vp.logical_to_phys_rect(end_lx, end_ly, end_lw, end_lh));
                 let map_rect = (mode == AsyncHudMode::FullHud && do_ocr && !force_ocr)
@@ -556,9 +565,16 @@ impl EngineState {
                         cached_left_hud = Some(frame.clone());
                     }
                 }
-                // Check DBD's crimson bottom-right Lobby PLAY/READY button using the async batch ROI
-                // (ZERO blocking `ctx.Map(0)` in DXGI mode; GDI fallback only when DXGI is inactive).
-                if new_hud_sample && ((need_1v1 && timer_needs_lobby_check) || in_confirmed_lobby || menu_esc_bar) {
+                // Check DBD's crimson bottom-right Lobby PLAY/READY bar and Post-Match CONTINUE | bar
+                // using the async batch ROI (ZERO blocking `ctx.Map(0)` in DXGI mode; GDI fallback only when DXGI is inactive).
+                let check_end_bars = new_hud_sample
+                    && ((need_1v1 && timer_needs_lobby_check)
+                        || in_confirmed_lobby
+                        || menu_esc_bar
+                        || (!has_strong_match_hud && need_endgame_watch)
+                        || self.lobby_bar_streak > 0
+                        || self.continue_bar_streak > 0);
+                if check_end_bars {
                     if cached_end_roi.is_none() && !self.capturer.using_dxgi {
                         let (px, py, pw, ph) = vp.logical_to_phys_rect(end_lx, end_ly, end_lw, end_lh);
                         let roi = vp.normalize_roi_frame(
@@ -575,10 +591,13 @@ impl EngineState {
                     if let Some(ref roi) = cached_end_roi {
                         if roi.is_valid() && roi.captured_at.elapsed() <= Duration::from_millis(400) {
                             lobby_play_bar = is_lobby_play_button_bar(roi);
+                            if !menu_esc_bar && !lobby_play_bar {
+                                post_match_continue_bar = is_post_match_continue_bar(roi);
+                            }
                         }
                     }
                 }
-                let menu_or_lobby = menu_esc_bar || lobby_play_bar;
+                let menu_or_lobby = menu_esc_bar || lobby_play_bar || post_match_continue_bar;
                 let (mut statuses, mut scores, mut slot_occluded, mut hud_vis, mut strong_hud, mut portrait_slots) =
                     if new_hud_sample && !menu_or_lobby {
                         self.hud_det
@@ -704,14 +723,48 @@ impl EngineState {
                             killer_1v1: killer_hud_for_1v1,
                             single_surv_1v1: one_surv_hud_for_1v1,
                         });
-                        let tr = s.match_state.observe_hud(obs, lobby_play_bar, frame.captured_at);
+                        let tr = s.match_state.observe_hud(
+                            obs,
+                            lobby_play_bar || post_match_continue_bar,
+                            frame.captured_at,
+                        );
                         if tr.flush_pablo {
                             s.flush_pending_pablo_clear_for_new_match();
                         }
-                        // Sustained HUD-absence fallback cleanup: if gameplay HUD has been gone >= 9.0s
-                        // (longer than Esc menu visits / brief animations, while still cleaning up
-                        // Main Menu / Loadout / missed Endgame OCR without persisting `map_hidden`!).
-                        if tr.sustained_absence_due && !s.chase_detector.in_chase {
+                        if lobby_play_bar {
+                            self.lobby_bar_streak = self.lobby_bar_streak.saturating_add(1);
+                        } else {
+                            self.lobby_bar_streak = 0;
+                        }
+                        if post_match_continue_bar && !menu_esc_bar && !strong_hud {
+                            self.continue_bar_streak = self.continue_bar_streak.saturating_add(1);
+                        } else {
+                            self.continue_bar_streak = 0;
+                        }
+                        // Zero-OCR visual Lobby / Post-Match cleanup: cleans up reliably even on
+                        // Windows systems with missing WinRT OCR language packs!
+                        // - Lobby `PLAY`/`READY` crimson bar: 2 ticks with `< BACK [ESC]` (~440ms) or 3 ticks alone (~660ms).
+                        // - Post-Match `CONTINUE |` bar without `< BACK [ESC]` and without strong HUD: 4 ticks (~880ms).
+                        let lobby_bar_cleanup =
+                            (self.lobby_bar_streak >= 2 && menu_esc_bar) || self.lobby_bar_streak >= 3;
+                        let continue_bar_cleanup = self.continue_bar_streak >= 4;
+                        if lobby_bar_cleanup || continue_bar_cleanup {
+                            let reason_msg = if lobby_bar_cleanup {
+                                "Обнаружено лобби"
+                            } else {
+                                "Обнаружен конец матча"
+                            };
+                            if s.enter_lobby_and_cleanup(
+                                frame.captured_at,
+                                LobbyReason::EndgameOcr,
+                                reason_msg,
+                            ) {
+                                *hud_overlays_dirty = true;
+                            }
+                        } else if tr.sustained_absence_due && !s.chase_detector.in_chase {
+                            // Sustained HUD-absence fallback cleanup: if gameplay HUD has been gone >= 9.0s
+                            // (longer than Esc menu visits / brief animations, while still cleaning up
+                            // Main Menu / Loadout / missed Endgame OCR without persisting `map_hidden`!).
                             if s.enter_lobby_and_cleanup(
                                 frame.captured_at,
                                 LobbyReason::SustainedHudAbsence,
@@ -732,10 +785,10 @@ impl EngineState {
                     }
 
                     if need_1v1 && s.cfg.timer.enabled && s.cfg.timer_auto_mode {
-                        if lobby_play_bar || menu_esc_bar {
+                        if lobby_play_bar || menu_esc_bar || post_match_continue_bar {
                             s.match_state.invalidate_lobby_ocr_clear();
                             if s.timer.state == OneVOneState::Armed
-                                || (lobby_play_bar && s.timer.auto_round_in_progress())
+                                || ((lobby_play_bar || post_match_continue_bar) && s.timer.auto_round_in_progress())
                             {
                                 s.timer.cancel_auto_round_on_match_end();
                                 s.overlays_dirty = true;
@@ -743,11 +796,12 @@ impl EngineState {
                         }
                         // 4-layer Menu/Lobby protection: require confirmed strong in-match HUD,
                         // NO bottom-left `< QUIT/BACK [ESC]` menu pill, NO bottom-right crimson
-                        // Lobby PLAY/READY button, AND fresh WinRT OCR confirmation before 1v1 can arm or fire!
+                        // Lobby PLAY/READY or CONTINUE bar, AND fresh WinRT OCR confirmation before 1v1 can arm or fire!
                         let lobby_ocr_verified_clear = s.is_lobby_ocr_clear_for_1v1();
                         let ready = tick.auto_start_on
                             && strict_match_hud
                             && !lobby_play_bar
+                            && !post_match_continue_bar
                             && !menu_esc_bar
                             && lobby_ocr_verified_clear
                             && !s.match_state.is_confirmed_lobby()

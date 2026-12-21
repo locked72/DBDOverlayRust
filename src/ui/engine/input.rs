@@ -198,6 +198,11 @@ impl EngineState {
 
         {
             let mut s = self.shared.write_or_recover();
+            if s.ocr_reload_gen != self.seen_ocr_reload_gen {
+                if self.ocr_tx.try_send(crate::ui::workers::OcrJob::Reload).is_ok() {
+                    self.seen_ocr_reload_gen = s.ocr_reload_gen;
+                }
+            }
             let dbd_running_now = dbd_win.is_some();
             if s.dbd_running != dbd_running_now
                 || s.dbd_foreground != dbd_fg
@@ -258,6 +263,8 @@ impl EngineState {
                     self.post_unfocus_dxgi_verify_at = None;
                     self.prev_hud_visible = false;
                     self.prev_1v1_match_hud = false;
+                    self.lobby_bar_streak = 0;
+                    self.continue_bar_streak = 0;
                     self.last_endgame_sig = None;
                     self.last_menu_esc_sig = None;
                     self.last_intro_sig = None;
@@ -307,6 +314,8 @@ impl EngineState {
                 // 1.5s Pablo stop and >=3s returning DXGI reset still fire on Alt-Tab back!
                 self.prev_hud_visible = false;
                 self.prev_1v1_match_hud = false;
+                self.lobby_bar_streak = 0;
+                self.continue_bar_streak = 0;
                 self.last_endgame_sig = None;
                 self.last_menu_esc_sig = None;
                 self.last_intro_sig = None;
@@ -325,6 +334,8 @@ impl EngineState {
                 self.last_pablo_frame_at = None;
                 self.last_status_frame_at = None;
                 self.last_verified_hex_hud = None;
+                self.lobby_bar_streak = 0;
+                self.continue_bar_streak = 0;
                 self.last_endgame_sig = None;
                 self.last_menu_esc_sig = None;
                 self.last_intro_sig = None;

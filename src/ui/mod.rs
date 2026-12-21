@@ -44,8 +44,8 @@ use crate::memes::{
     render_chase_timer_overlay, ChaseDetector, ChaseEvent, ChaseTimerState,
 };
 use crate::onevone::{
-    is_lobby_play_button_bar, is_menu_esc_bar, killer_match_hud_visible, render_timer_overlay,
-    AutoStartGate, OneVOneLogic, OneVOneState, PALETTE,
+    is_lobby_play_button_bar, is_menu_esc_bar, is_post_match_continue_bar, killer_match_hud_visible,
+    render_timer_overlay, AutoStartGate, OneVOneLogic, OneVOneState, PALETTE,
 };
 use crate::match_state::{
     HudObservation, LobbyReason, LobbyTransition, MatchState,

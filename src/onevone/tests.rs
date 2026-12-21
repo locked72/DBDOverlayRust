@@ -2,7 +2,9 @@ use std::time::{Duration, Instant};
 
 use crate::capture::Frame;
 
-use super::hud_checks::{is_lobby_play_button_bar, is_menu_esc_bar, killer_match_hud_visible};
+use super::hud_checks::{
+    is_lobby_play_button_bar, is_menu_esc_bar, is_post_match_continue_bar, killer_match_hud_visible,
+};
 use super::logic::{AutoStartGate, OneVOneLogic, OneVOneState};
 
 mod auto_start_tests {
@@ -327,6 +329,76 @@ mod lobby_bar_tests {
         assert!(
             !is_lobby_play_button_bar(&Frame::from_bgra(w as u32, h as u32, red_locker)),
             "Tall red locker wall reaching bottom edge must NOT match Path A"
+        );
+
+        // 9. Survivor Lobby READY split bar (crimson brush + white READY text on LEFT, dark tally box on RIGHT -> Path C!)
+        let mut ready_split = vec![26u8; w * h * 4];
+        fill_rect(&mut ready_split, w, 78, 82, 236, 124, 24, 20, 156); // 158px crimson left brush
+        for gx in (96..186).step_by(10) {
+            fill_rect(&mut ready_split, w, gx, 94, gx + 4, 114, 240, 240, 240); // white READY letters
+        }
+        fill_rect(&mut ready_split, w, 236, 82, 470, 124, 16, 16, 18); // dark tally right half
+        assert!(
+            is_lobby_play_button_bar(&Frame::from_bgra(w as u32, h as u32, ready_split)),
+            "Survivor Lobby READY bar (crimson left + dark tally right) must match Path C"
+        );
+    }
+
+    #[test]
+    fn menu_esc_bar_handles_campfire_embers_and_glowing_friends_red_brush_and_continue_vs_quit() {
+        // 1. Survivor Lobby `< LEAVE PARTY [ESC]` with red campfire embers above the pill (must NOT break chevron bbox!)
+        let mut surv_esc = Frame::from_bgra(460, 1080, vec![28; 460 * 1080 * 4]);
+        {
+            let raw = surv_esc.bgra_mut();
+            // Red campfire glow/badge at y = 956..982 (above the pill)
+            fill_rect(raw, 460, 62, 956, 148, 982, 24, 26, 160);
+            // Compact crimson `<` chevron at x = 100..112, y = 998..1020
+            fill_rect(raw, 460, 100, 998, 112, 1020, 26, 22, 172);
+            // White `LEAVE PARTY [ESC]` text strokes on dark pill (x = 120..260)
+            for x in (122..256).step_by(5) {
+                fill_rect(raw, 460, x, 1002, x + 2, 1016, 236, 236, 236);
+            }
+        }
+        assert!(
+            is_menu_esc_bar(&surv_esc),
+            "Campfire embers / red badges above bottom-left ESC pill must NOT prevent chevron detection"
+        );
+
+        // 2. Friends Panel bright glowing crimson `< BACK [ESC]` brush bar (Path B!)
+        let mut friends_esc = Frame::from_bgra(460, 1080, vec![32; 460 * 1080 * 4]);
+        {
+            let raw = friends_esc.bgra_mut();
+            fill_rect(raw, 460, 88, 986, 278, 1028, 22, 18, 178); // 190x42 bounded crimson brush bar
+            for x in (106..244).step_by(6) {
+                fill_rect(raw, 460, x, 998, x + 2, 1016, 242, 242, 242); // white `< BACK [ESC]` strokes
+            }
+        }
+        assert!(
+            is_menu_esc_bar(&friends_esc),
+            "Friends Drawer glowing crimson `< BACK [ESC]` bar must match Path B"
+        );
+
+        // 3. Post-Match `CONTINUE |` button vs narrow mid-match `QUIT |` button
+        let (w, h) = (576usize, 195usize);
+        let mut cont = vec![64u8; w * h * 4];
+        fill_rect(&mut cont, w, 300, 98, 474, 136, 20, 20, 22); // dark button box
+        fill_rect(&mut cont, w, 466, 104, 472, 130, 20, 18, 168); // thin 6x26 crimson right bar
+        for x in (348..444).step_by(6) {
+            fill_rect(&mut cont, w, x, 110, x + 2, 124, 238, 238, 238); // ~96px wide `CONTINUE` label
+        }
+        assert!(
+            is_post_match_continue_bar(&Frame::from_bgra(w as u32, h as u32, cont)),
+            "Post-Match bottom-right `CONTINUE |` button must be detected"
+        );
+
+        let mut quit = vec![24u8; w * h * 4];
+        fill_rect(&mut quit, w, 492, 110, 498, 136, 20, 18, 168); // thin 6x26 crimson right bar
+        for x in (442..484).step_by(6) {
+            fill_rect(&mut quit, w, x, 116, x + 2, 130, 238, 238, 238); // narrow ~42px `QUIT` label
+        }
+        assert!(
+            !is_post_match_continue_bar(&Frame::from_bgra(w as u32, h as u32, quit)),
+            "Narrow mid-match pause `QUIT |` button must NOT falsely match Post-Match CONTINUE bar"
         );
     }
 
