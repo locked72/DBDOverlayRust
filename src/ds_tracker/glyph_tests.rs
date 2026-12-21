@@ -343,14 +343,49 @@ fn ds_detects_hooked_glyph_and_aligns_overlay_at_native_and_stretched_4x3() {
 #[test]
 fn ds_manual_demo_survives_lobby_cleanup_and_clears_when_expired() {
     let mut tr = DsTracker::new();
+    // Simulate a survivor reaching Hooked/Dead in a match BEFORE user toggles Demo on.
+    let t0 = Instant::now();
+    let hooked = [
+        SurvivorHudStatus::Hooked,
+        SurvivorHudStatus::Dead,
+        SurvivorHudStatus::Other,
+        SurvivorHudStatus::Other,
+    ];
+    for step in 0..4u64 {
+        tr.update_at_ex(
+            t0 + Duration::from_millis(step * 120),
+            hooked,
+            [0.85, 0.85, 0.0, 0.0],
+            [false; 4],
+            true,
+            true,
+            None,
+        );
+    }
     tr.toggle_demo(60);
     assert!(tr.is_manual_or_demo_active());
-    assert!(!tr.has_any_match_state(), "demo mode alone must not look like stale match artifacts");
+    assert!(tr.has_any_match_state(), "latched match statuses before cleanup still need 1 cleanup");
     tr.clear_if_match_ended();
     assert!(tr.is_manual_or_demo_active(), "Lobby cleanup must preserve active user Demo Mode");
+    assert!(
+        !tr.has_any_match_state(),
+        "after Lobby cleanup, Demo Mode must NOT leave latched match statuses (prevents Endgame OCR loop)"
+    );
 
-    // Expiring all slots clears manual_or_demo automatically
+    // Expiring all slots clears manual_or_demo cleanly with zero leaked stable statuses
     tr.clear_expired_slots(0b1111);
     assert!(!tr.is_manual_or_demo_active());
     assert!(!tr.any_active());
+    assert!(!tr.has_any_match_state());
+
+    // Manual preview ("Start 60s" button in Lobby) must also leave zero match state once expired or toggled off!
+    tr.trigger_manual_preview(1);
+    assert!(tr.is_manual_or_demo_active());
+    assert!(!tr.has_any_match_state());
+    tr.clear_expired_slots(1u8 << 1);
+    assert!(!tr.is_manual_or_demo_active());
+    assert!(
+        !tr.has_any_match_state(),
+        "expired manual preview must NOT leak stable[slot] and trigger spurious Lobby cleanup"
+    );
 }

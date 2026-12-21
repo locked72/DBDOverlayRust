@@ -508,4 +508,21 @@ fn game_viewport_modes_and_stretched_projections() {
     assert_eq!((vp_custom.logical_w, vp_custom.logical_h), (1280, 960));
     assert!(vp_custom.is_stretched());
     assert!((vp_custom.ui_ref_scale() - (1280.0 / 1920.0)).abs() < 1e-4);
+
+    // 5. 1px dimension delta (`!is_stretched()`) and right/bottom edge ROIs must NEVER overshoot `vp.phys`!
+    let vp_1px = GameViewport::new(
+        WindowRect { hwnd: 1, pid: 2, x: 1, y: 0, width: 1919, height: 1080 },
+        1920,
+        1080,
+    );
+    assert!(!vp_1px.is_stretched());
+    let (rx, ry, rw, rh) = vp_1px.logical_to_phys_rect(1337, 0, 583, 1080);
+    assert!(rx >= vp_1px.phys.x && ry >= vp_1px.phys.y);
+    assert!(
+        rx + rw <= vp_1px.phys.x + vp_1px.phys.width && ry + rh <= vp_1px.phys.y + vp_1px.phys.height,
+        "1px delta ROI ({rx},{ry},{rw}x{rh}) must stay strictly inside phys {:?}",
+        vp_1px.phys
+    );
+    let (ex, ey, ew, eh) = vp_1px.logical_to_phys_rect(1920, 1080, 10, 10);
+    assert!(ex + ew <= vp_1px.phys.x + vp_1px.phys.width && ey + eh <= vp_1px.phys.y + vp_1px.phys.height);
 }

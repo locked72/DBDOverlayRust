@@ -14,10 +14,12 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     CreateRectRgn, DeleteObject, GetMonitorInfoW, InvalidateRect, MonitorFromPoint,
-    MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+    MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+    MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
@@ -111,6 +113,7 @@ static MENU_RECT_CACHE: Mutex<Option<RECT>> = Mutex::new(None);
 static MENU_RECT_EPOCH: AtomicU64 = AtomicU64::new(0);
 static LAST_NORMAL_WINDOW: Mutex<Option<WindowPlacementState>> = Mutex::new(None);
 static WINDOW_STATE_DIRTY: AtomicBool = AtomicBool::new(false);
+static PENDING_MIXED_DPI_POS: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowPlacementState {
@@ -121,6 +124,12 @@ pub struct WindowPlacementState {
     pub maximized: bool,
     #[serde(default = "default_window_dpi_scale")]
     pub dpi_scale: f32,
+    /// Physical desktop pixel origin of the window outer rect (independent of per-monitor DPI),
+    /// preventing mixed-DPI dual-monitor drift and off-screen launches after DPI changes.
+    #[serde(default)]
+    pub phys_x: Option<i32>,
+    #[serde(default)]
+    pub phys_y: Option<i32>,
 }
 
 fn default_window_dpi_scale() -> f32 {
@@ -128,6 +137,22 @@ fn default_window_dpi_scale() -> f32 {
 }
 
 impl WindowPlacementState {
+    pub fn effective_dpi_scale(&self) -> f32 {
+        if self.dpi_scale.is_finite() && (0.5..=4.0).contains(&self.dpi_scale) {
+            self.dpi_scale
+        } else {
+            1.0
+        }
+    }
+
+    pub fn effective_phys_origin(&self) -> (i32, i32) {
+        let scale = self.effective_dpi_scale();
+        (
+            self.phys_x.unwrap_or_else(|| (self.x * scale).round() as i32),
+            self.phys_y.unwrap_or_else(|| (self.y * scale).round() as i32),
+        )
+    }
+
     pub fn is_valid_size(&self) -> bool {
         self.width.is_finite()
             && self.height.is_finite()
@@ -138,29 +163,104 @@ impl WindowPlacementState {
     }
 
     pub fn is_valid_position(&self) -> bool {
+        let (px, py) = self.effective_phys_origin();
         self.x.is_finite()
             && self.y.is_finite()
             && self.x > -10_000.0
             && self.y > -10_000.0
             && self.x < 16_000.0
             && self.y < 16_000.0
+            && (-20_000..=32_000).contains(&px)
+            && (-20_000..=32_000).contains(&py)
     }
 
-    pub fn is_on_active_monitor(&self) -> bool {
+    pub fn active_monitor(&self) -> Option<HMONITOR> {
         if !self.is_valid_position() {
-            return false;
+            return None;
         }
-        let scale = if self.dpi_scale.is_finite() && (0.5..=4.0).contains(&self.dpi_scale) {
-            self.dpi_scale
-        } else {
-            (unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() } as f32 / 96.0).clamp(0.5, 4.0)
-        };
+        let (px, py) = self.effective_phys_origin();
         let probe = POINT {
-            x: ((self.x + 48.0) * scale).round() as i32,
-            y: ((self.y + 24.0) * scale).round() as i32,
+            x: px.saturating_add(48),
+            y: py.saturating_add(24),
         };
-        unsafe { !MonitorFromPoint(probe, MONITOR_DEFAULTTONULL).is_invalid() }
+        let mon = unsafe { MonitorFromPoint(probe, MONITOR_DEFAULTTONULL) };
+        (!mon.is_invalid()).then_some(mon)
     }
+}
+
+fn monitor_work_and_dpi(mon: HMONITOR) -> Option<(RECT, f32)> {
+    if mon.is_invalid() {
+        return None;
+    }
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(mon, &mut mi).as_bool() } {
+        return None;
+    }
+    let mut dpi_x = 0u32;
+    let mut dpi_y = 0u32;
+    let dpi = if unsafe { GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok()
+        && dpi_x >= 48
+    {
+        dpi_x as f32
+    } else {
+        unsafe { GetDpiForSystem() as f32 }
+    };
+    let scale = (dpi / 96.0).clamp(0.5, 4.0);
+    Some((mi.rcWork, scale))
+}
+
+fn resolve_saved_window_geometry_for_monitor(
+    mut vb: egui::ViewportBuilder,
+    saved: Option<WindowPlacementState>,
+    target_work: Option<(RECT, f32)>,
+    primary_dpi: f32,
+    on_active_monitor: bool,
+) -> (egui::ViewportBuilder, Option<(i32, i32)>) {
+    let valid = saved.filter(WindowPlacementState::is_valid_size);
+    let primary_scale = if primary_dpi.is_finite() && (0.5..=4.0).contains(&primary_dpi) {
+        primary_dpi
+    } else {
+        1.0
+    };
+    let (mut w, mut h) = valid.map_or((1060.0, 710.0), |s| (s.width, s.height));
+    if let Some((work, target_dpi)) = target_work {
+        let t_scale = target_dpi.clamp(0.5, 4.0);
+        let max_w = ((work.right - work.left) as f32 / t_scale - 16.0).max(860.0);
+        let max_h = ((work.bottom - work.top) as f32 / t_scale - 40.0).max(580.0);
+        w = w.clamp(860.0, max_w);
+        h = h.clamp(580.0, max_h);
+    }
+    let maximized = valid.is_some_and(|s| s.maximized);
+    vb = vb
+        .with_inner_size([w, h])
+        .with_min_inner_size([860.0, 580.0])
+        .with_fullscreen(false)
+        .with_maximized(maximized);
+
+    let mut pending_mixed_dpi = None;
+    vb.position = if let Some(s) = valid.filter(|_| on_active_monitor) {
+        let (mut px, mut py) = s.effective_phys_origin();
+        let target_dpi = if let Some((work, tdpi)) = target_work {
+            px = px.clamp(work.left - 8, (work.right - 160).max(work.left));
+            py = py.clamp(work.top - 4, (work.bottom - 48).max(work.top));
+            tdpi.clamp(0.5, 4.0)
+        } else {
+            primary_scale
+        };
+        if (target_dpi - primary_scale).abs() > 0.01 && !maximized {
+            pending_mixed_dpi = Some((px, py));
+        }
+        Some(egui::pos2(
+            px as f32 / primary_scale,
+            py as f32 / primary_scale,
+        ))
+    } else {
+        None
+    };
+    (vb, pending_mixed_dpi)
 }
 
 fn window_state_path() -> Option<PathBuf> {
@@ -197,24 +297,36 @@ pub(crate) fn load_normal_window_geometry_from(path: &Path) -> Option<WindowPlac
 }
 
 /// Applies our validated `window.json` placement (or clean `1060×710` defaults) to an
-/// `egui::ViewportBuilder`. Invoked from `NativeOptions::window_builder` so it runs **after**
-/// `eframe`'s `load_window_settings(storage)`, which in `eframe 0.31` still loads legacy/corrupt
-/// `"window"` entries from `app.ron` (e.g. `0×0` at `-32000,-32000` clamped to `64×64` at `0,0`)
-/// even when `persist_window: false`!
+/// `egui::ViewportBuilder`, clamped to the active monitor's logical work area and converted via
+/// live monitor DPI so DPI changes or mixed-DPI multi-monitor layouts never place the window
+/// off-screen or oversized. Invoked from `NativeOptions::window_builder` so it runs **after**
+/// `eframe`'s `load_window_settings(storage)`, overriding any legacy/corrupt `app.ron` `"window"`.
 pub fn apply_saved_window_geometry(
-    mut vb: egui::ViewportBuilder,
+    vb: egui::ViewportBuilder,
     saved: Option<WindowPlacementState>,
 ) -> egui::ViewportBuilder {
+    let primary_mon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    let primary_info = monitor_work_and_dpi(primary_mon);
+    let primary_dpi = primary_info.map_or_else(
+        || (unsafe { GetDpiForSystem() } as f32 / 96.0).clamp(0.5, 4.0),
+        |(_, d)| d,
+    );
     let valid = saved.filter(WindowPlacementState::is_valid_size);
-    let (w, h) = valid.map_or((1060.0, 710.0), |s| (s.width, s.height));
-    vb = vb
-        .with_inner_size([w, h])
-        .with_min_inner_size([860.0, 580.0])
-        .with_fullscreen(false)
-        .with_maximized(valid.is_some_and(|s| s.maximized));
-    vb.position = valid
-        .filter(WindowPlacementState::is_on_active_monitor)
-        .map(|s| egui::pos2(s.x, s.y));
+    let (on_active_monitor, target_work) = if let Some(mon) = valid.and_then(|s| s.active_monitor()) {
+        (true, monitor_work_and_dpi(mon).or(primary_info))
+    } else {
+        (false, primary_info)
+    };
+    let (vb, pending_mixed) = resolve_saved_window_geometry_for_monitor(
+        vb,
+        valid,
+        target_work,
+        primary_dpi,
+        on_active_monitor,
+    );
+    if let Ok(mut guard) = PENDING_MIXED_DPI_POS.lock() {
+        *guard = pending_mixed;
+    }
     vb
 }
 
@@ -233,6 +345,8 @@ pub fn record_normal_window_geometry(
     } else {
         1.0
     };
+    let phys_x = (x * scale).round() as i32;
+    let phys_y = (y * scale).round() as i32;
     let candidate = WindowPlacementState {
         x,
         y,
@@ -240,6 +354,8 @@ pub fn record_normal_window_geometry(
         height: h,
         maximized,
         dpi_scale: scale,
+        phys_x: Some(phys_x),
+        phys_y: Some(phys_y),
     };
     if !candidate.is_valid_size() || !candidate.is_valid_position() {
         return;
@@ -247,9 +363,10 @@ pub fn record_normal_window_geometry(
     if let Ok(mut guard) = LAST_NORMAL_WINDOW.lock() {
         let next = if maximized {
             if let Some(prev) = *guard {
+                // Keep `prev`'s exact normal coordinates AND its matching `dpi_scale` / `phys_x/y`
+                // intact when maximizing (even onto a different-DPI monitor via Win+Shift+Arrow)!
                 WindowPlacementState {
                     maximized: true,
-                    dpi_scale: scale,
                     ..prev
                 }
             } else {
@@ -260,6 +377,8 @@ pub fn record_normal_window_geometry(
                     height: 710.0,
                     maximized: true,
                     dpi_scale: scale,
+                    phys_x: Some(phys_x),
+                    phys_y: Some(phys_y),
                 }
             }
         } else {
@@ -542,7 +661,23 @@ pub fn menu_window(hwnd: isize) {
         *cache = None;
     }
     if hwnd != 0 {
-        unsafe { ensure_menu_subclass(HWND(hwnd as *mut _)) };
+        let hwnd_win = HWND(hwnd as *mut _);
+        unsafe {
+            ensure_menu_subclass(hwnd_win);
+            if let Some((px, py)) = PENDING_MIXED_DPI_POS.lock().ok().and_then(|mut g| g.take()) {
+                if !IsZoomed(hwnd_win).as_bool() && !IsIconic(hwnd_win).as_bool() {
+                    let _ = SetWindowPos(
+                        hwnd_win,
+                        None,
+                        px,
+                        py,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
     }
 }
 pub fn menu_hwnd() -> Option<HWND> {
@@ -1220,6 +1355,8 @@ mod tests {
             height: 760.0,
             maximized: false,
             dpi_scale: 1.25,
+            phys_x: Some(300),
+            phys_y: Some(150),
         };
         assert!(valid.is_valid_size() && valid.is_valid_position());
         save_normal_window_geometry_to(&path, valid).unwrap();
@@ -1233,6 +1370,8 @@ mod tests {
             height: 0.0,
             maximized: false,
             dpi_scale: 1.0,
+            phys_x: Some(-32000),
+            phys_y: Some(-32000),
         };
         assert!(!minimized.is_valid_size());
         assert!(!minimized.is_valid_position());
@@ -1244,7 +1383,7 @@ mod tests {
         );
 
         // Seeding LAST_NORMAL_WINDOW (as load_normal_window_geometry() does on startup) and then
-        // recording maximized bounds must keep the saved normal width/height/pos!
+        // recording maximized bounds on a different-DPI monitor must keep normal bounds AND dpi_scale!
         {
             let mut g = LAST_NORMAL_WINDOW.lock().unwrap();
             *g = Some(valid);
@@ -1258,15 +1397,18 @@ mod tests {
         let saved = LAST_NORMAL_WINDOW.lock().unwrap().unwrap();
         assert!(saved.maximized);
         assert_eq!((saved.x, saved.y, saved.width, saved.height), (240.0, 120.0, 1180.0, 760.0));
+        assert_eq!(saved.dpi_scale, 1.25, "maximizing onto 1.0x monitor must not clobber saved normal dpi_scale");
+        assert_eq!((saved.phys_x, saved.phys_y), (Some(300), Some(150)));
 
-        // UTF-8 BOM-prefixed window.json must still load cleanly.
+        // UTF-8 BOM-prefixed window.json (and legacy JSON without phys_x/phys_y) must still load cleanly.
         let bom_path = dir.path().join("window_bom.json");
         std::fs::write(
             &bom_path,
-            format!("\u{FEFF}{}", serde_json::to_string(&valid).unwrap()),
+            "\u{FEFF}{\"x\":240.0,\"y\":120.0,\"width\":1180.0,\"height\":760.0,\"maximized\":false,\"dpi_scale\":1.25}",
         )
         .unwrap();
-        assert_eq!(load_normal_window_geometry_from(&bom_path), Some(valid));
+        let loaded_legacy = load_normal_window_geometry_from(&bom_path).unwrap();
+        assert_eq!(loaded_legacy.effective_phys_origin(), (300, 150));
 
         // Poisoned eframe ViewportBuilder (legacy `app.ron` with `0x0` -> clamped `64x64` at `0,0`)
         // must be completely overridden by `apply_saved_window_geometry`!
@@ -1282,9 +1424,53 @@ mod tests {
         assert_eq!(clean_default.fullscreen, Some(false));
         assert_eq!(clean_default.maximized, Some(false));
 
-        let clean_saved = apply_saved_window_geometry(poisoned, Some(valid));
-        assert_eq!(clean_saved.inner_size, Some(egui::vec2(1180.0, 760.0)));
-        assert_eq!(clean_saved.fullscreen, Some(false));
-        assert_eq!(clean_saved.maximized, Some(false));
+        // DPI increase (100% -> 150% on 1920x1080 work area 1920x1032) + oversized 1600x950 window:
+        // must convert physical (1350, 750) using live 1.5x scale (never off-screen!) and clamp size!
+        let big_100 = WindowPlacementState {
+            x: 1350.0,
+            y: 750.0,
+            width: 1600.0,
+            height: 950.0,
+            maximized: false,
+            dpi_scale: 1.0,
+            phys_x: Some(1350),
+            phys_y: Some(750),
+        };
+        let work_1080 = RECT { left: 0, top: 0, right: 1920, bottom: 1032 };
+        let (vb_hi_dpi, pending_same_dpi) = resolve_saved_window_geometry_for_monitor(
+            poisoned.clone(),
+            Some(big_100),
+            Some((work_1080, 1.5)),
+            1.5,
+            true,
+        );
+        assert_eq!(pending_same_dpi, None);
+        assert_eq!(vb_hi_dpi.position, Some(egui::pos2(900.0, 500.0)));
+        let sz_hi = vb_hi_dpi.inner_size.unwrap();
+        assert!(sz_hi.x <= 1264.1 && sz_hi.y <= 648.1, "oversized window must clamp to 150% work area: {sz_hi:?}");
+
+        // Mixed-DPI dual monitors: Primary 100% [0..1920], Secondary 150% [1920..4480].
+        // Saved physical (2100, 150) must target Secondary via primary_dpi AND queue exact SetWindowPos!
+        let sec_150 = WindowPlacementState {
+            x: 1400.0,
+            y: 100.0,
+            width: 1120.0,
+            height: 740.0,
+            maximized: false,
+            dpi_scale: 1.5,
+            phys_x: Some(2100),
+            phys_y: Some(150),
+        };
+        let work_sec = RECT { left: 1920, top: 0, right: 4480, bottom: 1392 };
+        let (vb_mixed, pending_mixed) = resolve_saved_window_geometry_for_monitor(
+            poisoned,
+            Some(sec_150),
+            Some((work_sec, 1.5)),
+            1.0,
+            true,
+        );
+        assert_eq!(vb_mixed.position, Some(egui::pos2(2100.0, 150.0)));
+        assert_eq!(pending_mixed, Some((2100, 150)));
+        assert_eq!(vb_mixed.inner_size, Some(egui::vec2(1120.0, 740.0)));
     }
 }

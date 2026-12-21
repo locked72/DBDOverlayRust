@@ -223,8 +223,10 @@ impl DsTracker {
     }
 
     pub fn trigger_manual_preview(&mut self, slot: usize) {
-        self.trigger_manual(slot);
         if slot < 4 {
+            self.clear_slot_ds(slot);
+            self.ds_used[slot] = false;
+            self.started_at[slot] = Some(Instant::now());
             self.manual_or_demo = true;
         }
     }
@@ -267,11 +269,9 @@ impl DsTracker {
             self.hud_visible = false;
             self.any_down_for_1v1 = false;
             self.any_new_down_for_1v1 = false;
-            for slot in 0..4 {
-                if self.started_at[slot].is_none() {
-                    self.stable[slot] = None;
-                }
-            }
+            // Clear latched per-match slot statuses on ALL slots (even those with active demo
+            // timers) so `has_any_match_state()` immediately returns `false` in Lobby!
+            self.stable = [None; 4];
             return;
         }
         self.clear();

@@ -562,10 +562,19 @@ impl ChaseDetector {
         let strong_geometry = horns.as_ref().is_some_and(|&(left, right, aligned, _, _, _)| {
             aligned && left.min(right) >= 0.52
         });
-        // A strong live chase marker can overlap the health glyph matcher. Keep a
-        // previously confirmed down, but require a clean sample to enter that state.
-        let own_glyph = if strong_geometry && own_glyph == SurvivorHudStatus::Dying
-            && self.health.current(now) != Some(LocalHealth::Dying)
+        // A strong live chase marker can overlap the health glyph matcher (or linger 0.5-1.5s
+        // during a mid-chase grab/hook). Keep a previously confirmed out-of-chase state, but
+        // wait for a clean post-claw sample before latching Dying/Unavailable so `health.observe`
+        // does not swallow the one-shot Unavailable transition while `strong_geometry == true`!
+        let own_glyph = if strong_geometry
+            && matches!(
+                own_glyph,
+                SurvivorHudStatus::Dying
+                    | SurvivorHudStatus::Carried
+                    | SurvivorHudStatus::Hooked
+                    | SurvivorHudStatus::Dead
+            )
+            && self.health.current(now).is_none_or(|h| !h.out_of_chase())
         {
             SurvivorHudStatus::Other
         } else {

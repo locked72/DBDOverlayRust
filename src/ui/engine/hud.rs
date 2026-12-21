@@ -31,8 +31,12 @@ impl EngineState {
             .read_or_recover()
             .resolve_viewport(Some(wr))
             .unwrap_or_else(|| GameViewport::unstretched(wr));
-        // Sync live preview from BloodwebController while bot is actively running
+        // Sync live preview from BloodwebController while bot is actively running.
+        // In `Auto` mode when `hud_view` was not locked before Auto Bloodweb started (since
+        // `view_probe` pauses while `bw_running`), the bot probes 16:9 black bars on its own
+        // and emits previews for the active sub-rect inside `wr`; accept those cleanly too!
         if tick.bw_running && tick.bw_preview_on {
+            let allow_auto_subrect = vp.phys == wr;
             let prev = self
                 .bw_ctrl
                 .lock_or_recover()
@@ -43,6 +47,13 @@ impl EngineState {
                 .filter(|preview| {
                     (preview.0, preview.1, preview.2, preview.3)
                         == (vp.phys.x, vp.phys.y, vp.phys.width, vp.phys.height)
+                        || (allow_auto_subrect
+                            && preview.2 > 0
+                            && preview.3 > 0
+                            && preview.0 >= wr.x
+                            && preview.1 >= wr.y
+                            && preview.0.saturating_add(preview.2) <= wr.x.saturating_add(wr.width)
+                            && preview.1.saturating_add(preview.3) <= wr.y.saturating_add(wr.height))
                 });
             let mut s = self.shared.write_or_recover();
             let changed = match (&prev, &s.bw_preview) {
@@ -415,15 +426,15 @@ impl EngineState {
                     AsyncEnqueueResult::FallbackGdi => {
                         let started = Instant::now();
                         let (left, right) = if let Some(rr) = right_rect {
-                            let (l, r) = self.capturer.capture_hud_strips_pair(left_rect, rr);
+                            let (l, r) = self.capturer.capture_hud_strips_pair(batch_left_rect, rr);
                             (l, r.is_valid().then_some(r))
                         } else {
                             (
                                 self.capturer.capture_hud_strip(
-                                    left_rect.0,
-                                    left_rect.1,
-                                    left_rect.2,
-                                    left_rect.3,
+                                    batch_left_rect.0,
+                                    batch_left_rect.1,
+                                    batch_left_rect.2,
+                                    batch_left_rect.3,
                                 ),
                                 None,
                             )

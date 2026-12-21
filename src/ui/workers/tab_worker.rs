@@ -503,8 +503,20 @@ impl TabWorker {
                             }
                         } else {
                             // Defer slow multi-row nickname OCR until AFTER fast Tab Map footer OCR!
-                            deferred_name_ocr = None;
-                            pending_name_ocr = Some((analysis, job.frame.captured_at));
+                            // If this probe caught a fading scoreboard with fewer readable perks than
+                            // an earlier same-revision deferred probe, rescue the richer frame instead
+                            // of running nickname OCR on degraded semi-transparent crops.
+                            let rescue_prev = deferred_name_ocr.as_ref().is_some_and(|(rev, _, prev)| {
+                                *rev == job.revision && read_perks_this_job < prev.read_perks
+                            });
+                            if rescue_prev {
+                                if let Some((_, prev_at, prev_analysis)) = deferred_name_ocr.take() {
+                                    pending_name_ocr = Some((prev_analysis, prev_at));
+                                }
+                            } else {
+                                deferred_name_ocr = None;
+                                pending_name_ocr = Some((analysis, job.frame.captured_at));
+                            }
                         }
                     } else {
                         // Zero nickname OCR needed on this frame (either all rows resolved, or this

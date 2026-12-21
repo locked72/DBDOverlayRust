@@ -347,10 +347,7 @@ impl DbdSuiteApp {
                     setting_row(
                         ui,
                         lang.t("Активная область внутри окна DBD", "Active Crop Area Inside DBD Window"),
-                        Some(lang.t(
-                            "Смещение X, Y и размер W × H (0 = до края окна). Для 1920×1200 с полосами 16:9: X=0, Y=60, W=1920, H=1080",
-                            "Offset X, Y and size W × H (0 = full remaining edge). For 1920×1200 with 16:9 bars: X=0, Y=60, W=1920, H=1080",
-                        )),
+                        None,
                         None,
                         |ui| {
                             if secondary_button(ui, lang.t("Сброс", "Reset"), Vec2::new(0.0, 24.0)).clicked() {
@@ -384,6 +381,14 @@ impl DbdSuiteApp {
                             }
                         },
                     );
+                    ui.label(
+                        RichText::new(lang.t(
+                            "Смещение X, Y и размер W × H (0 = до края окна). Для 1920×1200 с полосами 16:9: X=0, Y=60, W=1920, H=1080",
+                            "Offset X, Y and size W × H (0 = full remaining edge). For 1920×1200 with 16:9 bars: X=0, Y=60, W=1920, H=1080",
+                        ))
+                        .size(11.5)
+                        .color(palette.muted),
+                    );
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
@@ -408,15 +413,20 @@ impl DbdSuiteApp {
                     if setting_toggle_row(
                         ui,
                         lang.t("Растянутое разрешение внутри области", "Stretched Resolution Inside Crop"),
-                        Some(lang.t(
-                            "Включите, если внутри заданной области игра дополнительно растянута (например 4:3 поверх 16:9)",
-                            "Enable if the game is additionally stretched inside the cropped region (e.g. 4:3 stretched inside 16:9)",
-                        )),
+                        None,
                         None,
                         &mut s.cfg.game_custom_stretch,
                     ) {
                         vp_changed = true;
                     }
+                    ui.label(
+                        RichText::new(lang.t(
+                            "Включите, если внутри заданной области игра дополнительно растянута (например 4:3 поверх 16:9)",
+                            "Enable if the game is additionally stretched inside the cropped region (e.g. 4:3 stretched inside 16:9)",
+                        ))
+                        .size(11.5)
+                        .color(palette.muted),
+                    );
                 }
 
                 let show_render_res = s.cfg.game_viewport_mode == GameViewportMode::Stretched
@@ -426,10 +436,7 @@ impl DbdSuiteApp {
                     setting_row(
                         ui,
                         lang.t("Внутреннее разрешение игры (W × H)", "In-Game Render Resolution (W × H)"),
-                        Some(lang.t(
-                            "Укажите разрешение, которое выставлено в DBD / драйвере (например 1440×1080, 1280×960, 1024×768, 1280×1024)",
-                            "Enter the resolution set in DBD / GPU driver (e.g. 1440×1080, 1280×960, 1024×768, 1280×1024)",
-                        )),
+                        None,
                         None,
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -441,6 +448,14 @@ impl DbdSuiteApp {
                                 vp_changed = true;
                             }
                         },
+                    );
+                    ui.label(
+                        RichText::new(lang.t(
+                            "Укажите разрешение, которое выставлено в DBD / драйвере (например 1440×1080, 1280×960, 1024×768, 1280×1024)",
+                            "Enter the resolution set in DBD / GPU driver (e.g. 1440×1080, 1280×960, 1024×768, 1280×1024)",
+                        ))
+                        .size(11.5)
+                        .color(palette.muted),
                     );
                     ui.add_space(6.0);
                     const RES_PRESETS: &[(&str, i32, i32)] = &[

@@ -178,11 +178,17 @@ impl GameViewport {
         let lx1 = lx.saturating_add(lw.max(0)).clamp(lx0, self.logical_w);
         let ly1 = ly.saturating_add(lh.max(0)).clamp(ly0, self.logical_h);
         if !self.is_stretched() {
+            let max_x = self.phys.width.saturating_sub(1);
+            let max_y = self.phys.height.saturating_sub(1);
+            let px0 = lx0.min(max_x);
+            let py0 = ly0.min(max_y);
+            let max_w = (self.phys.width - px0).max(1);
+            let max_h = (self.phys.height - py0).max(1);
             return (
-                self.phys.x + lx0,
-                self.phys.y + ly0,
-                (lx1 - lx0).max(1).min(self.phys.width.max(1)),
-                (ly1 - ly0).max(1).min(self.phys.height.max(1)),
+                self.phys.x + px0,
+                self.phys.y + py0,
+                (lx1 - lx0).max(1).min(max_w),
+                (ly1 - ly0).max(1).min(max_h),
             );
         }
         let sx = self.scale_x();

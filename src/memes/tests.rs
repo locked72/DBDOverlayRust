@@ -1298,10 +1298,21 @@ use super::timer::{ChaseBreakdown, ChaseEvent, ChaseResult, ChaseTimerState};
         }
         assert!(det.first_hit_at.is_some(), "brief 65ms unreadable blink must not lose FirstHit split");
 
-        // 2. Pallet/window/locker grab (Carried glyph, horns gone) ends chase immediately without waiting 10s!
+        // 2. Pallet/window/locker grab where chase claws linger for >=2 frames (~195ms)
+        //    MUST NOT swallow the Unavailable transition — once claws fade, chase ends immediately!
+        for i in 0..3u64 {
+            let (ev_linger, _) = det.update_with_health(
+                &with_horns(&injured, (i as usize % 2) * 2),
+                100,
+                true,
+                SurvivorHudStatus::Carried,
+                t0 + Duration::from_millis(5500 + i * 65),
+            );
+            assert_eq!(ev_linger, ChaseEvent::None, "must not end while strong claws are still active");
+        }
         let no_horns = healthy.clone();
         let _ = det.update_with_health(&no_horns, 100, true, SurvivorHudStatus::Carried, t0 + Duration::from_millis(6000));
         let (ev_grab, _) = det.update_with_health(&no_horns, 100, true, SurvivorHudStatus::Carried, t0 + Duration::from_millis(6160));
-        assert!(matches!(ev_grab, ChaseEvent::Ended(_)), "grabbed off vault/locker (Carried) must end chase immediately");
+        assert!(matches!(ev_grab, ChaseEvent::Ended(_)), "grabbed off vault/locker (Carried) after lingering claws must end chase immediately");
         assert!(!det.in_chase);
     }
