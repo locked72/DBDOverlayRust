@@ -318,18 +318,23 @@ impl HexDetector {
         }
 
         let templates = &self.templates;
+        let mut saw_oversized_red = false;
         let check_mask_dual = |mask: &[u8],
                                gray_a: &GrayImage,
                                luma: &GrayImage,
                                white_cut_a: u8,
                                ncc_cut_a: f32,
-                               also_check_luma: bool|
+                               also_check_luma: bool,
+                               oversized_flag: &mut bool|
          -> bool {
             let sw = gray_a.width as usize;
             connected_components(mask, gray_a.width, gray_a.height)
                 .into_iter()
                 .any(|c| {
                     let (cw, ch) = (c.width() as i32, c.height() as i32);
+                    if cw > 46 || ch > 46 {
+                        *oversized_flag = true;
+                    }
                     if !(16..=46).contains(&cw)
                         || !(16..=46).contains(&ch)
                         || cw * 3 < ch * 2
@@ -409,12 +414,14 @@ impl HexDetector {
                         })
                     };
                     match_on(gray_a, white_cut_a, ncc_cut_a)
-                        || (also_check_luma && match_on(luma, glyph_white.saturating_sub(6), 0.78))
+                        || (also_check_luma && match_on(luma, glyph_white.saturating_sub(6), 0.74))
                 })
         };
 
         // Pass 1: exact standard red-ring + min-channel skull match (fastest & cleanest).
-        if check_mask_dual(mask, gray_min, gray_luma, glyph_white, 0.76, false) {
+        // 0.72 stays safely above every non-Cursed red status (Haemorrhage peaks at ~0.697 at 720p)
+        // while reliably matching live 2026 Patch 10.x translucent-disc Cursed rings (~0.74-0.78).
+        if check_mask_dual(mask, gray_min, gray_luma, glyph_white, 0.72, false, &mut saw_oversized_red) {
             return true;
         }
 
@@ -423,7 +430,7 @@ impl HexDetector {
             for (m, &f) in mask.iter_mut().zip(bits.iter()) {
                 *m = u8::from((f & BIT_CRIMSON) != 0);
             }
-            if check_mask_dual(mask, gray_min, gray_luma, glyph_white, 0.76, true) {
+            if check_mask_dual(mask, gray_min, gray_luma, glyph_white, 0.72, true, &mut saw_oversized_red) {
                 return true;
             }
         }
@@ -433,7 +440,7 @@ impl HexDetector {
             for (m, &f) in mask.iter_mut().zip(bits.iter()) {
                 *m = u8::from((f & BIT_BURGUNDY) != 0);
             }
-            if check_mask_dual(mask, gray_min, gray_luma, glyph_white, 0.76, false) {
+            if check_mask_dual(mask, gray_min, gray_luma, glyph_white, 0.72, false, &mut saw_oversized_red) {
                 return true;
             }
         }
@@ -443,7 +450,119 @@ impl HexDetector {
             for (m, &f) in mask.iter_mut().zip(bits.iter()) {
                 *m = u8::from((f & BIT_STRICT) != 0);
             }
-            return check_mask_dual(mask, gray_luma, gray_luma, glyph_white.saturating_sub(6), 0.78, false);
+            if check_mask_dual(
+                mask,
+                gray_luma,
+                gray_luma,
+                glyph_white.saturating_sub(6),
+                0.74,
+                false,
+                &mut saw_oversized_red,
+            ) {
+                return true;
+            }
+        }
+
+        // Pass 5 (red-map / red-wall resilience): when a reddish 3D map wall, grass, or generator aura
+        // touches the Cursed circle and merges it into a >46px red component, anchor on compact bright
+        // white totem clusters instead and verify BOTH a 4-quadrant crimson ring surrounding the glyph
+        // AND a dark disc interior + strict Cursed template NCC (>= 0.72)!
+        if saw_oversized_red && crimson_hits >= 40 {
+            let white_cut = glyph_white.saturating_sub(14);
+            let mut white_hits = 0u32;
+            for (i, pixel) in scaled
+                .rows()
+                .flat_map(|row| row.chunks_exact(4))
+                .enumerate()
+            {
+                let (b, g, r) = (pixel[0], pixel[1], pixel[2]);
+                let mn = b.min(g).min(r);
+                let mx = b.max(g).max(r);
+                let is_w = mn >= white_cut && mx - mn <= 55;
+                mask[i] = u8::from(is_w);
+                if is_w {
+                    white_hits += 1;
+                }
+            }
+            if white_hits >= 14 {
+                let sw_usize = sw as usize;
+                let sh_usize = sh as usize;
+                let mut white_comps = connected_components(mask, sw, sh);
+                // Keep only compact glyph-sized white clusters (10..=30px at 720p) to skip wide UI banners/snow.
+                white_comps.retain(|c| {
+                    let cw = c.width() as i32;
+                    let ch = c.height() as i32;
+                    c.area >= 14
+                        && (9..=30).contains(&cw)
+                        && (9..=30).contains(&ch)
+                        && cw * 3 >= ch * 2
+                        && ch * 3 >= cw * 2
+                });
+                for c in white_comps {
+                    let cw = c.width() as i32;
+                    let ch = c.height() as i32;
+                    let gsize = cw.max(ch);
+                    let cx = (c.min_x + c.max_x) as i32 / 2;
+                    let cy = (c.min_y + c.max_y) as i32 / 2;
+                    let ring_r_in = ((gsize as f32) * 0.52).max(6.0);
+                    let ring_r_out = ((gsize as f32) * 1.18).max(ring_r_in + 5.0);
+                    let r_scan = ring_r_out.ceil() as i32;
+                    let x0 = (cx - r_scan).max(0) as usize;
+                    let x1 = (cx + r_scan).min(sw_usize as i32 - 1) as usize;
+                    let y0 = (cy - r_scan).max(0) as usize;
+                    let y1 = (cy + r_scan).min(sh_usize as i32 - 1) as usize;
+                    let r_in2 = ring_r_in * ring_r_in;
+                    let r_out2 = ring_r_out * ring_r_out;
+                    let mut quad = [0u32; 4];
+                    for yy in y0..=y1 {
+                        let dy = yy as f32 - cy as f32;
+                        let row_off = yy * sw_usize;
+                        for xx in x0..=x1 {
+                            let dx = xx as f32 - cx as f32;
+                            let d2 = dx * dx + dy * dy;
+                            if d2 >= r_in2 && d2 <= r_out2 && (bits[row_off + xx] & BIT_CRIMSON) != 0 {
+                                if dy.abs() >= dx.abs() {
+                                    if dy < 0.0 { quad[0] += 1; } else { quad[1] += 1; }
+                                } else if dx < 0.0 {
+                                    quad[2] += 1;
+                                } else {
+                                    quad[3] += 1;
+                                }
+                            }
+                        }
+                    }
+                    if quad.iter().any(|&q| q < 3) {
+                        continue;
+                    }
+                    let tolerance = (gsize / 6).clamp(2, 4);
+                    let matched = templates.iter().any(|tpl| {
+                        let glyph = tpl.width as i32;
+                        if glyph * 10 < gsize * 7 || glyph * 10 > gsize * 16 {
+                            return false;
+                        }
+                        let px0 = cx - glyph / 2 - tolerance;
+                        let py0 = cy - glyph / 2 - tolerance;
+                        let pw = glyph + 2 * tolerance;
+                        let ph = glyph + 2 * tolerance;
+                        let patch = gray_min.crop(px0, py0, pw, ph);
+                        let luma_patch = gray_luma.crop(px0, py0, pw, ph);
+                        if patch.data.is_empty() || luma_patch.data.is_empty() {
+                            return false;
+                        }
+                        let dark_cnt = luma_patch.data.iter().filter(|&&v| v < 95).count();
+                        let min_l = *luma_patch.data.iter().min().unwrap_or(&255);
+                        let max_l = *luma_patch.data.iter().max().unwrap_or(&0);
+                        dark_cnt * 100 >= luma_patch.data.len() * 30
+                            && max_l.saturating_sub(min_l) >= 85
+                            && patch.data.iter().filter(|&&v| v >= glyph_white).take(6).count() == 6
+                            && (match_template_ncc(&patch, tpl, 1).0 >= 0.72
+                                || match_template_ncc(&luma_patch, tpl, 1).0 >= 0.74)
+                    });
+                    if matched {
+                        return true;
+                    }
+                }
+            }
         }
         false
     }

@@ -128,6 +128,11 @@ fn standard_two_line_cursed_plus_hex_prefix_and_all_languages_resolve_names() {
     assert_eq!(parse_reveal("ПРОКЛЯТИЕ", Some("ПОРЧА: ЛИК МРАКА")), Some("Face the Darkness"));
     assert_eq!(parse_reveal("ПРОКЛЯТИЕ", Some("ПОРЧА: КАРА")), Some("Retribution"));
     assert_eq!(parse_reveal("ПРОКЛЯТИЕ", Some("ПОРЧА: ГОРЬКАЯ УЧАСТЬ")), Some("Wretched Fate"));
+    // 2026 Patch 10.x Hex perks & General Perk renames
+    assert_eq!(parse_reveal("CURSED", Some("HEX: SCARED TO DEATH")), Some("Scared to Death"));
+    assert_eq!(parse_reveal("ПРОКЛЯТИЕ", Some("ПОРЧА: СМЕРТЕЛЬНЫЙ ИСПУГ")), Some("Scared to Death"));
+    assert_eq!(parse_reveal("CURSED", Some("HEX: EYE FOR AN EYE")), Some("Eye for an Eye"));
+    assert_eq!(parse_reveal("ПРОКЛЯТИЕ", Some("ПОРЧА: ОКО ЗА ОКО")), Some("Eye for an Eye"));
     // Wrapped 2-line titles + trailing icon artifacts + OCR typos/homoglyphs
     assert_eq!(
         parse_reveal("ПОРЧА: НИКОМУ НЕ", Some("СКРЫТЬСЯ ОТ СМЕРТИ")),
@@ -201,8 +206,8 @@ fn cursed_icon_is_distinguished_from_other_red_statuses() {
 }
 
 #[test]
-fn all_twenty_one_hex_perks_have_russian_aliases() {
-    assert_eq!(HEX_PERKS_MULTI.len(), 21);
+fn all_twenty_three_hex_perks_have_russian_aliases() {
+    assert_eq!(HEX_PERKS_MULTI.len(), 23);
     for &(name, ru, aliases) in HEX_PERKS_MULTI {
         assert!(!aliases.is_empty(), "Missing aliases for Hex: {name}");
         let expected = canonical_stored(name);
@@ -212,6 +217,86 @@ fn all_twenty_one_hex_perks_have_russian_aliases() {
             let sample = format!("Порча: {alias}");
             assert_eq!(parse_reveal(&sample, None), Some(expected), "Failed alias: {sample}");
         }
+    }
+}
+
+#[test]
+fn patch_10_3_2026_cursed_vs_broken_and_redmap_pentimento() {
+    let to_bgra_frame = |img: &image::RgbaImage| -> Frame {
+        let (w, h) = img.dimensions();
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for p in img.pixels() {
+            bgra.extend_from_slice(&[p[2], p[1], p[0], 255]);
+        }
+        Frame::from_bgra(w, h, bgra)
+    };
+    let detector = HexDetector::new();
+
+    // 1. Real Patch 10.3 (Dec 2026) Survivor POV with translucent Cursed + Broken icons & score toasts:
+    //    must detect Cursed across 720p..4K AND strictly return false once only Cursed is removed
+    //    (leaving the real 2026 Broken red-ring status icon and score toasts intact).
+    let patch103 = image::load_from_memory(include_bytes!(
+        "../../tests/fixtures/pablo/patch103-cursed-and-broken.jpg"
+    ))
+    .unwrap()
+    .into_rgba8();
+    let mut patch103_broken_only = patch103.clone();
+    for y in 488..536u32 {
+        for x in 478..526u32 {
+            patch103_broken_only.put_pixel(x, y, image::Rgba([34, 42, 30, 255]));
+        }
+    }
+    // Also place that same 2026 Broken icon on a solid crimson-red background so Pass 5 (`saw_oversized_red`)
+    // executes and must still strictly reject non-Cursed red statuses!
+    let mut redmap_broken_only = image::RgbaImage::from_pixel(
+        patch103.width(),
+        patch103.height(),
+        image::Rgba([132, 38, 34, 255]),
+    );
+    for y in 546..596u32 {
+        for x in 476..528u32 {
+            redmap_broken_only.put_pixel(x, y, *patch103.get_pixel(x, y));
+        }
+    }
+    let f_pos = to_bgra_frame(&patch103);
+    let f_neg = to_bgra_frame(&patch103_broken_only);
+    let f_red_neg = to_bgra_frame(&redmap_broken_only);
+    for height in [720u32, 1080, 1440, 2160] {
+        let rw = (patch103.width() as f32 * height as f32 / patch103.height() as f32).round() as u32;
+        assert!(
+            detector.visible(&resize_bgra(&f_pos, rw, height), 100),
+            "Patch 10.3 Cursed+Broken frame must detect Cursed at {height}p"
+        );
+        assert!(
+            !detector.visible(&resize_bgra(&f_neg, rw, height), 100),
+            "Patch 10.3 Broken-only frame must NOT falsely trigger Cursed at {height}p"
+        );
+        assert!(
+            !detector.visible(&resize_bgra(&f_red_neg, rw, height), 100),
+            "Pass 5 red-map fallback must NOT falsely trigger on Broken icon at {height}p"
+        );
+    }
+
+    // 2. Real 2026 Pentimento capture on reddish map where 3D geometry merges the Cursed red ring:
+    //    Pass 5 white-glyph-anchored ring recovery must detect Cursed AND toast prefilter must fire (true, true).
+    let pentimento = image::load_from_memory(include_bytes!(
+        "../../tests/fixtures/pablo/patch2026-pentimento-redmap.jpg"
+    ))
+    .unwrap()
+    .into_rgba8();
+    let f_pent = to_bgra_frame(&pentimento);
+    for height in [720u32, 1080, 1440, 2160] {
+        let rw = (pentimento.width() as f32 * height as f32 / pentimento.height() as f32).round() as u32;
+        let resized = resize_bgra(&f_pent, rw, height);
+        assert!(
+            detector.visible(&resized, 100),
+            "2026 red-map Pentimento frame must detect Cursed via Pass 5 at {height}p"
+        );
+        assert_eq!(
+            hex_notice_toast_profile(&hex_notice_region(&resized)),
+            (true, true),
+            "2026 CURSED / HEX: PENTIMENTO top-right toast must trigger fast OCR at {height}p"
+        );
     }
 }
 

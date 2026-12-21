@@ -46,6 +46,19 @@ pub(super) const HEX_PERKS_MULTI: &[(&str, &str, &[&str])] = &[
         ],
     ),
     (
+        "Eye for an Eye",
+        "Око за око",
+        &[
+            // RU / UK
+            "око за око", "глаз за глаз",
+            // DE, FR, ES, IT, PT, PL, TR
+            "auge um auge", "oeil pour oeil", "ojo por ojo", "occhio per occhio",
+            "olho por olho", "oko za oko", "goze goz",
+            // JA, KO, ZH
+            "目には目を", "눈에는 눈", "以眼还眼", "以眼還眼",
+        ],
+    ),
+    (
         "Face the Darkness",
         "Лик мрака",
         &[
@@ -205,6 +218,19 @@ pub(super) const HEX_PERKS_MULTI: &[(&str, &str, &[&str])] = &[
             "ruine", "ruina", "rovina", "harabe",
             // JA, KO, ZH, TH
             "破滅", "파멸", "毁灭", "毀滅", "ความพินาศ",
+        ],
+    ),
+    (
+        "Scared to Death",
+        "Смертельный испуг",
+        &[
+            // RU / UK
+            "смертельный испуг", "испуган до смерти", "напуган до смерти", "смертельний переляк",
+            // DE, FR, ES, IT, PT, PL, TR
+            "zu tode erschrocken", "mort de peur", "muerto de miedo", "spaventato a morte",
+            "morto de medo", "smiertelnie przerazony", "olumune korkmus",
+            // JA, KO, ZH
+            "死ぬほどの恐怖", "죽을 만큼의 공포", "吓死", "嚇死",
         ],
     ),
     (
@@ -540,7 +566,7 @@ fn strip_hex_prefix_after_status(text: &str) -> Option<&str> {
     }
 }
 
-/// Matches a raw OCR text fragment against the 21-perk multi-language Hex catalog.
+/// Matches a raw OCR text fragment against the 23-perk multi-language Hex catalog.
 /// Supports exact match, apostrophe/diacritic folding, Cyrillic↔Latin homoglyphs,
 /// trailing/leading perk-icon OCR artifacts (e.g. `"RUIN /"`), and 1–2 char Levenshtein typos.
 pub(super) fn known_title(title: &str) -> Option<&'static str> {
@@ -662,7 +688,7 @@ fn known_title_raw(cleaned: &str) -> Option<&'static str> {
 /// Unique prefix fallback ONLY when a line already has a confirmed `HEX:` / `ПОРЧА:` prefix
 /// (and optional status header) but part of the right side of the Hex name was occluded by bright
 /// corn/grass or the perk icon (e.g. `"HEX: PEN T"` -> `Pentimento`, `"HEX: HAUNTED $"` -> `Haunted Ground`).
-/// Matches ONLY if `prefix` uniquely identifies 1 single perk out of all 21 Hex perks!
+/// Matches ONLY if `prefix` uniquely identifies 1 single perk out of all 23 Hex perks!
 fn unique_hex_prefix_match(cleaned: &str) -> Option<&'static str> {
     let key = hex_fold(cleaned);
     let compact = cyrillic_to_latin_homoglyphs(&key).replace(' ', "");
