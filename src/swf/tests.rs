@@ -5,7 +5,10 @@ use std::time::{Duration, Instant};
 
 use crate::config::{Config, UiLang, UiTheme};
 
-use super::codec::{base64_decode, base64_encode, sha1, ws_accept_key};
+use super::codec::{
+    base64_decode, base64_encode, open_room_payload, room_cipher_key, room_topic_id,
+    seal_room_payload, sha1, sha256, ws_accept_key,
+};
 use super::ws::parse_relay_ws_url;
 use super::*;
 
@@ -43,6 +46,203 @@ fn base64_and_rfc6455_sha1_test_vector_match_spec() {
             0xbf, 0xef, 0x95, 0x60, 0x18, 0x90, 0xaf, 0xd8, 0x07, 0x09,
         ]
     );
+
+    // FIPS 180-4 "abc" SHA-256 digest + E2EE room payload seal/open + tamper rejection.
+    let abc_sha256 = sha256(b"abc");
+    assert_eq!(
+        abc_sha256,
+        [
+            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea,
+            0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+            0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c,
+            0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+        ]
+    );
+    let k1 = room_cipher_key("K7M9P2");
+    let k2 = room_cipher_key("OTHER1");
+    assert_ne!(room_topic_id("K7M9P2"), room_topic_id("OTHER1"));
+    let msg = br#"{"type":"map","name":"Coal Tower"}"#;
+    let mut sealed = seal_room_payload(&k1, msg);
+    assert_eq!(open_room_payload(&k1, &sealed).as_deref(), Some(msg.as_slice()));
+    assert!(open_room_payload(&k2, &sealed).is_none(), "wrong room key must fail MAC");
+    sealed[14] ^= 0x01;
+    assert!(open_room_payload(&k1, &sealed).is_none(), "tampered ciphertext must fail MAC");
+}
+
+#[test]
+fn e2ee_mqtt_cloud_room_syncs_two_clients_and_clears_presence_on_leave() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    // Tiny RFC-compliant MQTT 3.1.1 loopback broker (supports CONNECT+LWT, SUBSCRIBE, PUBLISH retained, PINGREQ, DISCONNECT).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let broker_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = Arc::clone(&broker_stop);
+
+    struct BrokerState {
+        retained: HashMap<String, Vec<u8>>,
+        clients: Vec<std::net::TcpStream>,
+    }
+    let state = Arc::new(Mutex::new(BrokerState {
+        retained: HashMap::new(),
+        clients: Vec::new(),
+    }));
+    let state_acc = Arc::clone(&state);
+
+    let send_publish = |stream: &mut std::net::TcpStream, topic: &str, payload: &[u8], retained: bool| {
+        let mut body = Vec::with_capacity(2 + topic.len() + payload.len());
+        body.extend_from_slice(&(topic.len() as u16).to_be_bytes());
+        body.extend_from_slice(topic.as_bytes());
+        body.extend_from_slice(payload);
+        let mut pkt = vec![if retained { 0x31 } else { 0x30 }];
+        let mut len = body.len();
+        loop {
+            let mut b = (len % 128) as u8;
+            len /= 128;
+            if len > 0 { b |= 0x80; }
+            pkt.push(b);
+            if len == 0 { break; }
+        }
+        pkt.extend_from_slice(&body);
+        let _ = stream.write_all(&pkt);
+    };
+
+    let broker_thread = thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+            if let Ok((sock, _)) = listener.accept() {
+                let st = Arc::clone(&state_acc);
+                let stop_c = Arc::clone(&stop_bg);
+                thread::spawn(move || {
+                    let _ = sock.set_nonblocking(false);
+                    let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
+                    let mut reader = sock.try_clone().unwrap();
+                    let mut writer = sock;
+                    let mut registered = false;
+                    while !stop_c.load(std::sync::atomic::Ordering::Acquire) {
+                        let mut first = [0u8; 1];
+                        match reader.read_exact(&mut first) {
+                            Ok(()) => {}
+                            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => continue,
+                            Err(_) => break,
+                        }
+                        let mut rem = 0usize;
+                        let mut mult = 1usize;
+                        loop {
+                            let mut b = [0u8; 1];
+                            if reader.read_exact(&mut b).is_err() { return; }
+                            rem += ((b[0] & 0x7F) as usize) * mult;
+                            if (b[0] & 0x80) == 0 { break; }
+                            mult *= 128;
+                        }
+                        let mut body = vec![0u8; rem];
+                        if rem > 0 && reader.read_exact(&mut body).is_err() { break; }
+                        let ptype = first[0] >> 4;
+                        match ptype {
+                            1 => {
+                                // CONNECT -> CONNACK 0
+                                let _ = writer.write_all(&[0x20, 0x02, 0x00, 0x00]);
+                            }
+                            8 => {
+                                // SUBSCRIBE -> SUBACK + replay retained messages
+                                let pid = [body[0], body[1]];
+                                let _ = writer.write_all(&[0x90, 0x03, pid[0], pid[1], 0x00]);
+                                let mut g = st.lock().unwrap();
+                                if !registered {
+                                    g.clients.push(writer.try_clone().unwrap());
+                                    registered = true;
+                                }
+                                let retained: Vec<(String, Vec<u8>)> =
+                                    g.retained.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                                drop(g);
+                                for (t, p) in retained {
+                                    send_publish(&mut writer, &t, &p, true);
+                                }
+                            }
+                            3 => {
+                                // PUBLISH -> store retained if set & fan out to all clients
+                                let tlen = u16::from_be_bytes([body[0], body[1]]) as usize;
+                                let topic = String::from_utf8_lossy(&body[2..2 + tlen]).into_owned();
+                                let payload = body[2 + tlen..].to_vec();
+                                let retain = (first[0] & 0x01) != 0;
+                                let mut g = st.lock().unwrap();
+                                if retain {
+                                    if payload.is_empty() {
+                                        g.retained.remove(&topic);
+                                    } else {
+                                        g.retained.insert(topic.clone(), payload.clone());
+                                    }
+                                }
+                                for c in &mut g.clients {
+                                    send_publish(c, &topic, &payload, retain);
+                                }
+                            }
+                            12 => {
+                                let _ = writer.write_all(&[0xD0, 0x00]);
+                            }
+                            14 => break,
+                            _ => {}
+                        }
+                    }
+                });
+            } else {
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+    });
+
+    let mut alice = SwfManager::new();
+    alice.join_cloud_endpoint("127.0.0.1", port, false, "K7M9P2".into(), "Alice".into(), true);
+    assert!(wait_until(Duration::from_secs(3), || alice.is_connected()));
+
+    let mut bob = SwfManager::new();
+    bob.join_cloud_endpoint("127.0.0.1", port, false, "K7M9P2".into(), "Bob".into(), false);
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            bob.is_connected()
+                && alice.snapshot().members.len() == 2
+                && bob.snapshot().members.len() == 2
+        }),
+        "Alice and Bob see each other via E2EE MQTT presence"
+    );
+
+    // Alice publishes Map & Chase -> Bob receives decrypted events!
+    alice.publish_map(SwfMapWire {
+        name_en: "Coal Tower".into(),
+        name_ru: "Угольная башня".into(),
+        realm: "The MacMillan Estate".into(),
+        file_path: String::new(),
+        unavailable_name: None,
+        sent_ms: 1000,
+    });
+    alice.publish_chase(true, 15_000, None);
+
+    let mut bob_got_map = false;
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            for ev in bob.poll_inbound() {
+                if let SwfInboundEvent::Map { data, .. } = ev {
+                    if data.name_en == "Coal Tower" {
+                        bob_got_map = true;
+                    }
+                }
+            }
+            bob_got_map && bob.any_in_chase()
+        }),
+        "Bob received Alice's E2EE Map and Chase over MQTT"
+    );
+
+    // Bob leaves -> Alice's roster drops back to 1 member cleanly!
+    bob.leave();
+    assert!(
+        wait_until(Duration::from_secs(3), || alice.snapshot().members.len() == 1),
+        "Alice saw Bob leave immediately via cleared retained presence"
+    );
+
+    alice.leave();
+    broker_stop.store(true, std::sync::atomic::Ordering::Release);
+    let _ = broker_thread.join();
 }
 
 #[test]
@@ -50,6 +250,10 @@ fn invite_parser_handles_relay_codes_and_direct_formats() {
     assert_eq!(
         parse_invite("k7m9p2").unwrap(),
         InviteTarget::RelayCode("K7M9P2".into())
+    );
+    assert_eq!(
+        parse_invite("h-k7m9p2").unwrap(),
+        InviteTarget::RelayCode("H-K7M9P2".into())
     );
     assert_eq!(
         parse_invite("dbdswf://relay/abc123").unwrap(),
@@ -473,4 +677,62 @@ fn party_overlay_renders_cleanly_in_both_themes_and_languages() {
             assert!(render_swf_party_overlay(&cfg, &disc, Instant::now(), true).is_some());
         }
     }
+}
+
+#[test]
+#[ignore = "live internet test against broker.emqx.io:8883"]
+fn live_cloud_six_char_room_syncs_two_peers_over_tls() {
+    let mut host = SwfManager::new();
+    let code = host.create_cloud_room("HostPlayer".into(), None);
+    assert!(code.len() == 6 || code.starts_with("H-"));
+    assert!(
+        wait_until(Duration::from_secs(8), || host.is_connected()),
+        "Host connected to live TLS broker (state={:?}, err={:?})",
+        host.snapshot().state,
+        host.snapshot().error
+    );
+    let final_code = host.snapshot().room_code;
+
+    let mut friend = SwfManager::new();
+    friend.join_cloud_room(final_code.clone(), "FriendPlayer".into()).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(8), || {
+            friend.is_connected()
+                && host.snapshot().members.len() == 2
+                && friend.snapshot().members.len() == 2
+        }),
+        "Friend joined live room {final_code} and both see 2 members"
+    );
+
+    host.publish_map(SwfMapWire {
+        name_en: "Coal Tower".into(),
+        name_ru: "Угольная башня".into(),
+        realm: "The MacMillan Estate".into(),
+        file_path: String::new(),
+        unavailable_name: None,
+        sent_ms: now_epoch_ms(),
+    });
+    friend.publish_chase(true, 11_000, None);
+
+    let mut friend_got_map = false;
+    assert!(
+        wait_until(Duration::from_secs(6), || {
+            for ev in friend.poll_inbound() {
+                if let SwfInboundEvent::Map { data, .. } = ev {
+                    if data.name_en == "Coal Tower" {
+                        friend_got_map = true;
+                    }
+                }
+            }
+            friend_got_map && host.any_in_chase()
+        }),
+        "Encrypted Map and Chase synced live over TLS broker"
+    );
+
+    friend.leave();
+    assert!(
+        wait_until(Duration::from_secs(6), || host.snapshot().members.len() == 1),
+        "Host saw Friend leave live room"
+    );
+    host.leave();
 }

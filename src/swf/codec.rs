@@ -80,11 +80,22 @@ pub fn sanitize_nick(raw: &str) -> String {
 }
 
 pub fn sanitize_room_code(raw: &str) -> Option<String> {
-    let code: String = raw
-        .trim()
+    let trimmed = raw.trim().to_ascii_uppercase();
+    // Preserve optional single-letter backup broker prefix like "H-K7M9P2".
+    if let Some((prefix, rest)) = trimmed.split_once('-') {
+        if prefix.len() == 1 && matches!(prefix, "H" | "E") {
+            let body: String = rest
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect();
+            if (4..=12).contains(&body.len()) {
+                return Some(format!("{prefix}-{body}"));
+            }
+        }
+    }
+    let code: String = trimmed
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_uppercase())
         .collect();
     if (4..=12).contains(&code.len()) {
         Some(code)
@@ -386,6 +397,17 @@ pub enum SwfWireMsg {
         code: String,
         message: String,
     },
+    SyncReq {
+        peer_id: String,
+    },
+    Hello {
+        member: SwfMemberWire,
+        #[serde(default)]
+        want_reply: bool,
+    },
+    Leave {
+        peer_id: String,
+    },
 }
 
 fn default_proto_ver() -> u8 {
@@ -520,4 +542,150 @@ pub fn ws_accept_key(sec_ws_key: &str) -> String {
     combined.extend_from_slice(sec_ws_key.trim().as_bytes());
     combined.extend_from_slice(GUID.as_bytes());
     base64_encode(&sha1(&combined))
+}
+
+// ── Pure-Rust FIPS 180-4 SHA-256 & Authenticated Room E2EE (zero extra crates!) ──
+
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,
+    0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174,
+    0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
+    0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7, 0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967,
+    0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85,
+    0xa2bf_e8a1, 0xa81a_664b, 0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
+    0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+    0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
+];
+
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut h: [u32; 8] = [
+        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
+        0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    for chunk in msg.chunks_exact(64) {
+        for (i, word) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.into_iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+pub fn room_topic_id(room_code: &str) -> String {
+    let mut input = Vec::with_capacity(32 + room_code.len());
+    input.extend_from_slice(b"DBDOverlaySuite-SWF-Topic-v1:");
+    input.extend_from_slice(room_code.trim().to_ascii_uppercase().as_bytes());
+    let digest = sha256(&input);
+    let mut hex = String::with_capacity(24);
+    for &b in &digest[..12] {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    hex
+}
+
+pub fn room_cipher_key(room_code: &str) -> [u8; 32] {
+    let mut input = Vec::with_capacity(32 + room_code.len());
+    input.extend_from_slice(b"DBDOverlaySuite-SWF-Key-v1:");
+    input.extend_from_slice(room_code.trim().to_ascii_uppercase().as_bytes());
+    sha256(&input)
+}
+
+fn xor_keystream(key: &[u8; 32], nonce: &[u8; 12], data: &mut [u8]) {
+    let mut block_in = [0u8; 48];
+    block_in[..32].copy_from_slice(key);
+    block_in[32..44].copy_from_slice(nonce);
+    for (ctr, chunk) in data.chunks_mut(32).enumerate() {
+        block_in[44..48].copy_from_slice(&(ctr as u32).to_be_bytes());
+        let ks = sha256(&block_in);
+        for (b, k) in chunk.iter_mut().zip(ks.iter()) {
+            *b ^= *k;
+        }
+    }
+}
+
+fn compute_mac(key: &[u8; 32], nonce: &[u8; 12], ciphertext: &[u8]) -> [u8; 8] {
+    let mut mac_in = Vec::with_capacity(32 + 4 + 12 + ciphertext.len());
+    mac_in.extend_from_slice(key);
+    mac_in.extend_from_slice(b"MAC1");
+    mac_in.extend_from_slice(nonce);
+    mac_in.extend_from_slice(ciphertext);
+    let full = sha256(&mac_in);
+    let mut tag = [0u8; 8];
+    tag.copy_from_slice(&full[..8]);
+    tag
+}
+
+/// Encrypts & authenticates a room payload: `[12B nonce][ciphertext][8B MAC]`.
+pub fn seal_room_payload(key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
+    let nonce_vec = random_bytes(12);
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&nonce_vec);
+    let mut ct = plaintext.to_vec();
+    xor_keystream(key, &nonce, &mut ct);
+    let tag = compute_mac(key, &nonce, &ct);
+    let mut out = Vec::with_capacity(12 + ct.len() + 8);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    out.extend_from_slice(&tag);
+    out
+}
+
+/// Authenticates & decrypts a room payload; rejects tampered or wrong-room messages!
+pub fn open_room_payload(key: &[u8; 32], sealed: &[u8]) -> Option<Vec<u8>> {
+    if sealed.len() < 20 {
+        return None;
+    }
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&sealed[..12]);
+    let ct = &sealed[12..sealed.len() - 8];
+    let recv_tag = &sealed[sealed.len() - 8..];
+    let expected = compute_mac(key, &nonce, ct);
+    let mut diff = 0u8;
+    for (&a, &b) in recv_tag.iter().zip(expected.iter()) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return None;
+    }
+    let mut pt = ct.to_vec();
+    xor_keystream(key, &nonce, &mut pt);
+    Some(pt)
 }

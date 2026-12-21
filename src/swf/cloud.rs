@@ -1,0 +1,761 @@
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use native_tls::{TlsConnector, TlsStream};
+
+use crate::sync_util::MutexExt;
+
+use super::codec::{
+    now_epoch_ms, open_room_payload, room_cipher_key, room_topic_id, sanitize_nick,
+    seal_room_payload, SwfMemberWire, SwfRoomSnapshotWire, SwfWireMsg, MAX_SWF_PEERS,
+    MAX_WIRE_FRAME_BYTES,
+};
+use super::direct::sleep_stoppable;
+use super::{SwfConnState, SwfInboundEvent, SwfManagerState};
+
+/// Built-in zero-config TLS brokers (global, free, CA-signed TLS, verified reachable from RU/EU/US).
+/// Standard 6-char codes (`K7M9P2`) route to EMQX; if EMQX is unreachable when creating a room,
+/// the host automatically falls back to HiveMQ and prefixes the code `H-K7M9P2` so friends land on
+/// the exact same cluster automatically!
+pub(super) const CLOUD_BROKER_PRIMARY: (&str, u16) = ("broker.emqx.io", 8883);
+pub(super) const CLOUD_BROKER_BACKUP: (&str, u16) = ("broker.hivemq.com", 8883);
+
+const MEMBER_STALE_SECS: u64 = 75;
+
+enum MqttTransport {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl MqttTransport {
+    fn set_read_timeout(&self, dur: Option<Duration>) {
+        match self {
+            Self::Plain(s) => {
+                let _ = s.set_read_timeout(dur);
+            }
+            Self::Tls(s) => {
+                let _ = s.get_ref().set_read_timeout(dur);
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        match self {
+            Self::Plain(s) => {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+            Self::Tls(s) => {
+                let _ = s.shutdown();
+                let _ = s.get_ref().shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+}
+
+impl Read for MqttTransport {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for MqttTransport {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Tls(s) => s.flush(),
+        }
+    }
+}
+
+fn push_mqtt_str(buf: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    buf.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+fn push_mqtt_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+fn push_varlen(buf: &mut Vec<u8>, mut len: usize) {
+    loop {
+        let mut byte = (len % 128) as u8;
+        len /= 128;
+        if len > 0 {
+            byte |= 0x80;
+        }
+        buf.push(byte);
+        if len == 0 {
+            break;
+        }
+    }
+}
+
+pub(super) struct MqttClient {
+    io: MqttTransport,
+    read_buf: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub(super) enum MqttPacket {
+    ConnAck(u8),
+    SubAck,
+    PingResp,
+    Publish { payload: Vec<u8> },
+    Other,
+}
+
+impl MqttClient {
+    pub(super) fn connect(
+        host: &str,
+        port: u16,
+        use_tls: bool,
+        client_id: &str,
+        will_topic: &str,
+        will_payload: &[u8],
+    ) -> Result<Self, String> {
+        let addr = (host, port)
+            .to_socket_addrs()
+            .map_err(|e| format!("Не удалось найти сервер {host}:{port} ({e})"))?
+            .next()
+            .ok_or_else(|| format!("Сервер {host}:{port} не найден"))?;
+        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(4))
+            .map_err(|e| format!("Нет подключения к {host}:{port} ({e})"))?;
+        let _ = tcp.set_nodelay(true);
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(4)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(4)));
+
+        let io = if use_tls {
+            let connector = TlsConnector::new().map_err(|e| format!("TLS ошибка: {e}"))?;
+            let tls = connector
+                .connect(host, tcp)
+                .map_err(|e| format!("TLS рукопожатие с {host}: {e}"))?;
+            MqttTransport::Tls(Box::new(tls))
+        } else {
+            MqttTransport::Plain(tcp)
+        };
+
+        let mut client = Self {
+            io,
+            read_buf: Vec::with_capacity(1024),
+        };
+        client
+            .send_connect(client_id, will_topic, will_payload)
+            .map_err(|e| format!("Ошибка MQTT CONNECT: {e}"))?;
+
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(4) {
+            match client.poll_packet() {
+                Ok(Some(MqttPacket::ConnAck(0))) => {
+                    client.io.set_read_timeout(Some(Duration::from_millis(60)));
+                    return Ok(client);
+                }
+                Ok(Some(MqttPacket::ConnAck(rc))) => {
+                    return Err(format!("Сервер отклонил подключение (код {rc})"));
+                }
+                Ok(Some(_)) | Ok(None) => {}
+                Err(e) => return Err(format!("Ошибка ожидания CONNACK: {e}")),
+            }
+        }
+        Err("Сервер не ответил на подключение".into())
+    }
+
+    fn send_connect(
+        &mut self,
+        client_id: &str,
+        will_topic: &str,
+        will_payload: &[u8],
+    ) -> std::io::Result<()> {
+        let mut body = Vec::with_capacity(64 + client_id.len() + will_topic.len() + will_payload.len());
+        push_mqtt_str(&mut body, "MQTT");
+        body.push(4); // MQTT 3.1.1
+        // CleanSession (0x02) | WillFlag (0x04) — non-retained encrypted Leave LWT!
+        // Leaves zero retained storage on broker and works on 100% of MQTT servers.
+        body.push(0x06);
+        body.extend_from_slice(&35u16.to_be_bytes());
+        push_mqtt_str(&mut body, client_id);
+        push_mqtt_str(&mut body, will_topic);
+        push_mqtt_bytes(&mut body, will_payload);
+
+        let mut pkt = Vec::with_capacity(5 + body.len());
+        pkt.push(0x10);
+        push_varlen(&mut pkt, body.len());
+        pkt.extend_from_slice(&body);
+        self.io.write_all(&pkt)?;
+        self.io.flush()
+    }
+
+    pub(super) fn subscribe_and_wait(&mut self, packet_id: u16, filter: &str) -> Result<(), String> {
+        let mut body = Vec::with_capacity(5 + filter.len());
+        body.extend_from_slice(&packet_id.to_be_bytes());
+        push_mqtt_str(&mut body, filter);
+        body.push(0); // QoS 0
+        let mut pkt = Vec::with_capacity(5 + body.len());
+        pkt.push(0x82);
+        push_varlen(&mut pkt, body.len());
+        pkt.extend_from_slice(&body);
+        self.io
+            .write_all(&pkt)
+            .and_then(|()| self.io.flush())
+            .map_err(|e| format!("Ошибка SUBSCRIBE: {e}"))?;
+
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(4) {
+            match self.poll_packet() {
+                Ok(Some(MqttPacket::SubAck)) => return Ok(()),
+                Ok(Some(_)) | Ok(None) => {}
+                Err(e) => return Err(format!("Ошибка ожидания SUBACK: {e}")),
+            }
+        }
+        Err("Сервер не подтвердил подписку на комнату".into())
+    }
+
+    pub(super) fn publish(&mut self, topic: &str, payload: &[u8]) -> std::io::Result<()> {
+        let mut body = Vec::with_capacity(2 + topic.len() + payload.len());
+        push_mqtt_str(&mut body, topic);
+        body.extend_from_slice(payload);
+        let mut pkt = Vec::with_capacity(5 + body.len());
+        pkt.push(0x30); // PUBLISH QoS 0, non-retained
+        push_varlen(&mut pkt, body.len());
+        pkt.extend_from_slice(&body);
+        self.io.write_all(&pkt)?;
+        self.io.flush()
+    }
+
+    pub(super) fn ping(&mut self) -> std::io::Result<()> {
+        self.io.write_all(&[0xC0, 0x00])?;
+        self.io.flush()
+    }
+
+    pub(super) fn disconnect_clean(&mut self, topic: &str, leave_payload: &[u8]) {
+        let _ = self.publish(topic, leave_payload);
+        let _ = self.io.write_all(&[0xE0, 0x00]);
+        let _ = self.io.flush();
+        self.io.shutdown();
+    }
+
+    fn fill_more(&mut self) -> std::io::Result<bool> {
+        let mut tmp = [0u8; 4096];
+        match self.io.read(&mut tmp) {
+            Ok(0) => Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "mqtt eof",
+            )),
+            Ok(n) => {
+                self.read_buf.extend_from_slice(&tmp[..n]);
+                Ok(true)
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(super) fn poll_packet(&mut self) -> std::io::Result<Option<MqttPacket>> {
+        loop {
+            if self.read_buf.len() >= 2 {
+                let mut mult = 1usize;
+                let mut rem_len = 0usize;
+                let mut idx = 1usize;
+                let mut complete_hdr = false;
+                while idx < self.read_buf.len() && idx <= 4 {
+                    let b = self.read_buf[idx];
+                    rem_len += ((b & 0x7F) as usize) * mult;
+                    idx += 1;
+                    if (b & 0x80) == 0 {
+                        complete_hdr = true;
+                        break;
+                    }
+                    mult *= 128;
+                }
+                if complete_hdr {
+                    if rem_len > MAX_WIRE_FRAME_BYTES + 256 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "mqtt packet exceeds max size",
+                        ));
+                    }
+                    let total = idx + rem_len;
+                    if self.read_buf.len() >= total {
+                        let first = self.read_buf[0];
+                        let ptype = first >> 4;
+                        let body = self.read_buf[idx..total].to_vec();
+                        self.read_buf.drain(..total);
+                        return Ok(Some(decode_mqtt_packet(first, ptype, body)));
+                    }
+                } else if idx > 4 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "malformed mqtt remaining length",
+                    ));
+                }
+            }
+            if !self.fill_more()? {
+                return Ok(None);
+            }
+        }
+    }
+}
+
+fn decode_mqtt_packet(first: u8, ptype: u8, body: Vec<u8>) -> MqttPacket {
+    match ptype {
+        2 => MqttPacket::ConnAck(*body.get(1).unwrap_or(&255)),
+        9 => MqttPacket::SubAck,
+        13 => MqttPacket::PingResp,
+        3 => {
+            if body.len() < 2 {
+                return MqttPacket::Other;
+            }
+            let tlen = u16::from_be_bytes([body[0], body[1]]) as usize;
+            let qos = (first >> 1) & 0x03;
+            let payload_start = 2 + tlen + if qos > 0 { 2 } else { 0 };
+            if payload_start > body.len() {
+                return MqttPacket::Other;
+            }
+            MqttPacket::Publish {
+                payload: body[payload_start..].to_vec(),
+            }
+        }
+        _ => MqttPacket::Other,
+    }
+}
+
+pub(super) fn broker_for_room_code(room_code: &str) -> (&'static str, u16) {
+    if room_code.starts_with("H-") {
+        CLOUD_BROKER_BACKUP
+    } else {
+        CLOUD_BROKER_PRIMARY
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct CloudEndpoint {
+    pub(super) host: String,
+    pub(super) port: u16,
+    pub(super) use_tls: bool,
+    pub(super) allow_backup_failover: bool,
+}
+
+/// Zero-config E2EE Cloud SWF room worker: single exact MQTT topic (no wildcards, no retained
+/// state left on broker), encrypted LWT Leave on crash, SUBACK handshake, and 1-RTT peer discovery!
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_cloud_room(
+    endpoint: CloudEndpoint,
+    room_code: String,
+    peer_id: String,
+    nick: String,
+    is_host: bool,
+    stop: Arc<AtomicBool>,
+    out_rx: mpsc::Receiver<SwfWireMsg>,
+    state: Arc<Mutex<SwfManagerState>>,
+) {
+    thread::spawn(move || {
+        crate::set_background_thread_priority(false);
+        let mut active_code = room_code;
+        let mut active_host = endpoint.host;
+        let mut active_port = endpoint.port;
+        let use_tls = endpoint.use_tls;
+        let mut tried_failover = false;
+        let nick_clean = sanitize_nick(&nick);
+
+        let mut local_snapshot = SwfRoomSnapshotWire::default();
+        let mut local_in_chase = false;
+        let mut local_chase_ms = 0u64;
+        let mut local_last_chase: Option<f64> = None;
+
+        let mut backoff_ms = 1000u64;
+        while !stop.load(Ordering::Acquire) {
+            let topic_id = room_topic_id(&active_code);
+            let key = room_cipher_key(&active_code);
+            let room_topic = format!("dbd-swf/v1/{topic_id}");
+            let client_id = format!("dbdswf-{peer_id}-{:04x}", now_epoch_ms() & 0xFFFF);
+
+            let leave_wire = SwfWireMsg::Leave {
+                peer_id: peer_id.clone(),
+            };
+            let leave_sealed = serde_json::to_vec(&leave_wire)
+                .map(|raw| seal_room_payload(&key, &raw))
+                .unwrap_or_default();
+
+            let mut mqtt = match MqttClient::connect(
+                &active_host,
+                active_port,
+                use_tls,
+                &client_id,
+                &room_topic,
+                &leave_sealed,
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    if endpoint.allow_backup_failover && !tried_failover && use_tls {
+                        tried_failover = true;
+                        active_host = CLOUD_BROKER_BACKUP.0.to_string();
+                        active_port = CLOUD_BROKER_BACKUP.1;
+                        if !active_code.starts_with("H-") {
+                            active_code = format!("H-{active_code}");
+                        }
+                        let mut st = state.lock_or_recover();
+                        st.room_code = active_code.clone();
+                        st.invite_text = active_code.clone();
+                        drop(st);
+                        crate::ui::notify_ui_repaint_if_visible();
+                        continue;
+                    }
+                    let mut st = state.lock_or_recover();
+                    st.state = SwfConnState::Reconnecting;
+                    st.error = Some(err);
+                    drop(st);
+                    crate::ui::notify_ui_repaint_if_visible();
+                    sleep_stoppable(&stop, backoff_ms);
+                    backoff_ms = (backoff_ms * 2).min(5000);
+                    continue;
+                }
+            };
+
+            if let Err(err) = mqtt.subscribe_and_wait(1, &room_topic) {
+                mqtt.disconnect_clean(&room_topic, &leave_sealed);
+                let mut st = state.lock_or_recover();
+                st.state = SwfConnState::Reconnecting;
+                st.error = Some(err);
+                drop(st);
+                crate::ui::notify_ui_repaint_if_visible();
+                sleep_stoppable(&stop, backoff_ms);
+                backoff_ms = (backoff_ms * 2).min(5000);
+                continue;
+            }
+
+            let publish_msg = |client: &mut MqttClient, msg: &SwfWireMsg| -> std::io::Result<()> {
+                let raw = serde_json::to_vec(msg)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                let sealed = seal_room_payload(&key, &raw);
+                client.publish(&room_topic, &sealed)
+            };
+
+            let make_self_member = |in_chase: bool, elapsed_ms: u64, last_sec: Option<f64>| {
+                SwfMemberWire {
+                    peer_id: peer_id.clone(),
+                    nick: nick_clean.clone(),
+                    is_host,
+                    in_chase,
+                    chase_elapsed_ms: elapsed_ms,
+                    last_chase_sec: last_sec,
+                }
+            };
+
+            let mut roster: HashMap<String, (SwfMemberWire, Instant)> = HashMap::new();
+            roster.insert(
+                peer_id.clone(),
+                (
+                    make_self_member(local_in_chase, local_chase_ms, local_last_chase),
+                    Instant::now(),
+                ),
+            );
+
+            let push_roster = |roster: &HashMap<String, (SwfMemberWire, Instant)>| {
+                let mut list: Vec<SwfMemberWire> =
+                    roster.values().map(|(m, _)| m.clone()).collect();
+                list.sort_by(|a, b| {
+                    (!a.is_host)
+                        .cmp(&(!b.is_host))
+                        .then_with(|| a.peer_id.cmp(&b.peer_id))
+                });
+                let mut st = state.lock_or_recover();
+                st.set_members_from_wire(list);
+                st.inbound.push(SwfInboundEvent::MembersChanged);
+            };
+
+            // Announce presence and ask existing peers to reply immediately (1-RTT roster sync!).
+            let hello = SwfWireMsg::Hello {
+                member: make_self_member(local_in_chase, local_chase_ms, local_last_chase),
+                want_reply: true,
+            };
+            if publish_msg(&mut mqtt, &hello).is_err() {
+                mqtt.disconnect_clean(&room_topic, &leave_sealed);
+                sleep_stoppable(&stop, backoff_ms);
+                continue;
+            }
+
+            {
+                let mut st = state.lock_or_recover();
+                st.state = SwfConnState::Connected;
+                st.error = None;
+                st.room_code = active_code.clone();
+                st.invite_text = active_code.clone();
+            }
+            push_roster(&roster);
+            crate::ui::notify_ui_repaint_if_visible();
+            backoff_ms = 1000;
+
+            let mut ping_sent_at: Option<Instant> = None;
+            if mqtt.ping().is_ok() {
+                ping_sent_at = Some(Instant::now());
+            }
+            let mut last_ping = Instant::now();
+            let mut last_pong = Instant::now();
+            let mut last_hello_hb = Instant::now();
+            let mut room_full_abort = false;
+
+            while !stop.load(Ordering::Acquire) {
+                // 1. Drain outbound publishes from Engine/UI.
+                let mut send_failed = false;
+                while let Ok(msg) = out_rx.try_recv() {
+                    match &msg {
+                        SwfWireMsg::Map { data, .. } => local_snapshot.map = Some(data.clone()),
+                        SwfWireMsg::Hex { data, .. } => local_snapshot.hex = Some(data.clone()),
+                        SwfWireMsg::Perks { data, .. } => local_snapshot.perks = Some(data.clone()),
+                        SwfWireMsg::Chase {
+                            in_chase,
+                            elapsed_ms,
+                            last_sec,
+                            ..
+                        } => {
+                            local_in_chase = *in_chase;
+                            local_chase_ms = *elapsed_ms;
+                            if last_sec.is_some() {
+                                local_last_chase = *last_sec;
+                            }
+                            if let Some((m, at)) = roster.get_mut(&peer_id) {
+                                m.in_chase = local_in_chase;
+                                m.chase_elapsed_ms = local_chase_ms;
+                                m.last_chase_sec = local_last_chase;
+                                *at = Instant::now();
+                            }
+                        }
+                        _ => {}
+                    }
+                    if publish_msg(&mut mqtt, &msg).is_err() {
+                        send_failed = true;
+                        break;
+                    }
+                    state.lock_or_recover().tx_count += 1;
+                }
+                if send_failed {
+                    break;
+                }
+
+                // 2. Periodic MQTT keepalive + RTT ping (15s) and presence heartbeat (20s).
+                if last_ping.elapsed() >= Duration::from_secs(15) {
+                    if mqtt.ping().is_err() {
+                        break;
+                    }
+                    last_ping = Instant::now();
+                    ping_sent_at = Some(Instant::now());
+                }
+                if last_pong.elapsed() >= Duration::from_secs(40) {
+                    break;
+                }
+                if last_hello_hb.elapsed() >= Duration::from_secs(20) {
+                    let hb = SwfWireMsg::Hello {
+                        member: make_self_member(local_in_chase, local_chase_ms, local_last_chase),
+                        want_reply: false,
+                    };
+                    if publish_msg(&mut mqtt, &hb).is_err() {
+                        break;
+                    }
+                    last_hello_hb = Instant::now();
+                    let before = roster.len();
+                    roster.retain(|id, (_, seen)| {
+                        id == &peer_id || seen.elapsed() < Duration::from_secs(MEMBER_STALE_SECS)
+                    });
+                    if roster.len() != before {
+                        push_roster(&roster);
+                        crate::ui::notify_ui_repaint_if_visible();
+                    }
+                }
+
+                // 3. Poll incoming MQTT packets.
+                match mqtt.poll_packet() {
+                    Ok(None) => {}
+                    Ok(Some(MqttPacket::PingResp)) => {
+                        last_pong = Instant::now();
+                        if let Some(sent) = ping_sent_at.take() {
+                            let rtt = sent.elapsed().as_millis().min(9999) as u32;
+                            state.lock_or_recover().rtt_ms = Some(rtt);
+                            crate::ui::notify_ui_repaint_if_visible();
+                        }
+                    }
+                    Ok(Some(MqttPacket::SubAck | MqttPacket::ConnAck(_) | MqttPacket::Other)) => {
+                        last_pong = Instant::now();
+                    }
+                    Ok(Some(MqttPacket::Publish { payload })) => {
+                        last_pong = Instant::now();
+                        let Some(plain) = open_room_payload(&key, &payload) else {
+                            continue;
+                        };
+                        let Ok(msg) = serde_json::from_slice::<SwfWireMsg>(&plain) else {
+                            continue;
+                        };
+                        match msg {
+                            SwfWireMsg::Hello { member, want_reply }
+                                if member.peer_id != peer_id =>
+                            {
+                                let is_new = !roster.contains_key(&member.peer_id);
+                                roster.insert(member.peer_id.clone(), (member, Instant::now()));
+                                if roster.len() > MAX_SWF_PEERS {
+                                    room_full_abort = true;
+                                    let mut st = state.lock_or_recover();
+                                    st.state = SwfConnState::Error;
+                                    st.error =
+                                        Some("Комната заполнена (максимум 4 игрока)".into());
+                                    drop(st);
+                                    crate::ui::notify_ui_repaint_if_visible();
+                                    break;
+                                }
+                                push_roster(&roster);
+                                crate::ui::notify_ui_repaint_if_visible();
+
+                                if want_reply || is_new {
+                                    let reply = SwfWireMsg::Hello {
+                                        member: make_self_member(
+                                            local_in_chase,
+                                            local_chase_ms,
+                                            local_last_chase,
+                                        ),
+                                        want_reply: false,
+                                    };
+                                    let _ = publish_msg(&mut mqtt, &reply);
+                                }
+                                if want_reply && is_host {
+                                    if let Some(ref map) = local_snapshot.map {
+                                        let _ = publish_msg(
+                                            &mut mqtt,
+                                            &SwfWireMsg::Map {
+                                                peer_id: peer_id.clone(),
+                                                data: map.clone(),
+                                            },
+                                        );
+                                    }
+                                    if let Some(ref hex) = local_snapshot.hex {
+                                        if hex.active {
+                                            let _ = publish_msg(
+                                                &mut mqtt,
+                                                &SwfWireMsg::Hex {
+                                                    peer_id: peer_id.clone(),
+                                                    data: hex.clone(),
+                                                },
+                                            );
+                                        }
+                                    }
+                                    if let Some(ref perks) = local_snapshot.perks {
+                                        let _ = publish_msg(
+                                            &mut mqtt,
+                                            &SwfWireMsg::Perks {
+                                                peer_id: peer_id.clone(),
+                                                data: perks.clone(),
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                            SwfWireMsg::Leave { peer_id: from } if from != peer_id => {
+                                if roster.remove(&from).is_some() {
+                                    push_roster(&roster);
+                                    crate::ui::notify_ui_repaint_if_visible();
+                                }
+                            }
+                            SwfWireMsg::Map { peer_id: from, data } if from != peer_id => {
+                                local_snapshot.map = Some(data.clone());
+                                let mut st = state.lock_or_recover();
+                                st.rx_count = st.rx_count.saturating_add(1);
+                                let from_nick = st.nick_for(&from);
+                                st.inbound.push(SwfInboundEvent::Map {
+                                    from_nick,
+                                    data,
+                                    from_snapshot: false,
+                                });
+                                drop(st);
+                                crate::ui::notify_ui_repaint_if_visible();
+                            }
+                            SwfWireMsg::Hex { peer_id: from, data } if from != peer_id => {
+                                local_snapshot.hex = Some(data.clone());
+                                let mut st = state.lock_or_recover();
+                                st.rx_count = st.rx_count.saturating_add(1);
+                                let from_nick = st.nick_for(&from);
+                                st.inbound.push(SwfInboundEvent::Hex {
+                                    from_nick,
+                                    data,
+                                    from_snapshot: false,
+                                });
+                                drop(st);
+                                crate::ui::notify_ui_repaint_if_visible();
+                            }
+                            SwfWireMsg::Perks { peer_id: from, data } if from != peer_id => {
+                                local_snapshot.perks = Some(data.clone());
+                                let mut st = state.lock_or_recover();
+                                st.rx_count = st.rx_count.saturating_add(1);
+                                let from_nick = st.nick_for(&from);
+                                st.inbound.push(SwfInboundEvent::Perks {
+                                    from_nick,
+                                    data,
+                                    from_snapshot: false,
+                                });
+                                drop(st);
+                                crate::ui::notify_ui_repaint_if_visible();
+                            }
+                            SwfWireMsg::Chase {
+                                peer_id: from,
+                                in_chase,
+                                elapsed_ms,
+                                last_sec,
+                            } if from != peer_id => {
+                                if let Some((m, seen)) = roster.get_mut(&from) {
+                                    m.in_chase = in_chase;
+                                    m.chase_elapsed_ms = elapsed_ms;
+                                    if last_sec.is_some() {
+                                        m.last_chase_sec = last_sec;
+                                    }
+                                    *seen = Instant::now();
+                                }
+                                let mut st = state.lock_or_recover();
+                                st.rx_count = st.rx_count.saturating_add(1);
+                                st.apply_member_chase(&from, in_chase, elapsed_ms, last_sec);
+                                st.inbound.push(SwfInboundEvent::MembersChanged);
+                                drop(st);
+                                crate::ui::notify_ui_repaint_if_visible();
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            mqtt.disconnect_clean(&room_topic, &leave_sealed);
+            if room_full_abort || stop.load(Ordering::Acquire) {
+                break;
+            }
+            {
+                let mut st = state.lock_or_recover();
+                st.state = SwfConnState::Reconnecting;
+                st.rtt_ms = None;
+                st.error = Some("Связь с облаком потеряна — переподключение…".into());
+            }
+            crate::ui::notify_ui_repaint_if_visible();
+            sleep_stoppable(&stop, backoff_ms);
+            backoff_ms = (backoff_ms * 2).min(5000);
+        }
+    });
+}

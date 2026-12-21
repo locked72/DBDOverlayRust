@@ -622,7 +622,10 @@ pub(super) fn spawn_relay_client(
                                 }
                                 break;
                             }
-                            SwfWireMsg::Join { .. } => {}
+                            SwfWireMsg::Join { .. }
+                            | SwfWireMsg::SyncReq { .. }
+                            | SwfWireMsg::Hello { .. }
+                            | SwfWireMsg::Leave { .. } => {}
                         }
                     }
                     Err(_) => break,

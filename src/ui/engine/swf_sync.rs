@@ -5,7 +5,7 @@ use super::EngineState;
 use crate::swf::{SwfHexWire, SwfInboundEvent, SwfMapWire};
 
 #[derive(Default)]
-pub(super) struct SwfSyncTracker {
+pub(in crate::ui) struct SwfSyncTracker {
     was_connected: bool,
     last_epoch: u64,
     last_pub_map_path: Option<String>,
@@ -36,31 +36,42 @@ impl SwfSyncTracker {
 
 impl EngineState {
     pub(super) fn tick_swf_sync(&mut self) {
+        self.swf_sync.tick(&self.shared, &self.egui_ctx);
+    }
+}
+
+impl SwfSyncTracker {
+    pub(in crate::ui) fn tick(
+        &mut self,
+        shared: &Arc<RwLock<SharedRuntime>>,
+        egui_ctx: &egui::Context,
+    ) {
         let (is_connected, inbound) = {
-            let s = self.shared.read_or_recover();
+            let s = shared.read_or_recover();
             (s.swf.is_connected(), s.swf.poll_inbound())
         };
 
         if !is_connected {
-            if self.swf_sync.was_connected {
-                self.swf_sync.reset_connection();
-                self.shared.write_or_recover().overlays_dirty = true;
+            if self.was_connected {
+                self.reset_connection();
+                shared.write_or_recover().overlays_dirty = true;
             }
             return;
         }
 
-        let just_connected = !self.swf_sync.was_connected;
-        self.swf_sync.was_connected = true;
+        let just_connected = !self.was_connected;
+        self.was_connected = true;
         if just_connected {
             // Seed pre-existing stale saved map so joining a lobby doesn't blast yesterday's map
             // to the whole party unless this map was actually recognized during the current match!
-            let s = self.shared.read_or_recover();
-            self.swf_sync.last_epoch = s.match_state.epoch;
+            // IMPORTANT: Acquire a single write lock (NEVER hold a read lock while calling write_or_recover!).
+            let mut s = shared.write_or_recover();
+            self.last_epoch = s.match_state.epoch;
             if !s.match_state.map_read_for_match {
-                self.swf_sync.last_pub_map_path =
+                self.last_pub_map_path =
                     s.loaded_map.as_ref().map(|m| m.file_path.clone());
             }
-            self.shared.write_or_recover().overlays_dirty = true;
+            s.overlays_dirty = true;
         }
 
         // 1. Apply all inbound SWF events from teammates.
@@ -69,7 +80,7 @@ impl EngineState {
             for ev in inbound {
                 match ev {
                     SwfInboundEvent::MembersChanged => {
-                        self.shared.write_or_recover().overlays_dirty = true;
+                        shared.write_or_recover().overlays_dirty = true;
                         needs_ui_repaint = true;
                     }
                     SwfInboundEvent::Map {
@@ -77,7 +88,7 @@ impl EngineState {
                         data,
                         from_snapshot,
                     } => {
-                        let mut s = self.shared.write_or_recover();
+                        let mut s = shared.write_or_recover();
                         if !s.cfg.swf_sync_map {
                             continue;
                         }
@@ -116,8 +127,8 @@ impl EngineState {
                                     s.match_state.hidden_by_endgame_at = None;
                                 }
                                 s.match_state.map_read_for_match = true;
-                                self.swf_sync.last_recv_map_path = Some(entry.file_path.clone());
-                                self.swf_sync.last_pub_map_path = Some(entry.file_path.clone());
+                                self.last_recv_map_path = Some(entry.file_path.clone());
+                                self.last_pub_map_path = Some(entry.file_path.clone());
                                 s.ocr_status = format!(
                                     "SWF ({from_nick}): {}",
                                     entry.display_title_for(s.cfg.ui_lang)
@@ -126,7 +137,7 @@ impl EngineState {
                                     "{from_nick} → {}",
                                     entry.overlay_title_for(s.cfg.ui_lang)
                                 );
-                                request_map(&self.shared, &mut s, entry);
+                                request_map(shared, &mut s, entry);
                                 s.overlays_dirty = true;
                                 needs_ui_repaint = true;
                             } else {
@@ -144,7 +155,7 @@ impl EngineState {
                         data,
                         from_snapshot,
                     } => {
-                        let mut s = self.shared.write_or_recover();
+                        let mut s = shared.write_or_recover();
                         if !s.cfg.swf_sync_hex || !s.cfg.pablo_hex_tracker {
                             continue;
                         }
@@ -156,7 +167,7 @@ impl EngineState {
                         }
                         if s.hex.apply_remote_hex_state(data.active, &data.names) {
                             let cur = (s.hex.is_active(), s.hex.names_snapshot());
-                            self.swf_sync.last_pub_hex = Some(cur);
+                            self.last_pub_hex = Some(cur);
                             s.swf.last_event_note = if data.active {
                                 let label = if data.names.is_empty() {
                                     "Hex".to_string()
@@ -176,7 +187,7 @@ impl EngineState {
                         data,
                         from_snapshot,
                     } => {
-                        let mut s = self.shared.write_or_recover();
+                        let mut s = shared.write_or_recover();
                         if !s.cfg.swf_sync_perks || !s.cfg.tp_enabled {
                             continue;
                         }
@@ -188,7 +199,7 @@ impl EngineState {
                         }
                         if s.tp.apply_swf_perks(&data, &from_nick) {
                             if let Some((sig, _)) = s.tp.export_swf_perks() {
-                                self.swf_sync.last_pub_perks_sig = Some(sig);
+                                self.last_pub_perks_sig = Some(sig);
                             }
                             s.swf.last_event_note = format!("{from_nick} → Perks");
                             s.overlays_dirty = true;
@@ -198,7 +209,7 @@ impl EngineState {
                 }
             }
             if needs_ui_repaint {
-                request_ui_repaint_if_visible(&self.egui_ctx);
+                request_ui_repaint_if_visible(egui_ctx);
             }
         }
 
@@ -214,7 +225,7 @@ impl EngineState {
             perks_candidate,
             chase_state,
         ) = {
-            let s = self.shared.read_or_recover();
+            let s = shared.read_or_recover();
             let map_cand = if s.cfg.swf_sync_map && s.cfg.map.enabled && !s.cfg.map_hidden {
                 s.loaded_map.as_ref().map(|m| {
                     let entry = s.map_catalog.by_file_path(&m.file_path);
@@ -272,18 +283,18 @@ impl EngineState {
             )
         };
 
-        if epoch != self.swf_sync.last_epoch {
-            self.swf_sync.last_epoch = epoch;
-            self.swf_sync.reset_match_boundary();
+        if epoch != self.last_epoch {
+            self.last_epoch = epoch;
+            self.reset_match_boundary();
         }
 
-        let s = self.shared.read_or_recover();
+        let s = shared.read_or_recover();
         if sync_map {
             if let Some((fp, wire)) = map_candidate {
-                let already_sent = self.swf_sync.last_pub_map_path.as_deref() == Some(fp.as_str());
-                let came_from_peer = self.swf_sync.last_recv_map_path.as_deref() == Some(fp.as_str());
+                let already_sent = self.last_pub_map_path.as_deref() == Some(fp.as_str());
+                let came_from_peer = self.last_recv_map_path.as_deref() == Some(fp.as_str());
                 if !already_sent && !came_from_peer {
-                    self.swf_sync.last_pub_map_path = Some(fp);
+                    self.last_pub_map_path = Some(fp);
                     s.swf.publish_map(wire);
                 }
             }
@@ -292,19 +303,19 @@ impl EngineState {
         if sync_hex {
             if let Some((active, names, strong_hud)) = hex_candidate {
                 let cur = (active, names.clone());
-                let changed = self.swf_sync.last_pub_hex.as_ref() != Some(&cur);
+                let changed = self.last_pub_hex.as_ref() != Some(&cur);
                 if changed {
                     // Never broadcast Hex clear caused by returning to Lobby while friends may still be in match!
-                    let allow_send = active || (self.swf_sync.last_pub_hex.is_some() && strong_hud);
+                    let allow_send = active || (self.last_pub_hex.is_some() && strong_hud);
                     if allow_send {
-                        self.swf_sync.last_pub_hex = Some(cur);
+                        self.last_pub_hex = Some(cur);
                         s.swf.publish_hex(SwfHexWire {
                             active,
                             names,
                             sent_ms: 0,
                         });
                     } else if !active {
-                        self.swf_sync.last_pub_hex = None;
+                        self.last_pub_hex = None;
                     }
                 }
             }
@@ -312,8 +323,8 @@ impl EngineState {
 
         if sync_perks {
             if let Some((sig, wire)) = perks_candidate {
-                if self.swf_sync.last_pub_perks_sig != Some(sig) {
-                    self.swf_sync.last_pub_perks_sig = Some(sig);
+                if self.last_pub_perks_sig != Some(sig) {
+                    self.last_pub_perks_sig = Some(sig);
                     s.swf.publish_perks(wire);
                 }
             }
@@ -322,15 +333,14 @@ impl EngineState {
         if sync_chase {
             if let Some((running, elapsed_ms, last_sec)) = chase_state {
                 let last_bits = last_sec.map(|v| (v * 10.0).round() as u64);
-                let state_changed = self.swf_sync.last_pub_chase != Some((running, last_bits));
+                let state_changed = self.last_pub_chase != Some((running, last_bits));
                 let heartbeat_due = running
                     && self
-                        .swf_sync
                         .last_chase_heartbeat
                         .is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
                 if state_changed || heartbeat_due {
-                    self.swf_sync.last_pub_chase = Some((running, last_bits));
-                    self.swf_sync.last_chase_heartbeat = running.then(Instant::now);
+                    self.last_pub_chase = Some((running, last_bits));
+                    self.last_chase_heartbeat = running.then(Instant::now);
                     s.swf.publish_chase(running, elapsed_ms, last_sec);
                 }
             }

@@ -965,6 +965,42 @@ fn swf_cross_player_perks_hex_and_map_sync_preserve_local_preferences() {
 }
 
 #[test]
+fn swf_engine_tick_never_deadlocks_on_connect_or_leave() {
+    // Regression test for the RwLock read->write self-deadlock on `just_connected` in `tick_swf_sync`!
+    // Creating a Direct host -> running `tick` -> calling `swf.leave()` -> running `tick`
+    // must complete instantaneously without blocking either the Engine or UI thread.
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cfg = Config::default();
+    let shared = Arc::new(RwLock::new(SharedRuntime::new(
+        cfg,
+        &root,
+        MapCatalog::load(&root),
+        None,
+    )));
+    let egui_ctx = egui::Context::default();
+    let mut tracker = crate::ui::engine::SwfSyncTracker::default();
+
+    // 1. Create room (transitions `is_connected`: false -> true).
+    {
+        let mut s = shared.write_or_recover();
+        let inv = s
+            .swf
+            .start_direct_host("127.0.0.1", "127.0.0.1", 0, "Host".into(), Some("NOFREE".into()))
+            .unwrap();
+        assert!(inv.contains("NOFREE"));
+    }
+    // 2. Engine tick on `just_connected` (previously self-deadlocked the RwLock!).
+    tracker.tick(&shared, &egui_ctx);
+    // 3. UI thread acquires write lock to click "Leave" (previously froze UI forever!).
+    {
+        let mut s = shared.write_or_recover();
+        s.swf.leave();
+    }
+    tracker.tick(&shared, &egui_ctx);
+    assert!(!shared.read_or_recover().swf.is_connected());
+}
+
+#[test]
 #[ignore = "renders visual UI previews when UI_PREVIEW_DIR is set"]
 fn render_visual_redesign_previews() {
     let out_dir = PathBuf::from(

@@ -8,6 +8,9 @@ mod ocr_hex;
 mod push;
 mod swf_sync;
 
+#[cfg(test)]
+pub(in crate::ui) use swf_sync::SwfSyncTracker;
+
 /// Fast (<10µs) dense strided signature + horizontal bright-band histogram for deduplicating
 /// static ROI frames before dispatching slow multi-language WinRT OCR (Endgame / Map Intro).
 /// Dense `8×4` pixel strides guarantee any appearing >=16px text line (`"THE GAME"`, `"CONTINUE"`)

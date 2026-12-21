@@ -1,3 +1,4 @@
+mod cloud;
 mod codec;
 mod direct;
 mod render;
@@ -23,6 +24,7 @@ pub use render::{render_swf_party_overlay, swf_party_default_position};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwfMode {
     Disconnected,
+    Cloud,
     DirectHost,
     DirectClient,
     Relay,
@@ -450,8 +452,118 @@ impl SwfManager {
         Ok(code)
     }
 
-    /// Smart 1-field join: accepts either a 6-char Relay code (`K7M9P2`)
-    /// or a Direct invite (`dbdswf://26.10.20.30:37420/K7M9P2`).
+    /// Creates a zero-config encrypted 6-char Cloud room (works out of the box over the internet,
+    /// like dbd-map-overlay: click Create Room -> share the 6-char code!).
+    pub fn create_cloud_room(&mut self, nick: String, custom_code: Option<String>) -> String {
+        let code = custom_code
+            .as_deref()
+            .and_then(sanitize_room_code)
+            .unwrap_or_else(generate_room_code);
+        let (host, port) = cloud::broker_for_room_code(&code);
+        let allow_failover = !code.starts_with("H-");
+        self.start_cloud_internal(
+            cloud::CloudEndpoint {
+                host: host.to_string(),
+                port,
+                use_tls: true,
+                allow_backup_failover: allow_failover,
+            },
+            code.clone(),
+            nick,
+            true,
+        );
+        code
+    }
+
+    /// Joins an existing encrypted 6-char Cloud room by code (`K7M9P2` or `H-K7M9P2`).
+    pub fn join_cloud_room(&mut self, room_code: String, nick: String) -> Result<String, String> {
+        let code = sanitize_room_code(&room_code)
+            .ok_or_else(|| "Код комнаты должен содержать 4–12 латинских букв/цифр".to_string())?;
+        let (host, port) = cloud::broker_for_room_code(&code);
+        self.start_cloud_internal(
+            cloud::CloudEndpoint {
+                host: host.to_string(),
+                port,
+                use_tls: true,
+                allow_backup_failover: false,
+            },
+            code.clone(),
+            nick,
+            false,
+        );
+        Ok(code)
+    }
+
+    #[cfg(test)]
+    pub(super) fn join_cloud_endpoint(
+        &mut self,
+        host: &str,
+        port: u16,
+        use_tls: bool,
+        room_code: String,
+        nick: String,
+        is_host: bool,
+    ) {
+        self.start_cloud_internal(
+            cloud::CloudEndpoint {
+                host: host.to_string(),
+                port,
+                use_tls,
+                allow_backup_failover: false,
+            },
+            room_code,
+            nick,
+            is_host,
+        );
+    }
+
+    fn start_cloud_internal(
+        &mut self,
+        endpoint: cloud::CloudEndpoint,
+        code: String,
+        nick: String,
+        is_host: bool,
+    ) {
+        self.leave();
+        let peer_id = generate_peer_id();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (out_tx, out_rx) = mpsc::sync_channel::<SwfWireMsg>(64);
+        {
+            let mut st = self.state.lock_or_recover();
+            st.mode = SwfMode::Cloud;
+            st.state = SwfConnState::Connecting;
+            st.room_code = code.clone();
+            st.peer_id = peer_id.clone();
+            st.invite_text = code.clone();
+            st.error = None;
+        }
+        cloud::spawn_cloud_room(
+            endpoint,
+            code,
+            peer_id.clone(),
+            nick,
+            is_host,
+            Arc::clone(&stop),
+            out_rx,
+            Arc::clone(&self.state),
+        );
+        self.stop = Some(stop);
+        self.out_tx = Some(out_tx);
+        self.peer_id = peer_id;
+    }
+
+    /// 1-click room creation: uses custom Relay URL if configured, otherwise zero-config Cloud room!
+    pub fn create_room(&mut self, relay_url: &str, nick: String) -> Result<String, String> {
+        if relay_url.trim().is_empty() {
+            Ok(self.create_cloud_room(nick, None))
+        } else {
+            let code = generate_room_code();
+            self.join_relay(relay_url.to_string(), code, nick)
+        }
+    }
+
+    /// Smart 1-field join: accepts a 6-char room code (`K7M9P2` -> Cloud or custom Relay)
+    /// or an optional Direct invite (`dbdswf://IP:PORT/CODE`).
     pub fn join_auto(
         &mut self,
         raw_input: &str,
@@ -464,8 +576,13 @@ impl SwfManager {
                 Ok(SwfMode::DirectClient)
             }
             InviteTarget::RelayCode(code) => {
-                self.join_relay(relay_url.to_string(), code, nick)?;
-                Ok(SwfMode::Relay)
+                if relay_url.trim().is_empty() {
+                    self.join_cloud_room(code, nick)?;
+                    Ok(SwfMode::Cloud)
+                } else {
+                    self.join_relay(relay_url.to_string(), code, nick)?;
+                    Ok(SwfMode::Relay)
+                }
             }
         }
     }

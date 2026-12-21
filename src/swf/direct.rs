@@ -739,7 +739,10 @@ pub(super) fn spawn_direct_client(
                                 }
                                 break;
                             }
-                            SwfWireMsg::Join { .. } => {}
+                            SwfWireMsg::Join { .. }
+                            | SwfWireMsg::SyncReq { .. }
+                            | SwfWireMsg::Hello { .. }
+                            | SwfWireMsg::Leave { .. } => {}
                         }
                     }
                     Ok(None) => break,
