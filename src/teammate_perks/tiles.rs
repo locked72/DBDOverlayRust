@@ -1,5 +1,31 @@
 use super::*;
 
+#[inline(always)]
+fn bgr_sv_fast(b: u8, g: u8, r: u8) -> (u8, u8) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let diff = max - min;
+    if max == 0 || diff == 0 {
+        return (0, max);
+    }
+    let s = ((u32::from(diff) * 255) / u32::from(max)) as u8;
+    (s, max)
+}
+
+#[inline(always)]
+fn bgr_hue_cv_from_extrema(b: u8, g: u8, r: u8, max: u8, diff: u8) -> u8 {
+    let d = diff as f32;
+    let h_deg = if max == r {
+        60.0 * ((g as f32 - b as f32) / d)
+    } else if max == g {
+        60.0 * (2.0 + (b as f32 - r as f32) / d)
+    } else {
+        60.0 * (4.0 + (r as f32 - g as f32) / d)
+    };
+    let h_deg = if h_deg < 0.0 { h_deg + 360.0 } else { h_deg };
+    ((h_deg * 0.5).round() as i32).clamp(0, 179) as u8
+}
+
 pub(super) fn band_colours_excluding_portrait(
     frame: &Frame,
     x: i32,
@@ -30,21 +56,30 @@ pub(super) fn band_colours_excluding_portrait(
             let (b, g, r) = (row[off], row[off + 1], row[off + 2]);
             let max_c = b.max(g).max(r);
             total += 1;
-            // Fast integer prefilter: all four classes require V >= 24; pure grays skip float HSV entirely.
+            // Fast integer prefilter: all four classes require V >= 24; pure grays skip Hue entirely.
             if max_c < 24 {
                 continue;
             }
             let min_c = b.min(g).min(r);
-            if max_c == min_c {
+            let diff = max_c - min_c;
+            if diff == 0 {
                 slate += u32::from(max_c >= 26 && max_c <= 168);
                 continue;
             }
-            let (hh, ss, vv) = bgr_to_hsv_cv(b, g, r);
-            // ReShade-resilient ceilings: Vibrance/Curves/LiftGammaGain raise Tab band S & V above stock!
-            blue += u32::from((76..=124).contains(&hh) && (14..=148).contains(&ss) && (24..=158).contains(&vv));
-            gold += u32::from((6..=42).contains(&hh) && ss >= 34 && vv >= 48);
-            red += u32::from(!(8..=172).contains(&hh) && ss > 145 && vv > 60);
+            let ss = ((u32::from(diff) * 255) / u32::from(max_c)) as u8;
+            let vv = max_c;
             slate += u32::from(ss <= 95 && (26..=168).contains(&vv));
+            let maybe_blue = (14..=148).contains(&ss) && (24..=158).contains(&vv);
+            let maybe_gold = ss >= 34 && vv >= 48;
+            let maybe_red = ss > 145 && vv > 60;
+            if !maybe_blue && !maybe_gold && !maybe_red {
+                continue;
+            }
+            let hh = bgr_hue_cv_from_extrema(b, g, r, max_c, diff);
+            // ReShade-resilient ceilings: Vibrance/Curves/LiftGammaGain raise Tab band S & V above stock!
+            blue += u32::from(maybe_blue && (76..=124).contains(&hh));
+            gold += u32::from(maybe_gold && (6..=42).contains(&hh));
+            red += u32::from(maybe_red && !(8..=172).contains(&hh));
         }
     }
     let total = total.max(1);
@@ -58,36 +93,49 @@ pub(super) fn band_colours_excluding_portrait(
 
 /// Symmetric 4-quadrant diamond border alignment score so Tier-3 white ticks (`III`) never bias centering.
 pub(super) fn perk_center_symmetry_score(frame: &Frame, cx: i32, cy: i32, half: i32) -> f32 {
+    if !frame.is_valid() {
+        return f32::NEG_INFINITY;
+    }
     let ext = ((half as f32 * 1.18).ceil() as i32).max(half + 4).max(12);
-    let crop = frame.crop(cx - ext, cy - ext, ext * 2, ext * 2);
-    if !crop.is_valid() || crop.width != (ext * 2) as u32 || crop.height != (ext * 2) as u32 {
+    let x0 = cx - ext;
+    let y0 = cy - ext;
+    let side = ext * 2;
+    if x0 < 0 || y0 < 0 || x0 + side > frame.width as i32 || y0 + side > frame.height as i32 {
         return f32::NEG_INFINITY;
     }
     let c = ext as f32;
     let h = half as f32;
+    let in_lo = h * 0.58;
+    let in_hi = h * 0.84;
+    let out_lo = h * 0.96;
+    let out_hi = h * 1.15;
     let mut in_sum = [0.0f32; 4];
     let mut in_cnt = [0u32; 4];
     let mut out_sum = [0.0f32; 4];
     let mut out_cnt = [0u32; 4];
     let step = (((half + 6) / 18).max(1)) as usize;
-    for y in (0..crop.height).step_by(step) {
+    let side_u = side as usize;
+    let x0_u = x0 as usize;
+    for y in (0..side_u).step_by(step) {
         let dy = y as f32 + 0.5 - c;
-        for x in (0..crop.width).step_by(step) {
+        let ay = dy.abs();
+        let q_y = usize::from(dy >= 0.0) << 1;
+        let row = frame.row_bytes((y0 + y as i32) as u32);
+        for x in (0..side_u).step_by(step) {
             let dx = x as f32 + 0.5 - c;
-            let d = dx.abs() + dy.abs();
-            let q = (usize::from(dy >= 0.0) << 1) | usize::from(dx >= 0.0);
-            if (h * 0.58..=h * 0.84).contains(&d) {
-                let (b, g, r) = crop.pixel_bgr(x, y);
-                let (_, s, v) = bgr_to_hsv_cv(b, g, r);
+            let d = dx.abs() + ay;
+            if d >= in_lo && d <= in_hi {
+                let off = (x0_u + x) * 4;
+                let (s, v) = bgr_sv_fast(row[off], row[off + 1], row[off + 2]);
+                let q = q_y | usize::from(dx >= 0.0);
                 // Weight colored rarity fill rather than white `III` ticks so all 4 edges balance evenly!
-                let rarity_energy = (s as f32 * 0.65) + (v.min(180) as f32 * 0.35);
-                in_sum[q] += rarity_energy;
+                in_sum[q] += (s as f32 * 0.65) + (v.min(180) as f32 * 0.35);
                 in_cnt[q] += 1;
-            } else if (h * 0.96..=h * 1.15).contains(&d) {
-                let (b, g, r) = crop.pixel_bgr(x, y);
-                let (_, s, v) = bgr_to_hsv_cv(b, g, r);
-                let outer_energy = (s as f32 * 0.65) + (v as f32 * 0.35);
-                out_sum[q] += outer_energy;
+            } else if d >= out_lo && d <= out_hi {
+                let off = (x0_u + x) * 4;
+                let (s, v) = bgr_sv_fast(row[off], row[off + 1], row[off + 2]);
+                let q = q_y | usize::from(dx >= 0.0);
+                out_sum[q] += (s as f32 * 0.65) + (v as f32 * 0.35);
                 out_cnt[q] += 1;
             }
         }
@@ -117,12 +165,20 @@ pub fn perk_diamond_score(frame: &Frame, cx: i32, cy: i32, half: i32) -> f32 {
 }
 
 pub(super) fn perk_diamond_score_step(frame: &Frame, cx: i32, cy: i32, half: i32, min_step: usize) -> f32 {
-    let crop = frame.crop(cx - half, cy - half, half * 2, half * 2);
-    if !crop.is_valid() || crop.width < 12 || crop.height < 12 {
+    if !frame.is_valid() || half <= 0 {
         return 0.0;
     }
-    let w = crop.width as f32;
-    let h = crop.height as f32;
+    let x0 = (cx - half).clamp(0, frame.width as i32);
+    let y0 = (cy - half).clamp(0, frame.height as i32);
+    let x1 = (cx + half).clamp(0, frame.width as i32);
+    let y1 = (cy + half).clamp(0, frame.height as i32);
+    let cw = (x1 - x0) as usize;
+    let ch = (y1 - y0) as usize;
+    if cw < 12 || ch < 12 {
+        return 0.0;
+    }
+    let w = cw as f32;
+    let h = ch as f32;
     let hw = w * 0.5;
     let hh = h * 0.5;
     let inner_lim = w.min(h) * 0.36;
@@ -141,12 +197,24 @@ pub(super) fn perk_diamond_score_step(frame: &Frame, cx: i32, cy: i32, half: i32
 
     // Adaptive subsampling keeps 1080p bit-exact (step=1) while accelerating 1440p/4K and Stage 1 coarse search!
     let step = (((half + 6) / 24).max(min_step as i32)) as usize;
-    for y in (0..crop.height).step_by(step) {
-        for x in (0..crop.width).step_by(step) {
-            let d = (x as f32 + 0.5 - hw).abs() + (y as f32 + 0.5 - hh).abs();
+    let x0_u = x0 as usize;
+    for y in (0..ch).step_by(step) {
+        let ay = (y as f32 + 0.5 - hh).abs();
+        let row = frame.row_bytes((y0 + y as i32) as u32);
+        for x in (0..cw).step_by(step) {
+            let d = (x as f32 + 0.5 - hw).abs() + ay;
             if d <= inner_lim {
-                let (b, g, r) = crop.pixel_bgr(x, y);
-                let (hue, sat, val) = bgr_to_hsv_cv(b, g, r);
+                let off = (x0_u + x) * 4;
+                let (b, g, r) = (row[off], row[off + 1], row[off + 2]);
+                let max_c = r.max(g).max(b);
+                let min_c = r.min(g).min(b);
+                let diff = max_c - min_c;
+                let val = max_c;
+                let sat = if max_c == 0 || diff == 0 {
+                    0
+                } else {
+                    ((u32::from(diff) * 255) / u32::from(max_c)) as u8
+                };
                 inner_cnt += 1;
                 let luma = 0.114 * b as f64 + 0.587 * g as f64 + 0.299 * r as f64;
                 luma_sum += luma;
@@ -160,10 +228,11 @@ pub(super) fn perk_diamond_score_step(frame: &Frame, cx: i32, cy: i32, half: i32
                         dim_white_px += 1;
                     }
                     if sat >= 46 && val >= 38 {
+                        // Compute Hue lazily ONLY on chromatic pixels (skips white/gray/dark pixels!).
+                        let hue = bgr_hue_cv_from_extrema(b, g, r, max_c, diff);
                         // Valid DBD perk rarity hues: Tier 1 yellow/amber, Tier 2 green, blue, Tier 3 purple
                         // (closes hue == 39 gap while preserving red notification rejection at hue <= 11 or >= 166)
-                        let is_perk_hue = (14..=165).contains(&hue);
-                        if is_perk_hue {
+                        if (14..=165).contains(&hue) {
                             rarity_px += 1;
                         } else if !(12..=165).contains(&hue) && sat >= 110 {
                             red_px += 1;
@@ -171,9 +240,9 @@ pub(super) fn perk_diamond_score_step(frame: &Frame, cx: i32, cy: i32, half: i32
                     }
                 }
             } else if d >= outer_lim {
-                let (b, g, r) = crop.pixel_bgr(x, y);
+                let off = (x0_u + x) * 4;
                 corner_cnt += 1;
-                corner_v_sum += b.max(g).max(r) as f64;
+                corner_v_sum += row[off].max(row[off + 1]).max(row[off + 2]) as f64;
             }
         }
     }

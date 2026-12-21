@@ -272,7 +272,11 @@ where
                         }
                         let pref = &s.cfg.map_creator;
                         let allowed = &s.cfg.map_autodetect_creators;
-                        let primary = s.map_catalog.match_ocr_filtered(&lines, pref, allowed).cloned();
+                        let primary = s
+                            .map_catalog
+                            .match_ocr_filtered(&lines, pref, allowed)
+                            .or_else(|| s.map_catalog.match_intro_realm(&lines, pref, allowed))
+                            .cloned();
                         (pref.clone(), allowed.clone(), primary)
                     };
                     let fallback_lines = if primary.is_none() {
@@ -285,7 +289,7 @@ where
                         } else {
                             Frame::empty()
                         };
-                        if intro.is_valid() {
+                        if intro.is_valid() && crate::map_overlay::boosted_frame_has_ink(&intro) {
                             recognize.recognize(&intro, lang_mode)
                         } else {
                             Vec::new()

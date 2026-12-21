@@ -691,26 +691,37 @@ fn known_title_raw(cleaned: &str) -> Option<&'static str> {
 /// Matches ONLY if `prefix` uniquely identifies 1 single perk out of all 23 Hex perks!
 fn unique_hex_prefix_match(cleaned: &str) -> Option<&'static str> {
     let key = hex_fold(cleaned);
-    let compact = cyrillic_to_latin_homoglyphs(&key).replace(' ', "");
-    if compact.chars().count() < 4 {
+    let key_compact = key.replace(' ', "");
+    if key_compact.chars().count() < 4 {
         return None;
     }
+    let lat_compact = cyrillic_to_latin_homoglyphs(&key).replace(' ', "");
+    let cyr_compact = latin_to_cyrillic_homoglyphs(&key).replace(' ', "");
+    let cands = [key_compact.as_str(), lat_compact.as_str(), cyr_compact.as_str()];
     let mut found: Option<&'static str> = None;
     for entry in folded_hex_aliases() {
-        if entry.is_cjk || entry.compact.chars().count() < 6 {
+        if entry.is_cjk {
             continue;
         }
-        // Check exact prefix match (e.g. `"pent"` -> `"pentimento"`, `"haunted"` -> `"hauntedground"`)
-        let prefix_len = compact.chars().count().min(entry.compact.chars().count());
-        if prefix_len < 4 {
+        let entry_chars = entry.compact.chars().count();
+        if entry_chars < 6 {
             continue;
         }
-        let target_prefix: String = entry.compact.chars().take(prefix_len).collect();
-        let ok = if prefix_len >= 5 {
-            compact == target_prefix || levenshtein_small(&compact, &target_prefix) <= 1
-        } else {
-            compact == target_prefix
-        };
+        // Check exact/tight prefix match across raw, Latin-homoglyph, and Cyrillic-homoglyph forms
+        // (e.g. `"pent"` -> `"pentimento"`, `"благово"` -> `"благоволениекрови"`).
+        let ok = cands.iter().any(|&cand| {
+            let cand_chars = cand.chars().count();
+            let prefix_len = cand_chars.min(entry_chars);
+            if prefix_len < 4 {
+                return false;
+            }
+            let target_prefix: String = entry.compact.chars().take(prefix_len).collect();
+            if prefix_len >= 5 {
+                cand == target_prefix || levenshtein_small(cand, &target_prefix) <= 1
+            } else {
+                cand == target_prefix
+            }
+        });
         if ok {
             match found {
                 None => found = Some(entry.canonical),

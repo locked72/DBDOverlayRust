@@ -56,6 +56,14 @@ pub(super) fn spawn_hex_worker(
                 empty_white_ocr_streak = 0;
                 last_notice_sig = None;
             }
+            let cur_reload = shared.read_or_recover().ocr_reload_gen;
+            if cur_reload != seen_ocr_reload_gen {
+                seen_ocr_reload_gen = cur_reload;
+                ocr = None;
+                last_notice_sig = None;
+                last_notice_read = None;
+                empty_white_ocr_streak = 0;
+            }
             last_frame = Some((revision, frame.captured_at));
             // Mask out our own visible `HexTracker` overlay (OBS-visible mode) so we never self-read
             // our own rendered Hex list or trigger false toast signatures on our own UI!
@@ -164,45 +172,46 @@ pub(super) fn spawn_hex_worker(
                     last_notice_sig = notice_sig;
                     // `ru_en = false` enables ALL installed Windows OCR languages (RU & EN checked first
                     // with immediate early-exit once a Hex name resolves, falling back to DE/FR/ES/JA/KO/ZH/TH!).
-                    let cur_reload = shared.read_or_recover().ocr_reload_gen;
-                    if cur_reload != seen_ocr_reload_gen {
-                        seen_ocr_reload_gen = cur_reload;
-                        ocr = None;
-                    }
                     let ocr_eng = ocr.get_or_insert_with(WinOcr::new);
                     // Keep Pass 2 (raw BGRA) active whenever `has_crimson_accent` is true so bright
                     // maps (Ormond/Eyrie/Dead Sands) never drop a crimson Hex toast if Pass 1 mask is empty!
                     let mask_only = !visible && !needs_name && !has_crimson_accent;
-                    let mut lines = ocr_eng.recognize_positioned_until_opt(
+                    let lines = ocr_eng.recognize_positioned_until_opt(
                         roi,
                         false,
                         false,
                         mask_only,
                         |page| crate::hex_tracker::HexTracker::page_resolves_hex_name(signal, page),
                     );
-                    let mut applied = {
+                    let (mut applied, hex_has_names) = {
                         let mut s = shared.write_or_recover();
-                        if current(&s) && frame.captured_at.elapsed() <= Duration::from_millis(2400) {
+                        let app = if current(&s) && frame.captured_at.elapsed() <= Duration::from_millis(2400) {
                             s.hex.apply_ocr_lines(signal, &lines)
                         } else {
                             false
-                        }
+                        };
+                        (app, s.hex.has_names())
                     };
                     // Stage 2 bright-background fallback (Rotten Fields hay, sunlit grass, Ormond snow):
-                    // ONLY runs if Stage 1 did not add a Hex name AND either a status header was seen
-                    // or the Cursed icon is active while unnamed!
+                    // ONLY runs if Stage 1 did not add a Hex name AND either an unresolved status header
+                    // was seen or the Cursed icon is visible while still unnamed!
                     if !applied && frame.captured_at.elapsed() <= Duration::from_millis(2000) {
-                        let still_needs = needs_name || visible;
-                        let crops = crate::hex_tracker::hex_toast_fallback_crops(roi, &lines, still_needs);
+                        let still_needs = needs_name || (visible && !hex_has_names);
+                        let crops = crate::hex_tracker::hex_toast_fallback_crops_for_engine(
+                            roi,
+                            &lines,
+                            still_needs,
+                            ocr_eng.is_using_builtin(),
+                        );
                         for crop in crops {
                             if frame.captured_at.elapsed() > Duration::from_millis(2300) {
                                 break;
                             }
-                            lines = ocr_eng.recognize_positioned_until(&crop, false, |page| {
+                            let crop_lines = ocr_eng.recognize_prepared_positioned_until(&crop, false, |page| {
                                 crate::hex_tracker::HexTracker::page_resolves_hex_name(signal, page)
                             });
                             let mut s = shared.write_or_recover();
-                            if current(&s) && s.hex.apply_ocr_lines(signal, &lines) {
+                            if current(&s) && s.hex.merge_fallback_ocr_lines(signal, &crop_lines) {
                                 applied = true;
                                 break;
                             }

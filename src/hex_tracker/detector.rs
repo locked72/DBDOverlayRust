@@ -1,7 +1,10 @@
 use crate::capture::Frame;
-use crate::vision::{connected_components, match_template_ncc, resize_bgra, GrayImage, NccTemplate};
+use crate::vision::{
+    connected_components_into, match_template_ncc_with_scratch, resize_bgra, resize_bgra_into,
+    ConnectedComp, GrayImage, GrayIntegral, NccTemplate,
+};
 
-use super::aliases::is_hex_status_header;
+use super::aliases::{adjacent_ocr_line, is_hex_status_header, parse_reveal};
 
 pub fn hex_strip_width(client_width: i32, client_height: i32) -> i32 {
     // Wide enough for long localized Hex names (e.g. "ПОРЧА: НИКОМУ НЕ СКРЫТЬСЯ ОТ СМЕРТИ",
@@ -98,26 +101,39 @@ fn enhance_hex_toast_for_ocr(crop: &Frame, scale: u32) -> Frame {
     Frame::from_bgra_at(up.width, up.height, bgra, up.origin_x, up.origin_y, up.captured_at)
 }
 
-/// Produces targeted high-contrast upscaled fallback crops ONLY when raw WinRT OCR saw a Hex status
-/// header without resolving its perk subtitle (or when the Cursed icon is active and still unnamed).
-pub fn hex_toast_fallback_crops(
+/// Engine-aware variant of `hex_toast_fallback_crops`: skips headers whose adjacent line already
+/// resolved a Hex name, and avoids 3× upscaling into Built-in PaddleOCR (whose DBNet downscales
+/// huge crops back down).
+pub fn hex_toast_fallback_crops_for_engine(
     roi: &Frame,
     pages: &[Vec<crate::vision::OcrLine>],
     needs_name: bool,
+    using_builtin: bool,
 ) -> Vec<Frame> {
     if !roi.is_valid() || roi.width < 32 || roi.height < 32 {
         return Vec::new();
     }
     let mut header_bands: Vec<(f32, f32, f32)> = Vec::new();
     for page in pages {
-        for line in page {
-            if is_hex_status_header(&line.text) {
-                let (x1, y1, x2, y2) = line.bounds;
-                let h = (y2 - y1).max(14.0);
-                // Deduplicate the same header across multi-language OCR pages.
-                if !header_bands.iter().any(|&(_, py, _)| (py - y1).abs() <= h * 0.8) {
-                    header_bands.push((x2.max(x1 + 60.0), y1, h));
-                }
+        for (i, line) in page.iter().enumerate() {
+            if !is_hex_status_header(&line.text) {
+                continue;
+            }
+            let next = page
+                .iter()
+                .enumerate()
+                .filter(|&(j, cand)| j != i && adjacent_ocr_line(line, cand))
+                .min_by(|(_, a), (_, b)| a.bounds.1.total_cmp(&b.bounds.1))
+                .map(|(_, cand)| cand.text.as_str());
+            // Already resolved in Stage 1 -> no need to re-OCR this toast band.
+            if parse_reveal(&line.text, next).is_some() {
+                continue;
+            }
+            let (x1, y1, x2, y2) = line.bounds;
+            let h = (y2 - y1).max(14.0);
+            // Deduplicate the same header across multi-language OCR pages.
+            if !header_bands.iter().any(|&(_, py, _)| (py - y1).abs() <= h * 0.8) {
+                header_bands.push((x2.max(x1 + 60.0), y1, h));
             }
         }
     }
@@ -127,14 +143,20 @@ pub fn hex_toast_fallback_crops(
         let cy1 = (y1 + h * 3.4).ceil().min(roi.height as f32) as i32;
         let cw = (x2 + 28.0).ceil().min(roi.width as f32).max(64.0) as i32;
         let sub = roi.crop(0, cy0, cw, (cy1 - cy0).max(16));
-        let enh = enhance_hex_toast_for_ocr(&sub, 3);
+        let scale = if using_builtin {
+            if sub.height < 64 { 2 } else { 1 }
+        } else {
+            3
+        };
+        let enh = enhance_hex_toast_for_ocr(&sub, scale);
         if enh.is_valid() {
             crops.push(enh);
         }
     }
     if crops.is_empty() && needs_name {
         let sub = roi.crop(0, 0, roi.width as i32, ((roi.height as i32) * 65 / 100).max(32));
-        let enh = enhance_hex_toast_for_ocr(&sub, 2);
+        let scale = if using_builtin { 1 } else { 2 };
+        let enh = enhance_hex_toast_for_ocr(&sub, scale);
         if enh.is_valid() {
             crops.push(enh);
         }
@@ -144,10 +166,16 @@ pub fn hex_toast_fallback_crops(
 
 #[derive(Default)]
 struct HexScratch {
+    scaled_bgra: Vec<u8>,
     gray_min: GrayImage,
     gray_luma: GrayImage,
     bits: Vec<u8>,
     mask: Vec<u8>,
+    cc_visited: Vec<bool>,
+    cc_stack: Vec<(usize, usize)>,
+    cc_comps: Vec<ConnectedComp>,
+    patch_scratch: GrayImage,
+    ncc_integral: GrayIntegral,
 }
 
 pub struct HexDetector {
@@ -230,21 +258,18 @@ impl HexDetector {
         if quick_crimson < quick_min {
             return false;
         }
-        let scaled_owned;
-        let scaled: &Frame = if (factor - 1.0).abs() <= 0.015 {
-            &area
-        } else {
-            scaled_owned = resize_bgra(
-                &area,
-                ((icon_w as f32 * factor).round() as u32).max(1),
-                ((area.height as f32 * factor).round() as u32).max(1),
-            );
-            &scaled_owned
-        };
-        let sw = scaled.width;
-        let sh = scaled.height;
-        let n_px = (sw * sh) as usize;
         let mut scratch = self.scratch.borrow_mut();
+        let (sw, sh, use_scaled_buf) = if (factor - 1.0).abs() <= 0.015 {
+            (area.width, area.height, false)
+        } else {
+            let tw = ((icon_w as f32 * factor).round() as u32).max(1);
+            let th = ((area.height as f32 * factor).round() as u32).max(1);
+            if !resize_bgra_into(&area, tw, th, &mut scratch.scaled_bgra) {
+                return false;
+            }
+            (tw, th, true)
+        };
+        let n_px = (sw * sh) as usize;
         scratch.gray_min.width = sw;
         scratch.gray_min.height = sh;
         scratch.gray_min.data.resize(n_px, 0);
@@ -253,7 +278,18 @@ impl HexDetector {
         scratch.gray_luma.data.resize(n_px, 0);
         scratch.bits.resize(n_px, 0);
         scratch.mask.resize(n_px, 0);
-        let HexScratch { gray_min, gray_luma, bits, mask } = &mut *scratch;
+        let HexScratch {
+            scaled_bgra,
+            gray_min,
+            gray_luma,
+            bits,
+            mask,
+            cc_visited,
+            cc_stack,
+            cc_comps,
+            patch_scratch,
+            ncc_integral,
+        } = &mut *scratch;
 
         // Single-pass pixel prep: compute gray_min, gray_luma, and all 4 red-mask predicates as
         // bitflags in ONE pass (zero redundant full-strip loops!) while filling Pass 1 `mask`.
@@ -267,12 +303,7 @@ impl HexDetector {
         let mut strict_hits = 0u32;
         let mut burgundy_diff_crimson = false;
         let mut strict_diff_crimson = false;
-        for (i, pixel) in scaled
-            .rows()
-            .flat_map(|row| row.chunks_exact(4))
-            .enumerate()
-        {
-            let (b, g, r) = (pixel[0], pixel[1], pixel[2]);
+        let mut prep_pixel = |i: usize, b: u8, g: u8, r: u8| {
             gray_min.data[i] = r.min(g).min(b);
             gray_luma.data[i] =
                 ((u16::from(b) * 29 + u16::from(g) * 150 + u16::from(r) * 77) >> 8) as u8;
@@ -283,7 +314,7 @@ impl HexDetector {
             mask[i] = u8::from(std_hit);
             if !std_hit {
                 bits[i] = 0;
-                continue;
+                return;
             }
             std_hits += 1;
             let mut flags = BIT_STD;
@@ -294,7 +325,10 @@ impl HexDetector {
                 flags |= BIT_CRIMSON;
                 crimson_hits += 1;
             }
-            let is_burgundy = r >= 42 && diff >= 22 && u32::from(diff) * 100 >= u32::from(r) * 32 && g <= b.saturating_add(10);
+            let is_burgundy = r >= 42
+                && diff >= 22
+                && u32::from(diff) * 100 >= u32::from(r) * 32
+                && g <= b.saturating_add(10);
             if is_burgundy {
                 flags |= BIT_BURGUNDY;
                 burgundy_hits += 1;
@@ -311,6 +345,15 @@ impl HexDetector {
                 strict_diff_crimson = true;
             }
             bits[i] = flags;
+        };
+        if use_scaled_buf {
+            for (i, pixel) in scaled_bgra.chunks_exact(4).enumerate() {
+                prep_pixel(i, pixel[0], pixel[1], pixel[2]);
+            }
+        } else {
+            for (i, pixel) in area.rows().flat_map(|row| row.chunks_exact(4)).enumerate() {
+                prep_pixel(i, pixel[0], pixel[1], pixel[2]);
+            }
         }
 
         if std_hits < 20 {
@@ -318,104 +361,126 @@ impl HexDetector {
         }
 
         let templates = &self.templates;
+        let luma_patch_has_contrast = |luma: &GrayImage, px0: i32, py0: i32, pw: i32, ph: i32| -> bool {
+            if pw <= 0 || ph <= 0 || luma.width == 0 || luma.height == 0 {
+                return false;
+            }
+            let x0 = px0.clamp(0, luma.width as i32) as usize;
+            let y0 = py0.clamp(0, luma.height as i32) as usize;
+            let x1 = px0.saturating_add(pw).clamp(0, luma.width as i32) as usize;
+            let y1 = py0.saturating_add(ph).clamp(0, luma.height as i32) as usize;
+            if x1 <= x0 || y1 <= y0 {
+                return false;
+            }
+            let lw = luma.width as usize;
+            let total = (x1 - x0) * (y1 - y0);
+            let mut dark_cnt = 0usize;
+            let mut min_l = 255u8;
+            let mut max_l = 0u8;
+            for yy in y0..y1 {
+                let row = &luma.data[yy * lw + x0..yy * lw + x1];
+                for &v in row {
+                    if v < 95 {
+                        dark_cnt += 1;
+                    }
+                    min_l = min_l.min(v);
+                    max_l = max_l.max(v);
+                }
+            }
+            dark_cnt * 100 >= total * 30 && max_l.saturating_sub(min_l) >= 85
+        };
         let mut saw_oversized_red = false;
-        let check_mask_dual = |mask: &[u8],
-                               gray_a: &GrayImage,
-                               luma: &GrayImage,
-                               white_cut_a: u8,
-                               ncc_cut_a: f32,
-                               also_check_luma: bool,
-                               oversized_flag: &mut bool|
+        let mut check_mask_dual = |mask: &[u8],
+                                   gray_a: &GrayImage,
+                                   luma: &GrayImage,
+                                   white_cut_a: u8,
+                                   ncc_cut_a: f32,
+                                   also_check_luma: bool,
+                                   oversized_flag: &mut bool|
          -> bool {
             let sw = gray_a.width as usize;
-            connected_components(mask, gray_a.width, gray_a.height)
-                .into_iter()
-                .any(|c| {
-                    let (cw, ch) = (c.width() as i32, c.height() as i32);
-                    if cw > 46 || ch > 46 {
-                        *oversized_flag = true;
-                    }
-                    if !(16..=46).contains(&cw)
-                        || !(16..=46).contains(&ch)
-                        || cw * 3 < ch * 2
-                        || ch * 3 < cw * 2
-                    {
-                        return false;
-                    }
-                    // Validate hollow 4-quadrant circular ring geometry (rejects solid red blobs,
-                    // partial crescent fills on `REPAIRS +407` / `COOP ACTION +363`, digits, and world edges!).
-                    let bbox_area = (cw * ch).max(1) as f32;
-                    let fill = c.area as f32 / bbox_area;
-                    if !(0.15..=0.62).contains(&fill) {
-                        return false;
-                    }
-                    let mid_x = (c.min_x + c.max_x) / 2;
-                    let mid_y = (c.min_y + c.max_y) / 2;
-                    let rx = (cw as f32 * 0.5).max(4.0);
-                    let ry = (ch as f32 * 0.5).max(4.0);
-                    let mut center_tot = 0u32;
-                    let mut center_red = 0u32;
-                    let mut quad = [0u32; 4]; // top, bottom, left, right arcs
-                    for yy in c.min_y..=c.max_y {
-                        let ny = (yy as f32 - mid_y as f32) / ry;
-                        for xx in c.min_x..=c.max_x {
-                            let nx = (xx as f32 - mid_x as f32) / rx;
-                            let r2 = nx * nx + ny * ny;
-                            let is_red = mask[yy as usize * sw + xx as usize] != 0;
-                            if r2 <= 0.36 * 0.36 {
-                                center_tot += 1;
-                                if is_red {
-                                    center_red += 1;
-                                }
-                            } else if is_red && r2 >= 0.45 * 0.45 {
-                                if ny.abs() >= nx.abs() {
-                                    if ny < 0.0 { quad[0] += 1; } else { quad[1] += 1; }
-                                } else if nx < 0.0 {
-                                    quad[2] += 1;
-                                } else {
-                                    quad[3] += 1;
-                                }
+            connected_components_into(mask, gray_a.width, gray_a.height, cc_visited, cc_stack, cc_comps);
+            cc_comps.iter().any(|c| {
+                let (cw, ch) = (c.width() as i32, c.height() as i32);
+                if cw > 46 || ch > 46 {
+                    *oversized_flag = true;
+                }
+                if !(16..=46).contains(&cw)
+                    || !(16..=46).contains(&ch)
+                    || cw * 3 < ch * 2
+                    || ch * 3 < cw * 2
+                {
+                    return false;
+                }
+                // Validate hollow 4-quadrant circular ring geometry (rejects solid red blobs,
+                // partial crescent fills on `REPAIRS +407` / `COOP ACTION +363`, digits, and world edges!).
+                let bbox_area = (cw * ch).max(1) as f32;
+                let fill = c.area as f32 / bbox_area;
+                if !(0.15..=0.62).contains(&fill) {
+                    return false;
+                }
+                let mid_x = (c.min_x + c.max_x) / 2;
+                let mid_y = (c.min_y + c.max_y) / 2;
+                let rx = (cw as f32 * 0.5).max(4.0);
+                let ry = (ch as f32 * 0.5).max(4.0);
+                let mut center_tot = 0u32;
+                let mut center_red = 0u32;
+                let mut quad = [0u32; 4]; // top, bottom, left, right arcs
+                for yy in c.min_y..=c.max_y {
+                    let ny = (yy as f32 - mid_y as f32) / ry;
+                    for xx in c.min_x..=c.max_x {
+                        let nx = (xx as f32 - mid_x as f32) / rx;
+                        let r2 = nx * nx + ny * ny;
+                        let is_red = mask[yy as usize * sw + xx as usize] != 0;
+                        if r2 <= 0.36 * 0.36 {
+                            center_tot += 1;
+                            if is_red {
+                                center_red += 1;
+                            }
+                        } else if is_red && r2 >= 0.45 * 0.45 {
+                            if ny.abs() >= nx.abs() {
+                                if ny < 0.0 { quad[0] += 1; } else { quad[1] += 1; }
+                            } else if nx < 0.0 {
+                                quad[2] += 1;
+                            } else {
+                                quad[3] += 1;
                             }
                         }
                     }
-                    if center_tot > 0 && center_red * 100 > center_tot * 18 {
-                        return false;
-                    }
-                    if quad.iter().any(|&q| q < 2) {
-                        return false;
-                    }
+                }
+                if center_tot > 0 && center_red * 100 > center_tot * 18 {
+                    return false;
+                }
+                if quad.iter().any(|&q| q < 2) {
+                    return false;
+                }
 
-                    let size = (cw + ch) / 2;
-                    let tolerance = (size / 8).clamp(2, 4);
-                    let match_on = |img: &GrayImage, white_cut: u8, ncc_cut: f32| -> bool {
-                        templates.iter().any(|tpl| {
-                            let glyph = tpl.width as i32;
-                            if glyph * 20 < size * 9 || glyph * 4 > size * 3 {
-                                return false;
-                            }
-                            let px0 = c.min_x as i32 + (cw - glyph) / 2 - tolerance;
-                            let py0 = c.min_y as i32 + (ch - glyph) / 2 - tolerance;
-                            let pw = glyph + 2 * tolerance;
-                            let ph = glyph + 2 * tolerance;
-                            let patch = img.crop(px0, py0, pw, ph);
-                            let luma_patch = luma.crop(px0, py0, pw, ph);
-                            if patch.data.is_empty() || luma_patch.data.is_empty() {
-                                return false;
-                            }
-                            // Require BOTH bright glyph strokes AND a dark status-disc interior
-                            // (real Cursed interior is ~80% dark < 55; bright Ormond snow 170..235 has 0% dark!).
-                            let dark_cnt = luma_patch.data.iter().filter(|&&v| v < 95).count();
-                            let min_l = *luma_patch.data.iter().min().unwrap_or(&255);
-                            let max_l = *luma_patch.data.iter().max().unwrap_or(&0);
-                            dark_cnt * 100 >= luma_patch.data.len() * 30
-                                && max_l.saturating_sub(min_l) >= 85
-                                && patch.data.iter().filter(|&&v| v >= white_cut).take(6).count() == 6
-                                && match_template_ncc(&patch, tpl, 1).0 >= ncc_cut
-                        })
-                    };
-                    match_on(gray_a, white_cut_a, ncc_cut_a)
-                        || (also_check_luma && match_on(luma, glyph_white.saturating_sub(6), 0.74))
-                })
+                let size = (cw + ch) / 2;
+                let tolerance = (size / 8).clamp(2, 4);
+                let mut match_on = |img: &GrayImage, white_cut: u8, ncc_cut: f32| -> bool {
+                    templates.iter().any(|tpl| {
+                        let glyph = tpl.width as i32;
+                        if glyph * 20 < size * 9 || glyph * 4 > size * 3 {
+                            return false;
+                        }
+                        let px0 = c.min_x as i32 + (cw - glyph) / 2 - tolerance;
+                        let py0 = c.min_y as i32 + (ch - glyph) / 2 - tolerance;
+                        let pw = glyph + 2 * tolerance;
+                        let ph = glyph + 2 * tolerance;
+                        // Require BOTH bright glyph strokes AND a dark status-disc interior
+                        // (real Cursed interior is ~80% dark < 55; bright Ormond snow 170..235 has 0% dark!).
+                        if !luma_patch_has_contrast(luma, px0, py0, pw, ph) {
+                            return false;
+                        }
+                        img.crop_into(px0, py0, pw, ph, patch_scratch);
+                        !patch_scratch.data.is_empty()
+                            && patch_scratch.data.iter().filter(|&&v| v >= white_cut).take(6).count() == 6
+                            && match_template_ncc_with_scratch(patch_scratch, ncc_integral, tpl, 1).0 >= ncc_cut
+                    })
+                };
+                match_on(gray_a, white_cut_a, ncc_cut_a)
+                    || (also_check_luma && match_on(luma, glyph_white.saturating_sub(6), 0.74))
+            })
         };
 
         // Pass 1: exact standard red-ring + min-channel skull match (fastest & cleanest).
@@ -462,6 +527,7 @@ impl HexDetector {
                 return true;
             }
         }
+        drop(check_mask_dual);
 
         // Pass 5 (red-map / red-wall resilience): when a reddish 3D map wall, grass, or generator aura
         // touches the Cursed circle and merges it into a >46px red component, anchor on compact bright
@@ -470,12 +536,7 @@ impl HexDetector {
         if saw_oversized_red && crimson_hits >= 40 {
             let white_cut = glyph_white.saturating_sub(14);
             let mut white_hits = 0u32;
-            for (i, pixel) in scaled
-                .rows()
-                .flat_map(|row| row.chunks_exact(4))
-                .enumerate()
-            {
-                let (b, g, r) = (pixel[0], pixel[1], pixel[2]);
+            let mut fill_white = |i: usize, b: u8, g: u8, r: u8| {
                 let mn = b.min(g).min(r);
                 let mx = b.max(g).max(r);
                 let is_w = mn >= white_cut && mx - mn <= 55;
@@ -483,24 +544,32 @@ impl HexDetector {
                 if is_w {
                     white_hits += 1;
                 }
+            };
+            if use_scaled_buf {
+                for (i, pixel) in scaled_bgra.chunks_exact(4).enumerate() {
+                    fill_white(i, pixel[0], pixel[1], pixel[2]);
+                }
+            } else {
+                for (i, pixel) in area.rows().flat_map(|row| row.chunks_exact(4)).enumerate() {
+                    fill_white(i, pixel[0], pixel[1], pixel[2]);
+                }
             }
             if white_hits >= 14 {
                 let sw_usize = sw as usize;
                 let sh_usize = sh as usize;
-                let mut white_comps = connected_components(mask, sw, sh);
+                connected_components_into(mask, sw, sh, cc_visited, cc_stack, cc_comps);
                 // Keep only compact glyph-sized white clusters (10..=30px at 720p) to skip wide UI banners/snow.
-                white_comps.retain(|c| {
+                for c in cc_comps.iter() {
                     let cw = c.width() as i32;
                     let ch = c.height() as i32;
-                    c.area >= 14
-                        && (9..=30).contains(&cw)
-                        && (9..=30).contains(&ch)
-                        && cw * 3 >= ch * 2
-                        && ch * 3 >= cw * 2
-                });
-                for c in white_comps {
-                    let cw = c.width() as i32;
-                    let ch = c.height() as i32;
+                    if c.area < 14
+                        || !(9..=30).contains(&cw)
+                        || !(9..=30).contains(&ch)
+                        || cw * 3 < ch * 2
+                        || ch * 3 < cw * 2
+                    {
+                        continue;
+                    }
                     let gsize = cw.max(ch);
                     let cx = (c.min_x + c.max_x) as i32 / 2;
                     let cy = (c.min_y + c.max_y) as i32 / 2;
@@ -544,19 +613,20 @@ impl HexDetector {
                         let py0 = cy - glyph / 2 - tolerance;
                         let pw = glyph + 2 * tolerance;
                         let ph = glyph + 2 * tolerance;
-                        let patch = gray_min.crop(px0, py0, pw, ph);
-                        let luma_patch = gray_luma.crop(px0, py0, pw, ph);
-                        if patch.data.is_empty() || luma_patch.data.is_empty() {
+                        if !luma_patch_has_contrast(gray_luma, px0, py0, pw, ph) {
                             return false;
                         }
-                        let dark_cnt = luma_patch.data.iter().filter(|&&v| v < 95).count();
-                        let min_l = *luma_patch.data.iter().min().unwrap_or(&255);
-                        let max_l = *luma_patch.data.iter().max().unwrap_or(&0);
-                        dark_cnt * 100 >= luma_patch.data.len() * 30
-                            && max_l.saturating_sub(min_l) >= 85
-                            && patch.data.iter().filter(|&&v| v >= glyph_white).take(6).count() == 6
-                            && (match_template_ncc(&patch, tpl, 1).0 >= 0.72
-                                || match_template_ncc(&luma_patch, tpl, 1).0 >= 0.74)
+                        gray_min.crop_into(px0, py0, pw, ph, patch_scratch);
+                        if patch_scratch.data.is_empty()
+                            || patch_scratch.data.iter().filter(|&&v| v >= glyph_white).take(6).count() < 6
+                        {
+                            return false;
+                        }
+                        if match_template_ncc_with_scratch(patch_scratch, ncc_integral, tpl, 1).0 >= 0.72 {
+                            return true;
+                        }
+                        gray_luma.crop_into(px0, py0, pw, ph, patch_scratch);
+                        match_template_ncc_with_scratch(patch_scratch, ncc_integral, tpl, 1).0 >= 0.74
                     });
                     if matched {
                         return true;

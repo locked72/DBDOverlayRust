@@ -18,24 +18,87 @@ fn strip_variation_suffix(s: &str) -> &str {
     s
 }
 
-pub(super) fn split_tab_realm_and_title(line: &str, realm: &str) -> Option<(String, usize)> {
+#[derive(Debug, Clone)]
+pub(super) struct FoldedMapName {
+    pub folded: String,
+    pub no_the: String,
+    pub padded: String,
+    pub compact: String,
+    pub compact_no_the: String,
+    pub nchars: usize,
+    pub no_the_chars: usize,
+    pub compact_chars: usize,
+    pub is_ambiguous_game: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct FoldedRealm {
+    pub no_the: String,
+    pub compact_no_the: String,
+    pub nchars: usize,
+    pub word_count: usize,
+}
+
+pub(super) fn fold_map_name(raw: &str) -> FoldedMapName {
+    let folded = fold(raw);
+    let no_the = folded.strip_prefix("the ").unwrap_or(&folded).to_string();
+    let padded = format!(" {folded} ");
+    let compact = folded.replace(' ', "");
+    let compact_no_the = no_the.replace(' ', "");
+    let nchars = folded.chars().count();
+    let no_the_chars = no_the.chars().count();
+    let compact_chars = compact.chars().count();
+    let is_ambiguous_game = matches!(
+        folded.as_str(),
+        "игра" | "the game" | "le jeu" | "das spiel" | "el juego"
+    );
+    FoldedMapName {
+        folded,
+        no_the,
+        padded,
+        compact,
+        compact_no_the,
+        nchars,
+        no_the_chars,
+        compact_chars,
+        is_ambiguous_game,
+    }
+}
+
+pub(super) fn fold_realm(raw: &str) -> FoldedRealm {
+    let folded = fold(raw);
+    let no_the = folded.strip_prefix("the ").unwrap_or(&folded).to_string();
+    let compact_no_the = no_the.replace(' ', "");
+    let nchars = no_the.chars().count();
+    let word_count = no_the.split_whitespace().count();
+    FoldedRealm {
+        no_the,
+        compact_no_the,
+        nchars,
+        word_count,
+    }
+}
+
+pub(super) fn split_tab_realm_and_title_pre(line: &str, realm: &FoldedRealm) -> Option<(String, usize)> {
     let line = line.strip_prefix("the ").unwrap_or(line);
-    if let Some(rest) = line.strip_prefix(realm).and_then(|r| r.strip_prefix(' ')) {
+    if let Some(rest) = line.strip_prefix(realm.no_the.as_str()).and_then(|r| r.strip_prefix(' ')) {
         if !rest.is_empty() {
             return Some((rest.to_string(), 0));
         }
     }
-    let lwords: Vec<&str> = line.split_whitespace().collect();
-    let rwords: Vec<&str> = realm.split_whitespace().collect();
-    if rwords.is_empty() || lwords.len() < 2 {
+    if realm.word_count == 0 {
         return None;
     }
-    let realm_compact: String = realm.chars().filter(|c| !c.is_whitespace()).collect();
-    let realm_len = realm.chars().count();
-    let max_realm_d = if realm_len >= 6 { (realm_len / 6).clamp(1, 2) } else { 0 };
-    let min_span = rwords.len().saturating_sub(1).max(1);
-    let max_span = rwords.len() + 1;
-    let mut best: Option<(String, usize, usize)> = None;
+    let lwords: Vec<&str> = line.split_whitespace().collect();
+    if lwords.len() < 2 {
+        return None;
+    }
+    let max_realm_d = if realm.nchars >= 6 { (realm.nchars / 6).clamp(1, 2) } else { 0 };
+    let min_span = realm.word_count.saturating_sub(1).max(1);
+    let max_span = realm.word_count + 1;
+    let mut best: Option<(usize, usize, usize, usize)> = None; // (cost, span_diff, title_word_start, unused)
+    let mut cand_realm = String::new();
+    let mut cand_compact = String::new();
     for start in 0..=1 {
         if start == 1 && lwords[0].chars().count() > 2 {
             continue;
@@ -45,41 +108,43 @@ pub(super) fn split_tab_realm_and_title(line: &str, realm: &str) -> Option<(Stri
             if lwords.len() <= rstart + span {
                 continue;
             }
-            let cand_realm = lwords[rstart..rstart + span].join(" ");
-            let cand_title = lwords[rstart + span..].join(" ");
-            if cand_title.is_empty() {
-                continue;
-            }
-            let dist = if cand_realm == realm {
-                Some(start)
-            } else {
-                let cand_compact: String = cand_realm.chars().filter(|c| !c.is_whitespace()).collect();
-                if cand_compact == realm_compact {
-                    Some(start)
-                } else if max_realm_d > 0 {
-                    let d = levenshtein(&cand_realm, realm).min(levenshtein(&cand_compact, &realm_compact));
-                    (d <= max_realm_d).then_some(d + start)
-                } else {
-                    None
+            cand_realm.clear();
+            cand_compact.clear();
+            for (idx, w) in lwords[rstart..rstart + span].iter().enumerate() {
+                if idx > 0 {
+                    cand_realm.push(' ');
                 }
+                cand_realm.push_str(w);
+                cand_compact.push_str(w);
+            }
+            let dist = if cand_realm == realm.no_the || cand_compact == realm.compact_no_the {
+                Some(start)
+            } else if max_realm_d > 0 {
+                let d1 = levenshtein_bounded(&cand_realm, &realm.no_the, max_realm_d);
+                let d2 = levenshtein_bounded(&cand_compact, &realm.compact_no_the, max_realm_d);
+                let d = d1.min(d2);
+                (d <= max_realm_d).then_some(d + start)
+            } else {
+                None
             };
             if let Some(cost) = dist {
-                let span_diff = span.abs_diff(rwords.len());
-                if best.as_ref().is_none_or(|(_, bc, bs)| (cost, span_diff) < (*bc, *bs)) {
-                    best = Some((cand_title, cost, span_diff));
+                let span_diff = span.abs_diff(realm.word_count);
+                if best.is_none_or(|(bc, bs, _, _)| (cost, span_diff) < (bc, bs)) {
+                    best = Some((cost, span_diff, rstart + span, 0));
                 }
             }
         }
     }
-    best.map(|(title, cost, _)| (title, cost))
+    best.map(|(cost, _, title_start, _)| (lwords[title_start..].join(" "), cost))
 }
 
-fn directions_compatible(title: &str, name: &str) -> bool {
+pub(super) fn directions_compatible(title: &str, name: &str) -> bool {
     const PAIRS: &[(&str, &str)] = &[
         ("east", "west"),
         ("восточное", "западное"),
         ("este", "oeste"),
         ("ost", "west"),
+        ("ostflugel", "westflugel"),
         ("est", "ouest"),
     ];
     let has_word = |hay: &str, w: &str| hay.split_whitespace().any(|tok| tok == w);
@@ -102,51 +167,63 @@ fn directions_compatible(title: &str, name: &str) -> bool {
     true
 }
 
-pub(super) fn tab_map_title(line: &str, realm: &str, names: &[String]) -> Option<(String, usize)> {
-    let realm = fold(realm);
-    let realm = realm.strip_prefix("the ").unwrap_or(&realm);
-    let (title, realm_dist) = split_tab_realm_and_title(line, realm)?;
+pub(super) fn tab_map_title_pre(
+    line: &str,
+    realm: &FoldedRealm,
+    names: &[FoldedMapName],
+) -> Option<(String, usize)> {
+    let (title, realm_dist) = split_tab_realm_and_title_pre(line, realm)?;
     let title_base = strip_variation_suffix(&title);
     let title_no_the = title_base.strip_prefix("the ").unwrap_or(title_base);
+    let title_no_the_chars = title_no_the.chars().count();
+    let title_compact_no_the = title_no_the.replace(' ', "");
 
-    let mut best: Option<(String, usize)> = None;
-    for raw_name in names {
-        let name = fold(raw_name);
-        let name_no_the = name.strip_prefix("the ").unwrap_or(&name);
-        let cand_dist = if title == name || title_base == name || title_no_the == name_no_the {
+    let mut best: Option<(usize, usize)> = None; // (name_idx, dist)
+    for (idx, name) in names.iter().enumerate() {
+        let cand_dist = if title == name.folded
+            || title_base == name.folded
+            || title_no_the == name.no_the
+            || (!title_compact_no_the.is_empty() && title_compact_no_the == name.compact_no_the)
+        {
             Some(realm_dist)
         } else {
-            let anchor = match (realm, name.as_str()) {
+            let anchor = match (realm.no_the.as_str(), name.folded.as_str()) {
                 ("silent hill", "midwich elementary school") => Some("midwich"),
                 ("сайлент хилл", "начальная школа мидвича") => Some("мидвича"),
                 _ => None,
             };
-            if let Some(anchor) = anchor.filter(|a| {
-                title_base.split_whitespace().any(|word| word == *a)
-                    && (name.strip_prefix(title_base).is_some_and(|rest| rest.starts_with(' '))
-                        || name.strip_suffix(title_base).is_some_and(|rest| rest.ends_with(' '))
-                        || levenshtein(title_base, &name) <= 3)
+            if anchor.is_some_and(|a| {
+                title_base.split_whitespace().any(|word| word == a)
+                    && (name.folded.strip_prefix(title_base).is_some_and(|rest| rest.starts_with(' '))
+                        || name.folded.strip_suffix(title_base).is_some_and(|rest| rest.ends_with(' '))
+                        || levenshtein_bounded(title_base, &name.folded, 3) <= 3)
             }) {
-                let _ = anchor;
-                Some(realm_dist + 1 + levenshtein(title_base, &name).min(3))
-            } else if name_no_the.chars().count() >= 6
-                && title_no_the.chars().count() >= 5
-                && directions_compatible(title_no_the, name_no_the)
+                Some(realm_dist + 1 + levenshtein_bounded(title_base, &name.folded, 3).min(3))
+            } else if name.no_the_chars >= 6
+                && title_no_the_chars >= 5
+                && directions_compatible(title_no_the, &name.no_the)
             {
-                let max_d = (name_no_the.chars().count() / 6).clamp(1, 2);
-                let d = levenshtein(title_no_the, name_no_the);
+                let max_d = (name.no_the_chars / 6).clamp(1, 2);
+                let d1 = levenshtein_bounded(title_no_the, &name.no_the, max_d);
+                let d2 = levenshtein_bounded(&title_compact_no_the, &name.compact_no_the, max_d);
+                let d = d1.min(d2);
                 (d <= max_d).then_some(realm_dist + d)
             } else {
                 None
             }
         };
         if let Some(d) = cand_dist {
-            if best.as_ref().is_none_or(|(_, bd)| d < *bd) {
-                best = Some((name, d));
+            if best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((idx, d));
             }
         }
     }
-    best
+    best.map(|(idx, d)| (names[idx].folded.clone(), d))
+}
+
+#[cfg(test)]
+pub(super) fn split_tab_realm_and_title(line: &str, realm: &str) -> Option<(String, usize)> {
+    split_tab_realm_and_title_pre(line, &fold_realm(realm))
 }
 
 /// Keep both lines of the intro in the fallback so either can identify Midwich.
@@ -170,7 +247,9 @@ pub fn may_contain_intro_title(frame: &Frame) -> bool {
     }
     let (width, height) = (frame.width, frame.height);
     let step = (height / 175).max(1) as usize;
-    let needed = (width / 125).max(4);
+    // Express `needed` in sampled columns so 1440p/4K (step=2/3) keep the same ~0.8% row
+    // threshold as 1080p instead of requiring 2-3x more unstrided bright pixels!
+    let needed = ((width / step as u32) / 125).max(4);
     (height * 42 / 100..height * 78 / 100).step_by(step).filter(|&y| {
         (width * 3 / 100..width * 87 / 100).step_by(step).filter(|&x| {
             let (b, g, r) = frame.pixel_bgr(x, y);
@@ -474,25 +553,111 @@ pub(super) fn strip_suffix(s: &str) -> &str {
     t
 }
 
-pub fn levenshtein(a: &str, b: &str) -> usize {
+/// Quick strided contrast check ensuring a boosted map frame contains actual bright text ink
+/// (neither solid black nor saturated solid white) before paying for an OCR inference pass.
+pub fn boosted_frame_has_ink(frame: &Frame) -> bool {
+    if !frame.is_valid() || frame.width < 16 || frame.height < 8 {
+        return false;
+    }
+    let step_y = (frame.height / 48).max(1);
+    let step_x = (frame.width / 120).max(1);
+    let mut bright = 0u32;
+    let mut total = 0u32;
+    let mut y = 0u32;
+    while y < frame.height {
+        let row = frame.row_bytes(y);
+        let mut x = 0u32;
+        while x < frame.width {
+            let v = row[(x as usize) * 4];
+            if v >= 120 {
+                bright += 1;
+            }
+            total += 1;
+            x += step_x;
+        }
+        y += step_y;
+    }
+    total > 0 && bright >= 6 && bright * 100 <= total * 92
+}
+
+pub fn levenshtein_bounded(a: &str, b: &str, max_d: usize) -> usize {
+    const STACK_CAP: usize = 96;
+    let mut a_stack = ['\0'; STACK_CAP];
+    let mut b_stack = ['\0'; STACK_CAP];
+    let mut a_len = 0usize;
+    for ch in a.chars() {
+        if a_len < STACK_CAP {
+            a_stack[a_len] = ch;
+        }
+        a_len += 1;
+    }
+    let mut b_len = 0usize;
+    for ch in b.chars() {
+        if b_len < STACK_CAP {
+            b_stack[b_len] = ch;
+        }
+        b_len += 1;
+    }
+    if a_len.abs_diff(b_len) > max_d {
+        return max_d + 1;
+    }
+    if a_len == 0 {
+        return b_len;
+    }
+    if b_len == 0 {
+        return a_len;
+    }
+    if a_len <= STACK_CAP && b_len <= STACK_CAP {
+        let av = &a_stack[..a_len];
+        let bv = &b_stack[..b_len];
+        let mut prev = [0usize; STACK_CAP + 1];
+        let mut cur = [0usize; STACK_CAP + 1];
+        for (j, slot) in prev.iter_mut().enumerate().take(b_len + 1) {
+            *slot = j;
+        }
+        for i in 1..=a_len {
+            cur[0] = i;
+            let mut row_min = i;
+            let ac = av[i - 1];
+            for j in 1..=b_len {
+                let cost = usize::from(ac != bv[j - 1]);
+                let v = (cur[j - 1] + 1).min(prev[j] + 1).min(prev[j - 1] + cost);
+                cur[j] = v;
+                if v < row_min {
+                    row_min = v;
+                }
+            }
+            if row_min > max_d {
+                return max_d + 1;
+            }
+            prev[..=b_len].copy_from_slice(&cur[..=b_len]);
+        }
+        return prev[b_len];
+    }
     let av: Vec<char> = a.chars().collect();
     let bv: Vec<char> = b.chars().collect();
-    if av.is_empty() {
-        return bv.len();
-    }
-    if bv.is_empty() {
-        return av.len();
-    }
     let mut prev: Vec<usize> = (0..=bv.len()).collect();
     let mut cur = vec![0usize; bv.len() + 1];
     for i in 1..=av.len() {
         cur[0] = i;
+        let mut row_min = i;
         for j in 1..=bv.len() {
-            let cost = if av[i - 1] == bv[j - 1] { 0 } else { 1 };
-            cur[j] = (cur[j - 1] + 1).min(prev[j] + 1).min(prev[j - 1] + cost);
+            let cost = usize::from(av[i - 1] != bv[j - 1]);
+            let v = (cur[j - 1] + 1).min(prev[j] + 1).min(prev[j - 1] + cost);
+            cur[j] = v;
+            if v < row_min {
+                row_min = v;
+            }
+        }
+        if row_min > max_d {
+            return max_d + 1;
         }
         std::mem::swap(&mut prev, &mut cur);
     }
     prev[bv.len()]
+}
+
+pub fn levenshtein(a: &str, b: &str) -> usize {
+    levenshtein_bounded(a, b, usize::MAX / 2)
 }
 

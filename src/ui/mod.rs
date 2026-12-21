@@ -40,9 +40,9 @@ use crate::input::{
     HotkeyPoller, KeyCombo,
 };
 use crate::map_overlay::{is_endgame_ocr, render_map_overlay, LoadedMapImage, MapCatalog, MapEntry};
-use crate::memes::{
-    render_chase_timer_overlay, ChaseDetector, ChaseEvent, ChaseTimerState,
-};
+use crate::memes::{ChaseDetector, ChaseEvent, ChaseTimerState};
+#[cfg(test)]
+use crate::memes::render_chase_timer_overlay;
 use crate::onevone::{
     is_lobby_play_button_bar, is_menu_esc_bar, is_post_match_continue_bar, killer_match_hud_visible,
     render_timer_overlay, AutoStartGate, OneVOneLogic, OneVOneState, PALETTE,

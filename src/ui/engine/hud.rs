@@ -169,8 +169,9 @@ impl EngineState {
             let chase_det = tick.dbd_fg && s.cfg.chase_timer.enabled && s.cfg.pablo_auto_timer;
             let n1v1 = tick.dbd_fg && s.cfg.timer.enabled && s.cfg.timer_auto_mode;
             let intro_cleanup = s.needs_intro_cleanup_probe();
-            let new_match_win =
-                s.match_state.hud_absent_since().is_some() || s.has_recent_new_match_gap(now_ocr);
+            let new_match_win = s.match_state.hud_absent_since().is_some()
+                || s.has_recent_new_match_gap(now_ocr)
+                || s.match_state.in_match_early_intro_burst(now_ocr);
             // DBD Map Intro only appears in the first ~18s of a match; stop background lower-left
             // probing once uninterrupted InMatch exceeds 25s (Tab and manual Ctrl+F8 stay active).
             let past_intro_window = s.match_state.in_match_past_intro_window(now_ocr) && !new_match_win;
@@ -232,9 +233,13 @@ impl EngineState {
         };
 
         let regular_ocr = self.last_ocr_scan.elapsed() >= Duration::from_millis(1200);
+        // Only apply idle 1500ms lobby throttle while a real lobby/menu bar is still visible;
+        // once Match 2+ loading/camera pan starts (bars gone), probe at 320ms immediately!
+        let actively_in_lobby_ui = in_confirmed_lobby
+            && (self.prev_menu_esc_bar || self.lobby_bar_streak > 0 || self.continue_bar_streak > 0);
         let probe_ms = if force_ocr {
             0
-        } else if in_confirmed_lobby || (has_strong_match_hud && !new_match_window) {
+        } else if actively_in_lobby_ui || (has_strong_match_hud && !new_match_window) {
             1500
         } else {
             320
@@ -492,6 +497,7 @@ impl EngineState {
                 let mut s = self.shared.write_or_recover();
                 if s.cfg.chase_timer.enabled
                     && s.cfg.pablo_auto_timer
+                    && (!s.match_state.is_confirmed_lobby() || s.chase_detector.in_chase)
                     && (!fresh_pablo_frame || self.last_pablo_frame_at.is_none_or(|at| frame.captured_at > at))
                 {
                     if fresh_pablo_frame {
@@ -889,7 +895,8 @@ impl EngineState {
                             } else {
                                 false
                             };
-                            let tp_changed = tp_portrait_changed | s.tp.update_hud_obsession(obsession_slot);
+                            let stable_obs = s.ds.stable_obsession();
+                            let tp_changed = tp_portrait_changed | s.tp.update_hud_obsession(stable_obs);
                             if tp_changed {
                                 *hud_overlays_dirty = true;
                                 let (assigned_perks, assigned_teammates, hud_known_slots) = s.tp.hud_summary();
@@ -914,24 +921,46 @@ impl EngineState {
                                     },
                                 );
                             }
-                            // Lazy HUD nickname OCR retry every ~1.2s if duplicate-portrait rows remain
-                            // unbound (e.g. initial HUD snapshot was unreadable over blinding snow!).
-                            if self.last_lazy_tp_ocr.elapsed() >= Duration::from_millis(1200) {
-                                if let Some((tab_names, row_mask, taken_hud_slots)) =
-                                    s.tp.pending_lazy_name_ocr_spec()
-                                {
-                                    self.last_lazy_tp_ocr = Instant::now();
-                                    let compact = frame.clone().into_compact();
-                                    self.tab_worker.submit_lazy_hud_names(LazyHudNameJob {
-                                        revision: s.tab_revision(),
-                                        hud: compact,
-                                        hud_scale,
-                                        tab_names,
-                                        row_mask,
-                                        taken_hud_slots,
-                                        excluded_rects: own_occluders.clone(),
-                                    });
+                            // Lazy HUD nickname OCR retry with exponential backoff (1.2s -> 2s -> 4s -> 8s -> 15s,
+                            // max 8 attempts per Tab read) if duplicate-portrait rows remain unbound
+                            // (e.g. initial HUD snapshot was unreadable over blinding snow).
+                            if let Some((tab_names, row_mask, taken_hud_slots)) =
+                                s.tp.pending_lazy_name_ocr_spec()
+                            {
+                                let cur_key = (s.tab_revision(), s.match_state.tp_last_tab_at);
+                                let attempts = match self.lazy_tp_ocr_state {
+                                    Some((rev, tab_at, n)) if (rev, tab_at) == cur_key => n,
+                                    _ => {
+                                        self.lazy_tp_ocr_state = Some((cur_key.0, cur_key.1, 0));
+                                        0
+                                    }
+                                };
+                                const MAX_LAZY_OCR_ATTEMPTS: u8 = 8;
+                                if attempts < MAX_LAZY_OCR_ATTEMPTS {
+                                    let backoff_ms = match attempts {
+                                        0 => 1200,
+                                        1 => 2000,
+                                        2 => 4000,
+                                        3 => 8000,
+                                        _ => 15_000,
+                                    };
+                                    if self.last_lazy_tp_ocr.elapsed() >= Duration::from_millis(backoff_ms) {
+                                        self.last_lazy_tp_ocr = Instant::now();
+                                        self.lazy_tp_ocr_state = Some((cur_key.0, cur_key.1, attempts + 1));
+                                        let compact = frame.clone().into_compact();
+                                        self.tab_worker.submit_lazy_hud_names(LazyHudNameJob {
+                                            revision: cur_key.0,
+                                            hud: compact,
+                                            hud_scale,
+                                            tab_names,
+                                            row_mask,
+                                            taken_hud_slots,
+                                            excluded_rects: own_occluders.clone(),
+                                        });
+                                    }
                                 }
+                            } else {
+                                self.lazy_tp_ocr_state = None;
                             }
                         }
                     }

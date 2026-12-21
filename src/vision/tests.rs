@@ -48,6 +48,32 @@ fn merge_horizontal_lines_joins_same_row_words_and_keeps_stacked_lines_separate(
 }
 
 #[test]
+fn merge_horizontal_lines_never_panics_on_staircase_y_and_merges_unclip_overlap() {
+    // 12-box diagonal staircase where adjacent pairs share vertical overlap (`|ay - by| <= 0.55*h`)
+    // but distant boxes do not — previously violated strict weak ordering and panicked in driftsort!
+    let mut staircase = Vec::new();
+    for i in 0..12 {
+        let y = 10.0 + i as f32 * 8.0;
+        let x = 500.0 - i as f32 * 35.0;
+        staircase.push(OcrLine {
+            text: format!("W{i}"),
+            bounds: (x, y, x + 30.0, y + 20.0),
+        });
+    }
+    let out = builtin_ocr::merge_horizontal_lines(staircase);
+    assert!(!out.is_empty());
+
+    // Same-line DBNet unclip overlap (`gap = -8px` on a `20px` tall line) must merge cleanly.
+    let overlapping = vec![
+        OcrLine { text: "MIDWICH".into(), bounds: (100.0, 40.0, 210.0, 60.0) },
+        OcrLine { text: "ELEMENTARY".into(), bounds: (202.0, 41.0, 350.0, 61.0) },
+    ];
+    let merged = builtin_ocr::merge_horizontal_lines(overlapping);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].text, "MIDWICH ELEMENTARY");
+}
+
+#[test]
 fn builtin_ocr_reads_real_dbd_pentimento_and_midwich_when_models_cached() {
     let Some(engine) = builtin_ocr::get_or_load_cached() else {
         return;

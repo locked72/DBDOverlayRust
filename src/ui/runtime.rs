@@ -41,7 +41,7 @@ pub(in crate::ui) struct MapRenderKey {
     pub(in crate::ui) game: Option<WindowRect>,
     pub(in crate::ui) desktop: (i32, i32, i32, i32),
     pub(in crate::ui) selection: u64,
-    pub(in crate::ui) loaded: Option<(String, Option<String>, usize)>,
+    pub(in crate::ui) loaded: Option<(String, Option<String>)>,
     pub(in crate::ui) position: (i32, i32, i32),
     pub(in crate::ui) scale: i32,
     pub(in crate::ui) rotation: i32,
@@ -99,6 +99,33 @@ pub(in crate::ui) struct HexRenderKey {
     pub(in crate::ui) desktop: (i32, i32, i32, i32),
     pub(in crate::ui) hud_scale: i32,
     pub(in crate::ui) hex_sig: u64,
+}
+
+#[derive(PartialEq, Eq, Clone)]
+pub(in crate::ui) struct PabloBackdropKey {
+    pub(in crate::ui) theme: UiTheme,
+    pub(in crate::ui) lang: UiLang,
+    pub(in crate::ui) optical: bool,
+    pub(in crate::ui) edit_mode: bool,
+    pub(in crate::ui) accent_index: usize,
+    pub(in crate::ui) use_square_font: bool,
+    pub(in crate::ui) scale: i32,
+    pub(in crate::ui) show_ms: bool,
+    pub(in crate::ui) running: bool,
+    pub(in crate::ui) breakdown: Option<String>,
+    pub(in crate::ui) history_secs: [Option<u64>; 3],
+}
+
+#[derive(PartialEq, Eq)]
+pub(in crate::ui) struct PabloRenderKey {
+    pub(in crate::ui) backdrop: PabloBackdropKey,
+    pub(in crate::ui) studio: bool,
+    pub(in crate::ui) enabled: bool,
+    pub(in crate::ui) time_text: String,
+    pub(in crate::ui) pos: (i32, i32),
+    pub(in crate::ui) game: Option<WindowRect>,
+    pub(in crate::ui) desktop: (i32, i32, i32, i32),
+    pub(in crate::ui) timer_default_pos: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -933,6 +960,8 @@ fn map_fetch_queue() -> &'static (Mutex<Vec<MapFetchJob>>, Condvar) {
                     continue;
                 }
                 let result = MapCatalog::download_or_cached_map(&job.entry);
+                // Scan cached map counts outside the global write lock to avoid blocking the 16ms engine loop.
+                let cached_files = result.as_ref().ok().map(|_| MapCatalog::scan_cached_map_files());
                 let mut should_repaint = false;
                 {
                     let mut s = job.shared.write_or_recover();
@@ -952,7 +981,9 @@ fn map_fetch_queue() -> &'static (Mutex<Vec<MapFetchJob>>, Condvar) {
                                     title,
                                     picture,
                                 });
-                                s.map_catalog.refresh_cached_counts();
+                                if let Some(ref files) = cached_files {
+                                    s.map_catalog.apply_cached_map_files(files);
+                                }
                                 s.overlays_dirty = true;
                             }
                             Err(err) => {

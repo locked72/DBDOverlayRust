@@ -712,6 +712,11 @@ impl DsTracker {
         sig
     }
 
+    /// Returns the debounced HUD Obsession slot (`STABLE_READS = 2` consecutive consistent reads).
+    pub fn stable_obsession(&self) -> Option<usize> {
+        self.obsession_stable
+    }
+
     /// Returns which HUD portrait slots are currently occluded by white status glyphs (Hooked/Dying/Carried/Dead)
     pub fn occluded_slots(&self) -> [bool; 4] {
         let mut out = [false; 4];

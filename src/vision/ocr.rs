@@ -159,6 +159,20 @@ impl WinOcr {
         self.builtin.clone().or_else(builtin_ocr::try_get_ready)
     }
 
+    fn native_has_prefix(&self, prefix: &str) -> bool {
+        self.engines
+            .iter()
+            .any(|(tag, _)| tag.to_ascii_lowercase().starts_with(prefix))
+    }
+
+    fn native_missing_ru_or_en(&self, lang_mode: i32) -> bool {
+        match lang_mode {
+            2 => !self.native_has_prefix("en"),
+            3 => !self.native_has_prefix("ru"),
+            _ => !self.native_has_prefix("en") || !self.native_has_prefix("ru"),
+        }
+    }
+
     pub fn installed_languages(&self) -> Vec<String> {
         let mut langs: Vec<String> = self.engines.iter().map(|(t, _)| t.clone()).collect();
         if self.active_builtin().is_some() {
@@ -191,17 +205,25 @@ impl WinOcr {
             })
             .map(|(_, e)| e)
             .collect();
-        // If native Windows OCR is absent OR lacks the explicitly requested EN/RU language while
-        // the built-in offline RU+EN engine is ready, use the built-in Pure-Rust PaddleOCR engine!
-        let missing_requested_native =
+        let builtin_only =
             self.engines.is_empty() || ((lang_mode == 2 || lang_mode == 3) && selected.is_empty());
-        if missing_requested_native {
-            if let Some(builtin) = self.active_builtin() {
-                let mut lines = builtin.recognize_frame(frame);
-                if lines.is_empty() {
-                    let mask_frame = Self::build_white_text_mask(frame, self.max_dim);
-                    lines = builtin.recognize_frame(&mask_frame);
+        let run_builtin = |builtin: &BuiltinOcrEngine, out: &mut Vec<String>| {
+            let mut b_lines = builtin.recognize_frame(frame);
+            if b_lines.is_empty() {
+                if let Some(mask_frame) = Self::build_white_text_mask(frame, self.max_dim) {
+                    b_lines = builtin.recognize_frame(&mask_frame);
                 }
+            }
+            for l in b_lines {
+                if !out.contains(&l) {
+                    out.push(l);
+                }
+            }
+        };
+        if builtin_only {
+            if let Some(builtin) = self.active_builtin() {
+                let mut lines = Vec::new();
+                run_builtin(&builtin, &mut lines);
                 return lines;
             }
             if self.engines.is_empty() {
@@ -215,11 +237,11 @@ impl WinOcr {
         };
 
         let mut lines = Vec::new();
-        // Pass 1: High-contrast white-text isolation mask (already opaque alpha=255, upscaled 1.5x if small,
-        // and clamped proportionally to `OcrEngine::MaxImageDimension` so 4K / 32:9 ROIs never fail WinRT!).
-        let mask_frame = Self::build_white_text_mask(frame, self.max_dim);
-        if let Some(sb_mask) = Self::frame_to_software_bitmap(&mask_frame, true) {
-            Self::run_engines(&active, &sb_mask, &mut lines);
+        // Pass 1: High-contrast white-text isolation mask (skips blank pure-white masks to save CPU).
+        if let Some(mask_frame) = Self::build_white_text_mask(frame, self.max_dim) {
+            if let Some(sb_mask) = Self::frame_to_software_bitmap(&mask_frame, true) {
+                Self::run_engines(&active, &sb_mask, &mut lines);
+            }
         }
         // Pass 2: Raw opaque BGRA (upscaled 1.5x when tiny <90px, downscaled if > max_dim)
         let desired_raw = if frame.height > 0 && frame.height < 90 { 1.5f32 } else { 1.0f32 };
@@ -227,6 +249,13 @@ impl WinOcr {
         let raw_pass = resized_raw.as_ref().unwrap_or(frame);
         if let Some(sb_raw) = Self::frame_to_software_bitmap(raw_pass, false) {
             Self::run_engines(&active, &sb_raw, &mut lines);
+        }
+        // Hybrid supplement: when native Windows OCR has only EN or only RU and the user has
+        // built-in RU+EN OCR cached, also merge its lines in modes 0 ("All") and 1 ("RU+EN").
+        if self.native_missing_ru_or_en(lang_mode) {
+            if let Some(builtin) = self.active_builtin() {
+                run_builtin(&builtin, &mut lines);
+            }
         }
         lines
     }
@@ -255,9 +284,9 @@ impl WinOcr {
             })
             .map(|(_, e)| e)
             .collect();
-        let missing_requested_native =
+        let builtin_only =
             self.engines.is_empty() || ((lang_mode == 2 || lang_mode == 3) && selected.is_empty());
-        if missing_requested_native {
+        if builtin_only {
             if let Some(builtin) = self.active_builtin() {
                 return builtin.recognize_prepared(frame);
             }
@@ -276,7 +305,63 @@ impl WinOcr {
         if let Some(sb) = Self::frame_to_software_bitmap(src, true) {
             Self::run_engines(&active, &sb, &mut lines);
         }
+        if self.native_missing_ru_or_en(lang_mode) {
+            if let Some(builtin) = self.active_builtin() {
+                for l in builtin.recognize_prepared(frame) {
+                    if !lines.contains(&l) {
+                        lines.push(l);
+                    }
+                }
+            }
+        }
         lines
+    }
+
+    /// Single-pass positioned OCR on a pre-binarized high-contrast black-on-white frame (e.g.
+    /// `enhance_hex_toast_for_ocr`). Skips `build_text_mask_with_scale` (which would invert
+    /// black-on-white text to white-on-black!) on BOTH WinRT and Built-in RTen engines.
+    pub fn recognize_prepared_positioned_until<F>(
+        &self,
+        frame: &Frame,
+        ru_en: bool,
+        mut on_page: F,
+    ) -> Vec<Vec<OcrLine>>
+    where
+        F: FnMut(&[OcrLine]) -> bool,
+    {
+        if !frame.is_valid() {
+            return Vec::new();
+        }
+        let is_ru_en = |tag: &str| {
+            let low = tag.to_ascii_lowercase();
+            low.starts_with("ru") || low.starts_with("en")
+        };
+        let limited = ru_en && self.engines.iter().any(|(tag, _)| is_ru_en(tag));
+        let active: Vec<&OcrEngine> = self
+            .engines
+            .iter()
+            .filter(|(tag, _)| !limited || is_ru_en(tag))
+            .map(|(_, e)| e)
+            .collect();
+        let mut pages = Vec::new();
+        let mut matched = false;
+        if !active.is_empty() {
+            let (resized, scale) = Self::scale_frame_bounded(frame, 1.0, self.max_dim);
+            let src = resized.as_ref().unwrap_or(frame);
+            if let Some(sb) = Self::frame_to_software_bitmap(src, true) {
+                matched = Self::run_positioned_engines(&active, &sb, 1.0 / scale, &mut pages, &mut on_page);
+            }
+        }
+        if !matched && (active.is_empty() || self.native_missing_ru_or_en(0)) {
+            if let Some(builtin) = self.active_builtin() {
+                let page = builtin.recognize_positioned(frame);
+                if !page.is_empty() {
+                    let _ = on_page(&page);
+                    pages.push(page);
+                }
+            }
+        }
+        pages
     }
 
     /// Keep each engine's lines separate so callers can match spatially related text.
@@ -346,12 +431,19 @@ impl WinOcr {
                 if mask_only {
                     return pages;
                 }
-                if skip_raw_if_mask_empty && pages.is_empty() {
-                    return pages;
+                if skip_raw_if_mask_empty {
+                    let has_real_word = pages.iter().flatten().any(|line| {
+                        line.text.chars().filter(|c| c.is_alphabetic()).count() >= 3
+                    });
+                    if !has_real_word {
+                        return pages;
+                    }
                 }
-                if pages.is_empty() {
-                    let (mask_frame, mask_scale) =
-                        Self::build_text_mask_with_scale(frame, true, self.max_dim);
+                // Run the high-contrast text-mask fallback whenever Pass 1 did not satisfy `on_page`
+                // (even if Pass 1 read unrelated BP text or header-only `"CURSED"` without the subtitle!).
+                if let Some((mask_frame, mask_scale)) =
+                    Self::build_text_mask_with_scale(frame, true, self.max_dim)
+                {
                     let inv = 1.0 / mask_scale.max(0.01);
                     let mask_page: Vec<OcrLine> = builtin
                         .recognize_positioned(&mask_frame)
@@ -377,45 +469,14 @@ impl WinOcr {
         }
 
         let mut pages = Vec::new();
-        let mut read_bitmap = |sb: &SoftwareBitmap, inv_scale: f32, out: &mut Vec<Vec<OcrLine>>| -> bool {
-            for engine in &active {
-                let Ok(op) = engine.RecognizeAsync(sb) else { continue };
-                let Ok(res) = op.get() else { continue };
-                let Ok(lines) = res.Lines() else { continue };
-                let Ok(count) = lines.Size() else { continue };
-                let mut page = Vec::new();
-                for i in 0..count {
-                    let Ok(line) = lines.GetAt(i) else { continue };
-                    let (Ok(text), Ok(words)) = (line.Text(), line.Words()) else { continue };
-                    let mut bounds = (f32::INFINITY, f32::INFINITY, 0.0_f32, 0.0_f32);
-                    for j in 0..words.Size().unwrap_or(0) {
-                        if let Ok(rect) = words.GetAt(j).and_then(|word| word.BoundingRect()) {
-                            bounds.0 = bounds.0.min(rect.X * inv_scale);
-                            bounds.1 = bounds.1.min(rect.Y * inv_scale);
-                            bounds.2 = bounds.2.max((rect.X + rect.Width) * inv_scale);
-                            bounds.3 = bounds.3.max((rect.Y + rect.Height) * inv_scale);
-                        }
-                    }
-                    if bounds.0 < bounds.2 && bounds.1 < bounds.3 {
-                        page.push(OcrLine { text: text.to_string(), bounds });
-                    }
+        // Pass 1: Crisp high-contrast bright/red text mask (skip when blank white to save CPU)
+        if let Some((mask_frame, mask_scale)) =
+            Self::build_text_mask_with_scale(frame, true, self.max_dim)
+        {
+            if let Some(sb_mask) = Self::frame_to_software_bitmap(&mask_frame, true) {
+                if Self::run_positioned_engines(&active, &sb_mask, 1.0 / mask_scale, &mut pages, &mut on_page) {
+                    return pages;
                 }
-                if !page.is_empty() {
-                    let stop = on_page(&page);
-                    out.push(page);
-                    if stop {
-                        return true;
-                    }
-                }
-            }
-            false
-        };
-
-        // Pass 1: Crisp high-contrast bright/red text mask (1.5x upscaled when compact, bounded to max_dim)
-        let (mask_frame, mask_scale) = Self::build_text_mask_with_scale(frame, true, self.max_dim);
-        if let Some(sb_mask) = Self::frame_to_software_bitmap(&mask_frame, true) {
-            if read_bitmap(&sb_mask, 1.0 / mask_scale, &mut pages) {
-                return pages;
             }
         }
         if mask_only {
@@ -434,9 +495,65 @@ impl WinOcr {
         let (resized_raw, raw_scale) = Self::scale_frame_bounded(frame, desired_raw, self.max_dim);
         let raw_frame = resized_raw.as_ref().unwrap_or(frame);
         if let Some(sb_raw) = Self::frame_to_software_bitmap(raw_frame, false) {
-            let _ = read_bitmap(&sb_raw, 1.0 / raw_scale, &mut pages);
+            if Self::run_positioned_engines(&active, &sb_raw, 1.0 / raw_scale, &mut pages, &mut on_page) {
+                return pages;
+            }
+        }
+        // Hybrid supplement: if native WinRT lacks RU or EN and Built-in RU+EN OCR is cached,
+        // fall through to Built-in OCR when native passes did not resolve the target text.
+        if self.native_missing_ru_or_en(0) {
+            if let Some(builtin) = self.active_builtin() {
+                let raw_page = builtin.recognize_positioned(frame);
+                if !raw_page.is_empty() {
+                    let _ = on_page(&raw_page);
+                    pages.push(raw_page);
+                }
+            }
         }
         pages
+    }
+
+    fn run_positioned_engines<F>(
+        active: &[&OcrEngine],
+        sb: &SoftwareBitmap,
+        inv_scale: f32,
+        out: &mut Vec<Vec<OcrLine>>,
+        on_page: &mut F,
+    ) -> bool
+    where
+        F: FnMut(&[OcrLine]) -> bool,
+    {
+        for engine in active {
+            let Ok(op) = engine.RecognizeAsync(sb) else { continue };
+            let Ok(res) = op.get() else { continue };
+            let Ok(lines) = res.Lines() else { continue };
+            let Ok(count) = lines.Size() else { continue };
+            let mut page = Vec::new();
+            for i in 0..count {
+                let Ok(line) = lines.GetAt(i) else { continue };
+                let (Ok(text), Ok(words)) = (line.Text(), line.Words()) else { continue };
+                let mut bounds = (f32::INFINITY, f32::INFINITY, 0.0_f32, 0.0_f32);
+                for j in 0..words.Size().unwrap_or(0) {
+                    if let Ok(rect) = words.GetAt(j).and_then(|word| word.BoundingRect()) {
+                        bounds.0 = bounds.0.min(rect.X * inv_scale);
+                        bounds.1 = bounds.1.min(rect.Y * inv_scale);
+                        bounds.2 = bounds.2.max((rect.X + rect.Width) * inv_scale);
+                        bounds.3 = bounds.3.max((rect.Y + rect.Height) * inv_scale);
+                    }
+                }
+                if bounds.0 < bounds.2 && bounds.1 < bounds.3 {
+                    page.push(OcrLine { text: text.to_string(), bounds });
+                }
+            }
+            if !page.is_empty() {
+                let stop = on_page(&page);
+                out.push(page);
+                if stop {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn run_engines(engines: &[&OcrEngine], sb: &SoftwareBitmap, out: &mut Vec<String>) {
@@ -499,19 +616,28 @@ impl WinOcr {
     }
 
     /// Isolates crisp white/light-gray (and optionally red status) DBD text glyphs as black ink on pure white.
-    /// ReShade-resilient: widens chroma tolerance for warm/cool LUTs and upscales compact ROIs 1.5x.
-    fn build_white_text_mask(frame: &Frame, max_dim: u32) -> Frame {
-        Self::build_text_mask_with_scale(frame, false, max_dim).0
+    /// Returns `None` when the mask is effectively blank or solid black (skips wasted WinRT / DBNet passes!).
+    fn build_white_text_mask(frame: &Frame, max_dim: u32) -> Option<Frame> {
+        Self::build_text_mask_with_scale(frame, false, max_dim).map(|(f, _)| f)
     }
 
-    fn build_text_mask_with_scale(frame: &Frame, include_red_headers: bool, max_dim: u32) -> (Frame, f32) {
+    fn build_text_mask_with_scale(
+        frame: &Frame,
+        include_red_headers: bool,
+        max_dim: u32,
+    ) -> Option<(Frame, f32)> {
         let upscale = frame.height > 0 && frame.height < if include_red_headers { 380 } else { 90 };
         let desired = if upscale { 1.5f32 } else { 1.0f32 };
         let (resized, scale) = Self::scale_frame_bounded(frame, desired, max_dim);
         let src = resized.as_ref().unwrap_or(frame);
         let dw = src.width as usize;
         let dh = src.height as usize;
-        let mut out = vec![255u8; dw * dh * 4];
+        let total_px = dw * dh;
+        if total_px < 64 {
+            return None;
+        }
+        let mut out = vec![255u8; total_px * 4];
+        let mut ink_px = 0usize;
         for y in 0..dh {
             let srow = src.row_bytes(y as u32);
             let drow = y * dw;
@@ -529,15 +655,20 @@ impl WinOcr {
                     && r.saturating_sub(g.max(b)) >= 45
                     && g <= 130
                     && b <= 130;
-                let v = if is_white_text || is_red_header { 0u8 } else { 255u8 };
-                let di = (drow + x) * 4;
-                out[di] = v;
-                out[di + 1] = v;
-                out[di + 2] = v;
-                out[di + 3] = 255;
+                if is_white_text || is_red_header {
+                    ink_px += 1;
+                    let di = (drow + x) * 4;
+                    out[di] = 0;
+                    out[di + 1] = 0;
+                    out[di + 2] = 0;
+                    out[di + 3] = 255;
+                }
             }
         }
-        (
+        if ink_px < 12 || ink_px * 100 > total_px * 92 {
+            return None;
+        }
+        Some((
             Frame::from_bgra_at(
                 dw as u32,
                 dh as u32,
@@ -547,7 +678,7 @@ impl WinOcr {
                 frame.captured_at,
             ),
             scale,
-        )
+        ))
     }
 
     fn frame_to_software_bitmap(frame: &Frame, already_opaque: bool) -> Option<SoftwareBitmap> {

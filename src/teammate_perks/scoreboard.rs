@@ -51,6 +51,32 @@ pub fn analyze_tab_scoreboard(frame: &Frame, ui_scale_pct: i32) -> TabReadAnalys
     let saw_killer_band = std::cell::Cell::new(false);
     let max_good_bands = std::cell::Cell::new(0usize);
 
+    let is_killer_scoreboard_at = |ui_s: f32, tx: f32, ty: f32| -> bool {
+        let tab_pt = |x: f32, y: f32| -> (i32, i32) {
+            let sx = 960.0 + ui_s * (x - 960.0) + tx;
+            let sy = ui_s * y + ty;
+            ((tab_origin + sx * res_scale).round() as i32, (sy * res_scale).round() as i32)
+        };
+        let half = (TAB_PERK_HALF * ui_s * res_scale).round().max(10.0) as i32;
+        let pr = ((TAB_PORTRAIT_R as f32 * ui_s * res_scale).round() as i32 + 4).max(10);
+        for &kry in &TAB_KILLER_ROWS_Y {
+            let (bx0, by0) = tab_pt(TAB_BAND_X[0], kry + TAB_BAND_DY[0]);
+            let (bx1, by1) = tab_pt(TAB_BAND_X[1], kry + TAB_BAND_DY[1]);
+            let (pcx, pcy) = tab_pt(TAB_PORTRAIT_X, kry + TAB_PORTRAIT_DY);
+            let (_, _, red_f, _) =
+                band_colours_excluding_portrait(frame, bx0, by0, bx1 - bx0, by1 - by0, pcx, pcy, pr);
+            if red_f > 0.24
+                && TAB_PERK_X.iter().any(|&px| {
+                    let (cx, cy) = tab_pt(px, kry);
+                    perk_diamond_score_step(frame, cx, cy, half, 2) > 0.0
+                })
+            {
+                return true;
+            }
+        }
+        false
+    };
+
     let eval_fit = |ui_s: f32, tx: f32, ty: f32, min_step: usize| -> (usize, usize, usize, f32, [bool; 4], [f32; 16]) {
         let tab_pt = |x: f32, y: f32| -> (i32, i32) {
             let sx = 960.0 + ui_s * (x - 960.0) + tx;
@@ -91,6 +117,11 @@ pub fn analyze_tab_scoreboard(frame: &Frame, ui_scale_pct: i32) -> TabReadAnalys
             gold[ri] = gold_f;
             blue[ri] = blue_f;
             slate_bands += usize::from(slate_f >= 0.42);
+            // Exact early-exit after row 2: even if row 3 is both good and slate, `good_bands`
+            // can reach at most 1 (<2) and `slate_bands` at most 2 (<3), so no fit is possible.
+            if ri == 2 && good_bands == 0 && slate_bands < 2 && saw_killer_band.get() {
+                return (0, 0, 0, 0.0, row_is_own, slot_scores);
+            }
         }
         // Under warm ReShade / sunlit sand bleeding through translucent Tab rows, 2 rows can pass `gold >= 0.20`.
         // Recover the single true local-player row by highest `gold - blue` margin!
@@ -197,6 +228,7 @@ pub fn analyze_tab_scoreboard(frame: &Frame, ui_scale_pct: i32) -> TabReadAnalys
     // instead of evaluating ~580 multi-scale grid candidates!
     let letterbox = (frame.height as f32 / res_scale - REF_H) * 0.5;
     let mut fast_lock: Option<(f32, f32, f32, f32, usize, [bool; 4])> = None;
+    let mut killer_probe_cand: Option<(f32, f32, f32, usize)> = None;
     let mut fast_scales = vec![pref_s];
     if (pref_s - 1.0).abs() >= 0.015 {
         fast_scales.push(1.0);
@@ -209,26 +241,38 @@ pub fn analyze_tab_scoreboard(frame: &Frame, ui_scale_pct: i32) -> TabReadAnalys
         }
         for init_ty in init_tys {
             let (pc, rwp, gb, _, own, _) = eval_fit(ui_s, 0.0, init_ty, 2);
+            if pc == 0 && gb >= 3 && own == [false; 4] && is_killer_scoreboard_at(ui_s, 0.0, init_ty) {
+                return TabReadAnalysis {
+                    frame_w: frame.width,
+                    frame_h: frame.height,
+                    ui_scale_pct,
+                    fitted_scale: Some(ui_s),
+                    read_perks: 0,
+                    read_ms: started.elapsed().as_millis() as u64,
+                    rows: Vec::new(),
+                    failure: Some(TabOutcome::KillerBandRejected),
+                };
+            }
             if pc >= 12 && rwp == 4 && gb >= 3 && own.iter().filter(|&&b| b).count() == 1 {
-                let mut best_local: Option<(f32, f32, f32, f32, usize, [bool; 4])> = None;
+                let mut best_local: Option<(f32, f32, f32, f32, f32, usize, [bool; 4])> = None;
                 for dtx in [-6.0f32, 0.0, 6.0] {
                     for dty in [-6.0f32, 0.0, 6.0] {
                         if let Some((q, sym, fpc, fown)) = eval_aligned(ui_s, dtx, init_ty + dty) {
                             if best_local.as_ref().is_none_or(|b| q > b.3) {
-                                best_local = Some((ui_s, dtx, init_ty + dty, q, fpc, fown));
-                                let _ = sym;
+                                best_local = Some((ui_s, dtx, init_ty + dty, q, sym, fpc, fown));
                             }
                         }
                     }
                 }
-                if let Some((ls, mut ltx, mut lty, mut lq, mut lpc, mut lown)) = best_local {
+                if let Some((ls, mut ltx, mut lty, mut lq, mut lsym, mut lpc, mut lown)) = best_local {
                     let (m_tx, m_ty) = (ltx, lty);
                     for dtx in [-2.0f32, 0.0, 2.0] {
                         for dty in [-2.0f32, 0.0, 2.0] {
                             if dtx == 0.0 && dty == 0.0 { continue; }
-                            if let Some((q, _, fpc, fown)) = eval_aligned(ls, m_tx + dtx, m_ty + dty) {
+                            if let Some((q, sym, fpc, fown)) = eval_aligned(ls, m_tx + dtx, m_ty + dty) {
                                 if q > lq {
                                     lq = q;
+                                    lsym = sym;
                                     ltx = m_tx + dtx;
                                     lty = m_ty + dty;
                                     lpc = fpc;
@@ -237,13 +281,10 @@ pub fn analyze_tab_scoreboard(frame: &Frame, ui_scale_pct: i32) -> TabReadAnalys
                             }
                         }
                     }
-                    if let Some((q, sym, fpc, fown)) = eval_aligned(ls, ltx, lty) {
-                        if fpc >= 12 && sym >= 52.0 && fown.iter().filter(|&&b| b).count() == 1 {
-                            fast_lock = Some((ls, ltx, lty, q, fpc, fown));
-                            break 'fast;
-                        }
+                    if lpc >= 12 && lsym >= 52.0 && lown.iter().filter(|&&b| b).count() == 1 {
+                        fast_lock = Some((ls, ltx, lty, lq, lpc, lown));
+                        break 'fast;
                     }
-                    let _ = (lpc, lown);
                 }
             }
         }
@@ -290,6 +331,11 @@ pub fn analyze_tab_scoreboard(frame: &Frame, ui_scale_pct: i32) -> TabReadAnalys
                 for &tx in &x_shifts {
                     for &ty in &y_shifts {
                         let (pc, rwp, gb, sc, own, _) = eval_fit(ui_s, tx, ty, 2);
+                        if pc == 0 && gb >= 3 && own == [false; 4]
+                            && killer_probe_cand.is_none_or(|(_, _, _, best_gb)| gb > best_gb)
+                        {
+                            killer_probe_cand = Some((ui_s, tx, ty, gb));
+                        }
                         if valid_fit(pc, rwp, gb, &own) {
                             let better = best_for_scale
                                 .as_ref()
@@ -307,7 +353,11 @@ pub fn analyze_tab_scoreboard(frame: &Frame, ui_scale_pct: i32) -> TabReadAnalys
             }
 
             if scale_fits.is_empty() {
-                let reason = if saw_killer_band.get() && max_good_bands.get() < 2 {
+                // Real Killer scoreboards have 4 blue survivor rows (`max_good_bands == 4`), 0 own-gold
+                // rows, 0 survivor perks, and the Killer's own crimson row 4 below them with perk diamonds!
+                let killer_row4 = killer_probe_cand
+                    .is_some_and(|(ks, ktx, kty, _)| is_killer_scoreboard_at(ks, ktx, kty));
+                let reason = if killer_row4 || (saw_killer_band.get() && max_good_bands.get() < 2) {
                     TabOutcome::KillerBandRejected
                 } else if max_good_bands.get() < 2 {
                     TabOutcome::InsufficientBands
@@ -514,11 +564,19 @@ pub fn analyze_tab_scoreboard(frame: &Frame, ui_scale_pct: i32) -> TabReadAnalys
                     }
                 }
                 if let Some((bx, by)) = coarse_best {
+                    best_sym = coarse_sym;
+                    best_pt = Some((bx, by));
                     for dy in -2i32..=2 {
                         for dx in -2i32..=2 {
                             let nx = bx + dx;
                             let ny = by + dy;
-                            if (nx - cx).abs() > search_r || (ny - cy).abs() > search_r {
+                            let off_x = nx - cx;
+                            let off_y = ny - cy;
+                            if off_x.abs() > search_r || off_y.abs() > search_r {
+                                continue;
+                            }
+                            // Skip points already scored during the stride-2 coarse grid pass.
+                            if (off_x + search_r) % 2 == 0 && (off_y + search_r) % 2 == 0 {
                                 continue;
                             }
                             if perk_diamond_score(frame, nx, ny, half) <= 0.0 {

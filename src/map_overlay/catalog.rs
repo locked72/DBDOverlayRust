@@ -5,7 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config::Config;
-use super::ocr::{compact, fold, levenshtein, strip_suffix, tab_map_lines, tab_map_title};
+use super::ocr::{
+    compact, directions_compatible, fold, fold_map_name, fold_realm, levenshtein,
+    levenshtein_bounded, strip_suffix, tab_map_lines, tab_map_title_pre, FoldedMapName,
+    FoldedRealm,
+};
 use super::render::{decode_map, MapPicture};
 
 pub const IMAGES_BASE: &str =
@@ -102,8 +106,13 @@ pub struct MapEntry {
     pub name_en: String,
     pub name_ru: String,
     pub realm_ru: String,
-    realm_names: Vec<String>,
     pub all_names: Vec<String>,
+    folded_realms: Vec<FoldedRealm>,
+    folded_names: Vec<FoldedMapName>,
+    folded_scheme_name: String,
+    folded_name_ru: String,
+    is_gideon_realm: bool,
+    is_floor_variant: bool,
 }
 
 impl MapEntry {
@@ -214,6 +223,8 @@ pub(super) struct NameTranslation {
     pub(super) realm_ru: String,
     pub(super) realm_names: Vec<String>,
     pub(super) all_names: Vec<String>,
+    pub(super) folded_realms: Vec<FoldedRealm>,
+    pub(super) folded_names: Vec<FoldedMapName>,
     pub(super) compact_realm_no_the: String,
     pub(super) compact_key_no_the: String,
 }
@@ -271,6 +282,8 @@ impl MapCatalog {
                     }
                     let compact_realm_no_the = compact(&realm.key).replace("the", "");
                     let compact_key_no_the = compact(&m.key).replace("the", "");
+                    let folded_realms = realm_names.iter().map(|r| fold_realm(r)).collect();
+                    let folded_names = all_names.iter().map(|n| fold_map_name(n)).collect();
                     translations.push(NameTranslation {
                         key: m.key,
                         realm: realm.key.clone(),
@@ -278,6 +291,8 @@ impl MapCatalog {
                         realm_ru: realm_ru.clone(),
                         realm_names: realm_names.clone(),
                         all_names,
+                        folded_realms,
+                        folded_names,
                         compact_realm_no_the,
                         compact_key_no_the,
                     });
@@ -417,6 +432,12 @@ impl MapCatalog {
                 all_names.push(file_stem.clone());
             }
 
+            let folded_realms = realm_names.iter().map(|r| fold_realm(r)).collect();
+            let folded_names = all_names.iter().map(|n| fold_map_name(n)).collect();
+            let folded_scheme_name = fold(strip_suffix(&file_stem));
+            let folded_name_ru = fold(&name_ru);
+            let is_gideon_realm = realm.to_ascii_lowercase().contains("gideon");
+            let is_floor_variant = file_stem.contains("Floor");
             entries.push(MapEntry {
                 file_path: fp,
                 source_url: None,
@@ -427,8 +448,13 @@ impl MapCatalog {
                 name_en: file_stem,
                 name_ru,
                 realm_ru,
-                realm_names,
                 all_names,
+                folded_realms,
+                folded_names,
+                folded_scheme_name,
+                folded_name_ru,
+                is_gideon_realm,
+                is_floor_variant,
             });
         }
 
@@ -498,6 +524,12 @@ impl MapCatalog {
                 sanitize_path_segment(realm),
                 sanitize_path_segment(name)
             );
+            let folded_realms = realm_names.iter().map(|r| fold_realm(r)).collect();
+            let folded_names = all_names.iter().map(|n| fold_map_name(n)).collect();
+            let folded_scheme_name = fold(strip_suffix(name));
+            let folded_name_ru = fold(&name_ru);
+            let is_gideon_realm = realm.to_ascii_lowercase().contains("gideon");
+            let is_floor_variant = name.contains("Floor");
             MapEntry {
                 file_path,
                 source_url: Some(url.to_string()),
@@ -507,8 +539,13 @@ impl MapCatalog {
                 name_en: name.to_string(),
                 name_ru,
                 realm_ru,
-                realm_names,
                 all_names,
+                folded_realms,
+                folded_names,
+                folded_scheme_name,
+                folded_name_ru,
+                is_gideon_realm,
+                is_floor_variant,
             }
         };
 
@@ -555,8 +592,8 @@ impl MapCatalog {
         );
     }
 
-    pub fn refresh_cached_counts(&mut self) {
-        let mut counts = HashMap::new();
+    /// Scans the local offline map cache directory on disk (safe to run outside any RwLock!).
+    pub fn scan_cached_map_files() -> std::collections::HashSet<String> {
         let cache_dir = Config::app_dir().join("maps");
         let mut valid_files = std::collections::HashSet::new();
         if let Ok(rd) = std::fs::read_dir(&cache_dir) {
@@ -584,6 +621,12 @@ impl MapCatalog {
                 }
             }
         }
+        valid_files
+    }
+
+    /// Updates in-memory per-creator cached map counts from a pre-scanned set (~5 µs, zero disk I/O).
+    pub fn apply_cached_map_files(&mut self, valid_files: &std::collections::HashSet<String>) {
+        let mut counts = HashMap::new();
         if !valid_files.is_empty() {
             for e in &self.entries {
                 let safe: String = e
@@ -597,6 +640,11 @@ impl MapCatalog {
             }
         }
         self.cached_counts = counts;
+    }
+
+    pub fn refresh_cached_counts(&mut self) {
+        let valid_files = Self::scan_cached_map_files();
+        self.apply_cached_map_files(&valid_files);
     }
 
     pub fn find_same_map_for_creator(&self, current_fp: &str, new_creator: &str) -> Option<&MapEntry> {
@@ -615,6 +663,8 @@ impl MapCatalog {
         // Handle known creator filename quirks (e.g. swapped realm/map for Crotus Prenn, Raccoon City East/West)
         let ff = if raw_ff == "crotusprennasylum" && fr.contains("disturbedward") {
             "disturbedward".to_string()
+        } else if raw_ff == "gideonmeatplant" && fr.contains("gideon") {
+            "game".to_string()
         } else if raw_ff == "raccooncityeast" || raw_ff == "rpdeastwing" {
             "raccooncitypolicestationeastwing".to_string()
         } else if raw_ff == "raccooncitywest" || raw_ff == "rpdwestwing" {
@@ -695,8 +745,9 @@ impl MapCatalog {
         let lines: Vec<_> = lines.iter().map(|line| fold(line)).filter(|line| !line.is_empty()).collect();
         let joined: Vec<_> = lines.windows(2).map(|pair| format!("{} {}", pair[0], pair[1])).collect();
         self.translations.iter().find_map(|map| {
-            map.all_names.iter().map(|name| fold(name))
-                .any(|name| lines.contains(&name) || joined.contains(&name))
+            map.folded_names
+                .iter()
+                .any(|name| lines.contains(&name.folded) || joined.contains(&name.folded))
                 .then_some(map.key.as_str())
         })
     }
@@ -738,6 +789,11 @@ impl MapCatalog {
         if folded.is_empty() {
             return None;
         }
+        // Include adjacent 2-line wrapped pairs for fuzzy matching (e.g. 2-line intro banners with 1 typo).
+        let mut fuzzy_lines: Vec<String> = folded.clone();
+        for pair in folded.windows(2) {
+            fuzzy_lines.push(format!("{} {}", pair[0], pair[1]));
+        }
         let joined = folded.join(" ");
         let joined_padded = format!(" {} ", joined);
         let joined_compact = joined.replace(' ', "");
@@ -756,57 +812,49 @@ impl MapCatalog {
                 12
             } else {
                 0
-            };
+            } - if e.is_floor_variant { 2 } else { 0 };
             // Gideon Meat Plant is a single-map realm ("The Game" / "Игра"), so recognizing the
             // distinctive realm banner ("МЯСОКОМБИНАТ ГИДЕОН" / "GIDEON MEAT PLANT") uniquely identifies it!
-            if has_gideon_realm && e.realm.to_ascii_lowercase().contains("gideon") {
+            if has_gideon_realm && e.is_gideon_realm {
                 let sc = 115 + creator_bonus;
                 if best.map(|b| sc > b.0).unwrap_or(true) {
                     best = Some((sc, e));
                 }
             }
-            for name in &e.all_names {
-                let nf = fold(name);
-                let nchars = nf.chars().count();
-                if nchars < 4 {
+            for nf in &e.folded_names {
+                if nf.nchars < 4 {
                     continue;
                 }
                 // Guard short/ambiguous map titles ("игра", "the game", "le jeu") against loading tips like
                 // "играть", "выиграть", "during the game": require standalone exact line OR Gideon realm text!
-                let is_ambiguous_game = matches!(
-                    nf.as_str(),
-                    "игра" | "the game" | "le jeu" | "das spiel" | "el juego"
-                );
-                if is_ambiguous_game {
-                    let exact_line = folded.iter().any(|l| l == &nf);
+                if nf.is_ambiguous_game {
+                    let exact_line = folded.iter().any(|l| l == &nf.folded);
                     if !(exact_line || has_gideon_realm) {
                         continue;
                     }
                 }
-                let nf_padded = format!(" {} ", nf);
-                let nf_compact = nf.replace(' ', "");
-                let whole_phrase_hit = joined_padded.contains(&nf_padded)
-                    || (nf_compact.chars().count() >= 8 && joined_compact.contains(&nf_compact));
+                let whole_phrase_hit = joined_padded.contains(&nf.padded)
+                    || (nf.compact_chars >= 8 && joined_compact.contains(&nf.compact));
                 if whole_phrase_hit {
-                    let sc = 120 + (nchars as i32 * 2) + creator_bonus;
+                    let sc = 120 + (nf.nchars as i32 * 2) + creator_bonus;
                     if best.map(|b| sc > b.0).unwrap_or(true) {
                         best = Some((sc, e));
                     }
-                } else if nchars >= 6 {
+                } else if nf.nchars >= 6 {
                     // Only allow Levenshtein fuzzy match on non-trivial names (>= 6 chars) so "игру"/"игре" never match!
                     // Keep short titles (< 12 chars, e.g. "dead sands") at edit distance <= 1 so unrelated
                     // two-word gameplay prompts ("dead hards") cannot collide with a 2-letter substitution.
-                    for line in &folded {
-                        let d = levenshtein(line, &nf);
-                        let max_d = if nchars >= 16 {
-                            3
-                        } else if nchars >= 12 {
-                            2
-                        } else {
-                            1
-                        };
-                        if d <= max_d {
-                            let sc = 85 - (d as i32 * 16) + (nchars as i32) + creator_bonus;
+                    let max_d = if nf.nchars >= 16 {
+                        3
+                    } else if nf.nchars >= 12 {
+                        2
+                    } else {
+                        1
+                    };
+                    for line in &fuzzy_lines {
+                        let d = levenshtein_bounded(line, &nf.folded, max_d);
+                        if d <= max_d && directions_compatible(line, &nf.folded) {
+                            let sc = 85 - (d as i32 * 16) + (nf.nchars as i32) + creator_bonus;
                             if best.map(|b| sc > b.0).unwrap_or(true) {
                                 best = Some((sc, e));
                             }
@@ -827,8 +875,8 @@ impl MapCatalog {
         let mut best: Option<&str> = None;
         for line in tab_map_lines(lines) {
             let best_for_line = self.translations.iter().filter_map(|map| {
-                let dist = map.realm_names.iter()
-                    .filter_map(|realm| tab_map_title(&line, realm, &map.all_names).map(|(_, d)| d))
+                let dist = map.folded_realms.iter()
+                    .filter_map(|realm| tab_map_title_pre(&line, realm, &map.folded_names).map(|(_, d)| d))
                     .min()?;
                 Some((dist, map.key.as_str()))
             }).min_by_key(|(dist, _)| *dist);
@@ -836,8 +884,8 @@ impl MapCatalog {
             // Reject ambiguous single-line ties between two different maps at the same edit distance.
             let tie = self.translations.iter().any(|map| {
                 map.key.as_str() != key
-                    && map.realm_names.iter().any(|realm| {
-                        tab_map_title(&line, realm, &map.all_names)
+                    && map.folded_realms.iter().any(|realm| {
+                        tab_map_title_pre(&line, realm, &map.folded_names)
                             .is_some_and(|(_, d)| d == min_dist)
                     })
             });
@@ -850,9 +898,14 @@ impl MapCatalog {
     }
 
     pub fn match_intro_realm(&self, lines: &[String], preferred: &str, allowed: &[String]) -> Option<&MapEntry> {
-        let aliases: Vec<_> = tab_map_lines(lines).iter().map(|line| compact(line)).collect();
+        let aliases: Vec<_> = tab_map_lines(lines)
+            .iter()
+            .map(|line| line.strip_prefix("the ").unwrap_or(line).replace(' ', ""))
+            .collect();
         let mut maps = self.translations.iter().filter(|map| {
-            map.realm_names.iter().any(|realm| aliases.contains(&compact(realm)))
+            map.folded_realms
+                .iter()
+                .any(|realm| aliases.contains(&realm.compact_no_the))
         });
         let map = maps.next()?;
         if maps.next().is_some() {
@@ -870,8 +923,8 @@ impl MapCatalog {
                 if !allowed.is_empty() && !allowed.contains(&entry.creator) {
                     return None;
                 }
-                let (title, dist) = entry.realm_names.iter()
-                    .filter_map(|realm| tab_map_title(&line, realm, &entry.all_names))
+                let (title, dist) = entry.folded_realms.iter()
+                    .filter_map(|realm| tab_map_title_pre(&line, realm, &entry.folded_names))
                     .min_by_key(|(_, d)| *d)?;
                 Some((entry, title, dist))
             }).collect();
@@ -880,8 +933,8 @@ impl MapCatalog {
                     *dist,
                     entry.creator != preferred,
                     entry.creator != "Hens333",
-                    fold(entry.scheme_map_name()) != *title && fold(&entry.name_ru) != *title,
-                    entry.name_en.contains("Floor"),
+                    entry.folded_scheme_name != *title && entry.folded_name_ru != *title,
+                    entry.is_floor_variant,
                 )
             }) else { continue };
             if candidates.iter().any(|(other, _, dist)| *dist == min_dist && !other.same_map(entry)) {

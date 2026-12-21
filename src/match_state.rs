@@ -191,6 +191,17 @@ impl MatchState {
         )
     }
 
+    /// True during the first 8s after entering `MatchPhase::InMatch` while the map hasn't been
+    /// recognized yet (ensures normal `Lobby -> Match 2+` gets fast intro probing before smoke fade!).
+    pub fn in_match_early_intro_burst(&self, now: Instant) -> bool {
+        !self.map_read_for_match
+            && matches!(
+                self.phase,
+                MatchPhase::InMatch { entered_at, .. }
+                    if now.saturating_duration_since(entered_at) < Duration::from_secs(8)
+            )
+    }
+
     pub fn has_strong_match_hud(&self) -> bool {
         matches!(
             self.phase,

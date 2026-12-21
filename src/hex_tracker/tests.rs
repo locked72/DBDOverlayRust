@@ -813,3 +813,55 @@ fn toast_only_hex_clears_after_toast_fades_when_empty_notice_observed() {
         "toast-only Hex (seen_icon=false) must clear after >=8s and >=24 absent HUD ticks once toast fades"
     );
 }
+
+#[test]
+fn russian_occluded_hex_prefix_stage2_merge_1500ms_cleanse_and_resolved_header_skip() {
+    // 1. Occluded Russian Hex names with confirmed `ПОРЧА:` prefix must resolve uniquely!
+    assert_eq!(parse_reveal("ПОРЧА: БЛАГОВО", None), Some("Blood Favour"));
+    assert_eq!(parse_reveal("ПОРЧА: ПОГИБ", None), Some("Погибель (Ruin)"));
+
+    // 2. `merge_fallback_ocr_lines` must never clobber `last_notice` when a sub-crop returns empty,
+    //    and must append newly resolved Hex names cleanly.
+    let mut tracker = HexTracker::default();
+    let t0 = Instant::now();
+    let page1 = vec![vec![
+        crate::vision::OcrLine { text: "CURSED".into(), bounds: (10.0, 10.0, 140.0, 32.0) },
+        crate::vision::OcrLine { text: "HEX: RUIN".into(), bounds: (10.0, 36.0, 190.0, 60.0) },
+    ]];
+    assert!(tracker.observe_positioned(t0, HexSignal::Present, Some(&page1)));
+    assert!(tracker.has_names());
+    assert!(!tracker.merge_fallback_ocr_lines(HexSignal::Present, &[vec![]]));
+    // Re-observing the same Ruin toast must NOT be treated as fresh after an empty fallback merge.
+    assert!(!tracker.apply_ocr_lines(HexSignal::Present, &page1));
+    let page2 = vec![vec![
+        crate::vision::OcrLine { text: "HEX: UNDYING".into(), bounds: (10.0, 70.0, 210.0, 94.0) },
+    ]];
+    assert!(tracker.merge_fallback_ocr_lines(HexSignal::Present, &page2));
+    assert_eq!(tracker.names.len(), 2);
+
+    // 3. Cleanse continuity survives 1000ms OCR-burst gaps (within 1500ms window).
+    for i in 1..=9u64 {
+        let _ = tracker.observe_positioned(
+            t0 + Duration::from_millis(i * 1000),
+            HexSignal::AbsentWithHud,
+            Some(&[]),
+        );
+    }
+    assert!(
+        !tracker.is_active(),
+        "cleansed Hex must expire even when OCR bursts space HUD ticks up to 1000ms apart"
+    );
+
+    // 4. `hex_toast_fallback_crops_for_engine` skips headers whose adjacent line already resolved!
+    let dummy_roi = Frame::from_bgra(320, 240, vec![30; 320 * 240 * 4]);
+    let resolved_crops = hex_toast_fallback_crops_for_engine(&dummy_roi, &page1, false, false);
+    assert!(
+        resolved_crops.is_empty(),
+        "already-resolved CURSED + HEX: RUIN header must produce 0 Stage 2 fallback crops"
+    );
+    let unresolved_page = vec![vec![
+        crate::vision::OcrLine { text: "CURSED".into(), bounds: (10.0, 10.0, 140.0, 32.0) },
+    ]];
+    let unresolved_crops = hex_toast_fallback_crops_for_engine(&dummy_roi, &unresolved_page, false, true);
+    assert_eq!(unresolved_crops.len(), 1, "unresolved CURSED header must produce 1 Stage 2 fallback crop");
+}

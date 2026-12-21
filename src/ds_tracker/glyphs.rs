@@ -1,5 +1,42 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+enum PatchView<'a> {
+    Frame(&'a Frame),
+    Flat(&'a [u8]),
+}
+
+impl<'a> PatchView<'a> {
+    #[inline]
+    fn row(&self, y: usize) -> &'a [u8] {
+        match *self {
+            Self::Frame(f) => f.row_bytes(y as u32),
+            Self::Flat(buf) => &buf[y * PATCH_SIDE * 4..(y + 1) * PATCH_SIDE * 4],
+        }
+    }
+
+    #[inline]
+    fn pixel_bgr(&self, x: u32, y: u32) -> (u8, u8, u8) {
+        let row = self.row(y as usize);
+        let off = (x as usize) * 4;
+        (row[off], row[off + 1], row[off + 2])
+    }
+}
+
+fn with_normalized_patch<R>(patch_raw: &Frame, f: impl FnOnce(PatchView<'_>) -> R) -> R {
+    if patch_raw.width == PATCH_SIZE && patch_raw.height == PATCH_SIZE {
+        return f(PatchView::Frame(patch_raw));
+    }
+    thread_local! {
+        static PATCH_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    PATCH_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        crate::vision::resize_bgra_into(patch_raw, PATCH_SIZE, PATCH_SIZE, &mut buf);
+        f(PatchView::Flat(&buf))
+    })
+}
+
 pub struct HudGlyphDetector {
     pub(super) templates: [(SurvivorHudStatus, Option<GlyphTemplate>); 4],
     pub(super) inside_circle: Vec<bool>,
@@ -558,28 +595,25 @@ impl HudGlyphDetector {
             }
             allowed_vec = Some(allowed);
         }
-        let patch = if p_w != PATCH_SIZE || p_h != PATCH_SIZE {
-            resize_bgra(&patch_raw, PATCH_SIZE, PATCH_SIZE)
-        } else {
-            patch_raw
-        };
         let mask_opt = allowed_vec.as_deref();
-        let (mut st, sc, mut hooked_sc) = self.classify_patch_masked_with_floor(&patch, mask_opt, 0.27);
-        if st == SurvivorHudStatus::Other {
-            let (rst, _rsc, rhook) = self.classify_patch_reshade_fallback_masked(
-                &patch,
-                mask_opt,
-                sc >= 0.30 || hooked_sc >= 0.28 || prev_hooked,
-            );
-            hooked_sc = hooked_sc.max(rhook);
-            if rst != SurvivorHudStatus::Other {
-                st = rst;
+        with_normalized_patch(&patch_raw, |patch| {
+            let (mut st, sc, mut hooked_sc) = self.classify_patch_view_masked_with_floor(patch, mask_opt, 0.27);
+            if st == SurvivorHudStatus::Other {
+                let (rst, _rsc, rhook) = self.classify_patch_view_reshade_fallback_masked(
+                    patch,
+                    mask_opt,
+                    sc >= 0.30 || hooked_sc >= 0.28 || prev_hooked,
+                );
+                hooked_sc = hooked_sc.max(rhook);
+                if rst != SurvivorHudStatus::Other {
+                    st = rst;
+                }
             }
-        }
-        if st == SurvivorHudStatus::Other && prev_hooked && hooked_sc >= HOOKED_HOLD_THRESHOLD {
-            st = SurvivorHudStatus::Hooked;
-        }
-        st
+            if st == SurvivorHudStatus::Other && prev_hooked && hooked_sc >= HOOKED_HOLD_THRESHOLD {
+                st = SurvivorHudStatus::Hooked;
+            }
+            st
+        })
     }
 
     pub(super) fn scan_frame_metrics(
@@ -666,92 +700,89 @@ impl HudGlyphDetector {
                     // > 25% of the inner glyph core is genuinely occluded by our own overlay!
                     slot_occluded[slot] = true;
                 } else {
-                    let patch = if p_w != PATCH_SIZE || p_h != PATCH_SIZE {
-                        resize_bgra(&patch_raw, PATCH_SIZE, PATCH_SIZE)
-                    } else {
-                        patch_raw
-                    };
                     let mask_opt = allowed_vec.as_deref();
-                    // Quick centered portrait contrast check: real survivor portraits have facial/ring
-                    // contrast on BOTH left & right halves centered at `x = 128`, rejecting off-center
-                    // DBD Lobby sidebar icons (`x = 55..112`) that only clip the left 25% of the patch!
-                    let mut p_sum = 0.0f64;
-                    let mut p_sq = 0.0f64;
-                    let mut p_cnt = 0u32;
-                    let mut l_sum = 0.0f64;
-                    let mut l_sq = 0.0f64;
-                    let mut l_cnt = 0u32;
-                    let mut r_sum = 0.0f64;
-                    let mut r_sq = 0.0f64;
-                    let mut r_cnt = 0u32;
-                    let mut p_min = 255u8;
-                    let mut p_max = 0u8;
-                    for sy in (8..PATCH_SIZE.saturating_sub(8)).step_by(4) {
-                        for sx in (8..PATCH_SIZE.saturating_sub(8)).step_by(4) {
-                            let idx = (sy as usize) * PATCH_SIDE + sx as usize;
-                            if let Some(m) = mask_opt {
-                                if !m[idx] {
-                                    continue;
+                    with_normalized_patch(&patch_raw, |patch| {
+                        // Quick centered portrait contrast check: real survivor portraits have facial/ring
+                        // contrast on BOTH left & right halves centered at `x = 128`, rejecting off-center
+                        // DBD Lobby sidebar icons (`x = 55..112`) that only clip the left 25% of the patch!
+                        let mut p_sum = 0.0f64;
+                        let mut p_sq = 0.0f64;
+                        let mut p_cnt = 0u32;
+                        let mut l_sum = 0.0f64;
+                        let mut l_sq = 0.0f64;
+                        let mut l_cnt = 0u32;
+                        let mut r_sum = 0.0f64;
+                        let mut r_sq = 0.0f64;
+                        let mut r_cnt = 0u32;
+                        let mut p_min = 255u8;
+                        let mut p_max = 0u8;
+                        for sy in (8..PATCH_SIZE.saturating_sub(8)).step_by(4) {
+                            for sx in (8..PATCH_SIZE.saturating_sub(8)).step_by(4) {
+                                let idx = (sy as usize) * PATCH_SIDE + sx as usize;
+                                if let Some(m) = mask_opt {
+                                    if !m[idx] {
+                                        continue;
+                                    }
+                                }
+                                let (b, g, r) = patch.pixel_bgr(sx, sy);
+                                let luma = ((u16::from(b) * 29 + u16::from(g) * 150 + u16::from(r) * 77) >> 8) as u8;
+                                p_min = p_min.min(luma);
+                                p_max = p_max.max(luma);
+                                let lf = f64::from(luma);
+                                p_sum += lf;
+                                p_sq += lf * lf;
+                                p_cnt += 1;
+                                if sx < PATCH_SIZE / 2 {
+                                    l_sum += lf;
+                                    l_sq += lf * lf;
+                                    l_cnt += 1;
+                                } else {
+                                    r_sum += lf;
+                                    r_sq += lf * lf;
+                                    r_cnt += 1;
                                 }
                             }
-                            let (b, g, r) = patch.pixel_bgr(sx, sy);
-                            let luma = ((u16::from(b) * 29 + u16::from(g) * 150 + u16::from(r) * 77) >> 8) as u8;
-                            p_min = p_min.min(luma);
-                            p_max = p_max.max(luma);
-                            let lf = f64::from(luma);
-                            p_sum += lf;
-                            p_sq += lf * lf;
-                            p_cnt += 1;
-                            if sx < PATCH_SIZE / 2 {
-                                l_sum += lf;
-                                l_sq += lf * lf;
-                                l_cnt += 1;
+                        }
+                        if p_cnt >= 16 {
+                            let mean = p_sum / f64::from(p_cnt);
+                            let std = (p_sq / f64::from(p_cnt) - mean * mean).max(0.0).sqrt();
+                            let balanced = if mask_opt.is_none() && l_cnt >= 8 && r_cnt >= 8 {
+                                let lm = l_sum / f64::from(l_cnt);
+                                let ls = (l_sq / f64::from(l_cnt) - lm * lm).max(0.0).sqrt();
+                                let rm = r_sum / f64::from(r_cnt);
+                                let rs = (r_sq / f64::from(r_cnt) - rm * rm).max(0.0).sqrt();
+                                ls >= 12.0 && rs >= 12.0
                             } else {
-                                r_sum += lf;
-                                r_sq += lf * lf;
-                                r_cnt += 1;
+                                true
+                            };
+                            if std >= 18.0 && balanced && p_min <= 145 && p_max >= 90 {
+                                portrait_slots += 1;
                             }
                         }
-                    }
-                    if p_cnt >= 16 {
-                        let mean = p_sum / f64::from(p_cnt);
-                        let std = (p_sq / f64::from(p_cnt) - mean * mean).max(0.0).sqrt();
-                        let balanced = if mask_opt.is_none() && l_cnt >= 8 && r_cnt >= 8 {
-                            let lm = l_sum / f64::from(l_cnt);
-                            let ls = (l_sq / f64::from(l_cnt) - lm * lm).max(0.0).sqrt();
-                            let rm = r_sum / f64::from(r_cnt);
-                            let rs = (r_sq / f64::from(r_cnt) - rm * rm).max(0.0).sqrt();
-                            ls >= 12.0 && rs >= 12.0
-                        } else {
-                            true
-                        };
-                        if std >= 18.0 && balanced && p_min <= 145 && p_max >= 90 {
-                            portrait_slots += 1;
-                        }
-                    }
 
-                    let (mut st, mut sc, mut hooked_sc) =
-                        self.classify_patch_masked_with_floor(&patch, mask_opt, 0.27);
-                    if st == SurvivorHudStatus::Other {
-                        let (rst, rsc, rhook) = self.classify_patch_reshade_fallback_masked(
-                            &patch,
-                            mask_opt,
-                            sc >= 0.30 || hooked_sc >= 0.28 || prev_hooked[slot],
-                        );
-                        hooked_sc = hooked_sc.max(rhook);
-                        if rst != SurvivorHudStatus::Other {
-                            st = rst;
-                            sc = rsc;
+                        let (mut st, mut sc, mut hooked_sc) =
+                            self.classify_patch_view_masked_with_floor(patch, mask_opt, 0.27);
+                        if st == SurvivorHudStatus::Other {
+                            let (rst, rsc, rhook) = self.classify_patch_view_reshade_fallback_masked(
+                                patch,
+                                mask_opt,
+                                sc >= 0.30 || hooked_sc >= 0.28 || prev_hooked[slot],
+                            );
+                            hooked_sc = hooked_sc.max(rhook);
+                            if rst != SurvivorHudStatus::Other {
+                                st = rst;
+                                sc = rsc;
+                            }
                         }
-                    }
-                    // Hooked hold hysteresis: during Stage-2 Entity claws/flashes `hooked.png` briefly
-                    // dips from ~0.68 to 0.49..0.57; hold Hooked while the hook glyph is still clearly present!
-                    if st == SurvivorHudStatus::Other && prev_hooked[slot] && hooked_sc >= HOOKED_HOLD_THRESHOLD {
-                        st = SurvivorHudStatus::Hooked;
-                        sc = hooked_sc;
-                    }
-                    statuses[slot] = st;
-                    scores[slot] = sc;
+                        // Hooked hold hysteresis: during Stage-2 Entity claws/flashes `hooked.png` briefly
+                        // dips from ~0.68 to 0.49..0.57; hold Hooked while the hook glyph is still clearly present!
+                        if st == SurvivorHudStatus::Other && prev_hooked[slot] && hooked_sc >= HOOKED_HOLD_THRESHOLD {
+                            st = SurvivorHudStatus::Hooked;
+                            sc = hooked_sc;
+                        }
+                        statuses[slot] = st;
+                        scores[slot] = sc;
+                    });
                 }
             }
 
@@ -978,9 +1009,9 @@ impl HudGlyphDetector {
 
     /// ReShade-resilient adaptive-luma fallback for tinted LUTs or lifted-gamma presets
     /// where `min(B,G,R)` fixed cuts `[195, 150, 110, 80]` miss white HUD status icons.
-    pub(super) fn classify_patch_reshade_fallback_masked(
+    fn classify_patch_view_reshade_fallback_masked(
         &self,
-        patch: &Frame,
+        patch: PatchView<'_>,
         allowed: Option<&[bool]>,
         primary_hint: bool,
     ) -> (SurvivorHudStatus, f32, f32) {
@@ -991,25 +1022,25 @@ impl HudGlyphDetector {
         let mut inside_cnt = 0u32;
         let mut chroma_sum = 0u32;
         let mut min_luma = 255u8;
-        for (i, (pixel, &inside)) in patch
-            .rows()
-            .flat_map(|r| r.chunks_exact(4))
-            .zip(inside_mask.iter())
-            .enumerate()
-        {
-            if !inside {
-                continue;
+        for (y, inside_row) in inside_mask.chunks_exact(PATCH_SIDE).enumerate() {
+            let row = patch.row(y);
+            let base = y * PATCH_SIDE;
+            for (x, (pixel, &inside)) in row.chunks_exact(4).zip(inside_row.iter()).enumerate() {
+                if !inside {
+                    continue;
+                }
+                let i = base + x;
+                let min_c = pixel[0].min(pixel[1]).min(pixel[2]);
+                let max_c = pixel[0].max(pixel[1]).max(pixel[2]);
+                let luma = ((u16::from(pixel[0]) * 29 + u16::from(pixel[1]) * 150 + u16::from(pixel[2]) * 77) >> 8) as u8;
+                let ch = max_c - min_c;
+                lumas[i] = luma;
+                chromas[i] = ch;
+                luma_hist[luma as usize] += 1;
+                min_luma = min_luma.min(luma);
+                chroma_sum += u32::from(ch);
+                inside_cnt += 1;
             }
-            let min_c = pixel[0].min(pixel[1]).min(pixel[2]);
-            let max_c = pixel[0].max(pixel[1]).max(pixel[2]);
-            let luma = ((u16::from(pixel[0]) * 29 + u16::from(pixel[1]) * 150 + u16::from(pixel[2]) * 77) >> 8) as u8;
-            let ch = max_c - min_c;
-            lumas[i] = luma;
-            chromas[i] = ch;
-            luma_hist[luma as usize] += 1;
-            min_luma = min_luma.min(luma);
-            chroma_sum += u32::from(ch);
-            inside_cnt += 1;
         }
         if inside_cnt < 100 {
             return (SurvivorHudStatus::Other, 0.0, 0.0);
@@ -1125,9 +1156,19 @@ impl HudGlyphDetector {
     /// Production callers pass `min_floor = 0.27` (strictly below `primary_hint` 0.28/0.30,
     /// `HOOKED_HOLD_THRESHOLD` 0.48, and status thresholds 0.58/0.66) so `BinaryGlyph::best_score`
     /// prunes ~80% of impossible windows in O(1) without changing any classification outcome!
+    #[cfg(test)]
     pub(super) fn classify_patch_masked_with_floor(
         &self,
         patch: &Frame,
+        allowed: Option<&[bool]>,
+        min_floor: f32,
+    ) -> (SurvivorHudStatus, f32, f32) {
+        self.classify_patch_view_masked_with_floor(PatchView::Frame(patch), allowed, min_floor)
+    }
+
+    fn classify_patch_view_masked_with_floor(
+        &self,
+        patch: PatchView<'_>,
         allowed: Option<&[bool]>,
         min_floor: f32,
     ) -> (SurvivorHudStatus, f32, f32) {
@@ -1138,7 +1179,8 @@ impl HudGlyphDetector {
         let mut best_hooked_sc = 0.0f32;
 
         let mut masks = [[0u128; PATCH_SIDE]; GLYPH_WHITE_LEVELS.len()];
-        for (y, (row, inside)) in patch.rows().zip(inside_mask.chunks_exact(PATCH_SIDE)).enumerate() {
+        for (y, inside) in inside_mask.chunks_exact(PATCH_SIDE).enumerate() {
+            let row = patch.row(y);
             for (x, (pixel, &inside)) in row.chunks_exact(4).zip(inside).enumerate() {
                 if !inside {
                     continue;

@@ -75,7 +75,15 @@ pub(super) fn char_levenshtein(a: &[char], b: &[char]) -> usize {
 }
 
 /// Checks if `tab_name` ends with `hud_name` allowing minor WinRT OCR character substitutions.
+/// When `allow_interior` is `true` (right-clipped HUD strip or trailing ellipsis `...`) — OR when
+/// an unclipped long HUD name (>= 6 chars) fails suffix matching due to DBD's HUD truncation —
+/// also checks sliding prefix/interior windows inside `tab_name` while preserving numeric suffix guards.
+#[cfg(test)]
 pub(super) fn fuzzy_suffix_similarity(tab_name: &str, hud_name: &str) -> f32 {
+    fuzzy_suffix_similarity_opt(tab_name, hud_name, false)
+}
+
+pub(super) fn fuzzy_suffix_similarity_opt(tab_name: &str, hud_name: &str, allow_interior: bool) -> f32 {
     if hud_name.is_empty() || tab_name.is_empty() {
         return 0.0;
     }
@@ -83,13 +91,13 @@ pub(super) fn fuzzy_suffix_similarity(tab_name: &str, hud_name: &str) -> f32 {
         return 1.0;
     }
     // Prevent Anonymous-mode numeric suffixes ("meg01" vs "meg02") from fuzzy-matching at 0.80!
-    pub(super) fn trailing_digits(s: &str) -> &str {
+    fn trailing_digits(s: &str) -> &str {
         let trimmed = s.trim_end_matches(|c: char| c.is_ascii_digit());
         &s[trimmed.len()..]
     }
     let td = trailing_digits(tab_name);
     let hd = trailing_digits(hud_name);
-    if !td.is_empty() && !hd.is_empty() && td != hd {
+    if !allow_interior && !td.is_empty() && !hd.is_empty() && td != hd {
         return 0.0;
     }
     let tc: Vec<char> = tab_name.chars().collect();
@@ -108,23 +116,46 @@ pub(super) fn fuzzy_suffix_similarity(tab_name: &str, hud_name: &str) -> f32 {
         let sim = (1.0 - dist as f32 / denom).max(0.0);
         best = best.max(sim);
     }
+    // Right-clipped HUD crop (e.g. own overlay clipping the right half of a long nickname) or
+    // DBD's native HUD ellipsis (`LongPlayerNa...`): match the visible prefix/interior inside `tab_name`.
+    let try_interior = (allow_interior && hlen >= 4)
+        || (best < 0.65 && hlen >= 6 && tc.len() > hlen && (td.is_empty() || hd.is_empty() || td == hd));
+    if try_interior {
+        if tab_name.contains(hud_name) {
+            return 0.96;
+        }
+        let min_w = hlen.saturating_sub(1).max(4).min(tc.len());
+        let max_w = (hlen + 1).min(tc.len());
+        for wlen in min_w..=max_w {
+            for win in tc.windows(wlen) {
+                let dist = char_levenshtein(win, &hc);
+                let denom = wlen.max(hlen) as f32;
+                let sim = ((1.0 - dist as f32 / denom) * 0.96).max(0.0);
+                best = best.max(sim);
+            }
+        }
+    }
     best
 }
 
 /// Enhances muted semi-transparent HUD nicknames (`min_c ~ 95..165`) over dark/medium backgrounds
 /// for `WinOcr::recognize_prepared_with_mode` (black ink on pure white paper, padded to height >= 280).
 pub(super) fn enhance_hud_name_for_ocr(region: &Frame, thresh_delta: u8) -> Frame {
+    enhance_hud_name_for_ocr_padded(region, thresh_delta, false)
+}
+
+fn enhance_hud_name_for_ocr_padded(region: &Frame, thresh_delta: u8, compact_pad: bool) -> Frame {
     if !region.is_valid() || region.width < 8 || region.height < 6 {
         return Frame::empty();
     }
     let target_h = 64u32;
-    let target_w = ((region.width as u64 * target_h as u64) / region.height.max(1) as u64).max(32) as u32;
+    let target_w = ((region.width as u64 * target_h as u64) / region.height.max(1) as u64).clamp(32, 1200) as u32;
     let up = resize_bgra(region, target_w, target_h);
     let w = up.width as usize;
     let h = up.height as usize;
     let v_step = 13usize;
-    let pad_x = 24usize;
-    let pad_y = 112usize; // total height = 64 + 224 = 288 >= 280
+    let pad_x = if compact_pad { 12usize } else { 24usize };
+    let pad_y = if compact_pad { 12usize } else { 112usize }; // WinRT: 64 + 224 = 288 >= 280; Builtin: compact 88px
     let out_w = w + pad_x * 2;
     let out_h = h + pad_y * 2;
     let mut out = vec![255u8; out_w * out_h * 4];
@@ -174,11 +205,15 @@ pub(super) fn enhance_hud_name_for_ocr(region: &Frame, thresh_delta: u8) -> Fram
 /// bright neutral glyph pixels backed by a down-right dark shadow OR the crisp dark shadow strokes
 /// themselves as black ink on pure white paper (`height = 288`).
 pub(super) fn enhance_hud_name_snow_for_ocr(region: &Frame, shadow_only: bool) -> Frame {
+    enhance_hud_name_snow_for_ocr_padded(region, shadow_only, false)
+}
+
+fn enhance_hud_name_snow_for_ocr_padded(region: &Frame, shadow_only: bool, compact_pad: bool) -> Frame {
     if !region.is_valid() || region.width < 8 || region.height < 6 {
         return Frame::empty();
     }
     let target_h = 64u32;
-    let target_w = ((region.width as u64 * target_h as u64) / region.height.max(1) as u64).max(32) as u32;
+    let target_w = ((region.width as u64 * target_h as u64) / region.height.max(1) as u64).clamp(32, 1200) as u32;
     let up = resize_bgra(region, target_w, target_h);
     let w = up.width as usize;
     let h = up.height as usize;
@@ -196,8 +231,8 @@ pub(super) fn enhance_hud_name_snow_for_ocr(region: &Frame, shadow_only: bool) -
             chroma[base + x] = b.max(g).max(r) - b.min(g).min(r);
         }
     }
-    let pad_x = 24usize;
-    let pad_y = 112usize;
+    let pad_x = if compact_pad { 12usize } else { 24usize };
+    let pad_y = if compact_pad { 12usize } else { 112usize };
     let out_w = w + pad_x * 2;
     let out_h = h + pad_y * 2;
     let mut out = vec![255u8; out_w * out_h * 4];
@@ -249,15 +284,19 @@ pub(super) fn enhance_hud_name_snow_for_ocr(region: &Frame, shadow_only: bool) -
 
 /// Enhances Tab scoreboard name strips so BOTH bright white character names AND muted gray player
 /// nicknames (`min_c ~ 90..145`, e.g. `Senshirro 44 ms`, `Dancer帝 48 ms`) become crisp black ink on white.
-pub(super) fn enhance_tab_name_for_ocr(region: &Frame) -> Frame {
+/// Scales to a resolution-independent `target_h = 72` (`target_w <= 1600`) so 4K @ 105% never
+/// exceeds OCR image width limits or crushes Built-in DBNet text boxes!
+fn enhance_tab_name_for_ocr_padded(region: &Frame, compact_pad: bool) -> Frame {
     if !region.is_valid() || region.width < 16 || region.height < 8 {
         return Frame::empty();
     }
-    let up = resize_bgra(region, region.width.saturating_mul(2), region.height.saturating_mul(2));
+    let target_h = 72u32;
+    let target_w = ((region.width as u64 * target_h as u64) / region.height.max(1) as u64).clamp(32, 1600) as u32;
+    let up = resize_bgra(region, target_w, target_h);
     let w = up.width as usize;
     let h = up.height as usize;
-    let pad_x = 24usize;
-    let pad_y = 96usize;
+    let pad_x = if compact_pad { 12usize } else { 24usize };
+    let pad_y = if compact_pad { 12usize } else { 104usize }; // WinRT: 72 + 208 = 280px; Builtin: compact 96px
     let out_w = w + pad_x * 2;
     let out_h = h + pad_y * 2;
     let mut out = vec![255u8; out_w * out_h * 4];
@@ -350,7 +389,7 @@ pub(super) fn extract_tab_names_from_lines(raw_lines: &[String]) -> Vec<String> 
 }
 
 pub(super) fn read_tab_nick_lines(region: &Frame, ocr: &WinOcr) -> Vec<String> {
-    if !region.is_valid() {
+    if !region.is_valid() || ocr.needs_builtin_download() {
         return Vec::new();
     }
     let has_ping_name = |lines: &[String]| {
@@ -359,20 +398,37 @@ pub(super) fn read_tab_nick_lines(region: &Frame, ocr: &WinOcr) -> Vec<String> {
             strip_tab_ping_suffix(&low).is_some_and(|n| normalize_ocr_nick(n).chars().count() >= 3)
         })
     };
-    let enhanced = enhance_tab_name_for_ocr(region);
+    if ocr.is_using_builtin() {
+        // Built-in PaddleOCR prefers natural unpadded contrast first; fall back once to compact-padded mask.
+        let mut out = ocr.recognize_frame_with_mode(region, 1);
+        if !has_ping_name(&out) {
+            let enhanced = enhance_tab_name_for_ocr_padded(region, true);
+            if enhanced.is_valid() {
+                for extra in ocr.recognize_prepared_with_mode(&enhanced, 1) {
+                    if !out.contains(&extra) {
+                        out.push(extra);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+    let enhanced = enhance_tab_name_for_ocr_padded(region, false);
     let mut out = if enhanced.is_valid() {
         ocr.recognize_prepared_with_mode(&enhanced, 1)
     } else {
         Vec::new()
     };
     if !has_ping_name(&out) {
-        let scaled = resize_bgra(region, region.width.saturating_mul(2), region.height.saturating_mul(2));
+        let target_h = 72u32;
+        let target_w = ((region.width as u64 * target_h as u64) / region.height.max(1) as u64).clamp(32, 1600) as u32;
+        let scaled = resize_bgra(region, target_w, target_h);
         for extra in ocr.recognize_frame_with_mode(&scaled, 1) {
             if !out.contains(&extra) {
                 out.push(extra);
             }
         }
-        if !has_ping_name(&out) && !ocr.is_using_builtin() {
+        if !has_ping_name(&out) {
             // Also try all installed OCR languages (e.g. CJK nicknames like `Dancer帝`) on enhanced strip!
             if enhanced.is_valid() {
                 for extra in ocr.recognize_prepared_with_mode(&enhanced, 0) {
@@ -394,7 +450,7 @@ pub(super) fn read_tab_nick_lines(region: &Frame, ocr: &WinOcr) -> Vec<String> {
 }
 
 pub(super) fn read_hud_nick_lines(region: &Frame, ocr: &WinOcr) -> Vec<String> {
-    if !region.is_valid() {
+    if !region.is_valid() || ocr.needs_builtin_download() {
         return Vec::new();
     }
     let has_usable = |lines: &[String]| {
@@ -426,6 +482,22 @@ pub(super) fn read_hud_nick_lines(region: &Frame, ocr: &WinOcr) -> Vec<String> {
         }
     };
 
+    if ocr.is_using_builtin() {
+        // Built-in PaddleOCR: try natural strip first, then at most 1 targeted compact-padded enhancer.
+        push_unique(&mut out, ocr.recognize_frame_with_mode(region, 1));
+        if !has_usable(&out) {
+            let enhanced = if mean_luma >= 125 && !likely_red_nick {
+                enhance_hud_name_snow_for_ocr_padded(region, false, true)
+            } else {
+                enhance_hud_name_for_ocr_padded(region, 16, true)
+            };
+            if enhanced.is_valid() {
+                push_unique(&mut out, ocr.recognize_prepared_with_mode(&enhanced, 1));
+            }
+        }
+        return out;
+    }
+
     if likely_red_nick {
         // Dying/Hooked bright crimson nickname: isolated black-on-white mask reads on pass 1 (~60ms)
         // instead of wasting 1.5-2.5s falling through white-only text masks!
@@ -451,7 +523,9 @@ pub(super) fn read_hud_nick_lines(region: &Frame, ocr: &WinOcr) -> Vec<String> {
         }
     }
 
-    let scaled = resize_bgra(region, region.width.saturating_mul(2), region.height.saturating_mul(2));
+    let target_h = 64u32;
+    let target_w = ((region.width as u64 * target_h as u64) / region.height.max(1) as u64).clamp(32, 1200) as u32;
+    let scaled = resize_bgra(region, target_w, target_h);
     push_unique(&mut out, ocr.recognize_frame_with_mode(&scaled, 1));
     if !has_usable(&out) {
         let deltas: &[u8] = if likely_red_nick { &[24u8] } else { &[16u8, 24u8] };
@@ -471,14 +545,14 @@ pub(super) fn read_hud_nick_lines(region: &Frame, ocr: &WinOcr) -> Vec<String> {
             push_unique(&mut out, ocr.recognize_prepared_with_mode(&snow, 1));
         }
     }
-    if !has_usable(&out) && mean_luma >= 125 && !ocr.is_using_builtin() {
+    if !has_usable(&out) && mean_luma >= 125 {
         // CJK / non-Latin nicknames over bright snow: try all installed OCR languages on snow-enhanced strip!
         let snow = enhance_hud_name_snow_for_ocr(region, false);
         if snow.is_valid() {
             push_unique(&mut out, ocr.recognize_prepared_with_mode(&snow, 0));
         }
     }
-    if !has_usable(&out) && !ocr.is_using_builtin() {
+    if !has_usable(&out) {
         push_unique(&mut out, ocr.recognize_frame(&scaled));
     }
     out
@@ -490,7 +564,7 @@ pub(super) fn read_hud_slot_names(
     ocr: &WinOcr,
     taken_hud_slots: u8,
     excluded_rects: &[(i32, i32, i32, i32)],
-) -> Vec<Vec<String>> {
+) -> Vec<Vec<(String, bool)>> {
     let scale = hud.ui_ref_scale() * (hud_scale as f32 / 100.0).clamp(0.65, 1.15);
     HUD_PORTRAIT_Y[1..].iter().enumerate().map(|(hi, &y)| {
         if taken_hud_slots & (1 << (hi + 1)) != 0 {
@@ -499,7 +573,8 @@ pub(super) fn read_hud_slot_names(
         let y = hud.hud_y_px(y, hud_scale);
         let rx0 = (184.0 * scale).round() as i32;
         let ry0 = (y + 3.0 * scale).round() as i32;
-        let mut rx1 = rx0 + (216.0 * scale).round() as i32;
+        let orig_rx1 = rx0 + (216.0 * scale).round() as i32;
+        let mut rx1 = orig_rx1;
         let rh = (23.0 * scale).round() as i32;
         let min_unoccluded_w = (44.0 * scale).round() as i32;
         for &(ex, ey, ew, eh) in excluded_rects {
@@ -515,18 +590,23 @@ pub(super) fn read_hud_slot_names(
         if rw < min_unoccluded_w {
             return Vec::new();
         }
+        let clipped = rx1 < orig_rx1;
         let region = hud.crop(rx0, ry0, rw, rh);
         read_hud_nick_lines(&region, ocr)
             .iter()
-            .map(|line| normalize_ocr_nick(line))
-            .filter(|name| name.chars().count() >= 3)
+            .filter_map(|line| {
+                let trimmed = line.trim_end();
+                let truncated = clipped || trimmed.ends_with('.') || trimmed.ends_with('…');
+                let norm = normalize_ocr_nick(line);
+                (norm.chars().count() >= 3).then_some((norm, truncated))
+            })
             .collect()
     }).collect()
 }
 
 pub(super) fn match_tab_names_to_hud_slots(
     tab_names_per_row: &[Vec<String>],
-    hud_names: &[Vec<String>],
+    hud_names: &[Vec<(String, bool)>],
     row_mask: [bool; 4],
 ) -> [Option<usize>; 3] {
     let mut sim_matrix = [[0.0f32; 3]; 3];
@@ -537,10 +617,10 @@ pub(super) fn match_tab_names_to_hud_slots(
         let names = &tab_names_per_row[ri];
         for (hi, slot_names) in hud_names.iter().enumerate().take(3) {
             let mut best = 0.0f32;
-            for hname in slot_names {
+            for (hname, truncated) in slot_names {
                 let min_req = if hname.chars().count() <= 4 { 0.80 } else { 0.65 };
                 for tname in names {
-                    let sim = fuzzy_suffix_similarity(tname, hname);
+                    let sim = fuzzy_suffix_similarity_opt(tname, hname, *truncated);
                     if sim >= min_req {
                         best = best.max(sim);
                     }

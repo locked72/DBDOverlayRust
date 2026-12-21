@@ -1073,3 +1073,81 @@ fn tab_worker_does_not_defer_map_ocr_on_second_toggle_tab_press_or_killer_scoreb
         s_chk.match_state.map_observed_at.is_some(),
     );
 }
+
+#[test]
+fn killer_scoreboard_latches_perks_done_immediately_without_extra_polling() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = Config::default();
+    cfg.tp_enabled = true;
+    cfg.map.enabled = false;
+    let rt = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
+    let shared = Arc::new(RwLock::new(rt));
+
+    // Build a real 1920x1080 Killer scoreboard (4 blue survivor rows + crimson row 4 with perk diamond).
+    let pair_img = image::open(root.join("tests/fixtures/teammate-perks/pair02.png"))
+        .unwrap()
+        .into_rgba8();
+    let mut raw = vec![28u8; 1920 * 1080 * 4];
+    for &ry in &[255i32, 368, 482, 596] {
+        for y in (ry - 45)..(ry + 25) {
+            for x in 595..715 {
+                let off = (y as usize * 1920 + x as usize) * 4;
+                raw[off] = 118;
+                raw[off + 1] = 84;
+                raw[off + 2] = 52;
+                raw[off + 3] = 255;
+            }
+        }
+    }
+    for y in (710 - 45)..(710 + 25) {
+        for x in 595..715 {
+            let off = (y as usize * 1920 + x as usize) * 4;
+            raw[off] = 22;
+            raw[off + 1] = 22;
+            raw[off + 2] = 155;
+            raw[off + 3] = 255;
+        }
+    }
+    for dy in -26i32..26 {
+        for dx in -26i32..26 {
+            let p = pair_img.get_pixel((744 + dx) as u32, (255 + dy) as u32).0;
+            let off = ((710 + dy) as usize * 1920 + (744 + dx) as usize) * 4;
+            raw[off] = p[2];
+            raw[off + 1] = p[1];
+            raw[off + 2] = p[0];
+            raw[off + 3] = 255;
+        }
+    }
+    let killer_frame = Frame::from_bgra(1920, 1080, raw);
+
+    let worker = TabWorker::spawn_with(
+        shared.clone(),
+        egui::Context::default(),
+        crate::teammate_perks::analyze_tab_scoreboard,
+    );
+    let mut capture = TabCapture::default();
+    let t0 = Instant::now();
+    let _ = capture.poll_elapsed(t0, true);
+    let _ = capture.poll_elapsed(t0 + Duration::from_millis(40), true);
+    let rev = shared.read_or_recover().tab_revision();
+    let mut frame = killer_frame;
+    frame.captured_at = Instant::now();
+    worker.submit(
+        TabJob {
+            revision: rev,
+            map_generation: None,
+            map_ocr_lang_mode: 0,
+            press_seq: capture.press_seq,
+            since_press_ms: 40,
+            ui_scale_pct: 100,
+            frame,
+        },
+        true,
+    );
+    assert!(worker.wait_until_idle(Duration::from_secs(3)));
+    worker.sync_completed(&mut capture);
+    assert!(
+        capture.pending_since.is_none(),
+        "KillerBandRejected must latch perks_done and stop Tab polling immediately"
+    );
+}

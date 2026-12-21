@@ -1114,3 +1114,73 @@ fn demo_mode_exits_cleanly_on_real_tab_read_and_preserves_demo_on_failed_tab() {
         "no fake Demo tiles may remain after a real Tab read"
     );
 }
+
+#[test]
+fn real_killer_scoreboard_with_four_blue_rows_and_red_row4_is_rejected_as_killer() {
+    let pair = sample("pair02");
+    let mut killer_tab = Frame::from_bgra(1920, 1080, vec![28u8; 1920 * 1080 * 4]);
+    let raw = killer_tab.bgra_mut();
+    // Paint 4 blue survivor banners (rows 0..3, no own gold row, no survivor perks).
+    for &ry in &TAB_ROWS_Y {
+        let y0 = (ry + TAB_BAND_DY[0]).round() as usize;
+        let y1 = (ry + TAB_BAND_DY[1]).round() as usize;
+        for y in y0..y1 {
+            for x in (TAB_BAND_X[0] as usize)..(TAB_BAND_X[1] as usize) {
+                let off = (y * 1920 + x) * 4;
+                raw[off] = 118;     // B
+                raw[off + 1] = 84;  // G
+                raw[off + 2] = 52;  // R (DBD survivor slate-blue)
+                raw[off + 3] = 255;
+            }
+        }
+    }
+    // Paint Killer row 4 (`y = 710`) crimson red + copy 1 real perk diamond from `pair02` onto slot 0!
+    let kry = TAB_KILLER_ROWS_Y[0];
+    let ky0 = (kry + TAB_BAND_DY[0]).round() as usize;
+    let ky1 = (kry + TAB_BAND_DY[1]).round() as usize;
+    for y in ky0..ky1 {
+        for x in (TAB_BAND_X[0] as usize)..(TAB_BAND_X[1] as usize) {
+            let off = (y * 1920 + x) * 4;
+            raw[off] = 22;      // B
+            raw[off + 1] = 22;  // G
+            raw[off + 2] = 155; // R (DBD killer crimson)
+            raw[off + 3] = 255;
+        }
+    }
+    let src_cx = TAB_PERK_X[0].round() as i32;
+    let src_cy = TAB_ROWS_Y[0].round() as i32;
+    let dst_cy = kry.round() as i32;
+    let half = TAB_PERK_HALF.round() as i32;
+    for dy in -half..half {
+        for dx in -half..half {
+            let (b, g, r) = pair.pixel_bgr((src_cx + dx) as u32, (src_cy + dy) as u32);
+            let off = (((dst_cy + dy) as usize) * 1920 + (src_cx + dx) as usize) * 4;
+            raw[off] = b;
+            raw[off + 1] = g;
+            raw[off + 2] = r;
+            raw[off + 3] = 255;
+        }
+    }
+    let analysis = analyze_tab_scoreboard(&killer_tab, 100);
+    assert!(
+        analysis.is_killer_scoreboard(),
+        "real Killer scoreboard (4 blue rows + red row 4 with killer perk) must return KillerBandRejected, got {:?}",
+        analysis.failure
+    );
+}
+
+#[test]
+fn right_clipped_and_truncated_long_nickname_matching_preserves_digit_guard() {
+    // Clipped/ellipsis HUD nickname matches interior/prefix of full Tab nickname
+    assert!(
+        fuzzy_suffix_similarity_opt("superlongsurvivorname", "superlongsurv", true) >= 0.90,
+        "right-clipped HUD nickname must match prefix of Tab nickname"
+    );
+    // Unclipped >=6-char DBD-truncated HUD nickname (no digit conflict) also matches
+    assert!(
+        fuzzy_suffix_similarity_opt("verylongplayertagxyz", "verylongplay", false) >= 0.90,
+        "DBD-truncated long HUD nickname must match Tab nickname"
+    );
+    // Anonymous-mode trailing digit mismatch MUST still return 0.0 when unclipped!
+    assert_eq!(fuzzy_suffix_similarity_opt("sableward01", "sableward02", false), 0.0);
+}

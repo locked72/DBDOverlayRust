@@ -1,8 +1,13 @@
 use super::*;
-use crate::ui::runtime::{CrosshairRenderKey, HexRenderKey, StreakRenderKey, TpRenderKey};
+use crate::ui::runtime::{
+    CrosshairRenderKey, HexRenderKey, PabloBackdropKey, PabloRenderKey, StreakRenderKey, TpRenderKey,
+};
 
 type ScreenRect = (i32, i32, i32, i32);
-type MapCacheEntry = (MapRenderKey, Arc<tiny_skia::Pixmap>, i32, i32, Vec<crate::glass_scene::Surface>);
+type MapFrameCacheEntry = (Arc<tiny_skia::Pixmap>, i32, i32, Vec<crate::glass_scene::Surface>);
+type MapCacheEntry = (MapRenderKey, usize, Vec<Option<MapFrameCacheEntry>>);
+type PabloBackdropCacheEntry = (PabloBackdropKey, tiny_skia::Pixmap, Vec<crate::glass_scene::Surface>);
+type PabloRenderCacheEntry = (PabloRenderKey, Arc<tiny_skia::Pixmap>, i32, i32, Vec<crate::glass_scene::Surface>);
 type StreakCacheEntry = (StreakRenderKey, Arc<tiny_skia::Pixmap>, i32, i32, Vec<crate::glass_scene::Surface>);
 type CrosshairCacheEntry = (CrosshairRenderKey, Arc<tiny_skia::Pixmap>, i32, i32);
 type HexCacheEntry = (HexRenderKey, Option<Arc<tiny_skia::Pixmap>>, i32, i32, Vec<crate::glass_scene::Surface>);
@@ -17,6 +22,8 @@ type DsPushResult = (Option<Vec<ScreenRect>>, u8);
 pub(in crate::ui) struct OverlayRenderCaches {
     pub(in crate::ui) ds_rects_cache_key: Option<(u8, i32, i32, u32, u32, i32, bool)>,
     pub(in crate::ui) map_render_cache: Option<MapCacheEntry>,
+    pub(in crate::ui) pablo_backdrop_cache: Option<PabloBackdropCacheEntry>,
+    pub(in crate::ui) pablo_render_cache: Option<PabloRenderCacheEntry>,
     pub(in crate::ui) streak_render_cache: Option<StreakCacheEntry>,
     pub(in crate::ui) crosshair_render_cache: Option<CrosshairCacheEntry>,
     pub(in crate::ui) hex_render_cache: Option<HexCacheEntry>,
@@ -25,6 +32,7 @@ pub(in crate::ui) struct OverlayRenderCaches {
 
 pub(in crate::ui) fn push_chase_timer_only(
     shared: &Arc<RwLock<SharedRuntime>>,
+    caches: &mut OverlayRenderCaches,
     host: &OverlayHost,
     dbd_fg: bool,
     game: Option<crate::capture::WindowRect>,
@@ -32,7 +40,7 @@ pub(in crate::ui) fn push_chase_timer_only(
     let s = shared.read_or_recover();
     let allow_vis = !s.cfg.only_when_dbd_active || dbd_fg || s.any_edit_mode();
     if allow_vis && (s.cfg.chase_timer.enabled || s.layout_studio_mode) {
-        host.push(pablo_overlay_update(&s, game));
+        host.push(pablo_overlay_update(&s, caches, game));
     }
 }
 
@@ -45,36 +53,93 @@ pub(in crate::ui) fn timer_position(configured: (i32, i32), size: (i32, i32), ga
     (x.clamp(vx, (vx + vw - size.0).max(vx)), y.clamp(vy, (vy + vh - size.1).max(vy)))
 }
 
-pub(in crate::ui) fn pablo_overlay_update(s: &SharedRuntime, game: Option<WindowRect>) -> OverlayUpdate {
+pub(in crate::ui) fn pablo_overlay_update(
+    s: &SharedRuntime,
+    caches: &mut OverlayRenderCaches,
+    game: Option<WindowRect>,
+) -> OverlayUpdate {
     let optical = s.optical_active();
     let studio = s.layout_studio_mode;
-    let (mut pm, surfaces) = crate::glass_scene::collect_optical(optical, || {
-        render_chase_timer_overlay(&s.cfg, &s.chase_timer)
-    });
-    if studio {
-        pm = crate::overlay::decorate_layout_studio(
-            pm,
-            s.cfg.ui_lang.t("Pablo таймер", "Pablo Timer"),
-            s.cfg.chase_timer.enabled,
-            s.cfg.ui_theme.is_glass(),
-            s.cfg.ui_lang,
-        );
-    }
     let pos = &s.cfg.chase_timer;
-    let default_top = if studio && pos.x == -1 && pos.y == -1 && s.cfg.timer.x == -1 && s.cfg.timer.y == -1 {
-        142
-    } else {
-        32
+    let hud_game = s.hud_window(game);
+    let desktop = virtual_screen_bounds();
+    let breakdown = s.chase_timer.last_breakdown_label_lang(s.cfg.timer_show_ms, s.cfg.ui_lang);
+    let history_secs = std::array::from_fn(|i| s.chase_timer.history.get(i).map(|r| r.total_sec.to_bits()));
+    let backdrop_key = PabloBackdropKey {
+        theme: s.cfg.ui_theme,
+        lang: s.cfg.ui_lang,
+        optical,
+        edit_mode: s.cfg.edit_mode,
+        accent_index: s.cfg.accent_index,
+        use_square_font: s.cfg.use_square_font,
+        scale: pos.scale,
+        show_ms: s.cfg.timer_show_ms,
+        running: s.chase_timer.running,
+        breakdown,
+        history_secs,
     };
-    let (x, y) = timer_position((pos.x, pos.y), (pm.width() as i32, pm.height() as i32),
-                                game_bounds(s.hud_window(game)), virtual_screen_bounds(), default_top);
+    let time_text = OneVOneLogic::format_time(s.chase_timer.current_sec(), s.cfg.timer_show_ms);
+    let timer_default_pos = s.cfg.timer.x == -1 && s.cfg.timer.y == -1;
+    let render_key = PabloRenderKey {
+        backdrop: backdrop_key.clone(),
+        studio,
+        enabled: pos.enabled,
+        time_text: time_text.clone(),
+        pos: (pos.x, pos.y),
+        game: hud_game,
+        desktop,
+        timer_default_pos,
+    };
+    if caches.pablo_render_cache.as_ref().is_none_or(|(cached, ..)| *cached != render_key) {
+        if caches.pablo_backdrop_cache.as_ref().is_none_or(|(cached, ..)| *cached != backdrop_key) {
+            let (bg_pm, surfaces) = crate::glass_scene::collect_optical(optical, || {
+                crate::memes::render_chase_timer_backdrop(&s.cfg, &s.chase_timer)
+            });
+            caches.pablo_backdrop_cache = Some((backdrop_key, bg_pm, surfaces));
+        }
+        let (_, bg_pm, surfaces) = caches.pablo_backdrop_cache.as_ref().expect("pablo backdrop cached");
+        let mut pm = bg_pm.clone();
+        crate::memes::draw_chase_timer_digits(
+            &mut pm,
+            &s.cfg,
+            s.chase_timer.running,
+            render_key.backdrop.breakdown.is_some(),
+            &time_text,
+        );
+        if studio {
+            pm = crate::overlay::decorate_layout_studio(
+                pm,
+                s.cfg.ui_lang.t("Pablo таймер", "Pablo Timer"),
+                pos.enabled,
+                s.cfg.ui_theme.is_glass(),
+                s.cfg.ui_lang,
+            );
+        }
+        let default_top = if studio && pos.x == -1 && pos.y == -1 && timer_default_pos {
+            142
+        } else {
+            32
+        };
+        let (x, y) = timer_position(
+            (pos.x, pos.y),
+            (pm.width() as i32, pm.height() as i32),
+            game_bounds(hud_game),
+            desktop,
+            default_top,
+        );
+        caches.pablo_render_cache = Some((render_key, Arc::new(pm), x, y, surfaces.clone()));
+    }
+    let (_, pm, x, y, surfaces) = caches.pablo_render_cache.as_ref().expect("pablo render cached");
     OverlayUpdate {
         id: OverlayId::ChaseTimer,
-        visible: true, x, y,
+        visible: true,
+        x: *x,
+        y: *y,
         opacity: (pos.opacity.clamp(35, 100) * 255 / 100) as u8,
         edit_mode: s.any_edit_mode(),
         exclude_from_capture: s.cfg.exclude_from_capture,
-        surfaces, pixmap: Some(Arc::new(pm)),
+        surfaces: surfaces.clone(),
+        pixmap: Some(Arc::clone(pm)),
     }
 }
 
@@ -449,14 +514,20 @@ pub(in crate::ui) fn push_map_overlay(
             game: active_game,
             desktop: virtual_screen_bounds(),
             selection: s.map_requests.generation,
-            loaded: s.loaded_map.as_ref().map(|map| (map.file_path.clone(), map.md5.clone(), frame)),
+            loaded: s.loaded_map.as_ref().map(|map| (map.file_path.clone(), map.md5.clone())),
             position: (s.cfg.map.x, s.cfg.map.y, s.cfg.map_corner_preset),
             scale: s.cfg.map.scale,
             rotation: s.cfg.map_rotation,
             title: s.cfg.map_show_title,
             editing: edit,
         };
-        if caches.map_render_cache.as_ref().is_none_or(|(cached, ..)| *cached != key) {
+        const MAX_ANIM_CACHE_FRAMES: usize = 32;
+        if caches.map_render_cache.as_ref().is_none_or(|(cached, _, _)| *cached != key) {
+            caches.map_render_cache = Some((key, frame, Vec::new()));
+        }
+        let (_, last_frame, slots) = caches.map_render_cache.as_mut().expect("map cache initialized");
+        *last_frame = frame;
+        let render_frame = || {
             let ((mut pixmap, x, y), surfaces) = crate::glass_scene::collect_optical(optical, || {
                 render_map_overlay(&s.cfg, s.loaded_map.as_ref(), active_game, frame)
             });
@@ -469,9 +540,21 @@ pub(in crate::ui) fn push_map_overlay(
                     s.cfg.ui_lang,
                 );
             }
-            caches.map_render_cache = Some((key, Arc::new(pixmap), x, y, surfaces));
-        }
-        let (_, pm, x, y, surfaces) = caches.map_render_cache.as_ref().expect("just rendered the map");
+            (Arc::new(pixmap), x, y, surfaces)
+        };
+        let owned_uncached;
+        let (pm, x, y, surfaces): &MapFrameCacheEntry = if frame < MAX_ANIM_CACHE_FRAMES {
+            if slots.len() <= frame {
+                slots.resize_with(frame + 1, || None);
+            }
+            if slots[frame].is_none() {
+                slots[frame] = Some(render_frame());
+            }
+            slots[frame].as_ref().expect("just cached map frame")
+        } else {
+            owned_uncached = render_frame();
+            &owned_uncached
+        };
         let rect = (!excl).then_some((*x, *y, pm.width() as i32, pm.height() as i32));
         host.push(OverlayUpdate {
             id: OverlayId::Map,
@@ -622,7 +705,7 @@ pub(in crate::ui) fn push_all_overlays(
         }
 
         if allow_vis && (s.cfg.chase_timer.enabled || studio) {
-            let upd = pablo_overlay_update(&s, game);
+            let upd = pablo_overlay_update(&s, caches, game);
             if !excl {
                 if let Some(pm) = upd.pixmap.as_ref() {
                     bar_rects.push((upd.x, upd.y, pm.width() as i32, pm.height() as i32));
@@ -630,6 +713,8 @@ pub(in crate::ui) fn push_all_overlays(
             }
             host.push(upd);
         } else {
+            caches.pablo_render_cache = None;
+            caches.pablo_backdrop_cache = None;
             host.push(OverlayUpdate { id: OverlayId::ChaseTimer, visible: false, x: 0, y: 0, opacity: 255, edit_mode: edit, exclude_from_capture: excl, surfaces: Vec::new(), pixmap: None });
         }
 

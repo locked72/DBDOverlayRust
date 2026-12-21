@@ -1,3 +1,4 @@
+use std::sync::OnceLock;
 use std::time::Instant;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
@@ -5,12 +6,13 @@ use crate::capture::Frame;
 use crate::config::Config;
 use crate::diag_log::TabOutcome;
 use crate::overlay::stroke_round_rect;
-use crate::vision::{bgr_to_hsv_cv, bgr_to_lab, resize_bgra, WinOcr};
+use crate::vision::{bgr_to_lab, resize_bgra, resize_bgra_into, WinOcr};
 
 /// Exact 1080p Tab & HUD geometry from AutoBloodWeb `match_layout.json`
 pub(super) const REF_H: f32 = 1080.0;
 pub(super) const TAB_ASPECT: f32 = 16.0 / 9.0;
 pub(super) const TAB_ROWS_Y: [f32; 4] = [255.0, 368.0, 482.0, 596.0];
+pub(super) const TAB_KILLER_ROWS_Y: [f32; 2] = [710.0, 728.0];
 pub(super) const TAB_PERK_X: [f32; 4] = [744.0, 798.0, 852.0, 906.0];
 pub(super) const TAB_PERK_HALF: f32 = 26.0;
 pub(super) const TAB_PORTRAIT_X: f32 = 649.0;
@@ -33,12 +35,34 @@ pub(super) fn perk_layout_metrics(horizontal: bool, size: usize, k: f32) -> (f32
     (diamond, stack_x, stack_y)
 }
 
-/// 32x32 CIE Lab inner-circle portrait feature
+fn portrait_inner_coords() -> &'static [(usize, u32, u32)] {
+    static COORDS: OnceLock<Vec<(usize, u32, u32)>> = OnceLock::new();
+    COORDS.get_or_init(|| {
+        // Exclude outer circular rim (>0.72r) so peripheral killer HUD rings (Wesker Uroboros,
+        // Nemesis, Plague, Sadako) stay outside the compared face core while keeping enough
+        // clean interior pixels (~416) on injured blood-splattered portraits.
+        let inner_r2 = (16.0f32 * 0.72).powi(2);
+        let mut out = Vec::with_capacity(432);
+        for y in 0..32u32 {
+            let dy = y as f32 - 15.5;
+            for x in 0..32u32 {
+                let dx = x as f32 - 15.5;
+                if dx * dx + dy * dy <= inner_r2 {
+                    out.push(((y * 32 + x) as usize, x, y));
+                }
+            }
+        }
+        out
+    })
+}
+
+/// 32x32 CIE Lab inner-circle portrait feature (~416 interior pixels, pre-centered & normed).
 #[derive(Clone)]
 pub struct PortraitFeature {
-    pub lab: Vec<[f32; 3]>, // 32*32
-    pub mask: Vec<bool>,
-    pub(super) damage: Option<[bool; 1024]>,
+    zm_lab: Vec<[f32; 3]>,
+    norm: [f32; 3],
+    pub(super) damage: Option<Vec<bool>>,
+    clean_pixels: usize,
 }
 
 impl PortraitFeature {
@@ -46,91 +70,148 @@ impl PortraitFeature {
         Self::extract_portrait(frame, cx, cy, radius, false)
     }
 
+    pub(super) fn clean_pixel_count(&self) -> usize {
+        self.clean_pixels
+    }
+
+    pub(super) fn has_damage(&self) -> bool {
+        self.damage.as_ref().is_some_and(|d| d.iter().any(|&p| p))
+    }
+
     pub(super) fn extract_portrait(frame: &Frame, cx: i32, cy: i32, radius: i32, hud: bool) -> Option<Self> {
         let patch = frame.crop(cx - radius, cy - radius, radius * 2, radius * 2);
         if !patch.is_valid() {
             return None;
         }
-        let small = resize_bgra(&patch, 32, 32);
-        let mut lab = Vec::with_capacity(1024);
-        let mut mask = Vec::with_capacity(1024);
-        // Exclude outer circular rim (>0.72r) so peripheral killer HUD rings (Wesker Uroboros,
-        // Nemesis, Plague, Sadako) stay outside the compared face core while keeping enough
-        // clean interior pixels on injured blood-splattered portraits.
-        let inner_r2 = (16.0f32 * 0.72).powi(2);
-        for y in 0..32 {
-            for x in 0..32 {
-                let (b, g, r) = small.pixel_bgr(x, y);
-                lab.push(bgr_to_lab(b, g, r));
-                let dx = x as f32 - 15.5;
-                let dy = y as f32 - 15.5;
-                mask.push(dx * dx + dy * dy <= inner_r2);
+        let mut small_buf = [0u8; 32 * 32 * 4];
+        {
+            let mut tmp = Vec::with_capacity(32 * 32 * 4);
+            if !resize_bgra_into(&patch, 32, 32, &mut tmp) || tmp.len() != small_buf.len() {
+                return None;
             }
+            small_buf.copy_from_slice(&tmp);
         }
-        let damage = if hud {
+        let coords = portrait_inner_coords();
+        let n = coords.len();
+        let mut zm_lab = Vec::with_capacity(n);
+        let mut mean = [0.0f32; 3];
+        for &(idx, _, _) in coords {
+            let off = idx * 4;
+            let l = bgr_to_lab(small_buf[off], small_buf[off + 1], small_buf[off + 2]);
+            mean[0] += l[0];
+            mean[1] += l[1];
+            mean[2] += l[2];
+            zm_lab.push(l);
+        }
+        let inv_n = 1.0 / (n.max(1) as f32);
+        mean[0] *= inv_n;
+        mean[1] *= inv_n;
+        mean[2] *= inv_n;
+        let mut sq = [0.0f32; 3];
+        for px in &mut zm_lab {
+            px[0] -= mean[0];
+            px[1] -= mean[1];
+            px[2] -= mean[2];
+            sq[0] += px[0] * px[0];
+            sq[1] += px[1] * px[1];
+            sq[2] += px[2] * px[2];
+        }
+        let norm = [sq[0].sqrt(), sq[1].sqrt(), sq[2].sqrt()];
+
+        let (damage, clean_pixels) = if hud {
             // A wound paints diagonal red and white strokes over the face. Ignore each
             // red pixel and its neighbours so the bright center of a stroke is ignored too.
-            let mut injury = [false; 1024];
-            for y in 1..31 {
-                for x in 1..31 {
-                    let (b, g, r) = small.pixel_bgr(x, y);
+            let mut injury_grid = [false; 1024];
+            for y in 1..31usize {
+                let row_off = y * 32;
+                for x in 1..31usize {
+                    let off = (row_off + x) * 4;
+                    let (b, g, r) = (small_buf[off], small_buf[off + 1], small_buf[off + 2]);
                     if r >= 145 && r.saturating_sub(g.max(b)) >= 48 {
                         for yy in y - 1..=y + 1 {
+                            let yoff = yy * 32;
                             for xx in x - 1..=x + 1 {
-                                injury[(yy * 32 + xx) as usize] = true;
+                                injury_grid[yoff + xx] = true;
                             }
                         }
                     }
                 }
             }
-            Some(injury)
+            let mut dmg = Vec::with_capacity(n);
+            let mut clean = 0usize;
+            for &(idx, _, _) in coords {
+                let injured = injury_grid[idx];
+                dmg.push(injured);
+                if !injured {
+                    clean += 1;
+                }
+            }
+            (Some(dmg), clean)
         } else {
-            None
+            (None, n)
         };
-        Some(Self { lab, mask, damage })
+        Some(Self { zm_lab, norm, damage, clean_pixels })
     }
 
     /// Weighted L/a/b correlation inside circle (AutoBloodWeb `portrait_similarity`)
     pub fn similarity(&self, other: &Self) -> f32 {
-        self.compare(other, false)
+        let mut dot = [0.0f32; 3];
+        for (a, b) in self.zm_lab.iter().zip(other.zm_lab.iter()) {
+            dot[0] += a[0] * b[0];
+            dot[1] += a[1] * b[1];
+            dot[2] += a[2] * b[2];
+        }
+        0.6 * (dot[0] / (self.norm[0] * other.norm[0] + 1e-5))
+            + 0.2 * (dot[1] / (self.norm[1] * other.norm[1] + 1e-5))
+            + 0.2 * (dot[2] / (self.norm[2] * other.norm[2] + 1e-5))
     }
 
     pub(super) fn compare(&self, other: &Self, exclude_damage: bool) -> f32 {
-        let included = |i: usize| self.mask[i] && other.mask[i]
-            && (!exclude_damage || !other.damage.as_ref().is_some_and(|damage| damage[i]));
-        let weights = [0.6f32, 0.2, 0.2];
-        let mut total = 0.0f32;
-        for c in 0..3 {
-            let mut ma = 0.0f32;
-            let mut mb = 0.0f32;
-            let mut cnt = 0.0f32;
-            for i in 0..1024 {
-                if included(i) {
-                    ma += self.lab[i][c];
-                    mb += other.lab[i][c];
-                    cnt += 1.0;
-                }
-            }
-            if cnt < 160.0 {
-                return -1.0;
-            }
-            ma /= cnt;
-            mb /= cnt;
-            let mut dot = 0.0f32;
-            let mut na = 0.0f32;
-            let mut nb = 0.0f32;
-            for i in 0..1024 {
-                if included(i) {
-                    let da = self.lab[i][c] - ma;
-                    let db = other.lab[i][c] - mb;
-                    dot += da * db;
-                    na += da * da;
-                    nb += db * db;
-                }
-            }
-            total += weights[c] * (dot / (na.sqrt() * nb.sqrt() + 1e-5));
+        if !exclude_damage {
+            return self.similarity(other);
         }
-        total
+        let Some(damage) = other.damage.as_deref() else {
+            return self.similarity(other);
+        };
+        let mut ma = [0.0f32; 3];
+        let mut mb = [0.0f32; 3];
+        let mut cnt = 0.0f32;
+        for ((a, b), &dmg) in self.zm_lab.iter().zip(other.zm_lab.iter()).zip(damage.iter()) {
+            if !dmg {
+                ma[0] += a[0];
+                ma[1] += a[1];
+                ma[2] += a[2];
+                mb[0] += b[0];
+                mb[1] += b[1];
+                mb[2] += b[2];
+                cnt += 1.0;
+            }
+        }
+        if cnt < 160.0 {
+            return -1.0;
+        }
+        let inv = 1.0 / cnt;
+        for c in 0..3 {
+            ma[c] *= inv;
+            mb[c] *= inv;
+        }
+        let mut dot = [0.0f32; 3];
+        let mut na = [0.0f32; 3];
+        let mut nb = [0.0f32; 3];
+        for ((a, b), &dmg) in self.zm_lab.iter().zip(other.zm_lab.iter()).zip(damage.iter()) {
+            if !dmg {
+                for c in 0..3 {
+                    let da = a[c] - ma[c];
+                    let db = b[c] - mb[c];
+                    dot[c] += da * db;
+                    na[c] += da * da;
+                    nb[c] += db * db;
+                }
+            }
+        }
+        0.6 * (dot[0] / (na[0].sqrt() * nb[0].sqrt() + 1e-5))
+            + 0.2 * (dot[1] / (na[1].sqrt() * nb[1].sqrt() + 1e-5))
+            + 0.2 * (dot[2] / (na[2].sqrt() * nb[2].sqrt() + 1e-5))
     }
 }
 

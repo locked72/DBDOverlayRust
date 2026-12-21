@@ -583,3 +583,75 @@ fn gameplay_dead_hard_prompt_never_falsely_matches_dead_sands() {
     let one_typo = catalog.match_ocr(&["DEAD SAND5".into()], "Hens333");
     assert_eq!(one_typo.map(|e| e.name_en.as_str()), Some("Dead Sands"));
 }
+
+#[test]
+fn map_audit_regressions_4k_short_intro_gideon_realm_apostrophe_german_and_wrapped_fuzzy() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let catalog = MapCatalog::load(root);
+
+    // 1. 4K short title banner ("ИГРА" = 4 compact letters on 1498x345 intro ROI) must pass `may_contain_intro_title`.
+    let (w4k, h4k) = (1498u32, 345u32);
+    let mut buf4k = vec![18u8; (w4k * h4k * 4) as usize];
+    for ch in 0..4u32 {
+        let x0 = 140 + ch * 52;
+        for y in 130..186u32 {
+            for x in x0..(x0 + 30) {
+                let stroke = y < 140 || y >= 176 || x < x0 + 10;
+                if stroke {
+                    let off = ((y * w4k + x) * 4) as usize;
+                    buf4k[off] = 235;
+                    buf4k[off + 1] = 235;
+                    buf4k[off + 2] = 235;
+                    buf4k[off + 3] = 255;
+                }
+            }
+        }
+    }
+    assert!(
+        may_contain_intro_title(&Frame::from_bgra(w4k, h4k, buf4k)),
+        "short 4-letter 4K intro title must not be rejected by double-scaled width threshold"
+    );
+
+    // 2. Gideon Meat Plant ("StanleyWav/Gideon Meat Plant") gets Russian "Игра" translation.
+    let stanley_gideon = catalog
+        .entries
+        .iter()
+        .find(|e| e.creator == "StanleyWav" && e.realm.to_ascii_lowercase().contains("gideon"));
+    if let Some(entry) = stanley_gideon {
+        assert_eq!(entry.name_ru, "Игра");
+        assert!(entry.all_names.iter().any(|n| n.eq_ignore_ascii_case("The Game")));
+    }
+
+    // 3. `match_intro_realm` strips leading "THE " so "THE SLEEPLESS DISTRICT" / "THE SUBDIVISIONS" match.
+    assert!(
+        catalog.match_intro_realm(&["THE SUBDIVISIONS".into()], "Hens333", &[]).is_some()
+            || catalog.match_intro_realm(&["THE MACMILLAN ESTATE".into()], "Hens333", &[]).is_some(),
+        "match_intro_realm must normalize leading 'THE '"
+    );
+
+    // 4. Dropped apostrophe in Tab map title ("MOTHERS DWELLING" -> "Mother's Dwelling").
+    let mothers = catalog.match_tab_map(
+        &["RED FOREST - MOTHERS DWELLING".into()],
+        "Hens333",
+        &[],
+    );
+    assert_eq!(
+        mothers.map(|e| e.name_en.as_str()),
+        Some("Mother's Dwelling"),
+        "dropped apostrophe in Tab footer must still match Mother's Dwelling"
+    );
+
+    // 5. German directional compatibility prevents Ostflügel <-> Westflügel cross-matching.
+    assert!(!super::ocr::directions_compatible(
+        &fold("Raccoon City Police Station Ostflügel"),
+        &fold("Raccoon City Police Station Westflügel"),
+    ));
+    assert!(super::ocr::directions_compatible(
+        &fold("Raccoon City Police Station Ostflügel"),
+        &fold("Raccoon City Police Station Ostflügel"),
+    ));
+
+    // 6. Wrapped 2-line intro with 1 OCR typo matches via 2-line fuzzy window.
+    let wrapped = catalog.match_ocr(&["GARDEN OF".into(), "J0Y".into()], "Hens333");
+    assert_eq!(wrapped.map(|e| e.name_en.as_str()), Some("Garden of Joy"));
+}

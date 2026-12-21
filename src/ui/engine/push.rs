@@ -61,8 +61,8 @@ impl EngineState {
                     && s.loaded_map
                         .as_ref()
                         .zip(self.overlay_caches.map_render_cache.as_ref())
-                        .is_some_and(|(map, (key, ..))| {
-                            key.loaded.as_ref().is_some_and(|(_, _, frame)| *frame != map.picture.playback(now_tick).0)
+                        .is_some_and(|(map, (_, last_frame, _))| {
+                            *last_frame != map.picture.playback(now_tick).0
                         }),
             )
         };
@@ -103,7 +103,13 @@ impl EngineState {
             if tick_chase_timer {
                 self.last_chase_timer_push = Instant::now();
                 self.last_pablo_sec = cur_pablo_sec;
-                push_chase_timer_only(&self.shared, &self.host, tick.dbd_fg_for_overlays, tick.dbd_win);
+                push_chase_timer_only(
+                    &self.shared,
+                    &mut self.overlay_caches,
+                    &self.host,
+                    tick.dbd_fg_for_overlays,
+                    tick.dbd_win,
+                );
             }
             if hud_overlays_dirty || tick_ds || perks_visibility_changed {
                 self.last_ds_push = Instant::now();

@@ -32,13 +32,14 @@ struct Icon {
     artwork_59: image::RgbaImage,
     /// Packed interior-diamond coarse templates (`coarse_mask().len()` floats each — 2.8× smaller & SIMD-friendly!).
     samples_packed: Vec<Vec<f32>>,
-    /// Precomputed `(side, lum_grid)` for each scale in `HIRES_SCALES` (zero per-tile allocation).
-    hires_lum: Vec<(i32, Vec<f32>)>,
+    /// Precomputed `(side, sparse_nonzero_(ax, ay, lum))` for each scale in `HIRES_SCALES`
+    /// (skips ~65% transparent/zero pixels during `hires_icon_score` with bit-exact results!).
+    hires_sparse: Vec<(i32, Vec<(i32, i32, f32)>)>,
 }
 
 struct MaskMeta {
     indices: Vec<usize>,
-    coords: Vec<(usize, i32, i32)>,
+    in_mask: [bool; HIRES_CELLS],
 }
 
 fn mask_indices(side: u32, radius: f32) -> Vec<usize> {
@@ -64,11 +65,11 @@ fn hires_mask() -> &'static MaskMeta {
     static META: OnceLock<MaskMeta> = OnceLock::new();
     META.get_or_init(|| {
         let indices = mask_indices(HIRES, HIRES_RADIUS);
-        let coords = indices
-            .iter()
-            .map(|&idx| (idx, (idx % HIRES as usize) as i32, (idx / HIRES as usize) as i32))
-            .collect();
-        MaskMeta { indices, coords }
+        let mut in_mask = [false; HIRES_CELLS];
+        for &idx in &indices {
+            in_mask[idx] = true;
+        }
+        MaskMeta { indices, in_mask }
     })
 }
 
@@ -225,7 +226,7 @@ fn load_icons() -> Option<Vec<Icon>> {
                 }
             }
         }
-        let hires_lum = HIRES_SCALES
+        let hires_sparse = HIRES_SCALES
             .iter()
             .map(|&scale| {
                 let size = (HIRES as f32 * scale).round() as u32;
@@ -235,16 +236,18 @@ fn load_icons() -> Option<Vec<Icon>> {
                     size,
                     image::imageops::FilterType::Triangle,
                 );
-                let mut lum = vec![0.0f32; (size * size) as usize];
+                let mut sparse = Vec::with_capacity((size * size / 2) as usize);
                 for ay in 0..size {
                     for ax in 0..size {
                         let [r, g, b, alpha] = art.get_pixel(ax, ay).0;
-                        lum[(ay * size + ax) as usize] =
-                            (f32::from(r.min(g).min(b)) / 255.0 * 1.6).min(1.0)
-                                * (f32::from(alpha) / 255.0);
+                        let bv = (f32::from(r.min(g).min(b)) / 255.0 * 1.6).min(1.0)
+                            * (f32::from(alpha) / 255.0);
+                        if bv > 0.0 {
+                            sparse.push((ax as i32, ay as i32, bv));
+                        }
                     }
                 }
-                (size as i32, lum)
+                (size as i32, sparse)
             })
             .collect();
         let artwork_59 = image::imageops::resize(
@@ -257,7 +260,7 @@ fn load_icons() -> Option<Vec<Icon>> {
             id: record.id,
             artwork_59,
             samples_packed,
-            hires_lum,
+            hires_sparse,
         });
     }
     Some(icons)
@@ -297,12 +300,13 @@ fn hires_icon_score(
     cap_mean: f32,
     cap_zm_norm: f32,
 ) -> (f32, [f32; HIRES_SCALES.len()]) {
-    let coords = &hires_mask().coords;
-    let n = coords.len() as f32;
+    let meta = hires_mask();
+    let in_mask = &meta.in_mask;
+    let n = meta.indices.len() as f32;
     let mut best_overall = 0.0f32;
     let mut per_scale = [0.0f32; HIRES_SCALES.len()];
 
-    for (si, (size, art_lum)) in icon.hires_lum.iter().enumerate() {
+    for (si, (size, art_sparse)) in icon.hires_sparse.iter().enumerate() {
         let size = *size;
         let at = (HIRES as i32 - size) / 2;
         let eval_shift = |dx: i32, dy: i32| -> f32 {
@@ -311,12 +315,12 @@ fn hires_icon_score(
             let mut sq_b = 0.0f32;
             let ox = at + dx;
             let oy = at + dy;
-            for &(idx, cx, cy) in coords {
-                let x = cx - ox;
-                let y = cy - oy;
-                if x >= 0 && y >= 0 && x < size && y < size {
-                    let bv = art_lum[(y * size + x) as usize];
-                    if bv > 0.0 {
+            for &(ax, ay, bv) in art_sparse {
+                let cx = ax + ox;
+                let cy = ay + oy;
+                if (cx as u32) < HIRES && (cy as u32) < HIRES {
+                    let idx = (cy as u32 * HIRES + cx as u32) as usize;
+                    if in_mask[idx] {
                         dot += cap[idx] * bv;
                         sum_b += bv;
                         sq_b += bv * bv;
@@ -338,11 +342,13 @@ fn hires_icon_score(
             0.45 * cos + 0.55 * ncc
         };
 
-        // Coarse pass over {-2, 0, +2} × {-2, 0, +2}, then fine ±1 around the peak.
+        // Coarse pass over {-2, 0, +2} × {-2, 0, +2}, then deduplicated fine ±1 around the peak.
         let mut best_shift = (0i32, 0i32);
         let mut scale_best = 0.0f32;
+        let mut seen_mask = 0u32;
         for dy in [-2i32, 0, 2] {
             for dx in [-2i32, 0, 2] {
+                seen_mask |= 1u32 << ((dy + 2) * 5 + (dx + 2));
                 let sc = eval_shift(dx, dy);
                 if sc > scale_best {
                     scale_best = sc;
@@ -354,9 +360,11 @@ fn hires_icon_score(
             for dx in -1i32..=1 {
                 let nx = (best_shift.0 + dx).clamp(-2, 2);
                 let ny = (best_shift.1 + dy).clamp(-2, 2);
-                if (nx % 2 == 0) && (ny % 2 == 0) {
+                let bit = 1u32 << ((ny + 2) * 5 + (nx + 2));
+                if seen_mask & bit != 0 {
                     continue;
                 }
+                seen_mask |= bit;
                 let sc = eval_shift(nx, ny);
                 if sc > scale_best {
                     scale_best = sc;
@@ -456,10 +464,19 @@ fn identify_image(image: &image::RgbaImage) -> Option<Identification> {
 fn rarity_background(tile: &CapturedTile) -> [u8; 3] {
     let mut counts = [0; 4];
     for &[r, g, b, a] in tile.rgba.as_chunks::<4>().0 {
-        let (hue, saturation, value) = crate::vision::bgr_to_hsv_cv(b, g, r);
-        if a == 0 || saturation < 55 || value < 35 {
+        if a == 0 {
             continue;
         }
+        let max_c = r.max(g).max(b);
+        if max_c < 35 {
+            continue;
+        }
+        let min_c = r.min(g).min(b);
+        let diff = max_c - min_c;
+        if diff == 0 || ((u32::from(diff) * 255) / u32::from(max_c)) < 55 {
+            continue;
+        }
+        let (hue, _, _) = crate::vision::bgr_to_hsv_cv(b, g, r);
         match hue {
             14..=39 => counts[0] += 1,
             40..=89 => counts[1] += 1,
@@ -511,6 +528,7 @@ pub fn resolve(tile: &CapturedTile) -> Option<CapturedTile> {
         let step = (tile.width as i64 / 26).max(1);
         let mut counts: Vec<(&'static Icon, usize, f32)> = Vec::new();
         let mut early_winner: Option<&'static Icon> = None;
+        let mut aligned = image::RgbaImage::new(tile.width, tile.height);
         for (dx, dy) in [
             (0, step),
             (0, -step),
@@ -521,7 +539,7 @@ pub fn resolve(tile: &CapturedTile) -> Option<CapturedTile> {
             (step, -step),
             (-step, -step),
         ] {
-            let mut aligned = image::RgbaImage::new(tile.width, tile.height);
+            aligned.as_mut().fill(0);
             image::imageops::replace(&mut aligned, &image, dx, dy);
             if let Some(m) = identify_image(&aligned) {
                 if m.accepted() {

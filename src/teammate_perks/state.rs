@@ -369,10 +369,7 @@ impl TeammatePerksState {
                 let looks = &mut self.hud_portraits[slot];
                 if let Some(existing) = looks.iter().position(|p| p.similarity(&feat) >= 0.95) {
                     // Keep the less occluded sample when both show the same face.
-                    let visible = |p: &PortraitFeature| p.mask.iter().enumerate().filter(|&(i, &inside)| {
-                        inside && !p.damage.as_ref().is_some_and(|damage| damage[i])
-                    }).count();
-                    if visible(&feat) > visible(&looks[existing]) {
+                    if feat.clean_pixel_count() > looks[existing].clean_pixel_count() {
                         looks[existing] = feat;
                         changed = true;
                     }
@@ -381,11 +378,8 @@ impl TeammatePerksState {
                     // earlier index via `Reverse(i)`) so animated killer status rings (e.g. Wesker
                     // Uroboros) cannot evict a clean pre-infection portrait!
                     if looks.len() == 4 {
-                        let visible = |p: &PortraitFeature| p.mask.iter().enumerate().filter(|&(i, &inside)| {
-                            inside && !p.damage.as_ref().is_some_and(|damage| damage[i])
-                        }).count();
                         let best_idx = (0..looks.len())
-                            .max_by_key(|&i| (visible(&looks[i]), std::cmp::Reverse(i)))
+                            .max_by_key(|&i| (looks[i].clean_pixel_count(), std::cmp::Reverse(i)))
                             .unwrap_or(0);
                         if best_idx != 0 {
                             looks.swap(0, best_idx);
@@ -420,16 +414,16 @@ impl TeammatePerksState {
         if analysis.failure.is_some() || analysis.rows.len() != 3 {
             return (mask, taken);
         }
-        let mut preview_rows: Vec<TabRow> = analysis.rows.clone();
+        let mut name_overrides = [None; 4];
         let mut prev_bound = [None; 4];
-        for (i, row) in preview_rows.iter_mut().enumerate() {
-            if let Some(prev) = previous_tab_player(row, &analysis.rows, &self.pending_rows) {
-                row.name_slot = row.name_slot.or(prev.name_slot);
-                prev_bound[i] = prev.bound_slot;
-            }
+        for (i, row) in analysis.rows.iter().enumerate() {
+            let prev = previous_tab_player(row, &analysis.rows, &self.pending_rows);
+            name_overrides[i] = row.name_slot.or_else(|| prev.and_then(|p| p.name_slot));
+            prev_bound[i] = prev.and_then(|p| p.bound_slot);
         }
-        let (resolved, still_ambig) = self.solve_row_assignments(&preview_rows, false);
-        for (i, row) in preview_rows.iter().enumerate() {
+        let (resolved, still_ambig) =
+            self.solve_row_assignments(&analysis.rows, Some(&name_overrides), false);
+        for (i, row) in analysis.rows.iter().enumerate() {
             let resolved_slot = if still_ambig[i] { None } else { resolved[i] };
             let disagrees = prev_bound[i].zip(resolved_slot).is_some_and(|(old, new)| old != new);
             if row.tiles.iter().any(Option::is_some)
@@ -635,11 +629,15 @@ impl TeammatePerksState {
     pub(super) fn solve_row_assignments(
         &self,
         rows: &[TabRow],
+        name_slot_overrides: Option<&[Option<usize>; 4]>,
         allow_unanchored_pigeonhole: bool,
     ) -> ([Option<usize>; 4], [bool; 4]) {
         if rows.is_empty() {
             return ([None; 4], [false; 4]);
         }
+        let effective_name_slot = |i: usize| -> Option<usize> {
+            name_slot_overrides.map_or_else(|| rows[i].name_slot, |ov| ov[i])
+        };
         let mut scores = [[-1.0f32; 4]; 4];
         for (i, row) in rows.iter().enumerate() {
             for (j, hud) in self.hud_portraits.iter().enumerate() {
@@ -652,8 +650,8 @@ impl TeammatePerksState {
             }
         }
         let raw_scores = scores;
-        let name_slots = rows.iter().fold(0u8, |mask, row| {
-            mask | row.name_slot.map_or(0, |slot| 1 << slot)
+        let name_slots = (0..rows.len()).fold(0u8, |mask, i| {
+            mask | effective_name_slot(i).map_or(0, |slot| 1 << slot)
         });
         let mut obsession_anchor: [Option<usize>; 4] = [None; 4];
         if let Some(obs_slot) = self.hud_obsession.filter(|&j| (1..=3).contains(&j)) {
@@ -669,7 +667,7 @@ impl TeammatePerksState {
                         .iter()
                         .enumerate()
                         .any(|(i, r)| i != oi && r.bound_slot == Some(obs_slot));
-                    if rows[oi].name_slot.is_none()
+                    if effective_name_slot(oi).is_none()
                         && rows[oi].bound_slot.is_none()
                         && !slot_taken_by_other
                         && (self.hud_occluded[obs_slot] || raw_scores[oi][obs_slot] >= 0.35)
@@ -682,7 +680,7 @@ impl TeammatePerksState {
         let has_explicit_anchor = obsession_anchor.iter().any(Option::is_some) || name_slots != 0;
         let bound: [Option<usize>; 4] = std::array::from_fn(|i| {
             let row = rows.get(i)?;
-            row.name_slot
+            effective_name_slot(i)
                 .or(obsession_anchor[i])
                 .or_else(|| row.bound_slot.filter(|&j| name_slots & (1 << j) == 0))
         });
@@ -726,7 +724,7 @@ impl TeammatePerksState {
         for (i, row) in rows.iter().enumerate() {
             if slots[i].is_some()
                 || still_ambiguous[i]
-                || row.name_slot.is_some()
+                || effective_name_slot(i).is_some()
                 || obsession_anchor[i].is_some()
             {
                 continue;
@@ -741,7 +739,7 @@ impl TeammatePerksState {
                 }
                 fallback[i][j] = looks
                     .iter()
-                    .filter(|look| look.damage.as_ref().is_some_and(|damage| damage.iter().any(|&p| p)))
+                    .filter(|look| look.has_damage())
                     .fold(-1.0f32, |best, look| best.max(tab.compare(look, true)));
             }
         }
@@ -767,9 +765,9 @@ impl TeammatePerksState {
             let row = slots[..3].iter().position(Option::is_none).unwrap();
             let hud = (1..=3).find(|&j| !slots.contains(&Some(j))).unwrap();
             if (self.hud_occluded[hud] || !self.hud_portraits[hud].is_empty() || raw_scores[row][hud] >= 0.30)
-                && rows.iter().enumerate().all(|(i, r)| {
+                && (0..rows.len()).all(|i| {
                     i == row
-                        || ((r.name_slot.is_some() || obsession_anchor[i].is_some() || !still_ambiguous[i])
+                        || ((effective_name_slot(i).is_some() || obsession_anchor[i].is_some() || !still_ambiguous[i])
                             && slots[i].is_some_and(|j| effective_scores[i][j] >= 0.55))
                 })
             {
@@ -781,7 +779,7 @@ impl TeammatePerksState {
 
     pub(super) fn assign_pending_rows(&mut self) -> bool {
         if self.pending_rows.is_empty() { return false; }
-        let (slots, _) = self.solve_row_assignments(&self.pending_rows, true);
+        let (slots, _) = self.solve_row_assignments(&self.pending_rows, None, true);
         self.unresolved_rows = self.pending_rows.iter().zip(slots).any(|(row, owner)| {
             owner.is_none() && row.tiles.iter().any(Option::is_some)
         });

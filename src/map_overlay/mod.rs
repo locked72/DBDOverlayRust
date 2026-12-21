@@ -14,8 +14,8 @@ pub(self) use catalog::{
     parse_hens_callouts_html, ImagesIndexItem, EMBEDDED_IMAGES_INDEX,
 };
 pub use ocr::{
-    boost_map_text, dim_map_intro_frame, fold, is_endgame_ocr, map_intro_region,
-    may_contain_intro_title, tab_map_footer_frame,
+    boost_map_text, boosted_frame_has_ink, dim_map_intro_frame, fold, is_endgame_ocr,
+    map_intro_region, may_contain_intro_title, tab_map_footer_frame,
 };
 #[cfg(test)]
 pub(self) use ocr::split_tab_realm_and_title;

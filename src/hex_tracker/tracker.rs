@@ -35,6 +35,10 @@ impl HexTracker {
         self.active && self.names.is_empty()
     }
 
+    pub fn has_names(&self) -> bool {
+        !self.names.is_empty()
+    }
+
     pub fn clear(&mut self) -> bool {
         let changed = self.active;
         *self = Self::default();
@@ -207,9 +211,11 @@ impl HexTracker {
             // If the Cursed icon was confirmed (`seen_icon`), clear after 3s (8 frames).
             // If revealed by OCR toast without ever seeing the icon AND the toast has faded,
             // allow a longer 8s (24 frames) grace so a cleansed/missed-icon Hex never stays stuck forever!
+            // Keep a 1500ms gap tolerance so slow multi-language OCR bursts on `hex_worker`
+            // never reset cleanse expiry progress!
             let (start, count) = self
                 .missing
-                .filter(|&(_, last, _)| now.saturating_duration_since(last) <= Duration::from_millis(700))
+                .filter(|&(_, last, _)| now.saturating_duration_since(last) <= Duration::from_millis(1500))
                 .map_or((now, 1), |(start, _, count)| (start, count.saturating_add(1)));
             self.missing = Some((start, now, count));
             let (min_frames, min_dur) = if self.seen_icon {
@@ -257,6 +263,42 @@ impl HexTracker {
             }
         }
         self.last_notice = notice;
+        if fresh_named_notice {
+            changed |= !self.active;
+            self.active = true;
+            self.missing = None;
+            self.seen_icon |= signal == HexSignal::Present;
+        }
+        changed
+    }
+
+    /// Merges Stage 2 sub-crop OCR results without clobbering `last_notice` when a targeted crop
+    /// returns empty or only sees a subset of active toasts.
+    pub fn merge_fallback_ocr_lines(
+        &mut self,
+        signal: HexSignal,
+        pages: &[Vec<crate::vision::OcrLine>],
+    ) -> bool {
+        let notice = Self::extract_positioned_notices(signal, pages);
+        let mut changed = false;
+        let mut fresh_named_notice = false;
+        for &name in &notice {
+            if name.is_empty() {
+                continue;
+            }
+            let fresh = !self.last_notice.contains(&name);
+            fresh_named_notice |= fresh;
+            if (fresh || signal == HexSignal::Present || self.active)
+                && self.names.len() < 8
+                && !self.names.contains(&name)
+            {
+                self.names.push(name);
+                changed = true;
+            }
+            if fresh {
+                self.last_notice.push(name);
+            }
+        }
         if fresh_named_notice {
             changed |= !self.active;
             self.active = true;

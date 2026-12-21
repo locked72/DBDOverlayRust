@@ -19,6 +19,18 @@ pub(crate) fn decode_map(bytes: &[u8]) -> Result<MapPicture, String> {
     use std::io::Cursor;
 
     let decode = || -> image::ImageResult<MapPicture> {
+        let cap_static = |rgba: RgbaImage| -> MapPicture {
+            // Overlay draws at most 780px (390 * 2.0x max scale); capping static 2K-4K schemes
+            // once at decode time to <= 1024px cuts RAM 4-16x and makes rotation/scaling instant.
+            let capped = if rgba.width().max(rgba.height()) > 1024 {
+                image::DynamicImage::ImageRgba8(rgba)
+                    .resize(1024, 1024, image::imageops::FilterType::CatmullRom)
+                    .into_rgba8()
+            } else {
+                rgba
+            };
+            capped.into()
+        };
         let format = image::guess_format(bytes)?;
         match format {
             ImageFormat::Gif => {
@@ -32,20 +44,20 @@ pub(crate) fn decode_map(bytes: &[u8]) -> Result<MapPicture, String> {
                 if decoder.has_animation() {
                     return MapPicture::from_animation(decoder);
                 }
-                return Ok(image::DynamicImage::from_decoder(decoder)?.into_rgba8().into());
+                return Ok(cap_static(image::DynamicImage::from_decoder(decoder)?.into_rgba8()));
             }
             ImageFormat::Png => {
                 let decoder = PngDecoder::with_limits(Cursor::new(bytes), map_decode_limits())?;
                 if decoder.is_apng()? {
                     return MapPicture::from_animation(decoder.apng()?);
                 }
-                return Ok(image::DynamicImage::from_decoder(decoder)?.into_rgba8().into());
+                return Ok(cap_static(image::DynamicImage::from_decoder(decoder)?.into_rgba8()));
             }
             _ => {}
         }
         let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
         reader.limits(map_decode_limits());
-        Ok(reader.decode()?.into_rgba8().into())
+        Ok(cap_static(reader.decode()?.into_rgba8()))
     };
     decode().map_err(|e| format!("Ошибка декодирования схемы: {e}"))
 }
@@ -144,18 +156,26 @@ pub fn render_map_overlay(cfg: &Config, loaded: Option<&LoadedMapImage>, game: O
 
     let (rot_img_opt, rw, rh) = if let Some(img) = loaded {
         let rgba = img.picture.frame(frame);
-        let rotated = match cfg.map_rotation {
-            90 => std::borrow::Cow::Owned(image::imageops::rotate90(rgba)),
-            180 => std::borrow::Cow::Owned(image::imageops::rotate180(rgba)),
-            270 => std::borrow::Cow::Owned(image::imageops::rotate270(rgba)),
-            _ => std::borrow::Cow::Borrowed(rgba),
+        let swapped = matches!(cfg.map_rotation, 90 | 270);
+        let (eff_w, eff_h) = if swapped {
+            (rgba.height(), rgba.width())
+        } else {
+            (rgba.width(), rgba.height())
         };
-        let k = (max_side.min(fit_w) as f32 / rotated.width() as f32)
-            .min(max_side.min(image_h) as f32 / rotated.height() as f32);
-        let dw = ((rotated.width() as f32 * k).round() as u32).clamp(1, fit_w);
-        let dh = ((rotated.height() as f32 * k).round() as u32).clamp(1, image_h);
-        let resized = image::imageops::resize(rotated.as_ref(), dw, dh, image::imageops::FilterType::Triangle);
-        (Some(resized), dw, dh)
+        let k = (max_side.min(fit_w) as f32 / eff_w.max(1) as f32)
+            .min(max_side.min(image_h) as f32 / eff_h.max(1) as f32);
+        let dw = ((eff_w as f32 * k).round() as u32).clamp(1, fit_w);
+        let dh = ((eff_h as f32 * k).round() as u32).clamp(1, image_h);
+        // Resize BEFORE rotating so 90°/180°/270° transposes the compact output buffer instead of full source.
+        let (pre_w, pre_h) = if swapped { (dh, dw) } else { (dw, dh) };
+        let resized = image::imageops::resize(rgba, pre_w, pre_h, image::imageops::FilterType::Triangle);
+        let oriented = match cfg.map_rotation {
+            90 => image::imageops::rotate90(&resized),
+            180 => image::imageops::rotate180(&resized),
+            270 => image::imageops::rotate270(&resized),
+            _ => resized,
+        };
+        (Some(oriented), dw, dh)
     } else {
         let s = ((320.0 * scale).round() as u32).clamp(1, fit_w.min(image_h));
         (None, s, s)

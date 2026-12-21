@@ -171,6 +171,7 @@ pub(super) struct EngineState {
     pub(super) last_tp_hud_copy: Instant,
     pub(super) last_tp_portrait_scan: Instant,
     pub(super) last_lazy_tp_ocr: Instant,
+    pub(super) lazy_tp_ocr_state: Option<(TabRevision, Option<Instant>, u8)>,
     pub(super) prev_hud_visible: bool,
     pub(super) prev_1v1_match_hud: bool,
 
@@ -298,6 +299,7 @@ impl EngineState {
             last_tp_hud_copy: past,
             last_tp_portrait_scan: past,
             last_lazy_tp_ocr: past,
+            lazy_tp_ocr_state: None,
             prev_hud_visible: false,
             prev_1v1_match_hud: false,
             last_map_index_refresh: now,

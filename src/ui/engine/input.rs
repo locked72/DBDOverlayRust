@@ -374,10 +374,11 @@ impl EngineState {
                 self.unfocused_since = None;
             } else if self.previous_game.is_some() {
                 let since = *self.unfocused_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= Duration::from_millis(1500) {
-                    if s.stop_pablo_detection() {
-                        s.overlays_dirty = true;
-                    }
+                if since.elapsed() >= Duration::from_millis(1500)
+                    && (s.chase_detector.needs_reset() || s.chase_timer.running)
+                    && s.stop_pablo_detection()
+                {
+                    s.overlays_dirty = true;
                 }
             }
             let now = Instant::now();
@@ -565,13 +566,13 @@ impl EngineState {
                 }
                 self.tab_worker.sync_completed(&mut self.tab_capture);
                 // Once all 12 perks and the current match's map are already read, stop post-release
-                // probing immediately on release (so closing Tab or checking ping mid-match never
-                // runs extra post-release captures/OCR).
-                if match_tab_complete && !tab_held && self.tab_capture.probed_while_held {
+                // probing immediately on release (even for quick <35ms Toggle-Tab closes so closing
+                // Tab or checking ping mid-match never triggers 4 extra DXGI captures + Map OCR passes!).
+                if match_tab_complete && !tab_held {
                     self.tab_capture.accepted();
                 }
                 let now_tab = Instant::now();
-                let probed_ms = if tab_tapped && !tab_held && !self.tab_capture.down {
+                let probed_ms = if !match_tab_complete && tab_tapped && !tab_held && !self.tab_capture.down {
                     // Ultra-quick Tab tap completed between 16ms ticks: register press + release cleanly!
                     let _ = self.tab_capture.poll_elapsed(now_tab, true);
                     self.tab_capture.poll_elapsed(now_tab, false)
@@ -603,15 +604,19 @@ impl EngineState {
                         vp.phys.height,
                         self.tab_capture.pending_since,
                     );
-                    let frame = if fallback_bar_crop {
-                        raw_tab.into_game_view_masked(&excluded_bars)
+                    let (frame, stretch_vp) = if fallback_bar_crop {
+                        (raw_tab.into_game_view_masked(&excluded_bars), None)
+                    } else if vp.is_stretched() {
+                        // Offload full-screen CPU bilinear un-stretch for Stretched viewports onto TabWorker
+                        // so the 16ms hotkey/timer engine loop never stalls during Tab presses!
+                        (raw_tab, Some(vp))
                     } else {
-                        vp.normalize_full_frame(raw_tab)
+                        (vp.normalize_full_frame(raw_tab), None)
                     };
                     let valid = frame.is_valid();
                     self.tab_capture.note_probe_result(now_tab, valid, tab_held);
                     if valid || since_press_ms >= 200 {
-                        self.tab_worker.submit(
+                        self.tab_worker.submit_stretched(
                             TabJob {
                                 revision,
                                 map_generation,
@@ -621,6 +626,7 @@ impl EngineState {
                                 ui_scale_pct,
                                 frame,
                             },
+                            stretch_vp,
                             tab_held,
                         );
                         self.tab_worker.sync_completed(&mut self.tab_capture);

@@ -507,8 +507,9 @@ impl DbdSuiteApp {
                     let d_final = done.load(Ordering::Relaxed);
                     let e_final = errors.load(Ordering::Relaxed);
                     let cancelled = cancel.load(Ordering::Relaxed);
+                    let cached_files = MapCatalog::scan_cached_map_files();
                     let mut s = sh.write_or_recover();
-                    s.map_catalog.refresh_cached_counts();
+                    s.map_catalog.apply_cached_map_files(&cached_files);
                     if s.bulk_dl.run_id == my_run_id {
                         s.bulk_dl.active = false;
                         s.ocr_status = if cancelled {

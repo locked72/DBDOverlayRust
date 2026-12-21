@@ -45,26 +45,39 @@ impl GrayImage {
         }
     }
 
-    pub fn crop(&self, x: i32, y: i32, w: i32, h: i32) -> Self {
+    pub fn crop_into(&self, x: i32, y: i32, w: i32, h: i32, dst: &mut Self) {
         if w <= 0 || h <= 0 || self.width == 0 || self.height == 0 {
-            return Self::new(0, 0);
+            dst.width = 0;
+            dst.height = 0;
+            dst.data.clear();
+            return;
         }
         let x0 = x.clamp(0, self.width as i32) as u32;
         let y0 = y.clamp(0, self.height as i32) as u32;
         let x1 = x.saturating_add(w).clamp(0, self.width as i32) as u32;
         let y1 = y.saturating_add(h).clamp(0, self.height as i32) as u32;
         if x1 <= x0 || y1 <= y0 {
-            return Self::new(0, 0);
+            dst.width = 0;
+            dst.height = 0;
+            dst.data.clear();
+            return;
         }
         let cw = x1 - x0;
         let ch = y1 - y0;
-        let mut out = vec![0u8; (cw * ch) as usize];
+        dst.width = cw;
+        dst.height = ch;
+        dst.data.resize((cw * ch) as usize, 0);
         for r in 0..ch {
             let s = ((y0 + r) * self.width + x0) as usize;
             let d = (r * cw) as usize;
-            out[d..d + cw as usize].copy_from_slice(&self.data[s..s + cw as usize]);
+            dst.data[d..d + cw as usize].copy_from_slice(&self.data[s..s + cw as usize]);
         }
-        Self { width: cw, height: ch, data: out }
+    }
+
+    pub fn crop(&self, x: i32, y: i32, w: i32, h: i32) -> Self {
+        let mut out = Self::default();
+        self.crop_into(x, y, w, h, &mut out);
+        out
     }
 
     pub fn resize(&self, nw: u32, nh: u32) -> Self {
@@ -129,6 +142,7 @@ impl GrayImage {
 }
 
 /// 2D integral image of pixel values and squared pixel values for O(1) window variance in NCC.
+#[derive(Default)]
 pub struct GrayIntegral {
     pub width: usize,
     sum: Vec<u32>,
@@ -136,27 +150,38 @@ pub struct GrayIntegral {
 }
 
 impl GrayIntegral {
-    pub fn from_gray(img: &GrayImage) -> Self {
+    pub fn fill_from_gray(&mut self, img: &GrayImage) {
         let w = img.width as usize;
         let h = img.height as usize;
         let stride = w + 1;
-        let mut sum = vec![0u32; stride * (h + 1)];
-        let mut sq = vec![0u64; stride * (h + 1)];
+        let total = stride * (h + 1);
+        self.width = w;
+        self.sum.resize(total, 0);
+        self.sq.resize(total, 0);
+        self.sum[..stride].fill(0);
+        self.sq[..stride].fill(0);
         for y in 0..h {
             let src_row = &img.data[y * w..(y + 1) * w];
             let prev_off = y * stride;
             let cur_off = (y + 1) * stride;
+            self.sum[cur_off] = 0;
+            self.sq[cur_off] = 0;
             let mut row_sum = 0u32;
             let mut row_sq = 0u64;
             for x in 0..w {
                 let v = u32::from(src_row[x]);
                 row_sum += v;
                 row_sq += u64::from(v * v);
-                sum[cur_off + x + 1] = sum[prev_off + x + 1] + row_sum;
-                sq[cur_off + x + 1] = sq[prev_off + x + 1] + row_sq;
+                self.sum[cur_off + x + 1] = self.sum[prev_off + x + 1] + row_sum;
+                self.sq[cur_off + x + 1] = self.sq[prev_off + x + 1] + row_sq;
             }
         }
-        Self { width: w, sum, sq }
+    }
+
+    pub fn from_gray(img: &GrayImage) -> Self {
+        let mut integral = Self::default();
+        integral.fill_from_gray(img);
+        integral
     }
 
     #[inline]
@@ -447,13 +472,24 @@ pub fn match_template_ncc_top_k(
 
 /// Exact sliding-window `cv2.TM_CCOEFF_NORMED` returning `(best_score, best_x, best_y)`.
 pub fn match_template_ncc(haystack: &GrayImage, tpl: &NccTemplate, step: u32) -> (f32, u32, u32) {
+    let mut integral = GrayIntegral::default();
+    match_template_ncc_with_scratch(haystack, &mut integral, tpl, step)
+}
+
+/// Exact sliding-window `cv2.TM_CCOEFF_NORMED` reusing a caller-owned `GrayIntegral` buffer.
+pub fn match_template_ncc_with_scratch(
+    haystack: &GrayImage,
+    integral: &mut GrayIntegral,
+    tpl: &NccTemplate,
+    step: u32,
+) -> (f32, u32, u32) {
     if haystack.width < tpl.width || haystack.height < tpl.height || tpl.width == 0 || tpl.height == 0 {
         return (-1.0, 0, 0);
     }
-    let integral = GrayIntegral::from_gray(haystack);
+    integral.fill_from_gray(haystack);
     match_template_ncc_roi(
         haystack,
-        &integral,
+        integral,
         tpl,
         0,
         0,
@@ -484,11 +520,30 @@ impl ConnectedComp {
 }
 
 pub fn connected_components(mask: &[u8], width: u32, height: u32) -> Vec<ConnectedComp> {
+    let mut visited = Vec::new();
+    let mut stack = Vec::new();
+    let mut comps = Vec::new();
+    connected_components_into(mask, width, height, &mut visited, &mut stack, &mut comps);
+    comps
+}
+
+pub fn connected_components_into(
+    mask: &[u8],
+    width: u32,
+    height: u32,
+    visited: &mut Vec<bool>,
+    stack: &mut Vec<(usize, usize)>,
+    comps: &mut Vec<ConnectedComp>,
+) {
     let w = width as usize;
     let h = height as usize;
-    let mut visited = vec![false; w * h];
-    let mut stack = Vec::with_capacity(256);
-    let mut comps = Vec::new();
+    visited.clear();
+    visited.resize(w * h, false);
+    stack.clear();
+    if stack.capacity() < 256 {
+        stack.reserve(256 - stack.capacity());
+    }
+    comps.clear();
 
     for y in 0..h {
         for x in 0..w {
@@ -542,29 +597,43 @@ pub fn connected_components(mask: &[u8], width: u32, height: u32) -> Vec<Connect
             });
         }
     }
-    comps
 }
 
-/// Resize BGRA frame with fixed-point LUT bilinear interpolation.
-pub fn resize_bgra(frame: &Frame, nw: u32, nh: u32) -> Frame {
+/// Resize BGRA frame into a reusable destination buffer (`nw * nh * 4` bytes) with fixed-point
+/// LUT bilinear interpolation. Returns `false` if inputs are empty/invalid.
+pub fn resize_bgra_into(frame: &Frame, nw: u32, nh: u32, out: &mut Vec<u8>) -> bool {
     if nw == 0 || nh == 0 || !frame.is_valid() {
-        return Frame::empty();
+        out.clear();
+        return false;
     }
+    let need = (nw as usize) * (nh as usize) * 4;
+    out.resize(need, 0);
     if nw == frame.width && nh == frame.height {
-        return frame.clone();
+        let row_bytes = (nw * 4) as usize;
+        for (y, row) in frame.rows().enumerate() {
+            let dst = y * row_bytes;
+            out[dst..dst + row_bytes].copy_from_slice(&row[..row_bytes]);
+        }
+        return true;
     }
-    let mut out = vec![0u8; (nw * nh * 4) as usize];
     let sx = frame.width as f32 / nw as f32;
     let sy = frame.height as f32 / nh as f32;
     let max_x = (frame.width - 1) as f32;
     let max_y = (frame.height - 1) as f32;
-    let mut x_lut = Vec::with_capacity(nw as usize);
-    for x in 0..nw {
+    let mut stack_lut = [(0usize, 0usize, 0u32, 0u32); 256];
+    let mut heap_lut = Vec::new();
+    let x_lut: &mut [(usize, usize, u32, u32)] = if (nw as usize) <= stack_lut.len() {
+        &mut stack_lut[..nw as usize]
+    } else {
+        heap_lut.resize(nw as usize, (0, 0, 0, 0));
+        &mut heap_lut[..]
+    };
+    for (x, entry) in x_lut.iter_mut().enumerate() {
         let fx = ((x as f32 + 0.5) * sx - 0.5).clamp(0.0, max_x);
         let x0 = fx.floor() as u32;
         let x1 = (x0 + 1).min(frame.width - 1);
         let wx = ((fx - x0 as f32) * 256.0).round() as u32;
-        x_lut.push(((x0 * 4) as usize, (x1 * 4) as usize, 256 - wx, wx));
+        *entry = ((x0 * 4) as usize, (x1 * 4) as usize, 256 - wx, wx);
     }
     for y in 0..nh {
         let fy = ((y as f32 + 0.5) * sy - 0.5).clamp(0.0, max_y);
@@ -590,6 +659,21 @@ pub fn resize_bgra(frame: &Frame, nw: u32, nh: u32) -> Frame {
                 out[dst + c] = (v >> 16) as u8;
             }
         }
+    }
+    true
+}
+
+/// Resize BGRA frame with fixed-point LUT bilinear interpolation.
+pub fn resize_bgra(frame: &Frame, nw: u32, nh: u32) -> Frame {
+    if nw == 0 || nh == 0 || !frame.is_valid() {
+        return Frame::empty();
+    }
+    if nw == frame.width && nh == frame.height {
+        return frame.clone();
+    }
+    let mut out = Vec::with_capacity((nw * nh * 4) as usize);
+    if !resize_bgra_into(frame, nw, nh, &mut out) {
+        return Frame::empty();
     }
     Frame::from_bgra_at(
         nw,

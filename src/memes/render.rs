@@ -6,9 +6,9 @@ use crate::overlay::{draw_text, fill_round_rect, fonts, glass_plate, measure_tex
 
 use super::timer::ChaseTimerState;
 
-/// Renders the pablo chase overlay.
-/// Left box = single live chase timer (big readable digits), Right box = up to 3 recent chases history.
-pub fn render_chase_timer_overlay(cfg: &Config, ct: &ChaseTimerState) -> Pixmap {
+/// Renders the static card backdrop, headers, breakdown, and 3-chase history of the Pablo overlay
+/// (everything except the live `t_str` digits) so 20 Hz chase updates only rasterize 1 text draw!
+pub fn render_chase_timer_backdrop(cfg: &Config, ct: &ChaseTimerState) -> Pixmap {
     let scale = (cfg.chase_timer.scale as f32 / 100.0).clamp(0.5, 2.0);
     let base_w = 430.0f32;
     let base_h = 114.0f32;
@@ -60,12 +60,7 @@ pub fn render_chase_timer_overlay(cfg: &Config, ct: &ChaseTimerState) -> Pixmap 
     fill_round_rect(&mut pm, bx, s(16.0), s(54.0), s(20.0), s(5.0), [badge_col[0], badge_col[1], badge_col[2], 45]);
     draw_text(&mut pm, &fb.ui_bold, badge_txt, bx, s(18.5), s(54.0), s(13.0), badge_col, TextAlign::Center, false);
 
-    let t_str = OneVOneLogic::format_time(ct.current_sec(), cfg.timer_show_ms);
-    let t_col = if ct.running { [255, 255, 255, 255] } else { [218, 224, 238, 255] };
-    let breakdown = ct.last_breakdown_label_lang(cfg.timer_show_ms, cfg.ui_lang);
-    let time_y = if breakdown.is_some() { 34.0 } else { 44.0 };
-    draw_text(&mut pm, digit_font, &t_str, lx + s(6.0), s(time_y), lw - s(12.0), s(42.0), t_col, TextAlign::Center, true);
-    if let Some(label) = breakdown {
+    if let Some(label) = ct.last_breakdown_label_lang(cfg.timer_show_ms, cfg.ui_lang) {
         let max_label_w = lw - s(12.0);
         let mut label_px = s(13.0);
         let natural_w = measure_text(&fb.ui_bold, &label, label_px);
@@ -115,5 +110,35 @@ pub fn render_chase_timer_overlay(cfg: &Config, ct: &ChaseTimerState) -> Pixmap 
     if cfg.edit_mode {
         stroke_round_rect(&mut pm, s(1.0), s(1.0), s(base_w - 2.0), s(base_h - 2.0), s(radius), s(2.0), [245, 158, 11, 255]);
     }
+    pm
+}
+
+/// Draws only the live chase timer digits onto a backdrop produced by `render_chase_timer_backdrop`.
+pub fn draw_chase_timer_digits(
+    pm: &mut Pixmap,
+    cfg: &Config,
+    running: bool,
+    has_breakdown: bool,
+    t_str: &str,
+) {
+    let scale = (cfg.chase_timer.scale as f32 / 100.0).clamp(0.5, 2.0);
+    let fb = fonts();
+    let digit_font = if cfg.use_square_font { &fb.square } else { &fb.ui_bold };
+    let s = |v: f32| v * scale;
+    let lx = s(11.0);
+    let lw = s(248.0);
+    let t_col = if running { [255, 255, 255, 255] } else { [218, 224, 238, 255] };
+    let time_y = if has_breakdown { 34.0 } else { 44.0 };
+    draw_text(pm, digit_font, t_str, lx + s(6.0), s(time_y), lw - s(12.0), s(42.0), t_col, TextAlign::Center, true);
+}
+
+/// Renders the pablo chase overlay.
+/// Left box = single live chase timer (big readable digits), Right box = up to 3 recent chases history.
+#[cfg(test)]
+pub fn render_chase_timer_overlay(cfg: &Config, ct: &ChaseTimerState) -> Pixmap {
+    let mut pm = render_chase_timer_backdrop(cfg, ct);
+    let t_str = OneVOneLogic::format_time(ct.current_sec(), cfg.timer_show_ms);
+    let has_breakdown = ct.last_breakdown_label_lang(cfg.timer_show_ms, cfg.ui_lang).is_some();
+    draw_chase_timer_digits(&mut pm, cfg, ct.running, has_breakdown, &t_str);
     pm
 }

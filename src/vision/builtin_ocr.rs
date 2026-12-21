@@ -73,6 +73,7 @@ enum BuiltinSlot {
 }
 
 static BUILTIN_SLOT: Mutex<BuiltinSlot> = Mutex::new(BuiltinSlot::Idle);
+static BUILTIN_LOAD_LOCK: Mutex<()> = Mutex::new(());
 
 fn models_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("DBD_OCR_MODELS_DIR") {
@@ -124,6 +125,15 @@ pub fn get_or_load_cached() -> Option<Arc<BuiltinOcrEngine>> {
             BuiltinSlot::Idle | BuiltinSlot::Failed(_) => {}
         }
     }
+    let _load_guard = BUILTIN_LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let guard = BUILTIN_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            BuiltinSlot::Ready(eng) => return Some(Arc::clone(eng)),
+            BuiltinSlot::Downloading { .. } => return None,
+            BuiltinSlot::Idle | BuiltinSlot::Failed(_) => {}
+        }
+    }
     let dir = models_dir();
     if !all_cached_sizes_match(&dir) {
         return None;
@@ -139,9 +149,12 @@ pub fn get_or_load_cached() -> Option<Arc<BuiltinOcrEngine>> {
             Some(arc)
         }
         Err(_) => {
-            // Cached file was corrupted or truncated: remove so auto-download replaces it cleanly.
-            for spec in MODEL_FILES {
-                let _ = fs::remove_file(dir.join(spec.filename));
+            // Re-check BUILTIN_SLOT before deleting so a concurrent download is never clobbered.
+            let guard = BUILTIN_SLOT.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(&*guard, BuiltinSlot::Idle | BuiltinSlot::Failed(_)) {
+                for spec in MODEL_FILES {
+                    let _ = fs::remove_file(dir.join(spec.filename));
+                }
             }
             None
         }
@@ -425,13 +438,11 @@ impl BuiltinOcrEngine {
         if !frame.is_valid() || frame.width < 8 || frame.height < 8 {
             return Vec::new();
         }
-        let max_side = if frame.width > 700 && frame.height < 400 {
-            768
-        } else if frame.width <= 700 && frame.height <= 320 {
-            512
-        } else {
-            640
-        };
+        // Area-budgeted `max_side` (~360k px) preserves crisp text height on wide Tab footers
+        // (`1536×280` -> `1280×256` instead of crushing to `768×128`) and 1440p/4K Map Intros
+        // while staying cheaper than a square `640×640` DBNet pass!
+        let aspect = (frame.width as f32 / frame.height.max(1) as f32).clamp(0.5, 6.0);
+        let max_side = ((360_000.0 * aspect).sqrt().round() as u32).clamp(512, 1280);
         let boxes = self.detect_boxes(frame, max_side);
         let mut raw_lines: Vec<OcrLine> = Vec::new();
         for (x0, y0, x1, y1) in boxes {
@@ -500,8 +511,8 @@ impl BuiltinOcrEngine {
         } else {
             1.0
         };
-        let rw = (((ow as f32 * scale) / 32.0).round().max(1.0) as u32) * 32;
-        let rh = (((oh as f32 * scale) / 32.0).round().max(1.0) as u32) * 32;
+        let rw = (((ow as f32 * scale) / 32.0).ceil().max(1.0) as u32) * 32;
+        let rh = (((oh as f32 * scale) / 32.0).ceil().max(1.0) as u32) * 32;
         let resized_owned;
         let src: &Frame = if rw == ow && rh == oh {
             frame
@@ -601,7 +612,8 @@ impl BuiltinOcrEngine {
                 let bw = (x1 - x0 + 1) as f32;
                 let bh = (y1 - y0 + 1) as f32;
                 let score = sum_p / area.max(1) as f32;
-                if area < 6 || bw < 3.0 || bh < 3.0 || score < 0.45 {
+                // Allow 2px probability ridges on small 70–75% UI scale Tab footers while rejecting noise specks.
+                if area < 6 || bw < 3.0 || bh < 2.0 || (bh < 3.0 && bw < 4.0) || score < 0.45 {
                     continue;
                 }
                 // Standard DBNet unclip expansion for axis-aligned horizontal text boxes.
@@ -638,7 +650,7 @@ impl BuiltinOcrEngine {
             return (String::new(), 0.0);
         }
         const TH: u32 = 48;
-        let tw = ((cw as f32 * TH as f32 / ch as f32).round() as u32).clamp(16, 960);
+        let tw = ((cw as f32 * TH as f32 / ch as f32).round() as u32).clamp(16, 1440);
         let resized = resize_bgra(&crop, tw, TH);
         let w = tw as usize;
         let h = TH as usize;
@@ -774,16 +786,12 @@ pub(super) fn merge_horizontal_lines(mut lines: Vec<OcrLine>) -> Vec<OcrLine> {
     if lines.len() <= 1 {
         return lines;
     }
-    // Sort roughly top-to-bottom by vertical center, breaking ties left-to-right.
+    // Strict total order (required by Rust 1.81+ driftsort — non-transitive epsilon checks panic!).
+    // Row clustering below groups lines by vertical overlap and sorts each row left-to-right.
     lines.sort_by(|a, b| {
         let ay = (a.bounds.1 + a.bounds.3) * 0.5;
         let by = (b.bounds.1 + b.bounds.3) * 0.5;
-        let h_min = (a.bounds.3 - a.bounds.1).min(b.bounds.3 - b.bounds.1).max(6.0);
-        if (ay - by).abs() <= h_min * 0.45 {
-            a.bounds.0.total_cmp(&b.bounds.0)
-        } else {
-            ay.total_cmp(&by)
-        }
+        ay.total_cmp(&by).then_with(|| a.bounds.0.total_cmp(&b.bounds.0))
     });
 
     let mut rows: Vec<Vec<OcrLine>> = Vec::new();
@@ -813,7 +821,9 @@ pub(super) fn merge_horizontal_lines(mut lines: Vec<OcrLine>) -> Vec<OcrLine> {
         for next in iter {
             let line_h = ((cur.bounds.3 - cur.bounds.1) + (next.bounds.3 - next.bounds.1)) * 0.5;
             let gap = next.bounds.0 - cur.bounds.2;
-            if gap >= -line_h * 0.35 && gap <= line_h.max(8.0) * 1.6 {
+            let close_or_unclip_overlap = gap >= -line_h * 0.35
+                || (gap >= -line_h * 0.85 && next.bounds.2 > cur.bounds.2 + line_h * 0.2);
+            if close_or_unclip_overlap && gap <= line_h.max(8.0) * 1.6 {
                 if !cur.text.ends_with(' ') && !next.text.starts_with(' ') {
                     cur.text.push(' ');
                 }

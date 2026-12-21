@@ -150,11 +150,52 @@ pub(in crate::ui) struct TabJob {
     pub(in crate::ui) frame: Frame,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TabMapOutcome {
+    Applied,
+    NoMatch,
+    Stale,
+}
+
+fn tab_map_job_still_valid(shared: &Arc<RwLock<SharedRuntime>>, job: &TabJob) -> bool {
+    let s = shared.read_or_recover();
+    s.cfg.map.enabled
+        && s.cfg.map_detect_on_tab
+        && s.match_state.accepts_tab_epoch(job.revision.match_epoch, job.frame.captured_at)
+        && s.vision_revision == job.revision.vision_revision
+        && job.map_generation == Some(s.map_requests.generation)
+        && !s.match_state.map_observed_at.is_some_and(|at| job.frame.captured_at < at)
+}
+
+fn footer_mean_luma_u8(frame: &Frame) -> u8 {
+    if !frame.is_valid() {
+        return 255;
+    }
+    let mut sum = 0u64;
+    let mut cnt = 0u64;
+    for row in frame.rows().step_by(4) {
+        for px in row.chunks_exact(4).step_by(4) {
+            sum += (u64::from(px[0]) * 29 + u64::from(px[1]) * 150 + u64::from(px[2]) * 77) >> 8;
+            cnt += 1;
+        }
+    }
+    (sum / cnt.max(1)) as u8
+}
+
+#[cfg(test)]
 pub(in crate::ui) fn apply_tab_map(
     shared: &Arc<RwLock<SharedRuntime>>,
     job: &TabJob,
     lines: &[String],
 ) -> bool {
+    apply_tab_map_outcome(shared, job, lines) == TabMapOutcome::Applied
+}
+
+fn apply_tab_map_outcome(
+    shared: &Arc<RwLock<SharedRuntime>>,
+    job: &TabJob,
+    lines: &[String],
+) -> TabMapOutcome {
     let mut s = shared.write_or_recover();
     if !s.cfg.map.enabled || !s.cfg.map_detect_on_tab
         || !s.match_state.accepts_tab_epoch(job.revision.match_epoch, job.frame.captured_at)
@@ -162,7 +203,7 @@ pub(in crate::ui) fn apply_tab_map(
         || job.map_generation != Some(s.map_requests.generation)
         || s.match_state.map_observed_at.is_some_and(|at| job.frame.captured_at < at)
     {
-        return false;
+        return TabMapOutcome::Stale;
     }
     let entry = s.map_catalog.match_tab_map(
         lines, &s.cfg.map_creator, &s.cfg.map_autodetect_creators,
@@ -172,11 +213,13 @@ pub(in crate::ui) fn apply_tab_map(
         None => false,
     };
     if entry.is_none() && !already_selected {
-        let Some(name) = s.map_catalog.match_tab_map_name(lines).map(str::to_owned) else { return false };
+        let Some(name) = s.map_catalog.match_tab_map_name(lines).map(str::to_owned) else {
+            return TabMapOutcome::NoMatch;
+        };
         s.match_state.map_observed_at = Some(job.frame.captured_at);
         s.show_map_unavailable(&name);
         s.match_state.map_read_for_match = true;
-        return true;
+        return TabMapOutcome::Applied;
     }
     let should_unhide = s.cfg.map_auto_show_on_detect
         && (!already_selected || s.match_state.hidden_by_endgame_at.is_some() || s.cfg.map_auto_hidden);
@@ -200,7 +243,7 @@ pub(in crate::ui) fn apply_tab_map(
     }
     s.match_state.map_observed_at = Some(job.frame.captured_at);
     s.match_state.map_read_for_match = true;
-    true
+    TabMapOutcome::Applied
 }
 
 pub(in crate::ui) struct LazyHudNameJob {
@@ -214,7 +257,7 @@ pub(in crate::ui) struct LazyHudNameJob {
 }
 
 struct TabQueueState {
-    pending: Option<TabJob>,
+    pending: Option<(TabJob, Option<GameViewport>)>,
     lazy_hud: Option<LazyHudNameJob>,
     in_flight: bool,
     closed: bool,
@@ -291,10 +334,10 @@ impl TabWorker {
             let mut perks_press_seq = None;
             let mut perks_done_seq = false;
             let mut deferred_name_ocr: Option<(TabRevision, Instant, TabReadAnalysis)> = None;
-            let mut deferred_map_frame: Option<Frame> = None;
+            let mut deferred_map_frame: Option<(TabRevision, Frame)> = None;
             loop {
                 enum WorkItem {
-                    Tab(TabJob),
+                    Tab(TabJob, Option<GameViewport>),
                     LazyHud(LazyHudNameJob),
                 }
                 let item = {
@@ -325,8 +368,8 @@ impl TabWorker {
                     }
                     prewarm_pending = false;
                     q.in_flight = true;
-                    if let Some(job) = q.pending.take() {
-                        WorkItem::Tab(job)
+                    if let Some((job, stretch_vp)) = q.pending.take() {
+                        WorkItem::Tab(job, stretch_vp)
                     } else {
                         WorkItem::LazyHud(q.lazy_hud.take().unwrap())
                     }
@@ -347,7 +390,12 @@ impl TabWorker {
                 let _in_flight_guard = InFlightGuard { lock, cvar };
 
                 let job = match item {
-                    WorkItem::Tab(job) => job,
+                    WorkItem::Tab(mut job, stretch_vp) => {
+                        if let Some(vp) = stretch_vp {
+                            job.frame = vp.normalize_full_frame(job.frame);
+                        }
+                        job
+                    }
                     WorkItem::LazyHud(lazy) => {
                         let cur_reload = shared_bg.read_or_recover().ocr_reload_gen;
                         if cur_reload != seen_ocr_reload_gen {
@@ -395,12 +443,22 @@ impl TabWorker {
                     map_attempt_at = 0;
                     map_done = false;
                     map_bonus_used = false;
-                    deferred_map_frame = None;
+                    // Preserve a fresh same-revision `deferred_map_frame` across a rapid 2nd Toggle-Tab
+                    // press closing the scoreboard so Map OCR still rescues the open-scoreboard frame!
+                    if deferred_map_frame.as_ref().is_some_and(|(rev, f)| {
+                        *rev != job.revision || f.captured_at.elapsed() > Duration::from_millis(3500)
+                    }) {
+                        deferred_map_frame = None;
+                    }
                 }
                 if perks_press_seq != Some(job.press_seq) {
                     perks_press_seq = Some(job.press_seq);
                     perks_done_seq = false;
-                    deferred_name_ocr = None;
+                    if deferred_name_ocr.as_ref().is_some_and(|(rev, at, _)| {
+                        *rev != job.revision || at.elapsed() > Duration::from_millis(3500)
+                    }) {
+                        deferred_name_ocr = None;
+                    }
                 }
 
                 // 1. Run Teammate Perks fast visual analysis (~15-35ms) and IMMEDIATELY publish
@@ -434,7 +492,7 @@ impl TabWorker {
                         .lock_or_recover()
                         .pending
                         .as_ref()
-                        .map(|p| (p.press_seq, p.revision));
+                        .map(|(p, _)| (p.press_seq, p.revision));
                     defer_slow_ocr = should_defer_slow_ocr(
                         read_perks_this_job,
                         analysis.is_killer_scoreboard(),
@@ -455,7 +513,7 @@ impl TabWorker {
                         && !pre_tab_no_scoreboard
                         && read_perks_this_job >= 4
                     {
-                        deferred_map_frame = Some(job.frame.clone());
+                        deferred_map_frame = Some((job.revision, job.frame.clone()));
                     }
                     if needs_name_ocr {
                         // Publish confident portrait matches AND store `pending_rows` immediately
@@ -580,7 +638,8 @@ impl TabWorker {
                                 s.overlays_dirty = true;
                                 repaint = true;
                             }
-                            if s.tp.has_all_twelve_perks()
+                            if summary.outcome == TabOutcome::KillerBandRejected
+                                || s.tp.has_all_twelve_perks()
                                 || (s.tp.scoreboard_read_complete() && job.since_press_ms >= 450)
                             {
                                 perks_done = true;
@@ -619,7 +678,10 @@ impl TabWorker {
                 //    If a previously deferred open-scoreboard frame was followed by a closed frame,
                 //    rescue Map OCR using the carried open-scoreboard frame.
                 let rescue_map_frame = if !defer_slow_ocr && job_no_scoreboard {
-                    deferred_map_frame.take().filter(|f| f.captured_at.elapsed() <= Duration::from_millis(3500))
+                    deferred_map_frame
+                        .take()
+                        .filter(|(rev, f)| *rev == job.revision && f.captured_at.elapsed() <= Duration::from_millis(3500))
+                        .map(|(_, f)| f)
                 } else {
                     None
                 };
@@ -638,18 +700,31 @@ impl TabWorker {
                         map_bonus_used = true;
                     }
                     map_attempt_at = job.since_press_ms + if job.since_press_ms < 600 { 120 } else { 300 };
-                    let run_map_ocr = |ocr_slot: &mut Option<WinOcr>, target_job: &TabJob| -> bool {
+                    let run_map_ocr = |ocr_slot: &mut Option<WinOcr>, target_job: &TabJob| -> TabMapOutcome {
+                        if !tab_map_job_still_valid(&shared_bg, target_job) {
+                            return TabMapOutcome::Stale;
+                        }
                         let footer = crate::map_overlay::tab_map_footer_frame(&target_job.frame);
                         let ocr_eng = ocr_slot.get_or_insert_with(WinOcr::new);
                         let lines = ocr_eng.recognize_frame_with_mode(&footer, target_job.map_ocr_lang_mode);
-                        if apply_tab_map(&shared_bg, target_job, &lines) {
-                            return true;
+                        match apply_tab_map_outcome(&shared_bg, target_job, &lines) {
+                            TabMapOutcome::Applied => return TabMapOutcome::Applied,
+                            TabMapOutcome::Stale => return TabMapOutcome::Stale,
+                            TabMapOutcome::NoMatch => {}
+                        }
+                        // Skip Pass 2 contrast boost on bright non-scoreboard frames (`mean_luma >= 120`)
+                        // or when the boosted mask contains no ink pixels!
+                        if footer_mean_luma_u8(&footer) >= 120 {
+                            return TabMapOutcome::NoMatch;
                         }
                         let enhanced = crate::map_overlay::boost_map_text(&footer);
+                        if !crate::map_overlay::boosted_frame_has_ink(&enhanced) {
+                            return TabMapOutcome::NoMatch;
+                        }
                         let lines = ocr_eng.recognize_frame_with_mode(&enhanced, target_job.map_ocr_lang_mode);
-                        apply_tab_map(&shared_bg, target_job, &lines)
+                        apply_tab_map_outcome(&shared_bg, target_job, &lines)
                     };
-                    if let Some(prev_frame) = rescue_map_frame {
+                    let mut map_outcome = if let Some(prev_frame) = rescue_map_frame {
                         let prev_job = TabJob {
                             revision: job.revision,
                             map_generation: job.map_generation,
@@ -659,13 +734,13 @@ impl TabWorker {
                             ui_scale_pct: job.ui_scale_pct,
                             frame: prev_frame,
                         };
-                        map_done = run_map_ocr(&mut ocr, &prev_job);
+                        run_map_ocr(&mut ocr, &prev_job)
                     } else {
-                        map_done = run_map_ocr(&mut ocr, &job);
-                        if !map_done {
-                            if let Some(prev_frame) = deferred_map_frame
+                        let out = run_map_ocr(&mut ocr, &job);
+                        if out == TabMapOutcome::NoMatch {
+                            if let Some((_, prev_frame)) = deferred_map_frame
                                 .take()
-                                .filter(|f| f.captured_at.elapsed() <= Duration::from_millis(3500))
+                                .filter(|(rev, f)| *rev == job.revision && f.captured_at.elapsed() <= Duration::from_millis(3500))
                             {
                                 let prev_job = TabJob {
                                     revision: job.revision,
@@ -676,15 +751,23 @@ impl TabWorker {
                                     ui_scale_pct: job.ui_scale_pct,
                                     frame: prev_frame,
                                 };
-                                map_done = run_map_ocr(&mut ocr, &prev_job);
+                                run_map_ocr(&mut ocr, &prev_job)
+                            } else {
+                                out
                             }
                         } else {
                             deferred_map_frame = None;
+                            out
                         }
+                    };
+                    if matches!(map_outcome, TabMapOutcome::Applied | TabMapOutcome::Stale) {
+                        map_done = true;
+                        deferred_map_frame = None;
                     }
-                    if map_done {
+                    if map_outcome == TabMapOutcome::Applied {
                         crate::ui::request_ui_repaint_if_visible(&egui_ctx);
                     }
+                    let _ = &mut map_outcome;
                 }
 
                 // 3. Finish slow nickname OCR ONLY for rows that are STILL unresolved after Map OCR!
@@ -767,7 +850,8 @@ impl TabWorker {
                                 s.overlays_dirty = true;
                                 repaint = true;
                             }
-                            if s.tp.has_all_twelve_perks()
+                            if summary.outcome == TabOutcome::KillerBandRejected
+                                || s.tp.has_all_twelve_perks()
                                 || (s.tp.scoreboard_read_complete() && job.since_press_ms >= 450)
                             {
                                 perks_done = true;
@@ -816,7 +900,17 @@ impl TabWorker {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::ui) fn submit(&self, job: TabJob, tab_down: bool) {
+        self.submit_stretched(job, None, tab_down);
+    }
+
+    pub(in crate::ui) fn submit_stretched(
+        &self,
+        job: TabJob,
+        stretch_vp: Option<GameViewport>,
+        tab_down: bool,
+    ) {
         if !job.frame.is_valid() || job.frame.captured_at.elapsed() > Duration::from_millis(500) {
             let mut s = self.shared.write_or_recover();
             if !s.cfg.tp_enabled || s.tab_revision() != job.revision {
@@ -847,11 +941,11 @@ impl TabWorker {
         let (lock, cvar) = &*self.queue;
         let mut q = lock.lock_or_recover();
         if !q.closed
-            && q.pending.as_ref().is_none_or(|pending| {
+            && q.pending.as_ref().is_none_or(|(pending, _)| {
                 tab_down || pending.press_seq != job.press_seq || pending.since_press_ms < 120
             })
         {
-            q.pending = Some(job);
+            q.pending = Some((job, stretch_vp));
             cvar.notify_one();
         }
     }

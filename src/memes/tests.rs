@@ -1316,3 +1316,43 @@ use super::timer::{ChaseBreakdown, ChaseEvent, ChaseResult, ChaseTimerState};
         assert!(matches!(ev_grab, ChaseEvent::Ended(_)), "grabbed off vault/locker (Carried) after lingering claws must end chase immediately");
         assert!(!det.in_chase);
     }
+
+    #[test]
+    fn pablo_backdrop_split_matches_full_render_and_needs_reset_clears() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut det = ChaseDetector::load(root);
+        assert!(!det.needs_reset());
+        let blank = Frame::from_bgra(1920, 1080, vec![60; 1920 * 1080 * 4]);
+        let _ = det.update_with_health(&blank, 100, true, SurvivorHudStatus::Other, Instant::now());
+        assert!(det.needs_reset());
+        let _ = det.reset();
+        assert!(!det.needs_reset());
+
+        for &(glass, running) in &[(false, false), (false, true), (true, false), (true, true)] {
+            let mut cfg = Config::default();
+            cfg.ui_theme = if glass {
+                crate::config::UiTheme::LiquidGlass
+            } else {
+                crate::config::UiTheme::Graphite
+            };
+            let mut ct = ChaseTimerState::new();
+            ct.history.push(ChaseResult::elapsed(18.42));
+            if running {
+                ct.on_chase_started_at(Instant::now() - Duration::from_secs(7));
+            }
+            let t_str = crate::onevone::OneVOneLogic::format_time(ct.current_sec(), cfg.timer_show_ms);
+            let full = render_chase_timer_overlay(&cfg, &ct);
+            let mut split = super::render::render_chase_timer_backdrop(&cfg, &ct);
+            let has_bd = ct.last_breakdown_label_lang(cfg.timer_show_ms, cfg.ui_lang).is_some();
+            super::render::draw_chase_timer_digits(&mut split, &cfg, ct.running, has_bd, &t_str);
+            assert_eq!(full.width(), split.width());
+            assert_eq!(full.height(), split.height());
+            if !running {
+                assert_eq!(
+                    full.data(),
+                    split.data(),
+                    "split backdrop + digits must be pixel-identical to full render (glass={glass})"
+                );
+            }
+        }
+    }

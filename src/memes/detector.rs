@@ -1,10 +1,14 @@
+use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::capture::Frame;
 use crate::diag_log::{PabloDiagSample, PabloOutcome};
 use crate::ds_tracker::{SurvivorHudStatus, REF_PORTRAIT_X, REF_PORTRAIT_Y};
-use crate::vision::{match_template_ncc, resize_bgra, GrayImage, NccTemplate};
+use crate::vision::{
+    match_template_ncc_with_scratch, resize_bgra, resize_bgra_into, GrayImage, GrayIntegral,
+    NccTemplate,
+};
 
 use super::timer::{ChaseBreakdown, ChaseEvent, ChaseResult};
 
@@ -55,34 +59,18 @@ impl HealthConfirmation {
     }
 }
 
-pub(super) fn local_survivor_health(frame: &Frame, hud_scale_pct: i32, glyph: SurvivorHudStatus) -> Option<LocalHealth> {
-    match glyph {
-        SurvivorHudStatus::Dying => return Some(LocalHealth::Dying),
-        SurvivorHudStatus::Carried | SurvivorHudStatus::Hooked | SurvivorHudStatus::Dead => {
-            return Some(LocalHealth::Unavailable);
-        }
-        SurvivorHudStatus::Other => {}
-    }
-
+fn classify_56x56_health_patch<'a>(mut row_at: impl FnMut(usize) -> &'a [u8]) -> Option<LocalHealth> {
     const SIZE: usize = 56;
     const CENTER: i32 = SIZE as i32 / 2;
-    let k = frame.ui_ref_scale() * (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15);
-    let cx = (REF_PORTRAIT_X * k).round() as i32;
-    let cy = frame.hud_y_px(REF_PORTRAIT_Y[0], hud_scale_pct).round() as i32;
-    let half = (CENTER as f32 * k).round().max(8.0) as i32;
-    let patch = frame.crop(cx - half, cy - half, half * 2, half * 2);
-    if patch.width as i32 != half * 2 || patch.height as i32 != half * 2 || !patch.is_valid() {
-        return None;
-    }
-    let patch = if half == CENTER { patch } else { resize_bgra(&patch, SIZE as u32, SIZE as u32) };
     let mut red = [[false; SIZE]; SIZE];
     let mut bright = [[false; SIZE]; SIZE];
     let mut reds = 0;
     let mut dark_pixels = 0;
     let mut light_pixels = 0;
-    for (y, row) in patch.rows().enumerate() {
-        for (x, pixel) in row.chunks_exact(4).enumerate() {
-            let [b, g, r, _] = [pixel[0], pixel[1], pixel[2], pixel[3]];
+    for y in 0..SIZE {
+        let row = row_at(y);
+        for (x, pixel) in row[..SIZE * 4].chunks_exact(4).enumerate() {
+            let [b, g, r] = [pixel[0], pixel[1], pixel[2]];
             red[y][x] = r >= 130 && r.saturating_sub(g.max(b)) >= 45;
             bright[y][x] = r >= 190 && g >= 130 && b >= 115;
             if (x as i32 - CENTER).pow(2) + (y as i32 - CENTER).pow(2) <= 22 * 22 {
@@ -104,7 +92,8 @@ pub(super) fn local_survivor_health(frame: &Frame, hud_scale_pct: i32, glyph: Su
                 for dx in -21..=21 {
                     let x = (CENTER + dx) as usize;
                     let y = CENTER + (intercept as f32 - slope * dx as f32).round() as i32;
-                    if (3..SIZE as i32 - 3).contains(&y) && bright[y as usize][x]
+                    if (3..SIZE as i32 - 3).contains(&y)
+                        && bright[y as usize][x]
                         && [-3, -2, -1, 1, 2, 3].into_iter().any(|dy| red[(y + dy) as usize][x])
                     {
                         *columns += 1;
@@ -113,9 +102,11 @@ pub(super) fn local_survivor_health(frame: &Frame, hud_scale_pct: i32, glyph: Su
                 strongest = strongest.max(*columns);
             }
             for (i, &columns) in support.iter().enumerate() {
-                if columns >= 23 && support.iter().enumerate().any(|(j, &other)| {
-                    (6..=12).contains(&i.abs_diff(j)) && other >= 10
-                }) {
+                if columns >= 23
+                    && support.iter().enumerate().any(|(j, &other)| {
+                        (6..=12).contains(&i.abs_diff(j)) && other >= 10
+                    })
+                {
                     return Some(LocalHealth::Injured);
                 }
             }
@@ -123,6 +114,29 @@ pub(super) fn local_survivor_health(frame: &Frame, hud_scale_pct: i32, glyph: Su
     }
     (strongest < 12 && reds < 900 && dark_pixels >= 45 && light_pixels >= 45)
         .then_some(LocalHealth::Healthy)
+}
+
+pub(super) fn local_survivor_health(frame: &Frame, hud_scale_pct: i32, glyph: SurvivorHudStatus) -> Option<LocalHealth> {
+    match glyph {
+        SurvivorHudStatus::Dying => return Some(LocalHealth::Dying),
+        SurvivorHudStatus::Carried | SurvivorHudStatus::Hooked | SurvivorHudStatus::Dead => {
+            return Some(LocalHealth::Unavailable);
+        }
+        SurvivorHudStatus::Other => {}
+    }
+
+    const SIZE: usize = 56;
+    const CENTER: i32 = SIZE as i32 / 2;
+    let k = frame.ui_ref_scale() * (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15);
+    let cx = (REF_PORTRAIT_X * k).round() as i32;
+    let cy = frame.hud_y_px(REF_PORTRAIT_Y[0], hud_scale_pct).round() as i32;
+    let half = (CENTER as f32 * k).round().max(8.0) as i32;
+    let patch = frame.crop(cx - half, cy - half, half * 2, half * 2);
+    if patch.width as i32 != half * 2 || patch.height as i32 != half * 2 || !patch.is_valid() {
+        return None;
+    }
+    let patch = if half == CENTER { patch } else { resize_bgra(&patch, SIZE as u32, SIZE as u32) };
+    classify_56x56_health_patch(|y| patch.row_bytes(y as u32))
 }
 
 #[inline(always)]
@@ -137,11 +151,21 @@ fn bgr_sv(b: u8, g: u8, r: u8) -> (u8, u8) {
     (s, max)
 }
 
+const LOWER_BAND_H: usize = 42;
+const LOWER_BAND_SIDE_W: usize = 47;
+const LOWER_BAND_LEN: usize = LOWER_BAND_H * LOWER_BAND_SIDE_W * 2; // 3,948 bytes
+
 pub struct ChaseDetector {
     horn_left: Option<NccTemplate>,
     horn_right: Option<NccTemplate>,
-    prev_horn_white: Option<Vec<u8>>,
-    horn_history: Vec<(Instant, Vec<u8>)>,
+    prev_horn_band: Option<Box<[u8; LOWER_BAND_LEN]>>,
+    horn_history: Vec<(Instant, Box<[u8; LOWER_BAND_LEN]>)>,
+    horn_band_pool: Vec<Box<[u8; LOWER_BAND_LEN]>>,
+    scratch_norm_bgra: Vec<u8>,
+    scratch_white: GrayImage,
+    scratch_rs_white: GrayImage,
+    scratch_crop: GrayImage,
+    scratch_integral: GrayIntegral,
     scratch_bg_sum: Vec<u32>,
     scratch_bg_cnt: Vec<u32>,
     scratch_val_map: Vec<u8>,
@@ -183,8 +207,14 @@ impl ChaseDetector {
         Self {
             horn_left,
             horn_right,
-            prev_horn_white: None,
-            horn_history: Vec::new(),
+            prev_horn_band: None,
+            horn_history: Vec::with_capacity(8),
+            horn_band_pool: Vec::with_capacity(8),
+            scratch_norm_bgra: vec![0u8; 144 * 144 * 4],
+            scratch_white: GrayImage::new(144, 144),
+            scratch_rs_white: GrayImage::new(144, 144),
+            scratch_crop: GrayImage::default(),
+            scratch_integral: GrayIntegral::default(),
             scratch_bg_sum: vec![0u32; 145 * 145],
             scratch_bg_cnt: vec![0u32; 145 * 145],
             scratch_val_map: vec![0u8; 144 * 144],
@@ -219,13 +249,49 @@ impl ChaseDetector {
             || !self.moving_hits.is_empty()
     }
 
+    /// Returns `true` if the detector holds any active chase or transient horn state worth resetting.
+    pub fn needs_reset(&self) -> bool {
+        self.in_chase
+            || self.wants_fast_poll()
+            || self.hud_hidden_since.is_some()
+            || self.last_horn_frame.is_some()
+            || self.prev_horn_band.is_some()
+            || !self.horn_history.is_empty()
+    }
+
+    fn set_status_str(&mut self, text: &str) {
+        self.status.clear();
+        self.status.push_str(text);
+    }
+
+    fn recycle_band(&mut self, buf: Box<[u8; LOWER_BAND_LEN]>) {
+        if self.horn_band_pool.len() < 8 {
+            self.horn_band_pool.push(buf);
+        }
+    }
+
+    fn take_band_buf(&mut self) -> Box<[u8; LOWER_BAND_LEN]> {
+        self.horn_band_pool
+            .pop()
+            .unwrap_or_else(|| vec![0u8; LOWER_BAND_LEN].into_boxed_slice().try_into().unwrap())
+    }
+
+    fn clear_horn_history(&mut self) {
+        if let Some(prev) = self.prev_horn_band.take() {
+            self.recycle_band(prev);
+        }
+        while let Some((_, buf)) = self.horn_history.pop() {
+            self.recycle_band(buf);
+        }
+    }
+
     pub fn reset(&mut self) -> Option<ChaseResult> {
         let result = self.stop_chase(None);
         self.hud_hidden_since = None;
         self.hud_miss_streak = 0;
         self.health = HealthConfirmation::default();
         if self.horn_left.is_some() && self.horn_right.is_some() {
-            self.status = "Детектор погони готов".into();
+            self.set_status_str("Детектор погони готов");
         }
         result
     }
@@ -263,8 +329,7 @@ impl ChaseDetector {
         self.hud_miss_streak = 0;
         self.steady_horns = None;
         self.last_horn_frame = None;
-        self.prev_horn_white = None;
-        self.horn_history.clear();
+        self.clear_horn_history();
         self.prev_was_obsession = false;
         self.start_health = None;
         self.unreadable_since = None;
@@ -288,20 +353,45 @@ impl ChaseDetector {
     const STEADY_HORNS_MAX_GAP: Duration = Duration::from_millis(450);
     const WEAK_HORNS_GRACE: Duration = Duration::from_millis(900);
 
+    #[cfg(test)]
     pub(super) fn sample_own_horns(
         &mut self,
         frame: &Frame,
         hud_scale_pct: i32,
         k: f32,
     ) -> Option<(f32, f32, bool, bool, bool, GrayImage)> {
+        let (ls, rs, aligned, aligned_cont, obsession, used_rs, _) =
+            self.sample_own_horns_internal(frame, hud_scale_pct, k)?;
+        let img = if used_rs {
+            self.scratch_rs_white.clone()
+        } else {
+            self.scratch_white.clone()
+        };
+        Some((ls, rs, aligned, aligned_cont, obsession, img))
+    }
+
+    /// Zero-allocation horn template matcher: fills `self.scratch_norm_bgra` and either
+    /// `self.scratch_white` (`used_rs == false`) or `self.scratch_rs_white` (`used_rs == true`).
+    /// Returns `(left_score, right_score, aligned, aligned_cont, obsession_peeled, used_rs, norm_exact)`.
+    fn sample_own_horns_internal(
+        &mut self,
+        frame: &Frame,
+        hud_scale_pct: i32,
+        k: f32,
+    ) -> Option<(f32, f32, bool, bool, bool, bool, bool)> {
         let left = self.horn_left.as_ref()?;
         let right = self.horn_right.as_ref()?;
         let reach = (72.0 * k).round().max(20.0) as i32;
         let cx = (REF_PORTRAIT_X * k).round() as i32;
         let cy = frame.hud_y_px(REF_PORTRAIT_Y[0], hud_scale_pct).round() as i32;
         let patch = frame.crop(cx - reach, cy - reach, reach * 2, reach * 2);
-        if !patch.is_valid() { return None; }
-        let norm = resize_bgra(&patch, 144, 144);
+        if !patch.is_valid() {
+            return None;
+        }
+        let norm_exact = patch.width as i32 == reach * 2 && patch.height as i32 == reach * 2;
+        if !resize_bgra_into(&patch, 144, 144, &mut self.scratch_norm_bgra) {
+            return None;
+        }
 
         // Portrait-masked dual-scale integral contrast (`43x43` + `25x25`, EXCLUDING the inner
         // survivor portrait `r < 36` so its dark shadow can NEVER drag down local means on sunlit
@@ -309,6 +399,7 @@ impl ChaseDetector {
         self.scratch_bg_sum.resize(145 * 145, 0);
         self.scratch_bg_cnt.resize(145 * 145, 0);
         self.scratch_val_map.resize(144 * 144, 0);
+        let norm_bgra: &[u8] = &self.scratch_norm_bgra;
         let bg_sum = &mut self.scratch_bg_sum;
         let bg_cnt = &mut self.scratch_bg_cnt;
         let val_map = &mut self.scratch_val_map;
@@ -320,8 +411,9 @@ impl ChaseDetector {
             bg_cnt[y * 145] = 0;
         }
         const BG_PORTRAIT_EXCLUSION_R2: i32 = 36 * 36;
-        for (y, row) in norm.rows().enumerate() {
+        for y in 0..144usize {
             let dy = y as i32 - 72;
+            let row = &norm_bgra[y * 144 * 4..(y + 1) * 144 * 4];
             for (x, px) in row.chunks_exact(4).enumerate() {
                 let v = px[0].max(px[1]).max(px[2]);
                 val_map[y * 144 + x] = v;
@@ -357,13 +449,29 @@ impl ChaseDetector {
             }
             false
         };
+        let is_enclosed = |ix: i32, iy: i32, value: u8, eff_bg: i32| -> bool {
+            (has_dark_ray(ix, iy, -1, 0, value, eff_bg) && has_dark_ray(ix, iy, 1, 0, value, eff_bg))
+                || (has_dark_ray(ix, iy, 0, -1, value, eff_bg) && has_dark_ray(ix, iy, 0, 1, value, eff_bg))
+                || (has_dark_ray(ix, iy, -1, -1, value, eff_bg) && has_dark_ray(ix, iy, 1, 1, value, eff_bg))
+                || (has_dark_ray(ix, iy, -1, 1, value, eff_bg) && has_dark_ray(ix, iy, 1, -1, value, eff_bg))
+        };
 
         let bounds = [
             (Self::HORN_X[0], Self::OUTWARD_X_MARGIN, Self::INWARD_X_MARGIN, left.width as i32),
             (Self::HORN_X[1], Self::INWARD_X_MARGIN, Self::OUTWARD_X_MARGIN, right.width as i32),
         ];
-        let build_white_mask = |max_sat: u8, min_val: u8, bright_sat: u8, bright_val: u8, count_rs_extra: bool| -> (GrayImage, [u32; 2], [u32; 2]) {
-            let mut white = GrayImage::new(144, 144);
+        let build_white_mask_into = |white: &mut GrayImage,
+                                     max_sat: u8,
+                                     min_val: u8,
+                                     bright_sat: u8,
+                                     bright_val: u8,
+                                     count_rs_extra: bool|
+         -> ([u32; 2], [u32; 2]) {
+            white.width = 144;
+            white.height = 144;
+            white.data.resize(144 * 144, 0);
+            // Only the horn band rows `HORN_TOP..HORN_CUT` (56..118) are ever populated or read.
+            white.data[Self::HORN_TOP as usize * 144..Self::HORN_CUT as usize * 144].fill(0);
             let mut nonzero = [0u32; 2];
             let mut rs_extra = [0u32; 2];
             for y in Self::HORN_TOP..Self::HORN_CUT {
@@ -372,6 +480,7 @@ impl ChaseDetector {
                 let top25 = y.saturating_sub(12) as usize;
                 let bot25 = (y + 13).min(144) as usize;
                 let dy = y as i32 - 72;
+                let row_off = (y as usize) * 144 * 4;
                 for (side_idx, &(origin, left_pad, right_pad, tpl_w)) in bounds.iter().enumerate() {
                     let search_left = (origin - left_pad).max(0) as u32;
                     let search_right = (origin + tpl_w + right_pad).min(144) as u32;
@@ -385,11 +494,13 @@ impl ChaseDetector {
                         {
                             continue;
                         }
-                        let (b, g, r) = norm.pixel_bgr(x, y);
-                        let (sat, value) = bgr_sv(b, g, r);
+                        let off = row_off + (x as usize) * 4;
+                        let (sat, value) = bgr_sv(norm_bgra[off], norm_bgra[off + 1], norm_bgra[off + 2]);
                         let in_pass = sat < max_sat && value > min_val;
                         let in_rs_only = count_rs_extra && !in_pass && sat < 148 && value > 92;
-                        if !in_pass && !in_rs_only { continue; }
+                        if !in_pass && !in_rs_only {
+                            continue;
+                        }
                         let l43 = x.saturating_sub(21) as usize;
                         let r43 = (x + 22).min(144) as usize;
                         let sum43 = bg_sum[bot43 * 145 + r43] + bg_sum[top43 * 145 + l43]
@@ -409,23 +520,29 @@ impl ChaseDetector {
                         let eff_bg = mean43.max(mean25 - 4);
                         let mut contrast = (i32::from(value) - eff_bg - 8).clamp(0, 40);
                         if in_rs_only {
-                            if contrast > 0 || (eff_bg >= 155 && sat <= 118 && value >= 152) {
+                            // On bright open backgrounds (`eff_bg >= 155`), Pass 2 only rescues a
+                            // pixel if it is enclosed by dark drop-shadow rays — gating `rs_extra`
+                            // on `is_enclosed` avoids 2x double-pass on every idle sunlit frame!
+                            if contrast > 0
+                                || (eff_bg >= 155
+                                    && sat <= 118
+                                    && value >= 152
+                                    && is_enclosed(x as i32, y as i32, value, eff_bg))
+                            {
                                 rs_extra[side_idx] += 1;
                             }
                             continue;
                         }
                         if contrast < 28 && eff_bg >= 155 {
                             if sat <= bright_sat && value >= bright_val {
-                                let ix = x as i32;
-                                let iy = y as i32;
-                                let enclosed = (has_dark_ray(ix, iy, -1, 0, value, eff_bg) && has_dark_ray(ix, iy, 1, 0, value, eff_bg))
-                                    || (has_dark_ray(ix, iy, 0, -1, value, eff_bg) && has_dark_ray(ix, iy, 0, 1, value, eff_bg))
-                                    || (has_dark_ray(ix, iy, -1, -1, value, eff_bg) && has_dark_ray(ix, iy, 1, 1, value, eff_bg))
-                                    || (has_dark_ray(ix, iy, -1, 1, value, eff_bg) && has_dark_ray(ix, iy, 1, -1, value, eff_bg));
-                                if enclosed {
+                                if is_enclosed(x as i32, y as i32, value, eff_bg) {
                                     contrast = contrast.max(36);
                                 }
-                            } else if count_rs_extra && sat <= 118 && value >= 152 {
+                            } else if count_rs_extra
+                                && sat <= 118
+                                && value >= 152
+                                && is_enclosed(x as i32, y as i32, value, eff_bg)
+                            {
                                 rs_extra[side_idx] += 1;
                             }
                         }
@@ -436,11 +553,13 @@ impl ChaseDetector {
                     }
                 }
             }
-            (white, nonzero, rs_extra)
+            (nonzero, rs_extra)
         };
 
-        let eval_mask = |white: &GrayImage, nonzero: [u32; 2]| {
-            let locate = |side_idx: usize, origin: i32, x_min: i32, x_max: i32, template: &NccTemplate| {
+        let scratch_crop = &mut self.scratch_crop;
+        let scratch_integral = &mut self.scratch_integral;
+        let mut eval_mask = |white: &GrayImage, nonzero: [u32; 2]| {
+            let mut locate = |side_idx: usize, origin: i32, x_min: i32, x_max: i32, template: &NccTemplate| {
                 // Skip full GrayIntegral + sliding-window NCC on empty horn strips (<10 contrasting pixels).
                 if nonzero[side_idx] < 10 {
                     return (0.0f32, 0i32, 0i32);
@@ -449,13 +568,14 @@ impl ChaseDetector {
                 let crop_x = (origin + x_min).max(0);
                 let actual_x_min = crop_x - origin;
                 let crop_w = (origin + template.width as i32 + x_max).min(144) - crop_x;
-                let crop = white.crop(
+                white.crop_into(
                     crop_x,
                     Self::HORN_Y - ym,
                     crop_w,
                     template.height as i32 + 2 * ym,
+                    scratch_crop,
                 );
-                let (score, x, y) = match_template_ncc(&crop, template, 1);
+                let (score, x, y) = match_template_ncc_with_scratch(scratch_crop, scratch_integral, template, 1);
                 (score, x as i32 + actual_x_min, y as i32 - ym)
             };
             let (ls, lx, ly) = locate(0, Self::HORN_X[0], -Self::OUTWARD_X_MARGIN, Self::INWARD_X_MARGIN, left);
@@ -476,8 +596,8 @@ impl ChaseDetector {
         };
 
         // Primary stock pass (fast path on unmodded DBD frames)
-        let (white, stock_nz, rs_extra) = build_white_mask(92, 102, 68, 160, true);
-        let (ls, rs, aligned, aligned_cont) = eval_mask(&white, stock_nz);
+        let (stock_nz, rs_extra) = build_white_mask_into(&mut self.scratch_white, 92, 102, 68, 160, true);
+        let (ls, rs, aligned, aligned_cont) = eval_mask(&self.scratch_white, stock_nz);
         // ReShade warm/cool LUT fallback: skip completely when widened thresholds add <6 contrasting
         // pixels or either side still cannot form a bilateral claw (<12 pixels), avoiding 2x NCC work
         // on every non-chase stock DBD frame while keeping 100% identical ReShade detection!
@@ -486,17 +606,17 @@ impl ChaseDetector {
             && (stock_nz[0] + rs_extra[0] >= 12)
             && (stock_nz[1] + rs_extra[1] >= 12);
         if worth_reshade {
-            let (rs_white, rs_nz, _) = build_white_mask(148, 92, 118, 152, false);
-            let (rls, rrs, r_aligned, r_aligned_cont) = eval_mask(&rs_white, rs_nz);
+            let (rs_nz, _) = build_white_mask_into(&mut self.scratch_rs_white, 148, 92, 118, 152, false);
+            let (rls, rrs, r_aligned, r_aligned_cont) = eval_mask(&self.scratch_rs_white, rs_nz);
             let r_min = rls.min(rrs);
             let s_min = ls.min(rs);
             let clearly_better = (!aligned && r_min >= 0.36)
                 || (r_min >= 0.36 && (r_min > s_min + 0.04 || (rls + rrs > ls + rs + 0.08 && r_min >= s_min)));
             if r_aligned && clearly_better {
-                return Some((rls, rrs, r_aligned, r_aligned_cont, false, rs_white));
+                return Some((rls, rrs, r_aligned, r_aligned_cont, false, true, norm_exact));
             }
         }
-        Some((ls, rs, aligned, aligned_cont, false, white))
+        Some((ls, rs, aligned, aligned_cont, false, false, norm_exact))
     }
 
     /// Updates chase detection for the local survivor.
@@ -535,15 +655,14 @@ impl ChaseDetector {
                 self.steady_horns = None;
                 self.last_continuing_at = None;
                 self.first_horns_at = None;
-                self.prev_horn_white = None;
-                self.horn_history.clear();
+                self.clear_horn_history();
                 self.prev_was_obsession = false;
                 self.moving_hits.clear();
                 self.active_horn_frames = 0;
                 self.unmatched_frames = 0;
                 self.hud_miss_streak = 0;
             }
-            self.status = "Жду кадр игры".into();
+            self.set_status_str("Жду кадр игры");
             if self.in_chase && self.last_chase_evidence.is_some_and(|at| now.saturating_duration_since(at) >= Self::HORN_LOSS_TIMEOUT) {
                 let result = self.stop_chase(None).unwrap();
                 return (ChaseEvent::Ended(result), self.unsampled_diag(false, PabloOutcome::EndedHornsLost));
@@ -552,20 +671,21 @@ impl ChaseDetector {
         }
         let res_k = frame.ui_ref_scale();
         let hud_s = (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15);
-        let horns = self.sample_own_horns(frame, hud_scale_pct, res_k * hud_s);
+        let horns = self.sample_own_horns_internal(frame, hud_scale_pct, res_k * hud_s);
         // A strong, aligned pair at the local survivor's slot (or continuing horns mid-chase) is itself HUD evidence.
         // The generic HUD check looks for nicknames and can miss muted or obscured text.
-        let own_hud_visible = hud_visible || horns.as_ref().is_some_and(|&(left, right, aligned, aligned_cont, _, _)| {
+        let own_hud_visible = hud_visible || horns.is_some_and(|(left, right, aligned, aligned_cont, _, _, _)| {
             (aligned && (left.min(right) >= 0.42 || (left.min(right) >= 0.34 && left.max(right) >= 0.54)))
                 || (self.in_chase && aligned_cont && left.max(right) >= 0.44 && left.min(right) >= 0.22)
         });
-        let strong_geometry = horns.as_ref().is_some_and(|&(left, right, aligned, _, _, _)| {
+        let strong_geometry = horns.is_some_and(|(left, right, aligned, _, _, _, _)| {
             aligned && left.min(right) >= 0.52
         });
         // A strong live chase marker can overlap the health glyph matcher (or linger 0.5-1.5s
         // during a mid-chase grab/hook). Keep a previously confirmed out-of-chase state, but
         // wait for a clean post-claw sample before latching Dying/Unavailable so `health.observe`
         // does not swallow the one-shot Unavailable transition while `strong_geometry == true`!
+        let raw_own_glyph = own_glyph;
         let own_glyph = if strong_geometry
             && matches!(
                 own_glyph,
@@ -580,7 +700,28 @@ impl ChaseDetector {
         } else {
             own_glyph
         };
-        let health = if own_hud_visible { local_survivor_health(frame, hud_scale_pct, own_glyph) } else { None };
+        let glyph_suppressed = raw_own_glyph != own_glyph;
+        let norm_exact = horns.is_some_and(|(_, _, _, _, _, _, exact)| exact);
+        let health = if own_hud_visible {
+            match own_glyph {
+                SurvivorHudStatus::Dying => Some(LocalHealth::Dying),
+                SurvivorHudStatus::Carried | SurvivorHudStatus::Hooked | SurvivorHudStatus::Dead => {
+                    Some(LocalHealth::Unavailable)
+                }
+                SurvivorHudStatus::Other if norm_exact => {
+                    // Reuse the already-resized centered 144x144 patch (`[44..100, 44..100]`)
+                    // instead of performing a second `resize_bgra`!
+                    let norm = &self.scratch_norm_bgra;
+                    classify_56x56_health_patch(|y| {
+                        let start = ((44 + y) * 144 + 44) * 4;
+                        &norm[start..start + 56 * 4]
+                    })
+                }
+                SurvivorHudStatus::Other => local_survivor_health(frame, hud_scale_pct, own_glyph),
+            }
+        } else {
+            None
+        };
         let changed = self.health.observe(health, now);
 
         if let Some((confirmed, at)) = changed.filter(|&(_, at)| {
@@ -588,18 +729,22 @@ impl ChaseDetector {
         }) {
             if confirmed == LocalHealth::Dying {
                 let result = self.stop_chase(Some(at)).unwrap();
-                self.status = format!("Падение — погоня завершена ({:.1}с)", result.total_sec);
+                self.status.clear();
+                let _ = write!(&mut self.status, "Падение — погоня завершена ({:.1}с)", result.total_sec);
                 return (ChaseEvent::Ended(result), self.unsampled_diag(true, PabloOutcome::EndedDown));
             }
             if confirmed == LocalHealth::Unavailable && !strong_geometry {
                 // Grabbed off pallet/window/locker/gen or Moried (`Carried`/`Hooked`/`Dead` without
                 // seeing `Dying` first): end the chase immediately instead of counting 10s on shoulder!
                 let result = self.stop_chase(None).unwrap();
-                self.status = format!("Захват/крюк — погоня завершена ({:.1}с)", result.total_sec);
+                self.status.clear();
+                let _ = write!(&mut self.status, "Захват/крюк — погоня завершена ({:.1}с)", result.total_sec);
                 return (ChaseEvent::Ended(result), self.unsampled_diag(true, PabloOutcome::EndedDown));
             }
-            if confirmed == LocalHealth::Healthy {
+            if confirmed == LocalHealth::Healthy && !glyph_suppressed {
                 // Confirmed Healthy after an unreadable blink proves no hit happened during the gap.
+                // Guard with `!glyph_suppressed` so a lingering-claw white Dying/Carried glyph can
+                // never masquerade as Healthy and clear `uncertain_mid_chase`!
                 self.uncertain_mid_chase = false;
             }
             if confirmed == LocalHealth::Injured
@@ -613,7 +758,7 @@ impl ChaseDetector {
         }
 
         if self.in_chase && self.start_health == Some(LocalHealth::Healthy) && self.first_hit_at.is_none() {
-            if self.health.current(now) == Some(LocalHealth::Healthy) {
+            if self.health.current(now) == Some(LocalHealth::Healthy) && !glyph_suppressed {
                 self.uncertain_mid_chase = false;
             }
             if health.is_none() {
@@ -639,8 +784,7 @@ impl ChaseDetector {
                 self.steady_horns = None;
                 self.last_continuing_at = None;
                 self.first_horns_at = None;
-                self.prev_horn_white = None;
-                self.horn_history.clear();
+                self.clear_horn_history();
                 self.prev_was_obsession = false;
                 self.moving_hits.clear();
                 self.active_horn_frames = 0;
@@ -654,17 +798,19 @@ impl ChaseDetector {
             if horns_timed_out || now.saturating_duration_since(since) >= Self::HUD_HIDDEN_STOP_TIMEOUT {
                 if let Some(result) = self.stop_chase(None) {
                     let outcome = if horns_timed_out {
-                        self.status = format!("Погоня завершена ({:.1}с)", result.total_sec);
+                        self.status.clear();
+                        let _ = write!(&mut self.status, "Погоня завершена ({:.1}с)", result.total_sec);
                         PabloOutcome::EndedHornsLost
                     } else {
-                        self.status = format!("HUD скрыт — погоня остановлена ({:.1}с)", result.total_sec);
+                        self.status.clear();
+                        let _ = write!(&mut self.status, "HUD скрыт — погоня остановлена ({:.1}с)", result.total_sec);
                         PabloOutcome::EndedHudHidden
                     };
                     return (ChaseEvent::Ended(result), self.unsampled_diag(false, outcome));
                 }
             }
             if !self.in_chase && self.horn_left.is_some() && self.horn_right.is_some() {
-                self.status = "Жду HUD выжившего".into();
+                self.set_status_str("Жду HUD выжившего");
             }
             return (ChaseEvent::None, self.unsampled_diag(false, PabloOutcome::RejectedHudHidden));
         }
@@ -677,51 +823,59 @@ impl ChaseDetector {
         let mut event = ChaseEvent::None;
 
         // The local portrait has its own horn regions even during a shared chase.
-        if let Some((left_sc, right_sc, aligned, aligned_cont, obsession_peeled, white)) = horns {
-            // Compare the local survivor's lower horn bands (`y = 72..114`) against BOTH the
-            // previous frame and a lagged frame (`120..360ms` earlier) so smooth 65ms fast polling
-            // always sees the full claw excursion while static Obsession claws stay at ~0 motion!
+        if let Some((left_sc, right_sc, aligned, aligned_cont, obsession_peeled, used_rs, _)) = horns {
+            // Pack the local survivor's lower horn bands (`y = 72..114`, left `1..48` + right `96..143`)
+            // into a compact 3,948-byte buffer and compare against BOTH the previous frame and a lagged
+            // frame (`120..360ms` earlier) so smooth 65ms fast polling always sees the full claw
+            // excursion while static Obsession claws stay at ~0 motion!
+            let mut curr_band = self.take_band_buf();
             let mut left_curr = 0u32;
             let mut right_curr = 0u32;
+            {
+                let white = if used_rs {
+                    &self.scratch_rs_white
+                } else {
+                    &self.scratch_white
+                };
+                for dy in 0..LOWER_BAND_H {
+                    let src_row = (72 + dy) * 144;
+                    let dst_row = dy * (LOWER_BAND_SIDE_W * 2);
+                    let lsrc = &white.data[src_row + 1..src_row + 48];
+                    let rsrc = &white.data[src_row + 96..src_row + 143];
+                    curr_band[dst_row..dst_row + LOWER_BAND_SIDE_W].copy_from_slice(lsrc);
+                    curr_band[dst_row + LOWER_BAND_SIDE_W..dst_row + LOWER_BAND_SIDE_W * 2].copy_from_slice(rsrc);
+                    for &v in lsrc {
+                        left_curr += u32::from(v);
+                    }
+                    for &v in rsrc {
+                        right_curr += u32::from(v);
+                    }
+                }
+            }
             let prev_frame_dt = self.last_horn_frame.map(|at| now.saturating_duration_since(at));
             let same_mode = self.prev_was_obsession == obsession_peeled;
             let recent_prev = same_mode && prev_frame_dt.is_some_and(|dt| dt <= Self::STEADY_HORNS_MAX_GAP);
             if !same_mode {
-                self.horn_history.clear();
-            }
-            for y in 72usize..114usize {
-                let row = y * 144;
-                for x in 1usize..48usize {
-                    left_curr += u32::from(white.data[row + x]);
-                }
-                for x in 96usize..143usize {
-                    right_curr += u32::from(white.data[row + x]);
+                while let Some((_, buf)) = self.horn_history.pop() {
+                    self.recycle_band(buf);
                 }
             }
             let curr_active = left_curr + right_curr;
-            let diff_against = |prev: &[u8]| -> (u32, u32, u32) {
+            let diff_against = |prev: &[u8; LOWER_BAND_LEN]| -> (u32, u32, u32) {
                 let mut ch = 0u32;
                 let mut act = 0u32;
                 let mut pact = 0u32;
-                for y in 72usize..114usize {
-                    let row = y * 144;
-                    for &(x0, x1) in &[(1usize, 48usize), (96usize, 143usize)] {
-                        for x in x0..x1 {
-                            let i = row + x;
-                            let a = white.data[i];
-                            let b = prev[i];
-                            pact += u32::from(b);
-                            act += u32::from(a.max(b));
-                            ch += u32::from(a.abs_diff(b));
-                        }
-                    }
+                for (&a, &b) in curr_band.iter().zip(prev.iter()) {
+                    pact += u32::from(b);
+                    act += u32::from(a.max(b));
+                    ch += u32::from(a.abs_diff(b));
                 }
                 (ch, act, pact)
             };
             let mut active = 0u32;
             let mut prev_active = 0u32;
             let mut motion_frac = 0.0f32;
-            if let Some(prev) = self.prev_horn_white.as_ref().filter(|_| recent_prev) {
+            if let Some(prev) = self.prev_horn_band.as_ref().filter(|_| recent_prev) {
                 let (ch, act, pact) = diff_against(prev);
                 active = act;
                 prev_active = pact;
@@ -751,13 +905,24 @@ impl ChaseDetector {
             }
             self.last_horn_frame = Some(now);
             self.prev_was_obsession = obsession_peeled;
-            if let Some(prev) = self.prev_horn_white.replace(white.data) {
+            if let Some(prev) = self.prev_horn_band.replace(curr_band) {
                 if same_mode {
                     self.horn_history.push((now - prev_frame_dt.unwrap_or_default(), prev));
-                    self.horn_history.retain(|(t, _)| now.saturating_duration_since(*t) <= Self::STEADY_HORNS_MAX_GAP);
-                    while self.horn_history.len() > 6 {
-                        self.horn_history.remove(0);
+                    let mut i = 0;
+                    while i < self.horn_history.len() {
+                        if now.saturating_duration_since(self.horn_history[i].0) > Self::STEADY_HORNS_MAX_GAP {
+                            let (_, old) = self.horn_history.remove(i);
+                            self.recycle_band(old);
+                        } else {
+                            i += 1;
+                        }
                     }
+                    while self.horn_history.len() > 6 {
+                        let (_, old) = self.horn_history.remove(0);
+                        self.recycle_band(old);
+                    }
+                } else {
+                    self.recycle_band(prev);
                 }
             }
 
@@ -865,7 +1030,8 @@ impl ChaseDetector {
                 self.first_hit_at = None;
                 event = ChaseEvent::Started;
                 outcome = PabloOutcome::Started;
-                self.status = format!("CHASE! Погоня обнаружена (L:{:.2} R:{:.2})", left_sc, right_sc);
+                self.status.clear();
+                let _ = write!(&mut self.status, "CHASE! Погоня обнаружена (L:{left_sc:.2} R:{right_sc:.2})");
             } else if self.in_chase {
                 if horns_visible {
                     self.last_strong_horns = Some(now);
@@ -884,7 +1050,8 @@ impl ChaseDetector {
                     .is_none_or(|t| now.saturating_duration_since(t) > Self::HORN_LOSS_TIMEOUT);
                 if gone {
                     let result = self.stop_chase(None).unwrap();
-                    self.status = format!("Погоня завершена ({:.1}с)", result.total_sec);
+                    self.status.clear();
+                    let _ = write!(&mut self.status, "Погоня завершена ({:.1}с)", result.total_sec);
                     event = ChaseEvent::Ended(result);
                     outcome = PabloOutcome::EndedHornsLost;
                 } else {
@@ -907,7 +1074,8 @@ impl ChaseDetector {
                     PabloOutcome::RejectedSurvivorState => "Погоня недоступна в текущем состоянии",
                     _ => "Жду значки погони у твоего портрета",
                 };
-                self.status = format!("{waiting} (L:{left_sc:.2} R:{right_sc:.2})");
+                self.status.clear();
+                let _ = write!(&mut self.status, "{waiting} (L:{left_sc:.2} R:{right_sc:.2})");
             }
 
             return (
