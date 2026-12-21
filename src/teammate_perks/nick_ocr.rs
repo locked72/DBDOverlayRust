@@ -9,6 +9,7 @@ pub struct TabReadAnalysis {
     pub read_perks: usize,
     pub read_ms: u64,
     pub(super) rows: Vec<TabRow>,
+    pub(super) own_row: Option<TabRow>,
     pub(super) failure: Option<TabOutcome>,
 }
 

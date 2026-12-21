@@ -1184,3 +1184,59 @@ fn right_clipped_and_truncated_long_nickname_matching_preserves_digit_guard() {
     // Anonymous-mode trailing digit mismatch MUST still return 0.0 when unclipped!
     assert_eq!(fuzzy_suffix_similarity_opt("sableward01", "sableward02", false), 0.0);
 }
+
+#[test]
+fn swf_four_row_export_remaps_own_row_and_teammates_onto_peer_hud_slots() {
+    // Player A reads a real 4-survivor DBD Tab scoreboard (`pair02`):
+    // 3 teammate rows + Player A's own gold row (`own_row`) = 4 rows total.
+    let frame = sample("pair02");
+    let analysis = analyze_tab_for_overlay(&frame, 100);
+    assert_eq!(analysis.rows.len(), 3);
+    assert!(analysis.own_row.is_some(), "own gold survivor row must be extracted for SWF sync");
+
+    let mut tp_a = TeammatePerksState::new();
+    tp_a.update_hud_portraits(&frame, 100, [false; 4]);
+    let summary_a = tp_a.apply_tab_analysis(analysis);
+    assert_eq!(summary_a.assigned_teammates, 3);
+    assert_eq!(summary_a.assigned_perks, 12);
+
+    let (_sig, wire) = tp_a.export_swf_perks().expect("Player A exports SWF perks");
+    assert_eq!(wire.rows.len(), 4, "SWF export must include all 4 survivors (3 teammates + own)");
+
+    // Player B is the survivor that appeared in Player A's HUD slot 1!
+    // So on Player B's screen:
+    //   B.hud_portraits[0] == A.hud_portraits[1]  (Player B themselves — must be excluded!)
+    //   B.hud_portraits[1] == A.hud_portraits[0]  (Player A — must receive A's `own_row` perks!)
+    //   B.hud_portraits[2] == A.hud_portraits[2]  (Teammate 2)
+    //   B.hud_portraits[3] == A.hud_portraits[3]  (Teammate 3)
+    let mut tp_b = TeammatePerksState::new();
+    tp_b.hud_portraits[0] = tp_a.hud_portraits[1].clone();
+    tp_b.hud_portraits[1] = tp_a.hud_portraits[0].clone();
+    tp_b.hud_portraits[2] = tp_a.hud_portraits[2].clone();
+    tp_b.hud_portraits[3] = tp_a.hud_portraits[3].clone();
+
+    assert!(tp_b.apply_swf_perks(&wire, "PlayerA"));
+    assert!(tp_b.slots[0].is_none(), "Player B's own slot 0 must stay empty");
+    let (b_perks, b_teammates, _) = tp_b.hud_summary();
+    assert_eq!(b_teammates, 3, "Player B must auto-bind all 3 teammates without pressing Tab");
+    assert!(b_perks >= 11, "Player B must receive teammate + Player A perks (got {b_perks})");
+    assert!(tp_b.scoreboard_read_complete(), "Player B marks Tab complete after full SWF bind");
+
+    // Verify Player B's slot 1 received Player A's own perks (NOT Player B's own perks!).
+    let own_ids: Vec<_> = tp_a
+        .own_row
+        .as_ref()
+        .unwrap()
+        .tiles
+        .iter()
+        .map(|t| t.as_ref().and_then(|x| x.catalog_id))
+        .collect();
+    let b_slot1_ids: Vec<_> = tp_b.slots[1]
+        .as_ref()
+        .unwrap()
+        .tiles
+        .iter()
+        .map(|t| t.as_ref().and_then(|x| x.catalog_id))
+        .collect();
+    assert_eq!(b_slot1_ids, own_ids, "Player B's HUD slot 1 must receive Player A's own_row perks");
+}

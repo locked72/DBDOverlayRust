@@ -293,7 +293,7 @@ pub fn sidebar_nav_item(ui: &mut Ui, active: bool, live_dot: bool, label: &str, 
 
 #[derive(Clone, Copy)]
 pub enum NavIcon {
-    Activity, Timer, Shield, Map, People, Flame, Network, Settings,
+    Activity, Timer, Shield, Map, People, Party, Flame, Network, Settings,
 }
 
 /// Custom brand emblem for DBD Overlay Suite: a tonal squircle enclosing a stylized DBD perk
@@ -459,6 +459,19 @@ pub fn draw_nav_icon_scaled(
             if active {
                 p.circle_filled(pt(-1.7, -4.8), 1.35 * scale, color);
             }
+        }
+
+        // SWF Party: synchronized squad hub linking 3 teammate orbs with live signal arcs
+        NavIcon::Party => {
+            let link = Stroke::new(sw * 0.9, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 195));
+            line(&[(-4.6, 2.8), (0.0, -3.6), (4.6, 2.8)], link);
+            line(&[(-3.2, 3.2), (3.2, 3.2)], link);
+            // Top leader orb + 2 teammate orbs
+            p.circle(pt(0.0, -4.3), 2.1 * scale, if active { color } else { mid_fill }, stroke);
+            p.circle(pt(-4.8, 3.2), 1.9 * scale, soft_fill, stroke);
+            p.circle(pt(4.8, 3.2), 1.9 * scale, soft_fill, stroke);
+            // Center sync spark
+            p.circle_filled(pt(0.0, 0.7), if active { 1.35 } else { 1.0 } * scale, color);
         }
 
         // Settings & Binds: clean Material 3 two-track tune sliders with bold circular knobs

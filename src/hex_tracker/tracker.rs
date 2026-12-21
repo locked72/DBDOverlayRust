@@ -4,7 +4,9 @@ use tiny_skia::Pixmap;
 
 use crate::config::{HexFontStyle, UiLang, UiTheme};
 
-use super::aliases::{adjacent_ocr_line, display_for_lang, is_cursed, known_title, parse_reveal};
+use super::aliases::{
+    adjacent_ocr_line, canonical_hex_name, display_for_lang, is_cursed, known_title, parse_reveal,
+};
 use super::render::render_hex_overlay;
 
 /// A negative icon match counts only when the gameplay HUD is independently visible.
@@ -37,6 +39,37 @@ impl HexTracker {
 
     pub fn has_names(&self) -> bool {
         !self.names.is_empty()
+    }
+
+    pub fn names_snapshot(&self) -> Vec<String> {
+        self.names.iter().map(|&n| n.to_string()).collect()
+    }
+
+    /// Applies a teammate's SWF Hex update. Merges canonical Hex names without ever letting a
+    /// remote cleanse wipe a Hex that is still backed by this player's own local Cursed status icon!
+    pub fn apply_remote_hex_state(&mut self, active: bool, names: &[String]) -> bool {
+        if active {
+            let mut changed = !self.active;
+            self.active = true;
+            self.missing = None;
+            for raw in names {
+                if let Some(canon) = canonical_hex_name(raw) {
+                    if self.names.len() < 8 && !self.names.contains(&canon) {
+                        self.names.push(canon);
+                        changed = true;
+                    }
+                }
+            }
+            changed
+        } else if self.active && !self.seen_icon {
+            self.names.clear();
+            self.last_notice.clear();
+            self.active = false;
+            self.missing = None;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn clear(&mut self) -> bool {

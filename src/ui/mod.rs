@@ -77,8 +77,8 @@ use crate::vision::WinOcr;
 pub(in crate::ui) use engine::run_engine_loop;
 pub(in crate::ui) use hotkeys::handle_hotkey;
 pub(in crate::ui) use overlays::{
-    push_all_overlays, push_chase_timer_only, push_ds, push_map_overlay, push_teammate_perks,
-    push_timer_only, OverlayRenderCaches,
+    push_all_overlays, push_chase_timer_only, push_ds, push_map_overlay, push_swf_party_only,
+    push_teammate_perks, push_timer_only, OverlayRenderCaches,
 };
 #[cfg(test)]
 pub(in crate::ui) use overlays::timer_position;
@@ -108,6 +108,7 @@ pub enum Tab {
     Map,
     Ds,
     TeammatePerks,
+    Swf,
     StreakCrosshair,
     Pablo,
     Settings,
@@ -119,6 +120,7 @@ const NAV_TABS: &[(Option<(&str, &str)>, Tab, &str, &str, NavIcon)] = &[
     (None, Tab::Map, "Карта и коллауты", "Map & Callouts", NavIcon::Map),
     (Some(("ИГРОВЫЕ МОДУЛИ", "GAME MODULES")), Tab::Ds, "Decisive Strike", "Decisive Strike", NavIcon::Shield),
     (None, Tab::TeammatePerks, "Перки тиммейтов", "Teammate Perks", NavIcon::People),
+    (None, Tab::Swf, "SWF Пати", "SWF Party", NavIcon::Party),
     (None, Tab::Timer1v1, "1v1 Таймер", "1v1 Timer", NavIcon::Timer),
     (None, Tab::StreakCrosshair, "Винстрик и прицел", "Streak & Crosshair", NavIcon::Flame),
     (Some(("СИСТЕМА", "SYSTEM")), Tab::Settings, "Настройки и бинды", "Settings & Binds", NavIcon::Settings),
@@ -147,7 +149,7 @@ pub(in crate::ui) fn request_ui_repaint_if_visible(ctx: &egui::Context) {
     }
 }
 
-pub(in crate::ui) fn notify_ui_repaint_if_visible() {
+pub(crate) fn notify_ui_repaint_if_visible() {
     if !UI_VISIBLE_FOR_REPAINT.load(Ordering::Relaxed) {
         return;
     }

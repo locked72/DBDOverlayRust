@@ -10,7 +10,7 @@ impl EngineState {
     ) {
         // 6. HUD changes refresh only the overlays positioned or populated by that HUD.
         let perks_visibility_changed = tick.perks_were_hidden != self.tab_hides_perks;
-        let (full_dirty, tick_timer, cur_1v1_sec, tick_chase_timer, cur_pablo_sec, tick_ds, tick_map) = {
+        let (full_dirty, tick_timer, cur_1v1_sec, tick_chase_timer, cur_pablo_sec, tick_ds, tick_map, tick_swf_party) = {
             let s = self.shared.read_or_recover();
             let now_tick = Instant::now();
             let timer_running = s.cfg.timer.enabled && s.timer.state == OneVOneState::Running;
@@ -64,6 +64,9 @@ impl EngineState {
                         .is_some_and(|(map, (_, last_frame, _))| {
                             *last_frame != map.picture.playback(now_tick).0
                         }),
+                s.cfg.swf_party.enabled
+                    && s.swf.any_in_chase()
+                    && self.last_swf_party_push.elapsed() >= Duration::from_secs(1),
             )
         };
 
@@ -71,6 +74,7 @@ impl EngineState {
             self.last_timer_push = Instant::now();
             self.last_chase_timer_push = Instant::now();
             self.last_ds_push = Instant::now();
+            self.last_swf_party_push = Instant::now();
             self.last_1v1_sec = cur_1v1_sec;
             self.last_pablo_sec = cur_pablo_sec;
             push_all_overlays(
@@ -104,6 +108,16 @@ impl EngineState {
                 self.last_chase_timer_push = Instant::now();
                 self.last_pablo_sec = cur_pablo_sec;
                 push_chase_timer_only(
+                    &self.shared,
+                    &mut self.overlay_caches,
+                    &self.host,
+                    tick.dbd_fg_for_overlays,
+                    tick.dbd_win,
+                );
+            }
+            if tick_swf_party {
+                self.last_swf_party_push = Instant::now();
+                push_swf_party_only(
                     &self.shared,
                     &mut self.overlay_caches,
                     &self.host,

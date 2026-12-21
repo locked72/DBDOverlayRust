@@ -4,6 +4,7 @@ mod map;
 mod pablo;
 mod settings;
 mod streak_crosshair;
+mod swf;
 mod timers;
 mod updates;
 

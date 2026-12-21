@@ -26,6 +26,7 @@ impl eframe::App for DbdSuiteApp {
         crate::glass_scene::save_normal_window_geometry_if_dirty();
         crate::ui_lens_gl::shutdown(gl);
         self.bw_ctrl.lock_or_recover().shutdown();
+        self.shared.write_or_recover().swf.leave();
         let (saver, cfg, needs_flush) = {
             let s = self.shared.read_or_recover();
             let pending = s.config_saver.has_pending_or_inflight();
@@ -96,10 +97,12 @@ impl eframe::App for DbdSuiteApp {
             let live_1v1 = s.cfg.timer.enabled && s.timer.state == OneVOneState::Running && self.tab == Tab::Timer1v1;
             let live_pablo = s.cfg.chase_timer.enabled && s.chase_timer.running && self.tab == Tab::Pablo;
             let live_ds = s.cfg.ds.enabled && s.ds.any_active_for(s.cfg.ds_duration_sec) && self.tab == Tab::Ds;
+            let live_swf = self.tab == Tab::Swf && s.swf.is_active();
             (
                 live_1v1
                     || live_pablo
                     || live_ds
+                    || live_swf
                     || s.bulk_dl.active
                     || dl_update
                     || bw_on,
@@ -633,13 +636,14 @@ impl eframe::App for DbdSuiteApp {
 
                 // Live status dots per module so users immediately see which overlays/tools are ON
                 let bw_running = self.bw_ctrl.lock().is_ok_and(|c| c.is_running());
-                let (timer_on, map_on, ds_on, tp_on, streak_on, pablo_on) = {
+                let (timer_on, map_on, ds_on, tp_on, swf_on, streak_on, pablo_on) = {
                     let s = self.shared.read_or_recover();
                     (
                         s.cfg.timer.enabled,
                         s.cfg.map.enabled,
                         s.cfg.ds.enabled,
                         s.cfg.tp_enabled,
+                        s.swf.is_connected(),
                         s.cfg.streak.enabled || s.cfg.crosshair.enabled,
                         s.cfg.chase_timer.enabled || s.cfg.pablo_hex_tracker,
                     )
@@ -661,6 +665,7 @@ impl eframe::App for DbdSuiteApp {
                                     Tab::Map => map_on,
                                     Tab::Ds => ds_on,
                                     Tab::TeammatePerks => tp_on,
+                                    Tab::Swf => swf_on,
                                     Tab::StreakCrosshair => streak_on,
                                     Tab::Pablo => pablo_on,
                                     Tab::Settings => false,
@@ -711,6 +716,7 @@ impl eframe::App for DbdSuiteApp {
                             Tab::Map => self.ui_map(ctx, ui),
                             Tab::Ds => self.ui_ds(ui),
                             Tab::TeammatePerks => self.ui_teammate_perks(ui),
+                            Tab::Swf => self.ui_swf(ctx, ui),
                             Tab::StreakCrosshair => self.ui_streak_crosshair(ui),
                             Tab::Pablo => self.ui_pablo(ui),
                             Tab::Settings => self.ui_settings(ui),

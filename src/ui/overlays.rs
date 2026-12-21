@@ -1,6 +1,7 @@
 use super::*;
 use crate::ui::runtime::{
-    CrosshairRenderKey, HexRenderKey, PabloBackdropKey, PabloRenderKey, StreakRenderKey, TpRenderKey,
+    CrosshairRenderKey, HexRenderKey, PabloBackdropKey, PabloRenderKey, StreakRenderKey,
+    SwfPartyRenderKey, TpRenderKey,
 };
 
 type ScreenRect = (i32, i32, i32, i32);
@@ -11,6 +12,7 @@ type PabloRenderCacheEntry = (PabloRenderKey, Arc<tiny_skia::Pixmap>, i32, i32, 
 type StreakCacheEntry = (StreakRenderKey, Arc<tiny_skia::Pixmap>, i32, i32, Vec<crate::glass_scene::Surface>);
 type CrosshairCacheEntry = (CrosshairRenderKey, Arc<tiny_skia::Pixmap>, i32, i32);
 type HexCacheEntry = (HexRenderKey, Option<Arc<tiny_skia::Pixmap>>, i32, i32, Vec<crate::glass_scene::Surface>);
+type SwfPartyCacheEntry = (SwfPartyRenderKey, Option<Arc<tiny_skia::Pixmap>>, i32, i32, Vec<crate::glass_scene::Surface>);
 type TpRenderedEntry = (Arc<tiny_skia::Pixmap>, i32, i32, Vec<crate::glass_scene::Surface>, Vec<ScreenRect>);
 type TpCacheEntry = (TpRenderKey, Option<TpRenderedEntry>);
 type DsPushResult = (Option<Vec<ScreenRect>>, u8);
@@ -27,7 +29,125 @@ pub(in crate::ui) struct OverlayRenderCaches {
     pub(in crate::ui) streak_render_cache: Option<StreakCacheEntry>,
     pub(in crate::ui) crosshair_render_cache: Option<CrosshairCacheEntry>,
     pub(in crate::ui) hex_render_cache: Option<HexCacheEntry>,
+    pub(in crate::ui) swf_party_render_cache: Option<SwfPartyCacheEntry>,
     pub(in crate::ui) tp_render_cache: Option<TpCacheEntry>,
+}
+
+pub(in crate::ui) fn push_swf_party_overlay(
+    s: &SharedRuntime,
+    caches: &mut OverlayRenderCaches,
+    host: &OverlayHost,
+    allow_vis: bool,
+    game: Option<WindowRect>,
+) -> Option<ScreenRect> {
+    let optical = s.optical_active();
+    let studio = s.layout_studio_mode;
+    let edit = s.any_edit_mode();
+    let excl = s.cfg.exclude_from_capture;
+    let enabled = s.cfg.swf_party.enabled;
+    let preview = edit || studio;
+    let snap = s.swf.snapshot();
+    let active_visible = allow_vis && (studio || (enabled && (snap.is_connected() || edit)));
+    if !active_visible {
+        caches.swf_party_render_cache = None;
+        host.push(OverlayUpdate {
+            id: OverlayId::SwfParty,
+            visible: false,
+            x: 0,
+            y: 0,
+            opacity: 255,
+            edit_mode: edit,
+            exclude_from_capture: excl,
+            surfaces: Vec::new(),
+            pixmap: None,
+        });
+        return None;
+    }
+
+    let now = Instant::now();
+    let active_game = s.hud_window(game);
+    let desktop = virtual_screen_bounds();
+    let swf_sig = snap.render_signature(now, s.cfg.swf_party_only_in_chase, preview);
+    let key = SwfPartyRenderKey {
+        theme: s.cfg.ui_theme,
+        lang: s.cfg.ui_lang,
+        optical,
+        studio,
+        preview,
+        enabled,
+        only_in_chase: s.cfg.swf_party_only_in_chase,
+        pos: (s.cfg.swf_party.x, s.cfg.swf_party.y, s.cfg.swf_party.scale),
+        game: active_game,
+        desktop,
+        swf_sig,
+    };
+    if caches
+        .swf_party_render_cache
+        .as_ref()
+        .is_none_or(|(cached, ..)| *cached != key)
+    {
+        let (rendered, surfaces) = crate::glass_scene::collect_optical(optical, || {
+            crate::swf::render_swf_party_overlay(&s.cfg, &snap, now, preview)
+        });
+        let rendered = rendered.map(|pm| {
+            if studio {
+                crate::overlay::decorate_layout_studio(
+                    pm,
+                    s.cfg.ui_lang.t("SWF Пати", "SWF Party"),
+                    enabled,
+                    s.cfg.ui_theme.is_glass(),
+                    s.cfg.ui_lang,
+                )
+            } else {
+                pm
+            }
+        });
+        let (sx, sy) = rendered.as_ref().map_or((0, 0), |pm| {
+            let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+            let (vx, vy, vw, vh) = desktop;
+            if s.cfg.swf_party.x != -1 || s.cfg.swf_party.y != -1 {
+                (
+                    s.cfg.swf_party.x.clamp(vx, (vx + vw - pw).max(vx)),
+                    s.cfg.swf_party.y.clamp(vy, (vy + vh - ph).max(vy)),
+                )
+            } else {
+                let (dx, dy) = crate::swf::swf_party_default_position(game_bounds(active_game), (pw, ph));
+                (
+                    dx.clamp(vx, (vx + vw - pw).max(vx)),
+                    dy.clamp(vy, (vy + vh - ph).max(vy)),
+                )
+            }
+        });
+        caches.swf_party_render_cache = Some((key, rendered.map(Arc::new), sx, sy, surfaces));
+    }
+    let (_, pm, sx, sy, surfaces) = caches.swf_party_render_cache.as_ref().unwrap();
+    let rect = (!excl)
+        .then(|| pm.as_ref().map(|p| (*sx, *sy, p.width() as i32, p.height() as i32)))
+        .flatten();
+    host.push(OverlayUpdate {
+        id: OverlayId::SwfParty,
+        visible: pm.is_some(),
+        x: *sx,
+        y: *sy,
+        opacity: (s.cfg.swf_party.opacity.clamp(35, 100) * 255 / 100) as u8,
+        edit_mode: edit,
+        exclude_from_capture: excl,
+        surfaces: surfaces.clone(),
+        pixmap: pm.as_ref().map(Arc::clone),
+    });
+    rect
+}
+
+pub(in crate::ui) fn push_swf_party_only(
+    shared: &Arc<RwLock<SharedRuntime>>,
+    caches: &mut OverlayRenderCaches,
+    host: &OverlayHost,
+    dbd_fg: bool,
+    game: Option<WindowRect>,
+) {
+    let s = shared.read_or_recover();
+    let allow_vis = !s.cfg.only_when_dbd_active || dbd_fg || s.any_edit_mode();
+    let _ = push_swf_party_overlay(&s, caches, host, allow_vis, game);
 }
 
 pub(in crate::ui) fn push_chase_timer_only(
@@ -829,7 +949,12 @@ pub(in crate::ui) fn push_all_overlays(
             host.push(OverlayUpdate { id: OverlayId::Crosshair, visible: false, x: 0, y: 0, opacity: 255, edit_mode: false, exclude_from_capture: excl, surfaces: Vec::new(), pixmap: None });
         }
 
-        // 7. Bloodweb Scanner Debug Preview (always click-through, excluded from screen capture!)
+        // 7. SWF Party mini-overlay (teammate live chase indicator & room roster)
+        if let Some(srect) = push_swf_party_overlay(&s, caches, host, allow_vis, game) {
+            bar_rects.push(srect);
+        }
+
+        // 8. Bloodweb Scanner Debug Preview (always click-through, excluded from screen capture!)
         if dbd_fg && s.cfg.bw_preview_enabled {
             if let Some((wx, wy, ww, wh, scan)) = s.bw_preview.as_deref() {
                 if let Some((pm, x, y)) = render_bloodweb_preview_lang(scan, *wx, *wy, *ww, *wh, s.cfg.ui_lang) {

@@ -35,6 +35,7 @@ pub enum OverlayId {
     Streak,
     Crosshair,
     BloodwebPreview,
+    SwfParty,
 }
 
 pub struct OverlayUpdate {
@@ -296,6 +297,7 @@ fn run_overlay_thread(
             OverlayId::ChaseTimer,
             OverlayId::HexTracker,
             OverlayId::BloodwebPreview,
+            OverlayId::SwfParty,
         ];
         let mut windows_map: HashMap<OverlayId, WinSlot> = HashMap::new();
         for id in all_ids {

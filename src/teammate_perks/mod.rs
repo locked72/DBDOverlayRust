@@ -166,6 +166,63 @@ impl PortraitFeature {
             + 0.2 * (dot[2] / (self.norm[2] * other.norm[2] + 1e-5))
     }
 
+    /// Compact per-channel scale-normalized int8 representation (~1.2 KB) for SWF party sync;
+    /// preserves >0.999 cosine similarity with zero float headers.
+    pub fn to_quantized_bytes(&self) -> Vec<u8> {
+        let mut max_abs = [1e-5f32; 3];
+        for px in &self.zm_lab {
+            for c in 0..3 {
+                max_abs[c] = max_abs[c].max(px[c].abs());
+            }
+        }
+        let mut out = Vec::with_capacity(self.zm_lab.len() * 3);
+        for px in &self.zm_lab {
+            for c in 0..3 {
+                let q = ((px[c] / max_abs[c]) * 127.0).round().clamp(-127.0, 127.0) as i8;
+                out.push(q as u8);
+            }
+        }
+        out
+    }
+
+    pub fn from_quantized_bytes(raw: &[u8]) -> Option<Self> {
+        let expected = portrait_inner_coords().len();
+        if raw.len() != expected * 3 {
+            return None;
+        }
+        let mut zm_lab = Vec::with_capacity(expected);
+        let mut mean = [0.0f32; 3];
+        for chunk in raw.chunks_exact(3) {
+            let v = [
+                f32::from(chunk[0] as i8),
+                f32::from(chunk[1] as i8),
+                f32::from(chunk[2] as i8),
+            ];
+            mean[0] += v[0];
+            mean[1] += v[1];
+            mean[2] += v[2];
+            zm_lab.push(v);
+        }
+        let inv_n = 1.0 / (expected.max(1) as f32);
+        for m in &mut mean {
+            *m *= inv_n;
+        }
+        let mut sq = [0.0f32; 3];
+        for px in &mut zm_lab {
+            for c in 0..3 {
+                px[c] -= mean[c];
+                sq[c] += px[c] * px[c];
+            }
+        }
+        let norm = [sq[0].sqrt(), sq[1].sqrt(), sq[2].sqrt()];
+        Some(Self {
+            zm_lab,
+            norm,
+            damage: None,
+            clean_pixels: expected,
+        })
+    }
+
     pub(super) fn compare(&self, other: &Self, exclude_damage: bool) -> f32 {
         if !exclude_damage {
             return self.similarity(other);

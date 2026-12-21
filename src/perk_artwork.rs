@@ -515,6 +515,49 @@ impl Identification {
     }
 }
 
+fn render_icon_tile(icon: &'static Icon, bg: [u8; 3]) -> CapturedTile {
+    let side = 64;
+    let art_side = 59;
+    let at = (side - art_side) / 2;
+    let artwork = &icon.artwork_59;
+    let mut rgba = Vec::with_capacity((side * side * 4) as usize);
+    for y in 0..side {
+        for x in 0..side {
+            let mut rgb = bg;
+            if (at..at + art_side).contains(&x) && (at..at + art_side).contains(&y) {
+                let [r, g, b, alpha] = artwork.get_pixel(x - at, y - at).0;
+                for (i, channel) in [r, g, b].into_iter().enumerate() {
+                    let foreground = (u16::from(channel) * 8 / 5).min(255);
+                    rgb[i] = ((foreground * u16::from(alpha)
+                        + u16::from(bg[i]) * (255 - u16::from(alpha)))
+                        / 255) as u8;
+                }
+            }
+            rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        }
+    }
+    CapturedTile {
+        width: side,
+        height: side,
+        rgba,
+        catalog_id: Some(icon.id.as_str()),
+        demo: false,
+    }
+}
+
+pub fn build_tile_from_id(id: &str, bg: [u8; 3]) -> Option<CapturedTile> {
+    let icon = icons().iter().find(|ic| ic.id == id)?;
+    let safe_bg = if bg == [0, 0, 0] { [82, 52, 100] } else { bg };
+    Some(render_icon_tile(icon, safe_bg))
+}
+
+pub fn tile_rarity_bg(tile: &CapturedTile) -> [u8; 3] {
+    if tile.catalog_id.is_some() && tile.width == 64 && tile.height == 64 && tile.rgba.len() >= 4 && tile.rgba[3] == 255 {
+        return [tile.rgba[0], tile.rgba[1], tile.rgba[2]];
+    }
+    rarity_background(tile)
+}
+
 pub fn resolve(tile: &CapturedTile) -> Option<CapturedTile> {
     let image = image::RgbaImage::from_raw(tile.width, tile.height, tile.rgba.clone())?;
     let initial = identify_image(&image)?;
@@ -567,34 +610,8 @@ pub fn resolve(tile: &CapturedTile) -> Option<CapturedTile> {
         };
         icon = best_icon;
     }
-    let side = 64;
-    let art_side = 59;
-    let at = (side - art_side) / 2;
-    let artwork = &icon.artwork_59;
     let bg = rarity_background(tile);
-    let mut rgba = Vec::with_capacity((side * side * 4) as usize);
-    for y in 0..side {
-        for x in 0..side {
-            let mut rgb = bg;
-            if (at..at + art_side).contains(&x) && (at..at + art_side).contains(&y) {
-                let [r, g, b, alpha] = artwork.get_pixel(x - at, y - at).0;
-                for (i, channel) in [r, g, b].into_iter().enumerate() {
-                    let foreground = (u16::from(channel) * 8 / 5).min(255);
-                    rgb[i] = ((foreground * u16::from(alpha)
-                        + u16::from(bg[i]) * (255 - u16::from(alpha)))
-                        / 255) as u8;
-                }
-            }
-            rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
-        }
-    }
-    Some(CapturedTile {
-        width: side,
-        height: side,
-        rgba,
-        catalog_id: Some(icon.id.as_str()),
-        demo: false,
-    })
+    Some(render_icon_tile(icon, bg))
 }
 
 #[cfg(test)]

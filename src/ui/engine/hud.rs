@@ -172,11 +172,17 @@ impl EngineState {
             let new_match_win = s.match_state.hud_absent_since().is_some()
                 || s.has_recent_new_match_gap(now_ocr)
                 || s.match_state.in_match_early_intro_burst(now_ocr);
+            // SWF Economy Mode: when connected with >=1 remote teammate, skip local Map Intro OCR
+            // and local Hex strip capture/OCR (zero extra CPU/GPU overhead — teammates broadcast both!).
+            let swf_econ = s.cfg.swf_economy_mode && s.swf.has_remote_peers();
+            let swf_skip_map = swf_econ && s.cfg.swf_sync_map;
+            let swf_skip_hex = swf_econ && s.cfg.swf_sync_hex;
             // DBD Map Intro only appears in the first ~18s of a match; stop background lower-left
             // probing once uninterrupted InMatch exceeds 25s (Tab and manual Ctrl+F8 stay active).
             let past_intro_window = s.match_state.in_match_past_intro_window(now_ocr) && !new_match_win;
             let map_probe = s.cfg.map.enabled
                 && s.cfg.map_auto_detect
+                && !swf_skip_map
                 && !past_intro_window
                 && (!s.match_state.map_read_for_match || new_match_win);
             let strong_match_hud = s.match_state.has_strong_match_hud();
@@ -209,10 +215,11 @@ impl EngineState {
                 tick.dbd_fg && s.cfg.tp_enabled && !tick.tab_covering_hud,
                 chase_det,
                 s.effective_hud_scale(),
-                // Map auto-detect runs when map overlay is enabled, or silently to clean up stale match state when disabled.
+                // Map auto-detect runs when map overlay is enabled (and not delegated via SWF Economy Mode),
+                // or silently to clean up stale match state when disabled.
                 tick.dbd_fg
                     && !tick.tab_covering_hud
-                    && ((s.cfg.map.enabled && s.cfg.map_auto_detect) || intro_cleanup),
+                    && ((s.cfg.map.enabled && s.cfg.map_auto_detect && !swf_skip_map) || intro_cleanup),
                 s.force_ocr_now,
                 s.cfg.map_ocr_lang_mode,
                 tick.dbd_fg
@@ -228,7 +235,7 @@ impl EngineState {
                 end_ocr_now,
                 want_1v1_lobby_check,
                 s.is_lobby_ocr_clear_for_1v1(),
-                tick.dbd_fg && s.cfg.pablo_hex_tracker,
+                tick.dbd_fg && s.cfg.pablo_hex_tracker && !swf_skip_hex,
             )
         };
 

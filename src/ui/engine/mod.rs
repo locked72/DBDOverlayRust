@@ -6,6 +6,7 @@ mod hud;
 mod input;
 mod ocr_hex;
 mod push;
+mod swf_sync;
 
 /// Fast (<10µs) dense strided signature + horizontal bright-band histogram for deduplicating
 /// static ROI frames before dispatching slow multi-language WinRT OCR (Endgame / Map Intro).
@@ -197,6 +198,8 @@ pub(super) struct EngineState {
     pub(super) last_timer_push: Instant,
     pub(super) last_chase_timer_push: Instant,
     pub(super) last_ds_push: Instant,
+    pub(super) last_swf_party_push: Instant,
+    swf_sync: swf_sync::SwfSyncTracker,
 }
 
 impl EngineState {
@@ -321,12 +324,15 @@ impl EngineState {
             last_timer_push: past,
             last_chase_timer_push: past,
             last_ds_push: past,
+            last_swf_party_push: past,
+            swf_sync: swf_sync::SwfSyncTracker::default(),
         }
     }
 
     fn step(&mut self) {
         let tick_started = Instant::now();
         self.tick_edit_mode_and_map_refresh();
+        self.tick_swf_sync();
         let tick = self.tick_focus_hotkeys_and_tab();
         let hud_overlays_dirty = self.tick_hud_ocr_and_hex(&tick);
         self.tick_push_overlays_and_sleep(&tick, hud_overlays_dirty, tick_started);

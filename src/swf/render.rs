@@ -1,0 +1,276 @@
+use std::time::Instant;
+
+use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
+
+use crate::config::Config;
+use crate::overlay::{draw_text, fill_round_rect, fonts, glass_plate, stroke_round_rect, TextAlign};
+
+use super::{SwfConnState, SwfStatusSnapshot};
+
+fn fill_circle(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, rgba: [u8; 4]) {
+    let mut pb = PathBuilder::new();
+    let k = r * 0.552_284_8;
+    pb.move_to(cx, cy - r);
+    pb.cubic_to(cx + k, cy - r, cx + r, cy - k, cx + r, cy);
+    pb.cubic_to(cx + r, cy + k, cx + k, cy + r, cx, cy + r);
+    pb.cubic_to(cx - k, cy + r, cx - r, cy + k, cx - r, cy);
+    pb.cubic_to(cx - r, cy - k, cx - k, cy - r, cx, cy - r);
+    pb.close();
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]));
+        paint.anti_alias = true;
+        pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+fn format_mm_ss(sec: f64) -> String {
+    let total = sec.max(0.0).floor() as u64;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
+pub fn swf_party_default_position(
+    (gx, gy, gw, gh): (i32, i32, i32, i32),
+    (pw, ph): (i32, i32),
+) -> (i32, i32) {
+    let x = gx + (gw - pw - 18).max(8);
+    let y = gy + (gh * 20 / 100).clamp(96, (gh - ph - 12).max(12));
+    (x, y)
+}
+
+/// Renders the compact SWF Party status overlay (teammate chases & online status).
+/// Returns `None` when disconnected (unless `preview == true`) or when `swf_party_only_in_chase`
+/// is enabled and nobody in the party is currently in chase.
+pub fn render_swf_party_overlay(
+    cfg: &Config,
+    snap: &SwfStatusSnapshot,
+    now: Instant,
+    preview: bool,
+) -> Option<Pixmap> {
+    struct Row {
+        nick: String,
+        in_chase: bool,
+        right_text: String,
+        is_local: bool,
+    }
+
+    let lang = cfg.ui_lang;
+    let mut rows: Vec<Row> = Vec::with_capacity(4);
+    let header_code: String;
+
+    if snap.state == SwfConnState::Connected && !snap.members.is_empty() {
+        header_code = snap.room_code.clone();
+        for m in &snap.members {
+            if cfg.swf_party_only_in_chase && !preview && !m.in_chase {
+                continue;
+            }
+            let right_text = if m.in_chase {
+                format!(
+                    "{} {}",
+                    lang.t("ПОГОНЯ", "CHASE"),
+                    format_mm_ss(m.live_chase_sec(now))
+                )
+            } else if let Some(last) = m.last_chase_sec {
+                format!("{} {}", lang.t("посл.", "last"), format_mm_ss(last))
+            } else if m.is_local {
+                lang.t("вы", "you").to_string()
+            } else {
+                lang.t("онлайн", "online").to_string()
+            };
+            rows.push(Row {
+                nick: m.nick.clone(),
+                in_chase: m.in_chase,
+                right_text,
+                is_local: m.is_local,
+            });
+        }
+        // Show chasing players first so the active chase jumps out immediately!
+        rows.sort_by_key(|r| (!r.in_chase, r.is_local));
+    } else if preview {
+        header_code = "K7M9P2".to_string();
+        rows.push(Row {
+            nick: "Max".into(),
+            in_chase: true,
+            right_text: format!("{} 0:24", lang.t("ПОГОНЯ", "CHASE")),
+            is_local: false,
+        });
+        rows.push(Row {
+            nick: "Anna".into(),
+            in_chase: false,
+            right_text: lang.t("онлайн", "online").into(),
+            is_local: false,
+        });
+    } else {
+        return None;
+    }
+
+    if rows.is_empty() {
+        return None;
+    }
+
+    let scale = (cfg.swf_party.scale.clamp(70, 160) as f32) / 100.0;
+    let w = (242.0 * scale).round().max(170.0) as u32;
+    let header_h = 30.0 * scale;
+    let row_h = 24.0 * scale;
+    let pad_bottom = 8.0 * scale;
+    let h = (header_h + rows.len() as f32 * row_h + pad_bottom).round() as u32;
+    let mut pm = Pixmap::new(w, h)?;
+
+    let any_chase = rows.iter().any(|r| r.in_chase);
+    let r_card = 10.0 * scale;
+    if cfg.ui_theme.is_glass() {
+        glass_plate(&mut pm, 1.0, 1.0, w as f32 - 2.0, h as f32 - 2.0, r_card);
+        if any_chase {
+            stroke_round_rect(
+                &mut pm,
+                1.0,
+                1.0,
+                w as f32 - 2.0,
+                h as f32 - 2.0,
+                r_card,
+                1.2 * scale,
+                [245, 130, 96, 175],
+            );
+        }
+    } else {
+        fill_round_rect(
+            &mut pm,
+            1.0,
+            1.0,
+            w as f32 - 2.0,
+            h as f32 - 2.0,
+            r_card,
+            [19, 23, 31, 240],
+        );
+        let border = if any_chase {
+            [236, 114, 82, 245]
+        } else {
+            [72, 114, 166, 225]
+        };
+        stroke_round_rect(
+            &mut pm,
+            1.0,
+            1.0,
+            w as f32 - 2.0,
+            h as f32 - 2.0,
+            r_card,
+            1.2 * scale,
+            border,
+        );
+    }
+
+    let fb = fonts();
+    let pad_x = 12.0 * scale;
+    let header_left = format!("SWF · {header_code}");
+    draw_text(
+        &mut pm,
+        &fb.ui_bold,
+        &header_left,
+        pad_x,
+        7.5 * scale,
+        (w as f32) * 0.62,
+        12.0 * scale,
+        if any_chase {
+            [255, 186, 148, 255]
+        } else {
+            [168, 199, 250, 255]
+        },
+        TextAlign::Left,
+        false,
+    );
+    let header_right = if let Some(rtt) = snap.rtt_ms.filter(|_| snap.state == SwfConnState::Connected) {
+        if rtt == 0 {
+            "HOST".to_string()
+        } else {
+            format!("{rtt}ms")
+        }
+    } else {
+        format!("{}/4", rows.len().max(1))
+    };
+    draw_text(
+        &mut pm,
+        &fb.ui_bold,
+        &header_right,
+        w as f32 - pad_x - 68.0 * scale,
+        8.0 * scale,
+        68.0 * scale,
+        10.5 * scale,
+        [156, 170, 192, 235],
+        TextAlign::Right,
+        false,
+    );
+    fill_round_rect(
+        &mut pm,
+        pad_x,
+        header_h - 3.5 * scale,
+        (w as f32 - pad_x * 2.0).max(0.0),
+        1.0,
+        0.5,
+        if cfg.ui_theme.is_glass() {
+            [255, 255, 255, 36]
+        } else {
+            [168, 199, 250, 38]
+        },
+    );
+
+    for (idx, row) in rows.iter().enumerate() {
+        let ry = header_h + idx as f32 * row_h;
+        if row.in_chase {
+            fill_round_rect(
+                &mut pm,
+                7.0 * scale,
+                ry + 1.0 * scale,
+                (w as f32 - 14.0 * scale).max(10.0),
+                row_h - 3.0 * scale,
+                5.0 * scale,
+                [238, 92, 68, 42],
+            );
+        }
+        let dot_col = if row.in_chase {
+            [255, 118, 86, 255]
+        } else {
+            [110, 214, 158, 230]
+        };
+        fill_circle(&mut pm, pad_x + 4.0 * scale, ry + row_h * 0.48, 3.3 * scale, dot_col);
+
+        let nick_x = pad_x + 13.0 * scale;
+        let right_w = 102.0 * scale;
+        let nick_w = (w as f32 - nick_x - right_w - pad_x).max(40.0);
+        let nick_col = if row.in_chase {
+            [255, 246, 242, 255]
+        } else {
+            [218, 226, 238, 240]
+        };
+        draw_text(
+            &mut pm,
+            if row.in_chase { &fb.ui_bold } else { &fb.ui_regular },
+            &row.nick,
+            nick_x,
+            ry + 4.5 * scale,
+            nick_w,
+            12.2 * scale,
+            nick_col,
+            TextAlign::Left,
+            false,
+        );
+        let right_col = if row.in_chase {
+            [255, 168, 132, 255]
+        } else {
+            [156, 168, 188, 225]
+        };
+        draw_text(
+            &mut pm,
+            &fb.ui_bold,
+            &row.right_text,
+            w as f32 - pad_x - right_w,
+            ry + 5.0 * scale,
+            right_w,
+            11.2 * scale,
+            right_col,
+            TextAlign::Right,
+            false,
+        );
+    }
+
+    Some(pm)
+}

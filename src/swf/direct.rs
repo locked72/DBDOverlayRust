@@ -1,0 +1,779 @@
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::sync_util::MutexExt;
+
+use super::codec::{
+    now_epoch_ms, sanitize_nick, SwfMemberWire, SwfRoomSnapshotWire, SwfWireMsg, MAX_SWF_PEERS,
+    MAX_WIRE_FRAME_BYTES, SWF_PROTOCOL_VERSION,
+};
+use super::{SwfConnState, SwfInboundEvent, SwfManagerState};
+
+fn write_ndjson_line(stream: &mut TcpStream, msg: &SwfWireMsg) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(msg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    line.push(b'\n');
+    stream.write_all(&line)?;
+    stream.flush()
+}
+
+fn read_ndjson_line(reader: &mut BufReader<TcpStream>) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::with_capacity(256);
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + take > MAX_WIRE_FRAME_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "SWF message exceeds max frame size",
+                ));
+            }
+            buf.extend_from_slice(&available[..pos]);
+            reader.consume(take);
+            break;
+        }
+        let len = available.len();
+        if buf.len() + len > MAX_WIRE_FRAME_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "SWF message exceeds max frame size",
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+struct DirectClientSlot {
+    member: SwfMemberWire,
+    tx: mpsc::SyncSender<SwfWireMsg>,
+}
+
+struct DirectHostHub {
+    room_code: String,
+    host_member: SwfMemberWire,
+    clients: Vec<DirectClientSlot>,
+    snapshot: SwfRoomSnapshotWire,
+}
+
+impl DirectHostHub {
+    fn members_wire(&self) -> Vec<SwfMemberWire> {
+        let mut out = Vec::with_capacity(1 + self.clients.len());
+        out.push(self.host_member.clone());
+        for c in &self.clients {
+            out.push(c.member.clone());
+        }
+        out
+    }
+
+    fn broadcast_except(&mut self, exclude_peer: Option<&str>, msg: &SwfWireMsg) {
+        self.clients.retain(|c| {
+            if exclude_peer.is_some_and(|ex| ex == c.member.peer_id) {
+                return true;
+            }
+            match c.tx.try_send(msg.clone()) {
+                Ok(()) => true,
+                Err(mpsc::TrySendError::Full(_)) => true,
+                Err(mpsc::TrySendError::Disconnected(_)) => false,
+            }
+        });
+    }
+
+    fn update_snapshot(&mut self, msg: &SwfWireMsg) {
+        match msg {
+            SwfWireMsg::Map { data, .. } => self.snapshot.map = Some(data.clone()),
+            SwfWireMsg::Hex { data, .. } => self.snapshot.hex = Some(data.clone()),
+            SwfWireMsg::Perks { data, .. } => self.snapshot.perks = Some(data.clone()),
+            SwfWireMsg::Chase {
+                peer_id,
+                in_chase,
+                elapsed_ms,
+                last_sec,
+            } => {
+                if self.host_member.peer_id == *peer_id {
+                    self.host_member.in_chase = *in_chase;
+                    self.host_member.chase_elapsed_ms = *elapsed_ms;
+                    if last_sec.is_some() {
+                        self.host_member.last_chase_sec = *last_sec;
+                    }
+                } else if let Some(c) = self.clients.iter_mut().find(|c| c.member.peer_id == *peer_id) {
+                    c.member.in_chase = *in_chase;
+                    c.member.chase_elapsed_ms = *elapsed_ms;
+                    if last_sec.is_some() {
+                        c.member.last_chase_sec = *last_sec;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Starts a lightweight built-in Direct TCP host (0 external infrastructure, works over
+/// Radmin VPN / Tailscale / ZeroTier / LAN / port-forward). Returns the actually bound port.
+pub(super) fn spawn_direct_host(
+    bind_host: &str,
+    port: u16,
+    room_code: String,
+    host_peer_id: String,
+    host_nick: String,
+    stop: Arc<AtomicBool>,
+    out_rx: mpsc::Receiver<SwfWireMsg>,
+    state: Arc<Mutex<SwfManagerState>>,
+) -> Result<u16, String> {
+    let listener = TcpListener::bind((bind_host, port))
+        .map_err(|e| format!("Не удалось открыть порт {port}: {e}"))?;
+    let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("Ошибка nonblocking сокета: {e}"))?;
+
+    let host_member = SwfMemberWire {
+        peer_id: host_peer_id,
+        nick: sanitize_nick(&host_nick),
+        is_host: true,
+        in_chase: false,
+        chase_elapsed_ms: 0,
+        last_chase_sec: None,
+    };
+    let hub = Arc::new(Mutex::new(DirectHostHub {
+        room_code,
+        host_member: host_member.clone(),
+        clients: Vec::new(),
+        snapshot: SwfRoomSnapshotWire::default(),
+    }));
+
+    {
+        let mut st = state.lock_or_recover();
+        st.state = SwfConnState::Connected;
+        st.host_port = bound_port;
+        st.rtt_ms = Some(0);
+        st.error = None;
+        st.set_members_from_wire(vec![host_member]);
+    }
+    crate::ui::notify_ui_repaint_if_visible();
+
+    // Host outbound fan-out thread (blocks cleanly on channel recv; wakes immediately on stop).
+    {
+        let hub_out = Arc::clone(&hub);
+        let state_out = Arc::clone(&state);
+        let stop_out = Arc::clone(&stop);
+        thread::spawn(move || {
+            crate::set_background_thread_priority(false);
+            while !stop_out.load(Ordering::Acquire) {
+                match out_rx.recv_timeout(Duration::from_millis(120)) {
+                    Ok(msg) => {
+                        let mut h = hub_out.lock_or_recover();
+                        h.update_snapshot(&msg);
+                        let members = matches!(msg, SwfWireMsg::Chase { .. }).then(|| h.members_wire());
+                        h.broadcast_except(None, &msg);
+                        drop(h);
+                        let mut st = state_out.lock_or_recover();
+                        st.tx_count = st.tx_count.saturating_add(1);
+                        if let Some(m) = members {
+                            st.set_members_from_wire(m);
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
+    }
+
+    // Main non-blocking accept loop.
+    thread::spawn(move || {
+        crate::set_background_thread_priority(false);
+        while !stop.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, _peer_addr)) => {
+                    let hub_c = Arc::clone(&hub);
+                    let state_c = Arc::clone(&state);
+                    let stop_c = Arc::clone(&stop);
+                    thread::spawn(move || {
+                        crate::set_background_thread_priority(false);
+                        handle_direct_host_client(stream, hub_c, state_c, stop_c);
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(30));
+                }
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(80));
+                }
+            }
+        }
+        // Dropping hub drops all client writer senders, closing client connections cleanly.
+        hub.lock_or_recover().clients.clear();
+    });
+
+    Ok(bound_port)
+}
+
+fn handle_direct_host_client(
+    stream: TcpStream,
+    hub: Arc<Mutex<DirectHostHub>>,
+    state: Arc<Mutex<SwfManagerState>>,
+    stop: Arc<AtomicBool>,
+) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let Ok(mut writer_stream) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(stream);
+
+    // 1. Expect Join handshake within 4 seconds.
+    let first_line = match read_ndjson_line(&mut reader) {
+        Ok(Some(line)) => line,
+        _ => return,
+    };
+    let join_msg: SwfWireMsg = match serde_json::from_str(&first_line) {
+        Ok(m) => m,
+        Err(_) => {
+            let _ = write_ndjson_line(
+                &mut writer_stream,
+                &SwfWireMsg::Error {
+                    code: "bad_request".into(),
+                    message: "Неверный формат рукопожатия SWF".into(),
+                },
+            );
+            return;
+        }
+    };
+    let (req_room, peer_id, nick, proto) = match join_msg {
+        SwfWireMsg::Join {
+            room,
+            peer_id,
+            nick,
+            protocol,
+        } => (room, peer_id, sanitize_nick(&nick), protocol),
+        _ => return,
+    };
+    if proto != SWF_PROTOCOL_VERSION {
+        let _ = write_ndjson_line(
+            &mut writer_stream,
+            &SwfWireMsg::Error {
+                code: "version_mismatch".into(),
+                message: "Несовместимая версия протокола SWF — обновите оверлей".into(),
+            },
+        );
+        return;
+    }
+
+    let (client_tx, client_rx) = mpsc::sync_channel::<SwfWireMsg>(64);
+    let (welcome, updated_members) = {
+        let mut h = hub.lock_or_recover();
+        if !h.room_code.eq_ignore_ascii_case(req_room.trim()) {
+            drop(h);
+            let _ = write_ndjson_line(
+                &mut writer_stream,
+                &SwfWireMsg::Error {
+                    code: "wrong_code".into(),
+                    message: "Неверный код комнаты".into(),
+                },
+            );
+            return;
+        }
+        // Replace stale connection with same peer_id (reconnect) or enforce 4-player cap.
+        h.clients.retain(|c| c.member.peer_id != peer_id);
+        if 1 + h.clients.len() >= MAX_SWF_PEERS {
+            drop(h);
+            let _ = write_ndjson_line(
+                &mut writer_stream,
+                &SwfWireMsg::Error {
+                    code: "room_full".into(),
+                    message: "Комната заполнена (максимум 4 игрока)".into(),
+                },
+            );
+            return;
+        }
+        let member = SwfMemberWire {
+            peer_id: peer_id.clone(),
+            nick: nick.clone(),
+            is_host: false,
+            in_chase: false,
+            chase_elapsed_ms: 0,
+            last_chase_sec: None,
+        };
+        h.clients.push(DirectClientSlot {
+            member,
+            tx: client_tx.clone(),
+        });
+        let members = h.members_wire();
+        let welcome = SwfWireMsg::Welcome {
+            room: h.room_code.clone(),
+            members: members.clone(),
+            snapshot: h.snapshot.clone(),
+        };
+        h.broadcast_except(
+            Some(&peer_id),
+            &SwfWireMsg::Members {
+                members: members.clone(),
+            },
+        );
+        (welcome, members)
+    };
+
+    if write_ndjson_line(&mut writer_stream, &welcome).is_err() {
+        remove_direct_host_client(&hub, &state, &peer_id);
+        return;
+    }
+    {
+        let mut st = state.lock_or_recover();
+        st.set_members_from_wire(updated_members);
+        st.inbound.push(SwfInboundEvent::MembersChanged);
+    }
+    crate::ui::notify_ui_repaint_if_visible();
+
+    // Dedicated writer thread for this client so slow sockets never stall other peers!
+    let stop_w = Arc::clone(&stop);
+    let writer_handle = thread::spawn(move || {
+        crate::set_background_thread_priority(false);
+        while !stop_w.load(Ordering::Acquire) {
+            match client_rx.recv_timeout(Duration::from_millis(150)) {
+                Ok(msg) => {
+                    if write_ndjson_line(&mut writer_stream, &msg).is_err() {
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let _ = writer_stream.shutdown(std::net::Shutdown::Both);
+    });
+
+    // Reader loop with short timeout so stop flag terminates cleanly.
+    let _ = reader.get_ref().set_read_timeout(Some(Duration::from_millis(200)));
+    let mut last_seen = Instant::now();
+    while !stop.load(Ordering::Acquire) {
+        match read_ndjson_line(&mut reader) {
+            Ok(Some(line)) => {
+                last_seen = Instant::now();
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<SwfWireMsg>(&line) else {
+                    continue;
+                };
+                match msg {
+                    SwfWireMsg::Ping { ts_ms } => {
+                        let _ = client_tx.try_send(SwfWireMsg::Pong { ts_ms });
+                    }
+                    SwfWireMsg::Map { mut data, .. } => {
+                        if data.sent_ms == 0 {
+                            data.sent_ms = now_epoch_ms();
+                        }
+                        let wire = SwfWireMsg::Map {
+                            peer_id: peer_id.clone(),
+                            data: data.clone(),
+                        };
+                        {
+                            let mut h = hub.lock_or_recover();
+                            h.update_snapshot(&wire);
+                            h.broadcast_except(Some(&peer_id), &wire);
+                        }
+                        let mut st = state.lock_or_recover();
+                        st.rx_count = st.rx_count.saturating_add(1);
+                        st.inbound.push(SwfInboundEvent::Map {
+                            from_nick: nick.clone(),
+                            data,
+                            from_snapshot: false,
+                        });
+                        crate::ui::notify_ui_repaint_if_visible();
+                    }
+                    SwfWireMsg::Hex { mut data, .. } => {
+                        if data.sent_ms == 0 {
+                            data.sent_ms = now_epoch_ms();
+                        }
+                        let wire = SwfWireMsg::Hex {
+                            peer_id: peer_id.clone(),
+                            data: data.clone(),
+                        };
+                        {
+                            let mut h = hub.lock_or_recover();
+                            h.update_snapshot(&wire);
+                            h.broadcast_except(Some(&peer_id), &wire);
+                        }
+                        let mut st = state.lock_or_recover();
+                        st.rx_count = st.rx_count.saturating_add(1);
+                        st.inbound.push(SwfInboundEvent::Hex {
+                            from_nick: nick.clone(),
+                            data,
+                            from_snapshot: false,
+                        });
+                        crate::ui::notify_ui_repaint_if_visible();
+                    }
+                    SwfWireMsg::Perks { mut data, .. } => {
+                        if data.sent_ms == 0 {
+                            data.sent_ms = now_epoch_ms();
+                        }
+                        if data.rows.len() > 4 {
+                            data.rows.truncate(4);
+                        }
+                        let wire = SwfWireMsg::Perks {
+                            peer_id: peer_id.clone(),
+                            data: data.clone(),
+                        };
+                        {
+                            let mut h = hub.lock_or_recover();
+                            h.update_snapshot(&wire);
+                            h.broadcast_except(Some(&peer_id), &wire);
+                        }
+                        let mut st = state.lock_or_recover();
+                        st.rx_count = st.rx_count.saturating_add(1);
+                        st.inbound.push(SwfInboundEvent::Perks {
+                            from_nick: nick.clone(),
+                            data,
+                            from_snapshot: false,
+                        });
+                        crate::ui::notify_ui_repaint_if_visible();
+                    }
+                    SwfWireMsg::Chase {
+                        in_chase,
+                        elapsed_ms,
+                        last_sec,
+                        ..
+                    } => {
+                        let wire = SwfWireMsg::Chase {
+                            peer_id: peer_id.clone(),
+                            in_chase,
+                            elapsed_ms,
+                            last_sec,
+                        };
+                        let members = {
+                            let mut h = hub.lock_or_recover();
+                            h.update_snapshot(&wire);
+                            h.broadcast_except(Some(&peer_id), &wire);
+                            h.members_wire()
+                        };
+                        let mut st = state.lock_or_recover();
+                        st.rx_count = st.rx_count.saturating_add(1);
+                        st.set_members_from_wire(members);
+                        st.inbound.push(SwfInboundEvent::MembersChanged);
+                        crate::ui::notify_ui_repaint_if_visible();
+                    }
+                    _ => {}
+                }
+            }
+            Ok(None) => break,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                if last_seen.elapsed() > Duration::from_secs(35) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    drop(client_tx);
+    let _ = writer_handle.join();
+    remove_direct_host_client(&hub, &state, &peer_id);
+}
+
+fn remove_direct_host_client(
+    hub: &Arc<Mutex<DirectHostHub>>,
+    state: &Arc<Mutex<SwfManagerState>>,
+    peer_id: &str,
+) {
+    let members = {
+        let mut h = hub.lock_or_recover();
+        let before = h.clients.len();
+        h.clients.retain(|c| c.member.peer_id != peer_id);
+        if h.clients.len() == before {
+            return;
+        }
+        let m = h.members_wire();
+        h.broadcast_except(None, &SwfWireMsg::Members { members: m.clone() });
+        m
+    };
+    let mut st = state.lock_or_recover();
+    st.set_members_from_wire(members);
+    st.inbound.push(SwfInboundEvent::MembersChanged);
+    crate::ui::notify_ui_repaint_if_visible();
+}
+
+fn resolve_socket_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
+    (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("Не удалось найти адрес {host}:{port}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("Адрес {host}:{port} не найден"))
+}
+
+/// Runs Direct TCP client worker with keepalive Ping/Pong RTT tracking and clean auto-reconnect.
+pub(super) fn spawn_direct_client(
+    host: String,
+    port: u16,
+    room_code: String,
+    peer_id: String,
+    nick: String,
+    stop: Arc<AtomicBool>,
+    out_rx: mpsc::Receiver<SwfWireMsg>,
+    state: Arc<Mutex<SwfManagerState>>,
+) {
+    thread::spawn(move || {
+        crate::set_background_thread_priority(false);
+        let mut backoff_ms = 1000u64;
+        while !stop.load(Ordering::Acquire) {
+            let addr = match resolve_socket_addr(&host, port) {
+                Ok(a) => a,
+                Err(err) => {
+                    let mut st = state.lock_or_recover();
+                    st.state = SwfConnState::Reconnecting;
+                    st.error = Some(err);
+                    drop(st);
+                    crate::ui::notify_ui_repaint_if_visible();
+                    sleep_stoppable(&stop, backoff_ms);
+                    backoff_ms = (backoff_ms * 2).min(5000);
+                    continue;
+                }
+            };
+            let stream = match TcpStream::connect_timeout(&addr, Duration::from_secs(4)) {
+                Ok(s) => s,
+                Err(e) => {
+                    let mut st = state.lock_or_recover();
+                    st.state = SwfConnState::Reconnecting;
+                    st.error = Some(format!("Нет связи с {host}:{port} ({e})"));
+                    drop(st);
+                    crate::ui::notify_ui_repaint_if_visible();
+                    sleep_stoppable(&stop, backoff_ms);
+                    backoff_ms = (backoff_ms * 2).min(5000);
+                    continue;
+                }
+            };
+            let _ = stream.set_nodelay(true);
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(80)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+            let Ok(mut writer) = stream.try_clone() else {
+                sleep_stoppable(&stop, backoff_ms);
+                continue;
+            };
+            let mut reader = BufReader::new(stream);
+
+            let join = SwfWireMsg::Join {
+                room: room_code.clone(),
+                peer_id: peer_id.clone(),
+                nick: sanitize_nick(&nick),
+                protocol: SWF_PROTOCOL_VERSION,
+            };
+            if write_ndjson_line(&mut writer, &join).is_err() {
+                sleep_stoppable(&stop, backoff_ms);
+                backoff_ms = (backoff_ms * 2).min(5000);
+                continue;
+            }
+
+            let mut welcomed = false;
+            let mut fatal_err = false;
+            let mut last_ping = Instant::now();
+            let mut last_pong = Instant::now();
+            let mut last_ping_sent: Option<(u64, Instant)> = None;
+
+            while !stop.load(Ordering::Acquire) {
+                // Drain outbound publishes immediately.
+                while let Ok(msg) = out_rx.try_recv() {
+                    if write_ndjson_line(&mut writer, &msg).is_err() {
+                        welcomed = false;
+                        break;
+                    }
+                    let mut st = state.lock_or_recover();
+                    st.tx_count = st.tx_count.saturating_add(1);
+                }
+
+                // 10s keepalive Ping + RTT measurement.
+                if welcomed && last_ping.elapsed() >= Duration::from_secs(10) {
+                    let ts = now_epoch_ms();
+                    if write_ndjson_line(&mut writer, &SwfWireMsg::Ping { ts_ms: ts }).is_err() {
+                        break;
+                    }
+                    last_ping = Instant::now();
+                    last_ping_sent = Some((ts, Instant::now()));
+                }
+                if welcomed && last_pong.elapsed() >= Duration::from_secs(32) {
+                    break;
+                }
+
+                match read_ndjson_line(&mut reader) {
+                    Ok(Some(line)) => {
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        let Ok(msg) = serde_json::from_str::<SwfWireMsg>(&line) else {
+                            continue;
+                        };
+                        last_pong = Instant::now();
+                        match msg {
+                            SwfWireMsg::Welcome {
+                                members, snapshot, ..
+                            } => {
+                                welcomed = true;
+                                backoff_ms = 1000;
+                                let mut st = state.lock_or_recover();
+                                st.state = SwfConnState::Connected;
+                                st.error = None;
+                                st.set_members_from_wire(members);
+                                st.push_welcome_snapshot(snapshot);
+                                st.inbound.push(SwfInboundEvent::MembersChanged);
+                                drop(st);
+                                crate::ui::notify_ui_repaint_if_visible();
+                                // Measure initial RTT right after Welcome.
+                                let ts = now_epoch_ms();
+                                if write_ndjson_line(&mut writer, &SwfWireMsg::Ping { ts_ms: ts }).is_ok() {
+                                    last_ping = Instant::now();
+                                    last_ping_sent = Some((ts, Instant::now()));
+                                }
+                            }
+                            SwfWireMsg::Members { members } => {
+                                let mut st = state.lock_or_recover();
+                                st.set_members_from_wire(members);
+                                st.inbound.push(SwfInboundEvent::MembersChanged);
+                                drop(st);
+                                crate::ui::notify_ui_repaint_if_visible();
+                            }
+                            SwfWireMsg::Map { peer_id: from, data } => {
+                                if from != peer_id {
+                                    let mut st = state.lock_or_recover();
+                                    st.rx_count = st.rx_count.saturating_add(1);
+                                    let from_nick = st.nick_for(&from);
+                                    st.inbound.push(SwfInboundEvent::Map {
+                                        from_nick,
+                                        data,
+                                        from_snapshot: false,
+                                    });
+                                    drop(st);
+                                    crate::ui::notify_ui_repaint_if_visible();
+                                }
+                            }
+                            SwfWireMsg::Hex { peer_id: from, data } => {
+                                if from != peer_id {
+                                    let mut st = state.lock_or_recover();
+                                    st.rx_count = st.rx_count.saturating_add(1);
+                                    let from_nick = st.nick_for(&from);
+                                    st.inbound.push(SwfInboundEvent::Hex {
+                                        from_nick,
+                                        data,
+                                        from_snapshot: false,
+                                    });
+                                    drop(st);
+                                    crate::ui::notify_ui_repaint_if_visible();
+                                }
+                            }
+                            SwfWireMsg::Perks { peer_id: from, data } => {
+                                if from != peer_id {
+                                    let mut st = state.lock_or_recover();
+                                    st.rx_count = st.rx_count.saturating_add(1);
+                                    let from_nick = st.nick_for(&from);
+                                    st.inbound.push(SwfInboundEvent::Perks {
+                                        from_nick,
+                                        data,
+                                        from_snapshot: false,
+                                    });
+                                    drop(st);
+                                    crate::ui::notify_ui_repaint_if_visible();
+                                }
+                            }
+                            SwfWireMsg::Chase {
+                                peer_id: from,
+                                in_chase,
+                                elapsed_ms,
+                                last_sec,
+                            } => {
+                                let mut st = state.lock_or_recover();
+                                st.rx_count = st.rx_count.saturating_add(1);
+                                st.apply_member_chase(&from, in_chase, elapsed_ms, last_sec);
+                                st.inbound.push(SwfInboundEvent::MembersChanged);
+                                drop(st);
+                                crate::ui::notify_ui_repaint_if_visible();
+                            }
+                            SwfWireMsg::Ping { ts_ms } => {
+                                let _ = write_ndjson_line(&mut writer, &SwfWireMsg::Pong { ts_ms });
+                            }
+                            SwfWireMsg::Pong { ts_ms } => {
+                                if let Some((sent_ts, sent_at)) = last_ping_sent {
+                                    if sent_ts == ts_ms {
+                                        let rtt = sent_at.elapsed().as_millis().min(9999) as u32;
+                                        state.lock_or_recover().rtt_ms = Some(rtt);
+                                        crate::ui::notify_ui_repaint_if_visible();
+                                    }
+                                }
+                            }
+                            SwfWireMsg::Error { code, message } => {
+                                let mut st = state.lock_or_recover();
+                                st.state = SwfConnState::Error;
+                                st.error = Some(message);
+                                drop(st);
+                                crate::ui::notify_ui_repaint_if_visible();
+                                if matches!(
+                                    code.as_str(),
+                                    "wrong_code" | "room_full" | "version_mismatch"
+                                ) {
+                                    fatal_err = true;
+                                }
+                                break;
+                            }
+                            SwfWireMsg::Join { .. } => {}
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                        ) => {}
+                    Err(_) => break,
+                }
+            }
+
+            let _ = writer.shutdown(std::net::Shutdown::Both);
+            if fatal_err || stop.load(Ordering::Acquire) {
+                break;
+            }
+            {
+                let mut st = state.lock_or_recover();
+                st.state = SwfConnState::Reconnecting;
+                st.rtt_ms = None;
+                st.error = Some("Соединение потеряно — переподключение…".into());
+            }
+            crate::ui::notify_ui_repaint_if_visible();
+            sleep_stoppable(&stop, backoff_ms);
+            backoff_ms = (backoff_ms * 2).min(5000);
+        }
+    });
+}
+
+pub(super) fn sleep_stoppable(stop: &AtomicBool, total_ms: u64) {
+    let mut rem = total_ms;
+    while rem > 0 && !stop.load(Ordering::Acquire) {
+        let step = rem.min(80);
+        thread::sleep(Duration::from_millis(step));
+        rem -= step;
+    }
+}

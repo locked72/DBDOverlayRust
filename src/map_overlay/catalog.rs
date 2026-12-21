@@ -948,6 +948,59 @@ impl MapCatalog {
         best
     }
 
+    /// Resolves a map received from an SWF party member using THIS player's preferred creator
+    /// and allowed-creator filter, so everyone sees the same map in their own favorite callout style!
+    pub fn match_swf_map(
+        &self,
+        name_en: &str,
+        name_ru: &str,
+        realm: &str,
+        file_path: &str,
+        preferred_creator: &str,
+        allowed_creators: &[String],
+    ) -> Option<&MapEntry> {
+        if !file_path.is_empty() {
+            if let Some(entry) = self.find_same_map_for_creator(file_path, preferred_creator) {
+                if allowed_creators.is_empty() || allowed_creators.iter().any(|c| c == &entry.creator) {
+                    return Some(entry);
+                }
+            }
+            if let Some(base) = self.by_file_path(file_path) {
+                if allowed_creators.is_empty() || allowed_creators.iter().any(|c| c == &base.creator) {
+                    return Some(base);
+                }
+            }
+        }
+        if !realm.is_empty() && !name_en.is_empty() {
+            if let Some(entry) = self.match_tab_map(
+                &[format!("{realm} - {name_en}")],
+                preferred_creator,
+                allowed_creators,
+            ) {
+                return Some(entry);
+            }
+        }
+        let mut lines = Vec::new();
+        if !name_en.is_empty() {
+            lines.push(name_en.to_string());
+        }
+        if !name_ru.is_empty() && name_ru != name_en {
+            lines.push(name_ru.to_string());
+        }
+        if !lines.is_empty() {
+            if let Some(entry) = self.match_ocr_filtered(&lines, preferred_creator, allowed_creators) {
+                return Some(entry);
+            }
+            // Fallback across all creators if the user's strict allowed list doesn't cover this map.
+            if !allowed_creators.is_empty() {
+                if let Some(entry) = self.match_ocr_filtered(&lines, preferred_creator, &[]) {
+                    return Some(entry);
+                }
+            }
+        }
+        None
+    }
+
     pub fn download_or_cached_map(entry: &MapEntry) -> Result<(MapPicture, Option<String>), String> {
         let local = Self::cache_path_for(&entry.file_path);
         if let Some(ref url) = entry.source_url {

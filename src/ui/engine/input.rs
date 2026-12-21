@@ -22,6 +22,7 @@ impl EngineState {
                     OverlayId::TeammatePerks => { s.cfg.teammate_perks.x = sx; s.cfg.teammate_perks.y = sy; }
                     OverlayId::Streak => { s.cfg.streak.x = sx; s.cfg.streak.y = sy; s.cfg.streak_anchor_right = false; }
                     OverlayId::HexTracker => { s.cfg.hex_x = sx; s.cfg.hex_y = sy; }
+                    OverlayId::SwfParty => { s.cfg.swf_party.x = sx; s.cfg.swf_party.y = sy; }
                     OverlayId::Crosshair | OverlayId::BloodwebPreview => {}
                 }
             }
@@ -73,6 +74,10 @@ impl EngineState {
                             if !s.cfg.tp_enabled {
                                 s.tp.bump_generation();
                             }
+                            changed_any = true;
+                        }
+                        OverlayId::SwfParty => {
+                            s.cfg.swf_party.enabled = !s.cfg.swf_party.enabled;
                             changed_any = true;
                         }
                         OverlayId::Crosshair | OverlayId::BloodwebPreview => {}

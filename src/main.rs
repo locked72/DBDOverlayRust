@@ -22,6 +22,7 @@ mod perk_artwork;
 mod portrait_assets;
 mod portrait_framing;
 mod small_overlays;
+mod swf;
 mod sync_util;
 mod teammate_perks;
 mod ui;

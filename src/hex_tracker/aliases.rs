@@ -794,6 +794,20 @@ pub(super) fn parse_reveal(line: &str, next: Option<&str>) -> Option<&'static st
     None
 }
 
+pub(super) fn canonical_hex_name(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for &(en, _, _) in HEX_PERKS_MULTI {
+        let stored = canonical_stored(en);
+        if stored.eq_ignore_ascii_case(trimmed) || en.eq_ignore_ascii_case(trimmed) {
+            return Some(stored);
+        }
+    }
+    known_title(trimmed)
+}
+
 pub(super) fn adjacent_ocr_line(line: &crate::vision::OcrLine, next: &crate::vision::OcrLine) -> bool {
     let (x1, y1, x2, y2) = line.bounds;
     let (nx1, ny1, nx2, _) = next.bounds;

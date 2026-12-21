@@ -129,6 +129,21 @@ pub(in crate::ui) struct PabloRenderKey {
 }
 
 #[derive(PartialEq, Eq)]
+pub(in crate::ui) struct SwfPartyRenderKey {
+    pub(in crate::ui) theme: UiTheme,
+    pub(in crate::ui) lang: UiLang,
+    pub(in crate::ui) optical: bool,
+    pub(in crate::ui) studio: bool,
+    pub(in crate::ui) preview: bool,
+    pub(in crate::ui) enabled: bool,
+    pub(in crate::ui) only_in_chase: bool,
+    pub(in crate::ui) pos: (i32, i32, i32),
+    pub(in crate::ui) game: Option<WindowRect>,
+    pub(in crate::ui) desktop: (i32, i32, i32, i32),
+    pub(in crate::ui) swf_sig: u64,
+}
+
+#[derive(PartialEq, Eq)]
 pub(in crate::ui) struct TpRenderKey {
     pub(in crate::ui) theme: UiTheme,
     pub(in crate::ui) lang: UiLang,
@@ -353,6 +368,7 @@ pub struct SharedRuntime {
     pub force_ocr_now: bool,
     pub(in crate::ui) manual_ocr_at: Option<Instant>,
     pub match_state: MatchState,
+    pub swf: crate::swf::SwfManager,
     pub hotkey_editing: bool,
     pub layout_studio_mode: bool,
     pub crosshair_bounds: (i32, i32, i32, i32),
@@ -416,6 +432,7 @@ impl SharedRuntime {
             force_ocr_now: false,
             manual_ocr_at: None,
             match_state: MatchState::new(hidden_by_endgame_at),
+            swf: crate::swf::SwfManager::new(),
             hotkey_editing: false,
             layout_studio_mode: false,
             crosshair_bounds: crosshair_target_bounds(None, 0),

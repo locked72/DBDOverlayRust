@@ -1,0 +1,12 @@
+name = "dbd-swf-relay"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[durable_objects]
+bindings = [
+  { name = "SWF_ROOMS", class_name = "SwfRoom" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SwfRoom"]

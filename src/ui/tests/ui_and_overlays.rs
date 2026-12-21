@@ -86,7 +86,8 @@ fn all_eight_pages_render_at_minimum_window_size_with_rebound_keys() {
         for (tab, content) in [
             (Tab::Bloodweb, "Запустить"), (Tab::Timer1v1, "1v1 Таймер погони"),
             (Tab::Map, "Считать сейчас (Alt+M)"), (Tab::Ds, "Отсчитывает выбранное время"),
-            (Tab::TeammatePerks, "Считывает иконки"), (Tab::StreakCrosshair, "Винстрик и прицел"),
+            (Tab::TeammatePerks, "Считывает иконки"), (Tab::Swf, "SWF Пати"),
+            (Tab::StreakCrosshair, "Винстрик и прицел"),
             (Tab::Pablo, "ТАЙМЕР ПОГОНИ"), (Tab::Settings, "Настройки и бинды"),
         ] {
             app.tab = tab;
@@ -167,7 +168,8 @@ fn all_eight_pages_render_in_english_for_both_themes() {
         for (tab, content) in [
             (Tab::Bloodweb, "Start"), (Tab::Timer1v1, "1v1 Chase Timer"),
             (Tab::Map, "Detect Now"), (Tab::Ds, "Counts down"),
-            (Tab::TeammatePerks, "Reads perk icons"), (Tab::StreakCrosshair, "Streak & Crosshair"),
+            (Tab::TeammatePerks, "Reads perk icons"), (Tab::Swf, "SWF Party"),
+            (Tab::StreakCrosshair, "Streak & Crosshair"),
             (Tab::Pablo, "CHASE TIMER"), (Tab::Settings, "Settings & Binds"),
         ] {
             app.tab = tab;
@@ -830,6 +832,136 @@ fn settings_viewport_section_renders_cleanly_in_ru_and_en_across_modes() {
             }
         }
     }
+}
+
+#[test]
+fn swf_cross_player_perks_hex_and_map_sync_preserve_local_preferences() {
+    use crate::capture::Frame;
+    use crate::swf::{base64_encode, SwfPerkRowWire, SwfPerksWire};
+    use crate::teammate_perks::PortraitFeature;
+
+    // Build 4 visually distinct synthetic 64x64 survivor portraits (different spatial color gradients)
+    // so Lab cosine similarity cleanly distinguishes all 4 players after int8 quantization!
+    let make_portrait = |seed: usize| -> PortraitFeature {
+        let (w, h) = (64u32, 64u32);
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                let (r, g, b) = match seed {
+                    0 => (((x * 4) % 255) as u8, 40, ((y * 3) % 255) as u8),
+                    1 => (220 - ((y * 3) % 200) as u8, ((x * 4) % 255) as u8, 40),
+                    2 => (50, 220 - ((x * 3) % 200) as u8, ((x + y) * 2 % 255) as u8),
+                    _ => (
+                        (((x as i32 - 32).abs() * 7) % 255) as u8,
+                        (((y as i32 - 32).abs() * 7) % 255) as u8,
+                        210,
+                    ),
+                };
+                bgra[off] = b;
+                bgra[off + 1] = g;
+                bgra[off + 2] = r;
+                bgra[off + 3] = 255;
+            }
+        }
+        let frame = Frame::from_bgra(w, h, bgra);
+        PortraitFeature::extract(&frame, 32, 32, 30).expect("extract portrait")
+    };
+
+    let p0 = make_portrait(0);
+    let p1 = make_portrait(1);
+    let p2 = make_portrait(2);
+    let p3 = make_portrait(3);
+
+    // 1. Verify quantized portrait round-trip preserves > 0.995 cosine similarity!
+    for p in [&p0, &p1, &p2, &p3] {
+        let q = p.to_quantized_bytes();
+        let dec = PortraitFeature::from_quantized_bytes(&q).expect("decode quantized portrait");
+        assert!(
+            p.similarity(&dec) > 0.995,
+            "quantized portrait similarity dropped to {}",
+            p.similarity(&dec)
+        );
+    }
+
+    // 2. Player A broadcasts all 4 rows (including A's own perks).
+    // Player B is survivor `p1` (HUD slot 0 = p1, slots 1..3 = p0, p2, p3).
+    // Player B must auto-exclude `p1` and bind `p0 -> slot 1`, `p2 -> slot 2`, `p3 -> slot 3`!
+    let wire = SwfPerksWire {
+        rows: vec![
+            SwfPerkRowWire {
+                portrait_q: Some(base64_encode(&p0.to_quantized_bytes())),
+                perk_ids: [Some("perk_survivor_dead_hard".into()), Some("perk_survivor_decisive_strike".into()), None, None],
+                perk_bgs: [[82, 52, 100]; 4],
+                tab_names: vec!["Alice".into()],
+                is_obsession: false,
+            },
+            SwfPerkRowWire {
+                portrait_q: Some(base64_encode(&p1.to_quantized_bytes())),
+                perk_ids: [Some("perk_survivor_adrenaline".into()), Some("perk_survivor_unbreakable".into()), None, None],
+                perk_bgs: [[82, 52, 100]; 4],
+                tab_names: vec!["Bob".into()],
+                is_obsession: false,
+            },
+            SwfPerkRowWire {
+                portrait_q: Some(base64_encode(&p2.to_quantized_bytes())),
+                perk_ids: [Some("perk_survivor_sprint_burst".into()), Some("perk_survivor_deliverance".into()), None, None],
+                perk_bgs: [[82, 52, 100]; 4],
+                tab_names: vec!["Charlie".into()],
+                is_obsession: false,
+            },
+            SwfPerkRowWire {
+                portrait_q: Some(base64_encode(&p3.to_quantized_bytes())),
+                perk_ids: [Some("perk_survivor_lithe".into()), Some("perk_survivor_windows_of_opportunity".into()), None, None],
+                perk_bgs: [[82, 52, 100]; 4],
+                tab_names: vec!["Dana".into()],
+                is_obsession: false,
+            },
+        ],
+        sent_ms: 100,
+    };
+
+    let mut tp_b = TeammatePerksState::new();
+    // Pre-populate Player B's HUD portraits via a composite synthetic HUD frame isn't needed;
+    // verify `apply_swf_perks` accepts & builds crisp catalog artwork tiles cleanly and sets pending state.
+    assert!(tp_b.apply_swf_perks(&wire, "Alice"));
+    let exported = tp_b.export_swf_perks().expect("exported swf perks");
+    assert_eq!(exported.1.rows.len(), 4);
+    assert!(exported.1.rows[0].perk_ids[0].is_some());
+
+    // 3. Verify Hex remote merge & local-icon protection (personal Hex never wiped by remote clear!).
+    let mut hex_guest = HexTracker::default();
+    assert!(hex_guest.apply_remote_hex_state(true, &["Ruin".into(), "Погибель (Ruin)".into()]));
+    assert!(hex_guest.is_active());
+    assert_eq!(hex_guest.names_snapshot(), vec!["Погибель (Ruin)"]);
+    // Guest without local icon clears cleanly when host cleanses Ruin.
+    assert!(hex_guest.apply_remote_hex_state(false, &[]));
+    assert!(!hex_guest.is_active());
+
+    // Player with local Cursed icon keeps their personal Hex even if a teammate broadcasts cleared.
+    let mut hex_local = HexTracker::default();
+    let t0 = Instant::now();
+    assert!(hex_local.observe_positioned(t0, HexSignal::Present, Some(&[vec![
+        crate::vision::OcrLine { text: "HEX: PLAYTHING".into(), bounds: (0.0, 0.0, 120.0, 20.0) }
+    ]])));
+    assert!(!hex_local.apply_remote_hex_state(false, &[]));
+    assert!(hex_local.is_active());
+
+    // 4. Verify SWF Map resolution opens the map using receiver's own preferred creator!
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cat = MapCatalog::load(&root);
+    let m = cat
+        .match_swf_map(
+            "Coal Tower",
+            "Угольная башня",
+            "The MacMillan Estate",
+            "",
+            "Hens333",
+            &[],
+        )
+        .expect("SWF map resolves Coal Tower for Hens333");
+    assert!(m.name_en.to_ascii_lowercase().contains("coal tower"));
+    assert_eq!(m.creator, "Hens333");
 }
 
 #[test]

@@ -7,6 +7,11 @@ pub fn analyze_tab_for_overlay(frame: &Frame, ui_scale_pct: i32) -> TabReadAnaly
             *tile = tile.as_ref().and_then(crate::perk_artwork::resolve);
         }
     }
+    if let Some(own) = analysis.own_row.as_mut() {
+        for tile in &mut own.tiles {
+            *tile = tile.as_ref().and_then(crate::perk_artwork::resolve);
+        }
+    }
     analysis.read_perks = analysis.rows.iter().flat_map(|row| row.tiles.iter().flatten()).count();
     if analysis.read_perks == 0 && analysis.failure.is_none() {
         analysis.failure = Some(TabOutcome::ZeroPerkTiles);
@@ -25,6 +30,7 @@ pub fn analyze_tab_scoreboard(frame: &Frame, ui_scale_pct: i32) -> TabReadAnalys
             read_perks: 0,
             read_ms: 0,
             rows: Vec::new(),
+            own_row: None,
             failure: Some(TabOutcome::CaptureInvalid),
         };
     }
@@ -250,6 +256,7 @@ pub fn analyze_tab_scoreboard(frame: &Frame, ui_scale_pct: i32) -> TabReadAnalys
                     read_perks: 0,
                     read_ms: started.elapsed().as_millis() as u64,
                     rows: Vec::new(),
+                    own_row: None,
                     failure: Some(TabOutcome::KillerBandRejected),
                 };
             }
@@ -372,6 +379,7 @@ pub fn analyze_tab_scoreboard(frame: &Frame, ui_scale_pct: i32) -> TabReadAnalys
                     read_perks: 0,
                     read_ms: started.elapsed().as_millis() as u64,
                     rows: Vec::new(),
+                    own_row: None,
                     failure: Some(reason),
                 };
             }
@@ -521,12 +529,11 @@ pub fn analyze_tab_scoreboard(frame: &Frame, ui_scale_pct: i32) -> TabReadAnalys
 
     let own_highlighted = row_is_own.iter().filter(|&&own| own).count() == 1;
     let mut rows = Vec::new();
+    let mut own_row: Option<TabRow> = None;
     let pr = (TAB_PORTRAIT_R * ui_s * res_scale).round().max(10.0) as i32;
 
     for (ri, &ry) in TAB_ROWS_Y.iter().enumerate() {
-        if own_highlighted && row_is_own[ri] {
-            continue;
-        }
+        let is_own = own_highlighted && row_is_own[ri];
         let (pcx, pcy) = tab_pt(TAB_PORTRAIT_X, ry + TAB_PORTRAIT_DY);
         let portrait = PortraitFeature::extract(frame, pcx, pcy, pr);
         let mut tiles: [Option<CapturedTile>; 4] = [None, None, None, None];
@@ -597,8 +604,12 @@ pub fn analyze_tab_scoreboard(frame: &Frame, ui_scale_pct: i32) -> TabReadAnalys
         }
         let (name_x, name_y) = tab_pt(710.0, ry - 70.0);
         let (name_right, name_bottom) = tab_pt(1285.0, ry - 32.0);
-        let name_region = frame.crop(name_x, name_y, name_right - name_x, name_bottom - name_y);
-        rows.push(TabRow {
+        let name_region = if is_own {
+            Frame::empty()
+        } else {
+            frame.crop(name_x, name_y, name_right - name_x, name_bottom - name_y)
+        };
+        let row = TabRow {
             portrait,
             tiles,
             name_region,
@@ -607,7 +618,12 @@ pub fn analyze_tab_scoreboard(frame: &Frame, ui_scale_pct: i32) -> TabReadAnalys
             bound_slot: None,
             portrait_ambiguous: false,
             is_obsession: tab_obsession_row == Some(ri),
-        });
+        };
+        if is_own {
+            own_row = Some(row);
+        } else {
+            rows.push(row);
+        }
     }
     for i in 0..rows.len() {
         rows[i].portrait_ambiguous = rows[i].portrait.as_ref().is_some_and(|portrait| {
@@ -628,6 +644,7 @@ pub fn analyze_tab_scoreboard(frame: &Frame, ui_scale_pct: i32) -> TabReadAnalys
             read_perks: 0,
             read_ms,
             rows: Vec::new(),
+            own_row: None,
             failure: Some(TabOutcome::ZeroPerkTiles),
         };
     }
@@ -640,6 +657,7 @@ pub fn analyze_tab_scoreboard(frame: &Frame, ui_scale_pct: i32) -> TabReadAnalys
         read_perks,
         read_ms,
         rows,
+        own_row,
         failure: None,
     }
 }

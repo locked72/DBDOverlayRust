@@ -74,6 +74,7 @@ pub struct Config {
     pub teammate_perks: OverlayPos,
     pub streak: OverlayPos,
     pub crosshair: OverlayPos,
+    pub swf_party: OverlayPos,
 
     // Map Callouts
     pub map_auto_detect: bool,
@@ -158,6 +159,18 @@ pub struct Config {
     pub hex_y: i32,
     pub diag_log_enabled: bool,
 
+    // SWF Party Sync (Direct TCP over Radmin/LAN + RFC 6455 Relay WebSocket)
+    pub swf_nick: String,
+    pub swf_relay_url: String,
+    pub swf_direct_port: u16,
+    pub swf_last_invite: String,
+    pub swf_sync_map: bool,
+    pub swf_sync_hex: bool,
+    pub swf_sync_perks: bool,
+    pub swf_sync_chase: bool,
+    pub swf_economy_mode: bool,
+    pub swf_party_only_in_chase: bool,
+
     // Startup update prompt suppression (skips prompt only for this exact version; newer releases reappear)
     pub dismissed_update_version: String,
 
@@ -203,6 +216,7 @@ impl Default for Config {
             teammate_perks: OverlayPos { x: -1, y: -1, scale: 100, opacity: 96, enabled: false },
             streak: OverlayPos { x: -1, y: -1, scale: 100, opacity: 96, enabled: false },
             crosshair: OverlayPos { x: -1, y: -1, scale: 100, opacity: 90, enabled: false },
+            swf_party: OverlayPos { x: -1, y: -1, scale: 100, opacity: 95, enabled: true },
 
             map_auto_detect: true,
             map_detect_on_tab: true,
@@ -285,6 +299,17 @@ impl Default for Config {
             hex_x: -1,
             hex_y: -1,
             diag_log_enabled: false,
+
+            swf_nick: crate::swf::default_swf_nick(),
+            swf_relay_url: String::new(),
+            swf_direct_port: crate::swf::SWF_DEFAULT_PORT,
+            swf_last_invite: String::new(),
+            swf_sync_map: true,
+            swf_sync_hex: true,
+            swf_sync_perks: true,
+            swf_sync_chase: true,
+            swf_economy_mode: false,
+            swf_party_only_in_chase: true,
 
             dismissed_update_version: String::new(),
 
@@ -708,6 +733,16 @@ impl Config {
         self.chase_timer.opacity = self.chase_timer.opacity.clamp(35, 100);
         self.ds.scale = self.ds.scale.clamp(60, 180);
         self.ds.opacity = self.ds.opacity.clamp(25, 100);
+        self.swf_party.scale = self.swf_party.scale.clamp(70, 160);
+        self.swf_party.opacity = self.swf_party.opacity.clamp(35, 100);
+        if self.swf_direct_port < 1024 {
+            self.swf_direct_port = crate::swf::SWF_DEFAULT_PORT;
+        }
+        if self.swf_nick.trim().is_empty() {
+            self.swf_nick = crate::swf::default_swf_nick();
+        } else {
+            self.swf_nick = crate::swf::sanitize_nick(&self.swf_nick);
+        }
         self.teammate_perks.scale = self.teammate_perks.scale.clamp(50, 200);
         self.teammate_perks.opacity = self.teammate_perks.opacity.clamp(25, 100);
         self.streak.scale = self.streak.scale.clamp(50, 200);
@@ -812,6 +847,8 @@ impl Config {
         self.streak_right_margin = 16;
         self.hex_x = -1;
         self.hex_y = -1;
+        self.swf_party.x = -1;
+        self.swf_party.y = -1;
     }
 
     pub fn hotkey(&self, action: &str) -> Option<&str> {

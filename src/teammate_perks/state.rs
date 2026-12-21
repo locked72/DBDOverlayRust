@@ -50,6 +50,7 @@ pub struct TeammatePerksState {
     pub status: String,
     pub(super) last_tab_read_complete: bool,
     pub(super) pending_rows: Vec<TabRow>,
+    pub(super) own_row: Option<TabRow>,
     pub(super) unresolved_rows: bool,
     pub(super) is_demo: bool,
     pub(super) generation: u64,
@@ -65,6 +66,7 @@ impl TeammatePerksState {
             status: "Нажмите Tab в матче за выжившего для считывания перков".into(),
             last_tab_read_complete: false,
             pending_rows: Vec::new(),
+            own_row: None,
             unresolved_rows: false,
             is_demo: false,
             generation: 0,
@@ -120,6 +122,7 @@ impl TeammatePerksState {
         self.hud_obsession = None;
         self.slots = [None, None, None, None];
         self.pending_rows.clear();
+        self.own_row = None;
         self.unresolved_rows = false;
         self.last_tab_read_complete = false;
         self.is_demo = false;
@@ -162,6 +165,7 @@ impl TeammatePerksState {
         }
         self.slots = [None, None, None, None];
         self.pending_rows.clear();
+        self.own_row = None;
         self.unresolved_rows = false;
         self.last_tab_read_complete = false;
         self.status = "Нажмите Tab в матче за выжившего для считывания перков".into();
@@ -179,6 +183,7 @@ impl TeammatePerksState {
         }
         self.generation = self.generation.wrapping_add(1);
         self.pending_rows.clear();
+        self.own_row = None;
         self.unresolved_rows = false;
         // Generate 3 distinct realistic demo perk clusters (purple/green/blue diamonds with crisp white center symbols!)
         let palette: [[u8; 3]; 4] = [
@@ -472,6 +477,7 @@ impl TeammatePerksState {
             read_perks,
             read_ms,
             mut rows,
+            own_row,
             failure,
         } = analysis;
 
@@ -559,6 +565,17 @@ impl TeammatePerksState {
 
         let all_four_perks = rows.len() == 3 && rows.iter().all(|row| row.tiles.iter().all(Option::is_some));
         self.pending_rows = rows;
+        if let Some(mut own) = own_row {
+            own.name_region = Frame::empty();
+            let own_tiles = own.tiles.iter().flatten().count();
+            let prev_own_tiles = self
+                .own_row
+                .as_ref()
+                .map_or(0, |r| r.tiles.iter().flatten().count());
+            if own_tiles >= prev_own_tiles && own_tiles > 0 {
+                self.own_row = Some(own);
+            }
+        }
         let changed = self.assign_pending_rows();
         let (after_perks, after_teammates, _) = self.hud_summary();
         if prev_assigned_teammates > 0
@@ -773,8 +790,177 @@ impl TeammatePerksState {
             {
                 slots[row] = Some(hud);
             }
+        } else if (allow_unanchored_pigeonhole || has_explicit_anchor || !any_ambiguous)
+            && rows.len() == 4
+            && slots[..4].iter().flatten().count() == 3
+        {
+            let row = slots[..4].iter().position(Option::is_none).unwrap();
+            let hud = (0..4).find(|&j| !slots.contains(&Some(j))).unwrap();
+            if (self.hud_occluded[hud] || !self.hud_portraits[hud].is_empty() || raw_scores[row][hud] >= 0.30)
+                && (0..rows.len()).all(|i| {
+                    i == row
+                        || ((effective_name_slot(i).is_some() || obsession_anchor[i].is_some() || !still_ambiguous[i])
+                            && slots[i].is_some_and(|j| effective_scores[i][j] >= 0.55))
+                })
+            {
+                slots[row] = Some(hud);
+            }
         }
         (slots, still_ambiguous)
+    }
+
+    /// Exports all known Tab survivor rows (up to 4 including own gold row) for compact SWF sync,
+    /// together with a deterministic signature to prevent duplicate broadcasts and echo loops.
+    pub fn export_swf_perks(&self) -> Option<(u64, crate::swf::SwfPerksWire)> {
+        if self.is_demo || self.pending_rows.is_empty() {
+            return None;
+        }
+        let mut wire_rows = Vec::with_capacity(4);
+        let mut sig = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |v: u64| {
+            sig ^= v;
+            sig = sig.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        let iter = self
+            .pending_rows
+            .iter()
+            .chain(self.own_row.iter())
+            .take(4);
+        for row in iter {
+            let mut perk_ids: [Option<String>; 4] = [None, None, None, None];
+            let mut perk_bgs = [[82u8, 52, 100]; 4];
+            let mut any_id = false;
+            for (pi, tile) in row.tiles.iter().enumerate() {
+                if let Some(t) = tile {
+                    if let Some(cid) = t.catalog_id {
+                        any_id = true;
+                        perk_ids[pi] = Some(cid.to_string());
+                        perk_bgs[pi] = crate::perk_artwork::tile_rarity_bg(t);
+                    }
+                }
+            }
+            if !any_id {
+                continue;
+            }
+            let portrait_q = row
+                .portrait
+                .as_ref()
+                .map(|p| crate::swf::base64_encode(&p.to_quantized_bytes()));
+            for id in &perk_ids {
+                mix(u64::from(id.is_some()));
+                if let Some(s) = id {
+                    for &b in s.as_bytes() {
+                        mix(u64::from(b));
+                    }
+                }
+            }
+            mix(u64::from(row.is_obsession));
+            mix(u64::from(portrait_q.is_some()));
+            wire_rows.push(crate::swf::SwfPerkRowWire {
+                portrait_q,
+                perk_ids,
+                perk_bgs,
+                tab_names: row.tab_names.clone(),
+                is_obsession: row.is_obsession,
+            });
+        }
+        if wire_rows.is_empty() {
+            return None;
+        }
+        Some((
+            sig,
+            crate::swf::SwfPerksWire {
+                rows: wire_rows,
+                sent_ms: crate::swf::now_epoch_ms(),
+            },
+        ))
+    }
+
+    /// Applies a teammate's synced Tab rows (up to 4 survivors) and remaps them against this
+    /// player's own HUD slots `0..4`, automatically excluding own slot `0` and binding slots `1..3`!
+    pub fn apply_swf_perks(&mut self, data: &crate::swf::SwfPerksWire, from_nick: &str) -> bool {
+        let mut rows: Vec<TabRow> = Vec::with_capacity(4);
+        for wr in data.rows.iter().take(4) {
+            let portrait = wr
+                .portrait_q
+                .as_deref()
+                .and_then(crate::swf::base64_decode)
+                .and_then(|bytes| PortraitFeature::from_quantized_bytes(&bytes));
+            let mut tiles: [Option<CapturedTile>; 4] = [None, None, None, None];
+            let mut any_tile = false;
+            for pi in 0..4 {
+                if let Some(id) = wr.perk_ids[pi].as_deref() {
+                    if let Some(tile) = crate::perk_artwork::build_tile_from_id(id, wr.perk_bgs[pi]) {
+                        tiles[pi] = Some(tile);
+                        any_tile = true;
+                    }
+                }
+            }
+            if !any_tile {
+                continue;
+            }
+            rows.push(TabRow {
+                portrait,
+                tiles,
+                name_region: Frame::empty(),
+                tab_names: wr.tab_names.clone(),
+                name_slot: None,
+                bound_slot: None,
+                portrait_ambiguous: false,
+                is_obsession: wr.is_obsession,
+            });
+        }
+        if rows.is_empty() {
+            return false;
+        }
+        for i in 0..rows.len() {
+            rows[i].portrait_ambiguous = rows[i].portrait.as_ref().is_some_and(|portrait| {
+                rows.iter().enumerate().any(|(j, other)| {
+                    j != i
+                        && other
+                            .portrait
+                            .as_ref()
+                            .is_some_and(|op| portrait.similarity(op) >= 0.86)
+                })
+            });
+        }
+        let (prev_perks, prev_teammates) = if self.is_demo {
+            (0, 0)
+        } else {
+            let s = self.hud_summary();
+            (s.0, s.1)
+        };
+        let backup_rows = self.pending_rows.clone();
+        let backup_slots = self.slots.clone();
+        let backup_complete = self.last_tab_read_complete;
+        let backup_unresolved = self.unresolved_rows;
+        let backup_status = self.status.clone();
+        let backup_is_demo = self.is_demo;
+
+        self.pending_rows = rows;
+        let changed = self.assign_pending_rows();
+        let (after_perks, after_teammates, _) = self.hud_summary();
+        if prev_teammates > 0
+            && (after_teammates < prev_teammates || after_perks < prev_perks)
+        {
+            self.pending_rows = backup_rows;
+            self.slots = backup_slots;
+            self.last_tab_read_complete = backup_complete;
+            self.unresolved_rows = backup_unresolved;
+            self.status = backup_status;
+            self.is_demo = backup_is_demo;
+            return false;
+        }
+        if changed {
+            self.status = format!(
+                "SWF ({from_nick}): синхронизировано {after_perks} перков для {after_teammates} тиммейтов"
+            );
+        } else if !self.any_assigned() && !self.pending_rows.is_empty() {
+            self.status = format!(
+                "SWF ({from_nick}): получены перки — ожидаю портреты на HUD"
+            );
+        }
+        changed || (!backup_rows.is_empty() != !self.pending_rows.is_empty())
     }
 
     pub(super) fn assign_pending_rows(&mut self) -> bool {
@@ -784,7 +970,7 @@ impl TeammatePerksState {
             owner.is_none() && row.tiles.iter().any(Option::is_some)
         });
         if !self.unresolved_rows
-            && self.pending_rows.len() == 3
+            && matches!(self.pending_rows.len(), 3 | 4)
             && self.pending_rows.iter().all(|row| row.tiles.iter().any(Option::is_some))
         {
             self.last_tab_read_complete = true;
