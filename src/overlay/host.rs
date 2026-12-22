@@ -24,7 +24,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use super::dcomp::{DirtyRect, LayerState, UnifiedDCompHost, GAMEPLAY_Z_ORDER};
+use super::dcomp::{
+    plan_monitor_canvas, take_display_changed, DirtyRect, LayerState, UnifiedDCompHost,
+    GAMEPLAY_Z_ORDER,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OverlayId {
@@ -652,61 +655,130 @@ fn run_overlay_thread(
             let any_gameplay_edit = GAMEPLAY_Z_ORDER
                 .iter()
                 .any(|id| layers.get(id).is_some_and(|l| l.edit_mode));
+            let display_changed = take_display_changed();
             let mut use_unified_now = !any_gameplay_edit && unified_dcomp.is_some();
 
-            if use_unified_now && (!updated_gameplay_ids.is_empty() || !prev_using_unified) {
-                let force_full = !prev_using_unified;
-                let sync_res = if let Some(ref mut u) = unified_dcomp {
-                    if let Err(err) = u.set_exclude_capture(gameplay_excl) {
-                        if let Ok(mut state) = last_error.lock() {
-                            *state = Some(format!("Не удалось изменить видимость в записи ({})", err.code()));
+            if use_unified_now
+                && (!updated_gameplay_ids.is_empty() || !prev_using_unified || display_changed)
+            {
+                let plan_opt = plan_monitor_canvas(&layers);
+                if let Some(plan) = plan_opt {
+                    let mut force_full = !prev_using_unified || display_changed;
+                    // On Optimus / AMD Hybrid laptops & multi-GPU desktops, ensure the DComp device
+                    // lives on the exact GPU scanning out the target gaming monitor!
+                    if let Some(ref mut u) = unified_dcomp {
+                        if display_changed {
+                            u.invalidate_monitor_cache();
+                        }
+                        if !u.matches_monitor_adapter(plan.monitor) {
+                            crate::log_step("Overlay host: monitor GPU changed, migrating DirectComposition device");
+                            unified_dcomp = None;
+                            optical.register_unified_hwnd(0);
+                            if let Ok(migrated) = UnifiedDCompHost::create_for_monitor(Some(plan.monitor)) {
+                                optical.register_unified_hwnd(migrated.hwnd().0 as isize);
+                                unified_dcomp = Some(migrated);
+                                force_full = true;
+                            }
                         }
                     }
-                    u.sync_and_present(&layers, &dcomp_changed_rects, force_full)
-                } else {
-                    Err(false)
-                };
 
-                let unified_ok = match sync_res {
-                    Ok(became_visible) => {
-                        if became_visible {
-                            promoted_any = true;
+                    let sync_res = if let Some(ref mut u) = unified_dcomp {
+                        if let Err(err) = u.set_exclude_capture(gameplay_excl) {
+                            if let Ok(mut state) = last_error.lock() {
+                                *state = Some(format!(
+                                    "Не удалось изменить видимость в записи ({})",
+                                    err.code()
+                                ));
+                            }
                         }
-                        true
-                    }
-                    Err(device_lost) => {
-                        crate::log_step(&format!(
-                            "Overlay host: DirectComposition present failed (device_lost={device_lost}), rebuilding"
-                        ));
-                        unified_dcomp = None;
-                        optical.register_unified_hwnd(0);
-                        match UnifiedDCompHost::create() {
-                            Ok(mut rebuilt) => {
-                                optical.register_unified_hwnd(rebuilt.hwnd().0 as isize);
-                                let _ = rebuilt.set_exclude_capture(gameplay_excl);
-                                match rebuilt.sync_and_present(&layers, &[], true) {
-                                    Ok(became_visible) => {
-                                        if became_visible {
-                                            promoted_any = true;
+                        u.sync_and_present(
+                            &layers,
+                            plan.rect,
+                            &plan.dcomp_ids,
+                            &dcomp_changed_rects,
+                            force_full,
+                        )
+                    } else {
+                        Err(false)
+                    };
+
+                    let unified_ok = match sync_res {
+                        Ok(became_visible) => {
+                            if became_visible {
+                                promoted_any = true;
+                            }
+                            true
+                        }
+                        Err(device_lost) => {
+                            crate::log_step(&format!(
+                                "Overlay host: DirectComposition present failed (device_lost={device_lost}), rebuilding"
+                            ));
+                            unified_dcomp = None;
+                            optical.register_unified_hwnd(0);
+                            match UnifiedDCompHost::create_for_monitor(Some(plan.monitor)) {
+                                Ok(mut rebuilt) => {
+                                    optical.register_unified_hwnd(rebuilt.hwnd().0 as isize);
+                                    let _ = rebuilt.set_exclude_capture(gameplay_excl);
+                                    match rebuilt.sync_and_present(
+                                        &layers,
+                                        plan.rect,
+                                        &plan.dcomp_ids,
+                                        &[],
+                                        true,
+                                    ) {
+                                        Ok(became_visible) => {
+                                            if became_visible {
+                                                promoted_any = true;
+                                            }
+                                            unified_dcomp = Some(rebuilt);
+                                            true
                                         }
-                                        unified_dcomp = Some(rebuilt);
-                                        true
-                                    }
-                                    Err(_) => {
-                                        optical.register_unified_hwnd(0);
-                                        false
+                                        Err(_) => {
+                                            optical.register_unified_hwnd(0);
+                                            false
+                                        }
                                     }
                                 }
+                                Err(_) => false,
                             }
-                            Err(_) => false,
                         }
-                    }
-                };
+                    };
 
-                if unified_ok {
-                    if !prev_using_unified {
-                        // Hide legacy gameplay HWNDs & reclaim their GDI DIBs AFTER DComp is visible (0 flicker!).
+                    if unified_ok {
+                        // Hide legacy gameplay HWNDs for overlays hosted inside DComp (and reclaim
+                        // their GDI DIBs) AFTER DComp is visible (0 flicker!), while routing any
+                        // secondary-monitor overflow overlays to dedicated WinSlots so the gaming
+                        // monitor's MPO swapchain NEVER stretches across 2 physical displays!
                         for id in GAMEPLAY_Z_ORDER {
+                            if plan.overflow_ids.contains(&id) {
+                                if let Some(ls) = layers.get(&id) {
+                                    if let Some(slot) = ensure_legacy_slot(
+                                        &mut windows_map,
+                                        id,
+                                        &class_name,
+                                        hinst,
+                                        &optical,
+                                    ) {
+                                        apply_legacy_slot_update(
+                                            slot,
+                                            id,
+                                            ls.visible,
+                                            ls.x,
+                                            ls.y,
+                                            ls.opacity,
+                                            ls.edit_mode,
+                                            ls.exclude_capture,
+                                            ls.pixmap.clone(),
+                                            &ls.surfaces,
+                                            &last_error,
+                                            &optical,
+                                            &mut optical_dirty,
+                                            &mut promoted_any,
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
                             if let Some(slot) = windows_map.get_mut(&id) {
                                 if slot.visible {
                                     let _ = ShowWindow(slot.hwnd, SW_HIDE);
@@ -716,26 +788,53 @@ fn run_overlay_thread(
                                 slot.last_pixmap = None;
                             }
                         }
-                        for id in GAMEPLAY_Z_ORDER {
-                            if let Some(ls) = layers.get(&id) {
-                                if optical.record(id, &ls.surfaces, ls.x, ls.y, ls.visible) {
-                                    optical_dirty = true;
+                        if !prev_using_unified || display_changed {
+                            for id in GAMEPLAY_Z_ORDER {
+                                if !plan.overflow_ids.contains(&id) {
+                                    if let Some(ls) = layers.get(&id) {
+                                        if optical.record(id, &ls.surfaces, ls.x, ls.y, ls.visible) {
+                                            optical_dirty = true;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            for &id in &updated_gameplay_ids {
+                                if !plan.overflow_ids.contains(&id) {
+                                    if let Some(ls) = layers.get(&id) {
+                                        if optical.record(id, &ls.surfaces, ls.x, ls.y, ls.visible) {
+                                            optical_dirty = true;
+                                        }
+                                    }
                                 }
                             }
                         }
+                        prev_using_unified = true;
                     } else {
-                        for &id in &updated_gameplay_ids {
-                            if let Some(ls) = layers.get(&id) {
-                                if optical.record(id, &ls.surfaces, ls.x, ls.y, ls.visible) {
-                                    optical_dirty = true;
-                                }
+                        crate::log_step("Overlay host: falling back to legacy layered windows");
+                        use_unified_now = false;
+                    }
+                } else {
+                    // No visible gameplay overlays at all: hide unified DComp & any overflow WinSlots.
+                    if let Some(ref mut u) = unified_dcomp {
+                        u.hide();
+                    }
+                    for id in GAMEPLAY_Z_ORDER {
+                        if let Some(slot) = windows_map.get_mut(&id) {
+                            if slot.visible {
+                                let _ = ShowWindow(slot.hwnd, SW_HIDE);
+                                slot.visible = false;
                             }
+                            slot.free_dib();
+                            slot.last_pixmap = None;
+                        }
+                    }
+                    for &id in &updated_gameplay_ids {
+                        if optical.record(id, &[], 0, 0, false) {
+                            optical_dirty = true;
                         }
                     }
                     prev_using_unified = true;
-                } else {
-                    crate::log_step("Overlay host: falling back to legacy layered windows");
-                    use_unified_now = false;
                 }
             }
 
