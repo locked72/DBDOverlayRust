@@ -24,6 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
+use super::dcomp::{DirtyRect, LayerState, UnifiedDCompHost, GAMEPLAY_Z_ORDER};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OverlayId {
     Timer,
@@ -166,6 +168,208 @@ impl WinSlot {
     }
 }
 
+#[inline]
+fn is_gameplay_overlay(id: OverlayId) -> bool {
+    id != OverlayId::BloodwebPreview
+}
+
+unsafe fn ensure_legacy_slot<'a>(
+    windows_map: &'a mut HashMap<OverlayId, WinSlot>,
+    id: OverlayId,
+    class_name: &[u16],
+    hinst: HINSTANCE,
+    optical: &crate::optical_host::OpticalHost,
+) -> Option<&'a mut WinSlot> {
+    match windows_map.entry(id) {
+        std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let hwnd = CreateWindowExW(
+                ex,
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(class_name.as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                64,
+                64,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .ok()?;
+            optical.register_hwnd(id, hwnd.0 as isize);
+            if let Some(flags) = OVERLAY_EDIT_FLAGS.get() {
+                if let Ok(mut f) = flags.lock() {
+                    f.insert(hwnd.0 as isize, (id, false));
+                }
+            }
+            Some(e.insert(WinSlot {
+                hwnd,
+                visible: false,
+                edit_mode: false,
+                exclude_capture: false,
+                x: 0,
+                y: 0,
+                w: 64,
+                h: 64,
+                last_opacity: 0,
+                last_pixmap: None,
+                cached_dib: None,
+            }))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn apply_legacy_slot_update(
+    slot: &mut WinSlot,
+    id: OverlayId,
+    visible: bool,
+    eff_x: i32,
+    eff_y: i32,
+    opacity: u8,
+    edit_mode: bool,
+    exclude_from_capture: bool,
+    pixmap: Option<Arc<Pixmap>>,
+    surfaces: &[crate::glass_scene::Surface],
+    last_error: &Arc<Mutex<Option<String>>>,
+    optical: &crate::optical_host::OpticalHost,
+    optical_dirty: &mut bool,
+    promoted_any: &mut bool,
+) {
+    if slot.edit_mode != edit_mode {
+        slot.edit_mode = edit_mode;
+        let mut ex = GetWindowLongPtrW(slot.hwnd, GWL_EXSTYLE);
+        if edit_mode {
+            ex &= !(WS_EX_TRANSPARENT.0 as isize);
+        } else {
+            ex |= WS_EX_TRANSPARENT.0 as isize;
+        }
+        SetWindowLongPtrW(slot.hwnd, GWL_EXSTYLE, ex);
+        let _ = SetWindowPos(
+            slot.hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        if let Some(flags) = OVERLAY_EDIT_FLAGS.get() {
+            if let Ok(mut f) = flags.lock() {
+                f.insert(slot.hwnd.0 as isize, (id, edit_mode));
+            }
+        }
+    }
+
+    if slot.exclude_capture != exclude_from_capture {
+        let aff = if exclude_from_capture { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+        match SetWindowDisplayAffinity(slot.hwnd, aff) {
+            Ok(()) => slot.exclude_capture = exclude_from_capture,
+            Err(err) if id != OverlayId::BloodwebPreview => {
+                if let Ok(mut state) = last_error.lock() {
+                    *state = Some(format!("Не удалось изменить видимость в записи ({})", err.code()));
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    if !visible {
+        if slot.visible {
+            let _ = ShowWindow(slot.hwnd, SW_HIDE);
+            slot.visible = false;
+        }
+        // Reclaim large GDI DIB / RGBA buffers (e.g. 8-33 MB BloodwebPreview / Map) on hide.
+        if slot
+            .cached_dib
+            .as_ref()
+            .is_some_and(|d| (d.width() as i64) * (d.height() as i64) >= 256 * 256)
+        {
+            slot.free_dib();
+            slot.last_pixmap = None;
+        }
+        if optical.record(id, &[], 0, 0, false) {
+            *optical_dirty = true;
+        }
+        return;
+    }
+
+    if let Some(pm) = pixmap {
+        let nw = pm.width() as i32;
+        let nh = pm.height() as i32;
+        let pixels_same = slot
+            .cached_dib
+            .as_ref()
+            .is_some_and(|d| d.width() == nw && d.height() == nh)
+            && slot
+                .last_pixmap
+                .as_ref()
+                .is_some_and(|prev| Arc::ptr_eq(prev, &pm) || prev.data() == pm.data());
+        let unchanged = slot.visible
+            && pixels_same
+            && slot.x == eff_x
+            && slot.y == eff_y
+            && slot.w == nw
+            && slot.h == nh
+            && slot.last_opacity == opacity;
+        if !unchanged {
+            if slot.visible && pixels_same && slot.last_opacity == opacity {
+                // Position-only move: SetWindowPos avoids UpdateLayeredWindow overhead.
+                let _ = SetWindowPos(
+                    slot.hwnd,
+                    HWND::default(),
+                    eff_x,
+                    eff_y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            } else if let Err(err) = push_pixmap_to_layered_window(
+                slot,
+                &pm,
+                eff_x,
+                eff_y,
+                opacity,
+                !pixels_same,
+            ) {
+                if let Ok(mut state) = last_error.lock() {
+                    *state = Some(format!("Ошибка отрисовки оверлея ({})", err.code()));
+                }
+                return;
+            }
+            slot.x = eff_x;
+            slot.y = eff_y;
+            slot.w = nw;
+            slot.h = nh;
+            slot.last_opacity = opacity;
+            slot.last_pixmap = Some(pm);
+        }
+    }
+
+    if !slot.visible {
+        let _ = ShowWindow(slot.hwnd, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(
+            slot.hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        slot.visible = true;
+        *promoted_any = true;
+    }
+    // Record optical glass surfaces AFTER the layered window is actually drawn & shown,
+    // so the glass plane NEVER flashes on screen 1 frame before the overlay text/icons!
+    if optical.record(id, surfaces, eff_x, eff_y, true) {
+        *optical_dirty = true;
+    }
+}
+
 unsafe extern "system" fn overlay_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -299,47 +503,23 @@ fn run_overlay_thread(
             OverlayId::BloodwebPreview,
             OverlayId::SwfParty,
         ];
+        // Legacy per-window layered slots are created lazily on demand (Edit Mode, BloodwebPreview,
+        // or fallback if DirectComposition is unavailable) so normal gameplay owns ONLY ONE overlay HWND!
         let mut windows_map: HashMap<OverlayId, WinSlot> = HashMap::new();
-        for id in all_ids {
-            let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-            if let Ok(hwnd) = CreateWindowExW(
-                ex,
-                PCWSTR(class_name.as_ptr()),
-                PCWSTR(class_name.as_ptr()),
-                WS_POPUP,
-                0,
-                0,
-                64,
-                64,
-                None,
-                None,
-                hinst,
-                None,
-            ) {
-                optical.register_hwnd(id, hwnd.0 as isize);
-                if let Some(flags) = OVERLAY_EDIT_FLAGS.get() {
-                    if let Ok(mut f) = flags.lock() {
-                        f.insert(hwnd.0 as isize, (id, false));
-                    }
-                }
-                windows_map.insert(
-                    id,
-                    WinSlot {
-                        hwnd,
-                        visible: false,
-                        edit_mode: false,
-                        exclude_capture: false,
-                        x: 0,
-                        y: 0,
-                        w: 64,
-                        h: 64,
-                        last_opacity: 0,
-                        last_pixmap: None,
-                        cached_dib: None,
-                    },
-                );
+        let mut unified_dcomp: Option<UnifiedDCompHost> = match UnifiedDCompHost::create() {
+            Ok(u) => {
+                optical.register_unified_hwnd(u.hwnd().0 as isize);
+                crate::log_step("Overlay host: unified DirectComposition compositor active (1 MPO plane)");
+                Some(u)
             }
-        }
+            Err(err) => {
+                crate::log_step(&format!("Overlay host: DirectComposition unavailable ({err}), using layered fallback"));
+                None
+            }
+        };
+        let mut layers: HashMap<OverlayId, LayerState> = HashMap::with_capacity(GAMEPLAY_Z_ORDER.len());
+        let mut gameplay_excl = false;
+        let mut prev_using_unified = unified_dcomp.is_some();
 
         let mut last_z_pulse = Instant::now();
         let mut steady_z_clean = false;
@@ -362,159 +542,258 @@ fn run_overlay_thread(
 
             let mut promoted_any = false;
             let mut optical_dirty = false;
+            let mut dcomp_changed_rects: Vec<DirtyRect> = Vec::new();
+            let mut updated_gameplay_ids: Vec<OverlayId> = Vec::new();
+
             for upd in updates {
-                if let Some(slot) = windows_map.get_mut(&upd.id) {
-                    if slot.edit_mode != upd.edit_mode {
-                        slot.edit_mode = upd.edit_mode;
-                        let mut ex = GetWindowLongPtrW(slot.hwnd, GWL_EXSTYLE);
-                        if upd.edit_mode {
-                            ex &= !(WS_EX_TRANSPARENT.0 as isize);
-                        } else {
-                            ex |= WS_EX_TRANSPARENT.0 as isize;
-                        }
-                        SetWindowLongPtrW(slot.hwnd, GWL_EXSTYLE, ex);
-                        let _ = SetWindowPos(
-                            slot.hwnd,
-                            None,
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                        );
-                        if let Some(flags) = OVERLAY_EDIT_FLAGS.get() {
-                            if let Ok(mut f) = flags.lock() {
-                                f.insert(slot.hwnd.0 as isize, (upd.id, upd.edit_mode));
-                            }
-                        }
-                    }
+                // Sync real HWND coordinates after an Edit Mode drag so edge-clamping back
+                // to the pre-drag position is NEVER skipped as `unchanged`!
+                let actual_pos = OVERLAY_ACTUAL_POS
+                    .get()
+                    .and_then(|m| m.lock().ok())
+                    .and_then(|mut m| m.remove(&upd.id));
+                if let (Some(pos), Some(slot)) = (actual_pos, windows_map.get_mut(&upd.id)) {
+                    slot.x = pos.0;
+                    slot.y = pos.1;
+                }
+                // Prevent post-drag snap-back flicker: if the user just dragged this window and
+                // the engine hasn't consumed `moved` yet, honor the freshly dropped (x, y)!
+                let (eff_x, eff_y) = OVERLAY_MOVED_CB
+                    .get()
+                    .and_then(|m| m.lock().ok())
+                    .and_then(|m| m.get(&upd.id).copied())
+                    .unwrap_or((upd.x, upd.y));
 
-                    if slot.exclude_capture != upd.exclude_from_capture {
-                        let aff = if upd.exclude_from_capture { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
-                        match SetWindowDisplayAffinity(slot.hwnd, aff) {
-                            Ok(()) => slot.exclude_capture = upd.exclude_from_capture,
-                            Err(err) if upd.id != OverlayId::BloodwebPreview => {
-                                if let Ok(mut state) = last_error.lock() {
-                                    *state = Some(format!("Не удалось изменить видимость в записи ({})", err.code()));
-                                }
-                            }
-                            Err(_) => {}
-                        }
-                    }
-
-                    // Sync real HWND coordinates after an Edit Mode drag so edge-clamping back
-                    // to the pre-drag position is NEVER skipped as `unchanged`!
-                    if let Some(actual_pos) = OVERLAY_ACTUAL_POS
-                        .get()
-                        .and_then(|m| m.lock().ok())
-                        .and_then(|mut m| m.remove(&upd.id))
-                    {
-                        slot.x = actual_pos.0;
-                        slot.y = actual_pos.1;
-                    }
-
-                    if !upd.visible {
-                        if slot.visible {
-                            let _ = ShowWindow(slot.hwnd, SW_HIDE);
-                            slot.visible = false;
-                        }
-                        // Reclaim large GDI DIB / RGBA buffers (e.g. 8-33 MB BloodwebPreview / Map) on hide.
-                        if slot
-                            .cached_dib
-                            .as_ref()
-                            .is_some_and(|d| (d.width() as i64) * (d.height() as i64) >= 256 * 256)
-                        {
-                            slot.free_dib();
-                            slot.last_pixmap = None;
-                        }
-                        if optical.record(upd.id, &[], 0, 0, false) {
-                            optical_dirty = true;
-                        }
-                        continue;
-                    }
-
-                    // Prevent post-drag snap-back flicker: if the user just dragged this window and
-                    // the engine hasn't consumed `moved` yet, honor the freshly dropped (x, y)!
-                    let (eff_x, eff_y) = OVERLAY_MOVED_CB
-                        .get()
-                        .and_then(|m| m.lock().ok())
-                        .and_then(|m| m.get(&upd.id).copied())
-                        .unwrap_or((upd.x, upd.y));
-
-                    if let Some(pm) = upd.pixmap {
-                        let nw = pm.width() as i32;
-                        let nh = pm.height() as i32;
-                        let pixels_same = slot
-                            .cached_dib
-                            .as_ref()
-                            .is_some_and(|d| d.width() == nw && d.height() == nh)
-                            && slot.last_pixmap.as_ref().is_some_and(|prev| {
-                                Arc::ptr_eq(prev, &pm) || prev.data() == pm.data()
-                            });
-                        let unchanged = slot.visible
-                            && pixels_same
-                            && slot.x == eff_x
-                            && slot.y == eff_y
-                            && slot.w == nw
-                            && slot.h == nh
-                            && slot.last_opacity == upd.opacity;
-                        if !unchanged {
-                            if slot.visible && pixels_same && slot.last_opacity == upd.opacity {
-                                // Position-only move: SetWindowPos avoids UpdateLayeredWindow overhead.
-                                let _ = SetWindowPos(
-                                    slot.hwnd,
-                                    HWND::default(),
-                                    eff_x,
-                                    eff_y,
-                                    0,
-                                    0,
-                                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                                );
-                            } else if let Err(err) = push_pixmap_to_layered_window(
+                if !is_gameplay_overlay(upd.id) {
+                    // BloodwebPreview stays isolated on its own capture-excluded Lobby slot.
+                    if upd.visible || windows_map.contains_key(&upd.id) {
+                        if let Some(slot) = ensure_legacy_slot(&mut windows_map, upd.id, &class_name, hinst, &optical) {
+                            apply_legacy_slot_update(
                                 slot,
-                                &pm,
+                                upd.id,
+                                upd.visible,
                                 eff_x,
                                 eff_y,
                                 upd.opacity,
-                                !pixels_same,
-                            ) {
-                                if let Ok(mut state) = last_error.lock() {
-                                    *state = Some(format!("Ошибка отрисовки оверлея ({})", err.code()));
-                                }
-                                continue;
-                            }
-                            slot.x = eff_x;
-                            slot.y = eff_y;
-                            slot.w = nw;
-                            slot.h = nh;
-                            slot.last_opacity = upd.opacity;
-                            slot.last_pixmap = Some(pm);
+                                upd.edit_mode,
+                                upd.exclude_from_capture,
+                                upd.pixmap,
+                                &upd.surfaces,
+                                &last_error,
+                                &optical,
+                                &mut optical_dirty,
+                                &mut promoted_any,
+                            );
                         }
-                    }
-
-                    if !slot.visible {
-                        let _ = ShowWindow(slot.hwnd, SW_SHOWNOACTIVATE);
-                        let _ = SetWindowPos(
-                            slot.hwnd,
-                            HWND_TOPMOST,
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                        );
-                        slot.visible = true;
-                        promoted_any = true;
-                    }
-                    // Record optical glass surfaces AFTER the layered window is actually drawn & shown,
-                    // so the glass plane NEVER flashes on screen 1 frame before the overlay text/icons!
-                    if optical.record(upd.id, &upd.surfaces, eff_x, eff_y, true) {
+                    } else if optical.record(upd.id, &[], 0, 0, false) {
                         optical_dirty = true;
                     }
+                    continue;
+                }
+
+                gameplay_excl = upd.exclude_from_capture;
+                updated_gameplay_ids.push(upd.id);
+                let entry = layers.entry(upd.id).or_default();
+                let old_rect = entry.screen_rect();
+                entry.edit_mode = upd.edit_mode;
+                entry.exclude_capture = upd.exclude_from_capture;
+
+                if !upd.visible {
+                    if entry.visible || entry.pixmap.is_some() {
+                        if let Some(r) = old_rect {
+                            dcomp_changed_rects.push(r);
+                        }
+                        entry.visible = false;
+                        entry.w = 0;
+                        entry.h = 0;
+                        entry.pixmap = None;
+                    }
+                    entry.surfaces.clear();
+                } else {
+                    let next_pm = upd.pixmap.or_else(|| entry.pixmap.clone());
+                    let pixels_same = match (&entry.pixmap, &next_pm) {
+                        (Some(a), Some(b)) => {
+                            Arc::ptr_eq(a, b)
+                                || (a.width() == b.width()
+                                    && a.height() == b.height()
+                                    && a.data() == b.data())
+                        }
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    let nw = next_pm.as_ref().map_or(0, |p| p.width() as i32);
+                    let nh = next_pm.as_ref().map_or(0, |p| p.height() as i32);
+                    let visual_changed = !entry.visible
+                        || !pixels_same
+                        || entry.x != eff_x
+                        || entry.y != eff_y
+                        || entry.w != nw
+                        || entry.h != nh
+                        || entry.opacity != upd.opacity;
+                    if visual_changed {
+                        if let Some(r) = old_rect {
+                            dcomp_changed_rects.push(r);
+                        }
+                        entry.visible = true;
+                        entry.x = eff_x;
+                        entry.y = eff_y;
+                        entry.w = nw;
+                        entry.h = nh;
+                        entry.opacity = upd.opacity;
+                        entry.pixmap = next_pm;
+                        if let Some(r) = entry.screen_rect() {
+                            dcomp_changed_rects.push(r);
+                        }
+                    }
+                    entry.surfaces = upd.surfaces;
                 }
             }
 
-            let any_visible = windows_map.values().any(|s| s.visible);
+            let any_gameplay_edit = GAMEPLAY_Z_ORDER
+                .iter()
+                .any(|id| layers.get(id).is_some_and(|l| l.edit_mode));
+            let mut use_unified_now = !any_gameplay_edit && unified_dcomp.is_some();
+
+            if use_unified_now && (!updated_gameplay_ids.is_empty() || !prev_using_unified) {
+                let force_full = !prev_using_unified;
+                let sync_res = if let Some(ref mut u) = unified_dcomp {
+                    if let Err(err) = u.set_exclude_capture(gameplay_excl) {
+                        if let Ok(mut state) = last_error.lock() {
+                            *state = Some(format!("Не удалось изменить видимость в записи ({})", err.code()));
+                        }
+                    }
+                    u.sync_and_present(&layers, &dcomp_changed_rects, force_full)
+                } else {
+                    Err(false)
+                };
+
+                let unified_ok = match sync_res {
+                    Ok(became_visible) => {
+                        if became_visible {
+                            promoted_any = true;
+                        }
+                        true
+                    }
+                    Err(device_lost) => {
+                        crate::log_step(&format!(
+                            "Overlay host: DirectComposition present failed (device_lost={device_lost}), rebuilding"
+                        ));
+                        unified_dcomp = None;
+                        optical.register_unified_hwnd(0);
+                        match UnifiedDCompHost::create() {
+                            Ok(mut rebuilt) => {
+                                optical.register_unified_hwnd(rebuilt.hwnd().0 as isize);
+                                let _ = rebuilt.set_exclude_capture(gameplay_excl);
+                                match rebuilt.sync_and_present(&layers, &[], true) {
+                                    Ok(became_visible) => {
+                                        if became_visible {
+                                            promoted_any = true;
+                                        }
+                                        unified_dcomp = Some(rebuilt);
+                                        true
+                                    }
+                                    Err(_) => {
+                                        optical.register_unified_hwnd(0);
+                                        false
+                                    }
+                                }
+                            }
+                            Err(_) => false,
+                        }
+                    }
+                };
+
+                if unified_ok {
+                    if !prev_using_unified {
+                        // Hide legacy gameplay HWNDs & reclaim their GDI DIBs AFTER DComp is visible (0 flicker!).
+                        for id in GAMEPLAY_Z_ORDER {
+                            if let Some(slot) = windows_map.get_mut(&id) {
+                                if slot.visible {
+                                    let _ = ShowWindow(slot.hwnd, SW_HIDE);
+                                    slot.visible = false;
+                                }
+                                slot.free_dib();
+                                slot.last_pixmap = None;
+                            }
+                        }
+                        for id in GAMEPLAY_Z_ORDER {
+                            if let Some(ls) = layers.get(&id) {
+                                if optical.record(id, &ls.surfaces, ls.x, ls.y, ls.visible) {
+                                    optical_dirty = true;
+                                }
+                            }
+                        }
+                    } else {
+                        for &id in &updated_gameplay_ids {
+                            if let Some(ls) = layers.get(&id) {
+                                if optical.record(id, &ls.surfaces, ls.x, ls.y, ls.visible) {
+                                    optical_dirty = true;
+                                }
+                            }
+                        }
+                    }
+                    prev_using_unified = true;
+                } else {
+                    crate::log_step("Overlay host: falling back to legacy layered windows");
+                    use_unified_now = false;
+                }
+            }
+
+            if !use_unified_now && (!updated_gameplay_ids.is_empty() || prev_using_unified) {
+                let ids_to_sync: Vec<OverlayId> = if prev_using_unified {
+                    GAMEPLAY_Z_ORDER.to_vec()
+                } else {
+                    updated_gameplay_ids
+                };
+                for id in ids_to_sync {
+                    if let Some(ls) = layers.get(&id) {
+                        if ls.visible || windows_map.contains_key(&id) {
+                            if let Some(slot) =
+                                ensure_legacy_slot(&mut windows_map, id, &class_name, hinst, &optical)
+                            {
+                                apply_legacy_slot_update(
+                                    slot,
+                                    id,
+                                    ls.visible,
+                                    ls.x,
+                                    ls.y,
+                                    ls.opacity,
+                                    ls.edit_mode,
+                                    ls.exclude_capture,
+                                    ls.pixmap.clone(),
+                                    &ls.surfaces,
+                                    &last_error,
+                                    &optical,
+                                    &mut optical_dirty,
+                                    &mut promoted_any,
+                                );
+                            }
+                        } else if optical.record(id, &[], 0, 0, false) {
+                            optical_dirty = true;
+                        }
+                    }
+                }
+                if prev_using_unified {
+                    if let Some(ref mut u) = unified_dcomp {
+                        u.hide();
+                    }
+                    prev_using_unified = false;
+                }
+            }
+
+            let mut active_hwnds: Vec<HWND> = Vec::with_capacity(11);
+            if let Some(ref u) = unified_dcomp {
+                if u.is_visible() {
+                    active_hwnds.push(u.hwnd());
+                }
+            }
+            for slot in windows_map.values() {
+                if slot.visible {
+                    active_hwnds.push(slot.hwnd);
+                }
+            }
+
+            let any_visible = !active_hwnds.is_empty();
             let cur_fg = GetForegroundWindow();
             let fg_switched = !cur_fg.0.is_null() && cur_fg != last_fg;
             if !cur_fg.0.is_null() {
@@ -526,20 +805,21 @@ fn run_overlay_thread(
 
             // Re-assert HWND_TOPMOST ONLY when an overlay genuinely lost WS_EX_TOPMOST / visibility,
             // or when the foreground app (e.g. ReShade/DX12 swapchain) or optical plane actually slipped
-            // ABOVE any of our visible overlays! Once verified steady with unchanged foreground,
-            // relax the 256-window walk from 1.5s to 4.0s to eliminate periodic Win32 jitter in-match.
+            // ABOVE any of our visible overlays! With unified DirectComposition, `active_hwnds.len() == 1`
+            // so the steady walk terminates on Window #1 (O(1)) every 5.0s.
             let z_pulse_interval = if steady_z_clean {
-                Duration::from_millis(4000)
+                Duration::from_millis(5000)
             } else {
                 Duration::from_millis(1500)
             };
             if any_visible && (fg_switched || last_z_pulse.elapsed() >= z_pulse_interval) {
                 last_z_pulse = Instant::now();
-                let visible_count = windows_map.values().filter(|s| s.visible).count();
+                let visible_count = active_hwnds.len();
                 let plane_raw = optical.plane_hwnd();
                 let plane_hwnd = HWND(plane_raw as *mut _);
                 let cur_fg_is_ours = cur_fg.0.is_null()
                     || cur_fg == plane_hwnd
+                    || unified_dcomp.as_ref().is_some_and(|u| u.hwnd() == cur_fg)
                     || windows_map.values().any(|s| s.hwnd == cur_fg);
                 let plane_visible = plane_raw != 0 && IsWindowVisible(plane_hwnd).as_bool();
                 if fg_switched && plane_raw != 0 {
@@ -548,20 +828,18 @@ fn run_overlay_thread(
                     optical_dirty = true;
                 }
                 let mut need_promote = false;
-                for slot in windows_map.values() {
-                    if slot.visible {
-                        let lost_topmost = (GetWindowLongPtrW(slot.hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) == 0;
-                        if lost_topmost || !IsWindowVisible(slot.hwnd).as_bool() {
-                            need_promote = true;
-                            break;
-                        }
+                for &hwnd in &active_hwnds {
+                    let lost_topmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) == 0;
+                    if lost_topmost || !IsWindowVisible(hwnd).as_bool() {
+                        need_promote = true;
+                        break;
                     }
                 }
                 if !need_promote {
                     let mut seen_ours = 0usize;
                     if let Ok(mut cur) = GetTopWindow(None) {
                         for _ in 0..256 {
-                            if windows_map.values().any(|s| s.visible && s.hwnd == cur) {
+                            if active_hwnds.contains(&cur) {
                                 seen_ours += 1;
                                 if seen_ours >= visible_count && (!plane_visible || cur_fg_is_ours) {
                                     break;
@@ -593,6 +871,23 @@ fn run_overlay_thread(
                     }
                 }
                 if need_promote {
+                    if let Some(ref u) = unified_dcomp {
+                        if u.is_visible() {
+                            if !IsWindowVisible(u.hwnd()).as_bool() {
+                                let _ = ShowWindow(u.hwnd(), SW_SHOWNOACTIVATE);
+                            }
+                            let _ = SetWindowPos(
+                                u.hwnd(),
+                                HWND_TOPMOST,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
+                            );
+                            promoted_any = true;
+                        }
+                    }
                     for id in all_ids {
                         if let Some(slot) = windows_map.get(&id) {
                             if slot.visible {
@@ -618,10 +913,13 @@ fn run_overlay_thread(
                 }
             }
 
-            let all_visible_excluded = windows_map
-                .values()
-                .filter(|slot| slot.visible)
-                .all(|slot| slot.exclude_capture);
+            let all_visible_excluded = unified_dcomp
+                .as_ref()
+                .is_none_or(|u| !u.is_visible() || u.is_excluded())
+                && windows_map
+                    .values()
+                    .filter(|slot| slot.visible)
+                    .all(|slot| slot.exclude_capture);
             optical.set_overlays_excluded_confirmed(all_visible_excluded);
 
             if promoted_any || optical_dirty {
@@ -644,9 +942,12 @@ fn run_overlay_thread(
         }
 
         #[allow(unreachable_code)]
-        for slot in windows_map.values_mut() {
-            slot.free_dib();
-            let _ = DestroyWindow(slot.hwnd);
+        {
+            drop(unified_dcomp);
+            for slot in windows_map.values_mut() {
+                slot.free_dib();
+                let _ = DestroyWindow(slot.hwnd);
+            }
         }
     }
 }

@@ -17,7 +17,7 @@ impl EngineState {
             let cur_1v1 = timer_running.then(|| s.timer.elapsed().max(0.0).floor() as u64);
             let need_timer_tick = timer_running
                 && if s.cfg.timer_show_ms {
-                    self.last_timer_push.elapsed() >= Duration::from_millis(50)
+                    self.last_timer_push.elapsed() >= Duration::from_millis(75)
                 } else {
                     cur_1v1 != self.last_1v1_sec
                 };
@@ -25,7 +25,7 @@ impl EngineState {
             let cur_pablo = pablo_running.then(|| s.chase_timer.current_sec().max(0.0).floor() as u64);
             let need_pablo_tick = pablo_running
                 && if s.cfg.timer_show_ms {
-                    self.last_chase_timer_push.elapsed() >= Duration::from_millis(50)
+                    self.last_chase_timer_push.elapsed() >= Duration::from_millis(75)
                 } else {
                     cur_pablo != self.last_pablo_sec
                 };

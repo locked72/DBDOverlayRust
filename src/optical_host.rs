@@ -51,6 +51,9 @@ pub struct OpticalHost {
     shapes_gen: AtomicU64,
     shapes_count: AtomicUsize,
     overlay_hwnds: Mutex<BTreeMap<OverlayId, isize>>,
+    /// Single unified DirectComposition gameplay overlay HWND (when active, replaces the 9
+    /// separate layered HWNDs so hardware MPO planes never overflow).
+    unified_hwnd: AtomicIsize,
     /// HWNDs that Windows.Graphics.Capture could not capture (e.g. elevated/protected windows),
     /// skipped temporarily until expiry so optics fall back cleanly without retrying in a loop.
     uncapturable: Mutex<BTreeMap<isize, Instant>>,
@@ -179,6 +182,10 @@ impl OpticalHost {
         }
     }
 
+    pub fn register_unified_hwnd(&self, hwnd: isize) {
+        self.unified_hwnd.store(hwnd, Ordering::Release);
+    }
+
     pub fn plane_hwnd(&self) -> isize {
         self.handle.load(Ordering::Acquire)
     }
@@ -259,6 +266,13 @@ impl OpticalHost {
             let hwnds = self.overlay_hwnds.lock_or_recover();
             let mut out = Vec::new();
             let mut visible_hwnds = Vec::new();
+            let unified_raw = self.unified_hwnd.load(Ordering::Acquire);
+            if unified_raw != 0 {
+                let uhwnd = HWND(unified_raw as *mut _);
+                if unsafe { IsWindowVisible(uhwnd).as_bool() } {
+                    visible_hwnds.push(uhwnd);
+                }
+            }
             for &raw in hwnds.values() {
                 let hwnd = HWND(raw as *mut _);
                 if !hwnd.0.is_null() && unsafe { IsWindowVisible(hwnd).as_bool() } {

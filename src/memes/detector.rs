@@ -181,6 +181,7 @@ pub struct ChaseDetector {
     active_horn_frames: u8,
     unmatched_frames: u8,
     hud_miss_streak: u8,
+    early_horn_hint: bool,
     steady_horns: Option<(Instant, Instant)>,
     last_horn_frame: Option<Instant>,
     pub status: String,
@@ -230,6 +231,7 @@ impl ChaseDetector {
             active_horn_frames: 0,
             unmatched_frames: 0,
             hud_miss_streak: 0,
+            early_horn_hint: false,
             steady_horns: None,
             last_horn_frame: None,
             status,
@@ -244,9 +246,27 @@ impl ChaseDetector {
 
     pub fn wants_fast_poll(&self) -> bool {
         self.in_chase
+            || self.early_horn_hint
             || self.active_horn_frames > 0
             || self.steady_horns.is_some()
             || !self.moving_hits.is_empty()
+    }
+
+    /// Clears transient chase-onset buildup without stopping an already-active chase or wiping
+    /// confirmed health (called when post-match / menu / lobby UI or sustained HUD absence is seen).
+    pub fn clear_pending_start(&mut self) {
+        if self.in_chase {
+            return;
+        }
+        self.early_horn_hint = false;
+        self.steady_horns = None;
+        self.last_continuing_at = None;
+        self.first_horns_at = None;
+        self.moving_hits.clear();
+        self.active_horn_frames = 0;
+        self.unmatched_frames = 0;
+        self.prev_was_obsession = false;
+        self.clear_horn_history();
     }
 
     /// Returns `true` if the detector holds any active chase or transient horn state worth resetting.
@@ -327,6 +347,7 @@ impl ChaseDetector {
         self.active_horn_frames = 0;
         self.unmatched_frames = 0;
         self.hud_miss_streak = 0;
+        self.early_horn_hint = false;
         self.steady_horns = None;
         self.last_horn_frame = None;
         self.clear_horn_history();
@@ -661,6 +682,7 @@ impl ChaseDetector {
                 self.active_horn_frames = 0;
                 self.unmatched_frames = 0;
                 self.hud_miss_streak = 0;
+                self.early_horn_hint = false;
             }
             self.set_status_str("Жду кадр игры");
             if self.in_chase && self.last_chase_evidence.is_some_and(|at| now.saturating_duration_since(at) >= Self::HORN_LOSS_TIMEOUT) {
@@ -672,10 +694,12 @@ impl ChaseDetector {
         let res_k = frame.ui_ref_scale();
         let hud_s = (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15);
         let horns = self.sample_own_horns_internal(frame, hud_scale_pct, res_k * hud_s);
-        // A strong, aligned pair at the local survivor's slot (or continuing horns mid-chase) is itself HUD evidence.
-        // The generic HUD check looks for nicknames and can miss muted or obscured text.
+        // When `hud_visible == false` and we are NOT already in a chase, require very strong
+        // symmetric aligned claws (`>= 0.56`) before overriding HUD visibility. This prevents
+        // post-match tally animations, sacrifice/escape camera glow, or lobby UI from starting
+        // a false chase while preserving muted-HUD chase detection (`>= 0.58`) and mid-chase hysteresis.
         let own_hud_visible = hud_visible || horns.is_some_and(|(left, right, aligned, aligned_cont, _, _, _)| {
-            (aligned && (left.min(right) >= 0.42 || (left.min(right) >= 0.34 && left.max(right) >= 0.54)))
+            (aligned && left.min(right) >= 0.56)
                 || (self.in_chase && aligned_cont && left.max(right) >= 0.44 && left.min(right) >= 0.22)
         });
         let strong_geometry = horns.is_some_and(|(left, right, aligned, _, _, _, _)| {
@@ -789,6 +813,7 @@ impl ChaseDetector {
                 self.moving_hits.clear();
                 self.active_horn_frames = 0;
                 self.unmatched_frames = 0;
+                self.early_horn_hint = false;
             }
             let since = *self.hud_hidden_since.get_or_insert(now);
             let horns_timed_out = self.in_chase
@@ -883,13 +908,14 @@ impl ChaseDetector {
                     motion_frac = ch as f32 / act as f32;
                 }
             }
-            // Lagged ~120..360ms motion check rescues slow sinusoidal claw sweeps at 65ms fast polling.
-            // Scan newest-to-oldest across all frames in [120, 360]ms and skip idle pre-chase frames
-            // (`pact == 0`) so an older idle frame NEVER blinds onset rescue!
+            // Lagged ~95..380ms motion check rescues slow sinusoidal claw sweeps at 60ms fast polling
+            // right from Frame 2 (previously 120ms missed 100..119ms spans by milliseconds!).
+            // Scan newest-to-oldest and skip idle pre-chase frames (`pact == 0`) so an older idle
+            // frame NEVER blinds onset rescue!
             if recent_prev {
                 for (t, lagged) in self.horn_history.iter().rev() {
                     let dt = now.saturating_duration_since(*t);
-                    if dt < Duration::from_millis(120) || dt > Duration::from_millis(360) {
+                    if dt < Duration::from_millis(95) || dt > Duration::from_millis(380) {
                         continue;
                     }
                     let (ch, act, pact) = diff_against(lagged);
@@ -928,6 +954,9 @@ impl ChaseDetector {
 
             let own_min_sc = left_sc.min(right_sc);
             let own_max_sc = left_sc.max(right_sc);
+            // Accelerate to fast 60ms polling on the very first fade-in hint of aligned claws so
+            // full-opacity onset frames land immediately instead of waiting on the calm interval!
+            self.early_horn_hint = !unavailable && aligned && own_min_sc >= 0.24 && own_max_sc >= 0.36;
             let horns_visible = !unavailable
                 && aligned
                 && (own_min_sc >= 0.41 || (own_min_sc >= 0.39 && left_sc + right_sc >= 0.84));
@@ -948,9 +977,12 @@ impl ChaseDetector {
                 && right_curr > 128
                 && left_curr < MAX_HORN_BOX_CLUTTER
                 && right_curr < MAX_HORN_BOX_CLUTTER;
+            // Clear bilateral claws (`>= 0.45`) accept smooth sinusoidal motion down to `0.095`
+            // (well above static Obsession's `~0.00-0.04`), while weaker single-side candidates keep `0.11`.
+            let min_start_motion = if horns_visible && own_min_sc >= 0.45 { 0.095 } else { 0.11 };
             let horns_moving = start_horns_visible
                 && both_frames_have_horns
-                && motion_frac >= 0.11
+                && motion_frac >= min_start_motion
                 && motion_frac < 0.985;
             let continuing_moving = horns_continuing
                 && both_frames_have_horns

@@ -1356,3 +1356,115 @@ use super::timer::{ChaseBreakdown, ChaseEvent, ChaseResult, ChaseTimerState};
             }
         }
     }
+
+    #[test]
+    fn post_match_no_hud_mid_score_artifacts_never_false_start_and_early_hint_accelerates_poll() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let templates = ["left", "right"].map(|side| {
+            image::open(root.join(format!("assets/ui/hud/chase_horn_{side}.png")))
+                .unwrap()
+                .to_luma8()
+        });
+        let make_claws = |div: u8, shift: i32, partial_rows: Option<u32>| -> Frame {
+            let mut frame = Frame::from_bgra(500, 1080, vec![96u8; 500 * 1080 * 4]);
+            let raw = frame.bgra_mut();
+            let y0 = (REF_PORTRAIT_Y[0] as i32 - 72 + ChaseDetector::HORN_Y) as usize;
+            for ((i, tpl), base_x) in templates.iter().enumerate().zip(ChaseDetector::HORN_X) {
+                let x0 = (56 + base_x + if i == 0 { -shift } else { shift }) as usize;
+                for (tx, ty, px) in tpl.enumerate_pixels() {
+                    if partial_rows.is_some_and(|max_y| ty >= max_y) {
+                        continue;
+                    }
+                    let off = ((y0 + ty as usize) * 500 + (x0 + tx as usize)) * 4;
+                    let v = 98u8.saturating_add(px[0] / div);
+                    raw[off..off + 3].fill(v);
+                    raw[off + 3] = 255;
+                }
+            }
+            frame
+        };
+
+        // 1. Mid-score white UI/post-match clutter (`~0.44..0.52` NCC) with `hud_visible == false`
+        //    MUST NEVER spoof `own_hud_visible` to start a fake post-match chase!
+        let mut probe = ChaseDetector::load(root);
+        let mid_frame_a = make_claws(7, 0, Some(30));
+        let mid_frame_b = make_claws(7, 4, Some(30));
+        let (ls, rs, aligned, _, _, _) = probe.sample_own_horns(&mid_frame_a, 100, 1.0).unwrap();
+        assert!(
+            aligned && ls.min(rs) >= 0.40 && ls.min(rs) < 0.56,
+            "expected mid-score artifact in [0.40, 0.56), got L={ls:.2} R={rs:.2} aligned={aligned}"
+        );
+        let mut det = ChaseDetector::load(root);
+        let t0 = Instant::now();
+        for step in 0..8u64 {
+            let f = if step % 2 == 0 { &mid_frame_a } else { &mid_frame_b };
+            let (ev, diag) = det.update_with_health(
+                f,
+                100,
+                false,
+                SurvivorHudStatus::Other,
+                t0 + Duration::from_millis(step * 65),
+            );
+            assert_eq!(ev, ChaseEvent::None, "post-match no-HUD artifact false-started chase: {diag:?}");
+        }
+        assert!(!det.in_chase);
+
+        // 2. Early fade-in hint triggers `wants_fast_poll()` BEFORE full claws arrive, AND
+        //    `clear_pending_start()` wipes pending buildup cleanly without disturbing idle state.
+        let mut fade_in = Frame::from_bgra(500, 1080, vec![96u8; 500 * 1080 * 4]);
+        {
+            let raw = fade_in.bgra_mut();
+            let y0 = (REF_PORTRAIT_Y[0] as i32 - 72 + ChaseDetector::HORN_Y) as usize;
+            for (tpl, base_x) in templates.iter().zip(ChaseDetector::HORN_X) {
+                let x0 = (56 + base_x) as usize;
+                for (tx, ty, px) in tpl.enumerate_pixels() {
+                    if (tx * 7 + ty * 13) % 9 >= 2 {
+                        continue;
+                    }
+                    let off = ((y0 + ty as usize) * 500 + (x0 + tx as usize)) * 4;
+                    let v = 98u8.saturating_add(px[0] / 7);
+                    raw[off..off + 3].fill(v);
+                    raw[off + 3] = 255;
+                }
+            }
+        }
+        let (fl, fr, f_aligned, _, _, _) = probe.sample_own_horns(&fade_in, 100, 1.0).unwrap();
+        assert!(
+            f_aligned && fl.min(fr) >= 0.24 && fl.max(fr) >= 0.36 && fl.min(fr) < 0.41,
+            "expected fade-in score in [0.24, 0.41) with max>=0.36, got L={fl:.2} R={fr:.2} aligned={f_aligned}"
+        );
+        let mut fast_det = ChaseDetector::load(root);
+        assert!(!fast_det.wants_fast_poll());
+        let (ev, _) = fast_det.update_with_health(&fade_in, 100, true, SurvivorHudStatus::Other, t0);
+        assert_eq!(ev, ChaseEvent::None);
+        assert!(
+            fast_det.wants_fast_poll(),
+            "early fade-in claws must immediately accelerate polling from calm to 60ms"
+        );
+        fast_det.clear_pending_start();
+        assert!(!fast_det.wants_fast_poll());
+
+        // 3. Smooth 60ms onset (lagged 95..380ms window catches Frame 2 at 120ms cleanly!).
+        let full_a = make_claws(4, 0, None);
+        let full_b = make_claws(4, 2, None);
+        let full_c = make_claws(4, 4, None);
+        assert_eq!(
+            fast_det.update_with_health(&full_a, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(100)).0,
+            ChaseEvent::None
+        );
+        assert_eq!(
+            fast_det.update_with_health(&full_b, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(160)).0,
+            ChaseEvent::None
+        );
+        let (ev_start, diag_start) = fast_det.update_with_health(
+            &full_c,
+            100,
+            true,
+            SurvivorHudStatus::Other,
+            t0 + Duration::from_millis(220),
+        );
+        assert_eq!(ev_start, ChaseEvent::Started, "smooth 60ms chase onset must start at 120ms: {diag_start:?}");
+        // `clear_pending_start()` must NOT stop an already-active chase.
+        fast_det.clear_pending_start();
+        assert!(fast_det.in_chase);
+    }

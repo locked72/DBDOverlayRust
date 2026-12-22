@@ -102,11 +102,10 @@ impl EngineState {
             }
         }
 
-        // Adaptive Pablo polling: 65ms (15.4 Hz) whenever a chase is active or any horn hint
-        // appeared, relaxing to 105ms (~9.5 Hz) during calm walking/repairing (~40% fewer DXGI
-        // submits & GPU copies while still switching to 65ms on the very first horn frame!).
+        // Adaptive Pablo polling: 60ms (~16.7 Hz) whenever a chase is active or any early claw
+        // fade-in hint appeared, relaxing to 80ms (12.5 Hz) during calm walking/repairing.
         let hud_interval = if tick.fast_chase_scan && !tick.in_lobby_idle {
-            if tick.chase_hot { 65 } else { 105 }
+            if tick.chase_hot { 60 } else { 80 }
         } else {
             240
         };
@@ -511,29 +510,40 @@ impl EngineState {
                     if fresh_pablo_frame {
                         self.last_pablo_frame_at = Some(frame.captured_at);
                     }
-                    let empty = Frame::empty();
-                    let pablo_frame = if fresh_pablo_frame { &frame } else { &empty };
                     let sample_at = if fresh_pablo_frame { frame.captured_at } else { frame_at };
-                    let (chase_ev, chase_diag) = s.chase_detector.update_with_health(
-                        pablo_frame,
-                        hud_scale,
-                        pablo_hud_visible,
-                        slot0_status,
-                        sample_at,
-                    );
-                    let log_on = s.cfg.diag_log_enabled;
-                    let epoch = s.match_state.epoch;
-                    s.diag_log.record_pablo_throttled(log_on, frame_at, epoch, chase_diag);
-                    match chase_ev {
-                        ChaseEvent::Started => {
-                            s.flush_pending_pablo_clear_for_new_match();
-                            let started_at = s.chase_detector.chase_started_at.unwrap_or(frame_at);
-                            s.overlays_dirty |= s.chase_timer.on_chase_started_at(started_at);
+                    let block_start = menu_esc_bar
+                        || (!pablo_hud_visible
+                            && s.match_state.hud_absent_for(Duration::from_millis(850), sample_at));
+                    if !s.chase_detector.in_chase && block_start {
+                        s.chase_detector.clear_pending_start();
+                    } else {
+                        let empty = Frame::empty();
+                        let pablo_frame = if fresh_pablo_frame && !menu_esc_bar {
+                            &frame
+                        } else {
+                            &empty
+                        };
+                        let (chase_ev, chase_diag) = s.chase_detector.update_with_health(
+                            pablo_frame,
+                            hud_scale,
+                            pablo_hud_visible,
+                            slot0_status,
+                            sample_at,
+                        );
+                        let log_on = s.cfg.diag_log_enabled;
+                        let epoch = s.match_state.epoch;
+                        s.diag_log.record_pablo_throttled(log_on, frame_at, epoch, chase_diag);
+                        match chase_ev {
+                            ChaseEvent::Started => {
+                                s.flush_pending_pablo_clear_for_new_match();
+                                let started_at = s.chase_detector.chase_started_at.unwrap_or(frame_at);
+                                s.overlays_dirty |= s.chase_timer.on_chase_started_at(started_at);
+                            }
+                            ChaseEvent::Ended(result) => {
+                                s.overlays_dirty |= s.chase_timer.on_chase_ended_after(result);
+                            }
+                            ChaseEvent::None => {}
                         }
-                        ChaseEvent::Ended(result) => {
-                            s.overlays_dirty |= s.chase_timer.on_chase_ended_after(result);
-                        }
-                        ChaseEvent::None => {}
                     }
                 }
                 return None;
@@ -847,9 +857,17 @@ impl EngineState {
                         // prevents Lobby/campfire pixels from polluting `hud_portraits`, triggering Lobby cleanup
                         // epoch storms, and breaking first-Tab portrait matching!
                         if hud_vis && !s.match_state.is_confirmed_lobby() {
+                            let tp_copy_interval = if s.tp.has_match_perks()
+                                && !s.tp.has_unresolved_ambiguous_rows()
+                            {
+                                Duration::from_millis(1500)
+                            } else {
+                                Duration::from_millis(350)
+                            };
                             if !s.tp.all_teammates_assigned()
                                 && frame.captured_at.elapsed() <= Duration::from_millis(300)
-                                && (s.latest_tp_hud.is_none() || self.last_tp_hud_copy.elapsed() >= Duration::from_millis(350))
+                                && (s.latest_tp_hud.is_none()
+                                    || self.last_tp_hud_copy.elapsed() >= tp_copy_interval)
                             {
                                 let rev = s.tab_revision();
                                 let h_scale = vp.ui_ref_scale()
@@ -892,11 +910,17 @@ impl EngineState {
                                     }
                                 }
                             }
-                            // Throttle pre-Tab portrait caching to 400ms once portraits are already warm
-                            // (zero slowdown once Tab is pressed or portraits are warming up!).
-                            let portrait_scan_due = s.tp.has_match_perks()
+                            // Throttle portrait caching once portraits are warm: 500ms after all
+                            // teammates are already matched (or 400ms pre-Tab), instant while matching!
+                            let portrait_scan_due = (s.tp.has_match_perks()
+                                && !s.tp.all_teammates_assigned())
                                 || !s.tp.has_warm_hud_portraits()
-                                || self.last_tp_portrait_scan.elapsed() >= Duration::from_millis(400);
+                                || self.last_tp_portrait_scan.elapsed()
+                                    >= Duration::from_millis(if s.tp.all_teammates_assigned() {
+                                        500
+                                    } else {
+                                        400
+                                    });
                             let tp_portrait_changed = if portrait_scan_due {
                                 self.last_tp_portrait_scan = Instant::now();
                                 s.tp.update_hud_portraits(&frame, hud_scale, occluded)
@@ -973,7 +997,7 @@ impl EngineState {
                         }
                     }
 
-                    self.prev_hud_visible = hud_vis;
+                    self.prev_hud_visible = hud_vis || one_surv_hud_for_1v1;
                     self.prev_1v1_match_hud = strict_match_hud && !lobby_play_bar;
                 }
                 if tick.fast_chase_scan && !frame.is_valid() {
@@ -995,29 +1019,43 @@ impl EngineState {
                     if fresh_pablo_frame {
                         self.last_pablo_frame_at = Some(frame.captured_at);
                     }
-                    let empty = Frame::empty();
-                    let pablo_frame = if fresh_pablo_frame { &frame } else { &empty };
                     let sample_at = if fresh_pablo_frame { frame.captured_at } else { frame_at };
-                    let (chase_ev, chase_diag) = s.chase_detector.update_with_health(
-                        pablo_frame,
-                        hud_scale,
-                        hud_vis,
-                        statuses[0],
-                        sample_at,
-                    );
-                    let log_on = s.cfg.diag_log_enabled;
-                    let epoch = s.match_state.epoch;
-                    s.diag_log.record_pablo_throttled(log_on, frame_at, epoch, chase_diag);
-                    match chase_ev {
-                        ChaseEvent::Started => {
-                            s.flush_pending_pablo_clear_for_new_match();
-                            let started_at = s.chase_detector.chase_started_at.unwrap_or(frame_at);
-                            s.overlays_dirty |= s.chase_timer.on_chase_started_at(started_at);
+                    let pablo_hud_vis = (hud_vis || one_surv_hud_for_1v1) && !menu_or_lobby;
+                    // Never feed post-match Tally/Lobby/Menu screens OR frames after sustained
+                    // HUD absence (escape/sacrifice camera) into a fresh chase start!
+                    let block_start = menu_or_lobby
+                        || (!pablo_hud_vis
+                            && s.match_state.hud_absent_for(Duration::from_millis(850), sample_at));
+                    if !s.chase_detector.in_chase && block_start {
+                        s.chase_detector.clear_pending_start();
+                    } else {
+                        let empty = Frame::empty();
+                        let pablo_frame = if fresh_pablo_frame && !menu_or_lobby {
+                            &frame
+                        } else {
+                            &empty
+                        };
+                        let (chase_ev, chase_diag) = s.chase_detector.update_with_health(
+                            pablo_frame,
+                            hud_scale,
+                            pablo_hud_vis,
+                            statuses[0],
+                            sample_at,
+                        );
+                        let log_on = s.cfg.diag_log_enabled;
+                        let epoch = s.match_state.epoch;
+                        s.diag_log.record_pablo_throttled(log_on, frame_at, epoch, chase_diag);
+                        match chase_ev {
+                            ChaseEvent::Started => {
+                                s.flush_pending_pablo_clear_for_new_match();
+                                let started_at = s.chase_detector.chase_started_at.unwrap_or(frame_at);
+                                s.overlays_dirty |= s.chase_timer.on_chase_started_at(started_at);
+                            }
+                            ChaseEvent::Ended(result) => {
+                                s.overlays_dirty |= s.chase_timer.on_chase_ended_after(result);
+                            }
+                            ChaseEvent::None => {}
                         }
-                        ChaseEvent::Ended(result) => {
-                            s.overlays_dirty |= s.chase_timer.on_chase_ended_after(result);
-                        }
-                        ChaseEvent::None => {}
                     }
                 }
             }
