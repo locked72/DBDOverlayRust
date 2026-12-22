@@ -594,9 +594,17 @@ impl SharedRuntime {
             || pablo_pending
             || self.hex.is_active();
         match self.match_state.enter_lobby(at, reason, has_artifacts) {
-            LobbyTransition::AlreadyInLobby | LobbyTransition::EnteredQuietly => false,
+            LobbyTransition::AlreadyInLobby => false,
+            LobbyTransition::EnteredQuietly => {
+                // Mark any leftover previous-match map as stale for SWF sync so entering Lobby
+                // with `map_auto_hide_endgame == false` never re-broadcasts Match 1's map while
+                // still allowing Match 2 (even on the exact same map!) to broadcast cleanly.
+                self.map_from_startup = true;
+                false
+            }
             LobbyTransition::CleanedUp { persist_map_hide } => {
                 let ended_at = Instant::now();
+                self.map_from_startup = true;
                 if hide_map {
                     self.match_state.hidden_by_endgame_at = Some(at);
                     self.cfg.map_hidden = true;
@@ -1084,7 +1092,9 @@ pub(in crate::ui) fn select_map_creator(shared: &Arc<RwLock<SharedRuntime>>, s: 
     let entry = s.map_catalog.find_same_map_for_creator(&s.cfg.map_last_key, &creator).cloned();
     s.cfg.map_creator = creator;
     if let Some(entry) = entry {
+        let was_startup = s.map_from_startup;
         request_map(shared, s, entry);
+        s.map_from_startup = was_startup;
     } else {
         s.map_requests.invalidate();
         s.loaded_map = None;

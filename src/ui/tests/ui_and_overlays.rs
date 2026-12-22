@@ -1279,6 +1279,141 @@ fn swf_hex_mutual_cleanse_breaks_deadlock_between_two_local_detectors() {
 }
 
 #[test]
+fn swf_early_lobby_exit_releases_hex_and_inbound_intro_map_does_not_echo() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let make_runtime = || {
+        let mut cfg = Config::default();
+        cfg.pablo_hex_tracker = true;
+        cfg.swf_sync_hex = true;
+        cfg.map.enabled = true;
+        cfg.swf_sync_map = true;
+        cfg.map_creator = "Hens333".into();
+        cfg.map_auto_show_on_detect = true;
+        let mut rt = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+        rt.match_state.phase = crate::match_state::MatchPhase::InMatch {
+            entered_at: Instant::now(),
+            hud_kind: crate::match_state::MatchHudKind::StrongFourSurv,
+            recent_gap: None,
+        };
+        Arc::new(RwLock::new(rt))
+    };
+    let a = make_runtime();
+    let b = make_runtime();
+    let ctx = egui::Context::default();
+    let mut tr_a = crate::ui::engine::SwfSyncTracker::default();
+    let mut tr_b = crate::ui::engine::SwfSyncTracker::default();
+
+    let port = {
+        let mut s = a.write_or_recover();
+        let _ = s
+            .swf
+            .start_direct_host("127.0.0.1", "127.0.0.1", 0, "Alice".into(), Some("HEX002".into()))
+            .unwrap();
+        s.swf.snapshot().host_port
+    };
+    b.write_or_recover()
+        .swf
+        .join_direct("127.0.0.1".into(), port, "HEX002".into(), "Bob".into());
+    let t_wait = Instant::now();
+    while t_wait.elapsed() < Duration::from_secs(3) {
+        if b.read_or_recover().swf.is_connected()
+            && a.read_or_recover().swf.snapshot().members.len() == 2
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    tr_a.tick(&a, &ctx);
+    tr_b.tick(&b, &ctx);
+
+    // 1. Both Alice and Bob detect Ruin locally -> Bob dies and returns to Lobby -> Alice later
+    //    cleanses Ruin -> Alice MUST clear completely (zero zombie Bob entry!).
+    let t0 = Instant::now();
+    let ruin_page = vec![vec![
+        crate::vision::OcrLine { text: "CURSED".into(), bounds: (10.0, 10.0, 120.0, 32.0) },
+        crate::vision::OcrLine { text: "HEX: RUIN".into(), bounds: (10.0, 36.0, 180.0, 60.0) },
+    ]];
+    assert!(a.write_or_recover().hex.observe_positioned(t0, HexSignal::Present, Some(&ruin_page)));
+    assert!(b.write_or_recover().hex.observe_positioned(t0, HexSignal::Present, Some(&ruin_page)));
+    tr_a.tick(&a, &ctx);
+    tr_b.tick(&b, &ctx);
+    std::thread::sleep(Duration::from_millis(80));
+    tr_a.tick(&a, &ctx);
+    tr_b.tick(&b, &ctx);
+
+    // Bob exits to Lobby while Alice is still in match.
+    assert!(b.write_or_recover().cleanup_for_lobby_or_endgame(t0 + Duration::from_secs(2), "lobby"));
+    tr_b.tick(&b, &ctx);
+    std::thread::sleep(Duration::from_millis(80));
+    tr_a.tick(&a, &ctx);
+    assert!(a.read_or_recover().hex.is_active(), "Alice keeps her own active local Ruin when Bob dies");
+
+    // Alice cleanses Ruin -> clears cleanly without waiting on dead Bob!
+    for i in 1..=10u64 {
+        let ts = t0 + Duration::from_secs(3) + Duration::from_millis(i * 420);
+        let _ = a.write_or_recover().hex.observe_positioned(ts, HexSignal::AbsentWithHud, Some(&[]));
+    }
+    tr_a.tick(&a, &ctx);
+    assert!(!a.read_or_recover().hex.is_active(), "Alice must not keep a zombie Ruin from dead Bob");
+
+    // 2. Inbound SWF Map that triggers `confirm_new_map_intro` on Bob must NOT echo back to Alice!
+    {
+        let mut s = b.write_or_recover();
+        let entry = s
+            .map_catalog
+            .entries
+            .iter()
+            .find(|e| e.creator == "Hens333" && e.name_en == "Nostromo Wreckage")
+            .unwrap()
+            .clone();
+        s.cfg.map_hidden = true;
+        s.cfg.map_auto_hidden = true;
+        s.loaded_map = Some(LoadedMapImage {
+            file_path: entry.file_path,
+            creator: entry.creator,
+            title: entry.name_en,
+            md5: entry.md5,
+            picture: image::RgbaImage::new(16, 16).into(),
+        });
+        s.match_state.phase = crate::match_state::MatchPhase::Unknown;
+        s.match_state.map_read_for_match = false;
+        s.ds.trigger_manual(0);
+    }
+    tr_b.tick(&b, &ctx);
+    let alice_rx_before = a.read_or_recover().swf.snapshot().rx_count;
+    a.read_or_recover().swf.publish_map(crate::swf::SwfMapWire {
+        name_en: "Nostromo Wreckage".into(),
+        name_ru: String::new(),
+        realm: "Dvarka Deepwood".into(),
+        file_path: String::new(),
+        unavailable_name: None,
+        sent_ms: 0,
+    });
+    let t_map = Instant::now();
+    while t_map.elapsed() < Duration::from_secs(2) {
+        tr_b.tick(&b, &ctx);
+        if !b.read_or_recover().cfg.map_hidden {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(!b.read_or_recover().cfg.map_hidden, "Bob must apply and unhide Alice's map");
+    tr_b.tick(&b, &ctx);
+    std::thread::sleep(Duration::from_millis(80));
+    let echoed = a
+        .read_or_recover()
+        .swf
+        .poll_inbound()
+        .iter()
+        .any(|ev| matches!(ev, crate::swf::SwfInboundEvent::Map { .. }));
+    assert!(!echoed, "Bob must NOT echo Alice's map back after confirm_new_map_intro");
+    assert_eq!(a.read_or_recover().swf.snapshot().rx_count, alice_rx_before);
+
+    b.write_or_recover().swf.leave();
+    a.write_or_recover().swf.leave();
+}
+
+#[test]
 #[ignore = "renders visual UI previews when UI_PREVIEW_DIR is set"]
 fn render_visual_redesign_previews() {
     let out_dir = PathBuf::from(

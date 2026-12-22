@@ -71,6 +71,125 @@ fn base64_and_rfc6455_sha1_test_vector_match_spec() {
 
 #[test]
 fn e2ee_mqtt_cloud_room_syncs_two_clients_and_clears_presence_on_leave() {
+    with_loopback_broker(|port| {
+        let mut alice = SwfManager::new();
+        alice.join_cloud_endpoint(
+            "127.0.0.1",
+            port,
+            false,
+            "K7M9P2".into(),
+            "Alice".into(),
+            true,
+        );
+        assert!(wait_until(Duration::from_secs(3), || alice.is_connected()));
+
+        let mut bob = SwfManager::new();
+        bob.join_cloud_endpoint(
+            "127.0.0.1",
+            port,
+            false,
+            "K7M9P2".into(),
+            "Bob".into(),
+            false,
+        );
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                bob.is_connected()
+                    && alice.snapshot().members.len() == 2
+                    && bob.snapshot().members.len() == 2
+            }),
+            "Alice and Bob see each other via E2EE MQTT presence"
+        );
+
+        // Alice publishes Map & Chase -> Bob receives decrypted events!
+        alice.publish_map(SwfMapWire {
+            name_en: "Coal Tower".into(),
+            name_ru: "Угольная башня".into(),
+            realm: "The MacMillan Estate".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 1000,
+        });
+        alice.publish_chase(true, 15_000, None);
+
+        let mut bob_got_map = false;
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                for ev in bob.poll_inbound() {
+                    if let SwfInboundEvent::Map { data, .. } = ev {
+                        if data.name_en == "Coal Tower" {
+                            bob_got_map = true;
+                        }
+                    }
+                }
+                bob_got_map && bob.any_in_chase()
+            }),
+            "Bob received Alice's E2EE Map and Chase over MQTT"
+        );
+
+        // Bob leaves -> Alice's roster drops back to 1 member cleanly!
+        bob.leave();
+        assert!(
+            wait_until(Duration::from_secs(3), || alice.snapshot().members.len()
+                == 1),
+            "Alice saw Bob leave immediately via cleared retained presence"
+        );
+
+        alice.leave();
+    });
+}
+
+#[test]
+fn audit_cloud_snapshot_after_host_leaves() {
+    with_loopback_broker(|port| {
+        let join = |nick: &str, host: bool| {
+            let mut peer = SwfManager::new();
+            peer.join_cloud_endpoint("127.0.0.1", port, false, "K7M9P2".into(), nick.into(), host);
+            assert!(wait_until(Duration::from_secs(3), || peer.is_connected()));
+            peer
+        };
+        let mut alice = join("Alice", true);
+        let before = alice.snapshot().tx_count;
+        alice.publish_map(SwfMapWire {
+            name_en: "Coal Tower".into(),
+            name_ru: String::new(),
+            realm: "The MacMillan Estate".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 0,
+        });
+        assert!(wait_until(Duration::from_secs(3), || alice
+            .snapshot()
+            .tx_count
+            > before));
+        let got_snapshot = |peer: &SwfManager| {
+            wait_until(Duration::from_secs(3), || {
+                peer.poll_inbound().iter().any(|e| matches!(e, SwfInboundEvent::Map { data, from_snapshot: true, .. } if data.name_en == "Coal Tower"))
+            })
+        };
+        let bob = join("Bob", false);
+        assert!(got_snapshot(&bob), "Bob should receive Alice's snapshot");
+        alice.leave();
+        assert!(wait_until(Duration::from_secs(3), || bob
+            .snapshot()
+            .members
+            .len()
+            == 1));
+        let carol = join("Carol", false);
+        assert!(wait_until(Duration::from_secs(3), || carol
+            .snapshot()
+            .members
+            .len()
+            == 2
+            && bob.snapshot().members.len() == 2));
+        assert!(
+            got_snapshot(&carol),
+            "Carol received no map from the new leader Bob"
+        );
+    });
+}
+
+fn with_loopback_broker(run: impl FnOnce(u16)) {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
@@ -192,55 +311,7 @@ fn e2ee_mqtt_cloud_room_syncs_two_clients_and_clears_presence_on_leave() {
         }
     });
 
-    let mut alice = SwfManager::new();
-    alice.join_cloud_endpoint("127.0.0.1", port, false, "K7M9P2".into(), "Alice".into(), true);
-    assert!(wait_until(Duration::from_secs(3), || alice.is_connected()));
-
-    let mut bob = SwfManager::new();
-    bob.join_cloud_endpoint("127.0.0.1", port, false, "K7M9P2".into(), "Bob".into(), false);
-    assert!(
-        wait_until(Duration::from_secs(3), || {
-            bob.is_connected()
-                && alice.snapshot().members.len() == 2
-                && bob.snapshot().members.len() == 2
-        }),
-        "Alice and Bob see each other via E2EE MQTT presence"
-    );
-
-    // Alice publishes Map & Chase -> Bob receives decrypted events!
-    alice.publish_map(SwfMapWire {
-        name_en: "Coal Tower".into(),
-        name_ru: "Угольная башня".into(),
-        realm: "The MacMillan Estate".into(),
-        file_path: String::new(),
-        unavailable_name: None,
-        sent_ms: 1000,
-    });
-    alice.publish_chase(true, 15_000, None);
-
-    let mut bob_got_map = false;
-    assert!(
-        wait_until(Duration::from_secs(3), || {
-            for ev in bob.poll_inbound() {
-                if let SwfInboundEvent::Map { data, .. } = ev {
-                    if data.name_en == "Coal Tower" {
-                        bob_got_map = true;
-                    }
-                }
-            }
-            bob_got_map && bob.any_in_chase()
-        }),
-        "Bob received Alice's E2EE Map and Chase over MQTT"
-    );
-
-    // Bob leaves -> Alice's roster drops back to 1 member cleanly!
-    bob.leave();
-    assert!(
-        wait_until(Duration::from_secs(3), || alice.snapshot().members.len() == 1),
-        "Alice saw Bob leave immediately via cleared retained presence"
-    );
-
-    alice.leave();
+    run(port);
     broker_stop.store(true, std::sync::atomic::Ordering::Release);
     let _ = broker_thread.join();
 }

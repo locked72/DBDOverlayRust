@@ -143,6 +143,7 @@ pub enum SwfInboundEvent {
         from_snapshot: bool,
     },
     Hex {
+        from_peer_id: String,
         from_nick: String,
         data: SwfHexWire,
         from_snapshot: bool,
@@ -260,6 +261,7 @@ impl SwfManagerState {
         }
         if let Some(hex) = snap.hex {
             self.inbound.push(SwfInboundEvent::Hex {
+                from_peer_id: String::new(),
                 from_nick: "SWF".to_string(),
                 data: hex,
                 from_snapshot: true,
@@ -291,12 +293,117 @@ impl SwfManagerState {
     }
 }
 
+fn hex_wire_names_match(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    match (
+        crate::hex_tracker::canonical_hex_name(a),
+        crate::hex_tracker::canonical_hex_name(b),
+    ) {
+        (Some(ca), Some(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+pub(super) fn recompute_peer_hex_snapshot(
+    peer_hexes: &[(String, Vec<String>)],
+    sent_ms: u64,
+) -> Option<SwfHexWire> {
+    if peer_hexes.is_empty() {
+        return None;
+    }
+    let mut merged: Vec<String> = Vec::new();
+    for (_, list) in peer_hexes {
+        for n in list {
+            if merged.len() < 8 && !merged.iter().any(|m| hex_wire_names_match(m, n)) {
+                merged.push(n.clone());
+            }
+        }
+    }
+    Some(SwfHexWire {
+        active: true,
+        names: merged,
+        sent_ms,
+    })
+}
+
+/// Removes a departed peer from snapshot Hex tracking without touching other peers or `""`.
+pub(super) fn remove_peer_hex_snapshot(
+    peer_hexes: &mut Vec<(String, Vec<String>)>,
+    peer_id: &str,
+    sent_ms: u64,
+) -> Option<SwfHexWire> {
+    if !peer_id.is_empty() {
+        peer_hexes.retain(|(id, _)| id != peer_id);
+    }
+    recompute_peer_hex_snapshot(peer_hexes, sent_ms)
+}
+
+/// Updates per-peer active Hex tracking for room snapshots and returns the merged active snapshot.
+pub(super) fn update_peer_hex_snapshot(
+    peer_hexes: &mut Vec<(String, Vec<String>)>,
+    peer_id: &str,
+    active: bool,
+    names: &[String],
+    sent_ms: u64,
+) -> Option<SwfHexWire> {
+    if active {
+        if !peer_id.is_empty() {
+            // Supersede anonymous welcome-snapshot entries once a live peer owns those Hex names
+            // (or if the snapshot entry was icon-only `[]`) so `""` can never stay orphaned!
+            let mut drop_anon = false;
+            if let Some((_, anon)) = peer_hexes.iter_mut().find(|(id, _)| id.is_empty()) {
+                anon.retain(|n| !names.iter().any(|inc| hex_wire_names_match(n, inc)));
+                if anon.is_empty() {
+                    drop_anon = true;
+                }
+            }
+            if drop_anon {
+                peer_hexes.retain(|(id, _)| !id.is_empty());
+            }
+        }
+        if let Some((_, list)) = peer_hexes.iter_mut().find(|(id, _)| id == peer_id) {
+            if peer_id.is_empty() {
+                for n in names {
+                    if list.len() < 8 && !list.iter().any(|x| hex_wire_names_match(x, n)) {
+                        list.push(n.clone());
+                    }
+                }
+            } else {
+                list.clear();
+                for n in names {
+                    if list.len() < 8 && !list.iter().any(|x| hex_wire_names_match(x, n)) {
+                        list.push(n.clone());
+                    }
+                }
+            }
+        } else if peer_hexes.len() < 8 {
+            let mut list: Vec<String> = Vec::new();
+            for n in names {
+                if list.len() < 8 && !list.iter().any(|x| hex_wire_names_match(x, n)) {
+                    list.push(n.clone());
+                }
+            }
+            peer_hexes.push((peer_id.to_string(), list));
+        }
+    } else {
+        let before = peer_hexes.len();
+        peer_hexes.retain(|(id, _)| id != peer_id);
+        if peer_hexes.len() == before && !peer_id.is_empty() {
+            peer_hexes.retain(|(id, _)| !id.is_empty());
+        }
+    }
+    recompute_peer_hex_snapshot(peer_hexes, sent_ms)
+}
+
 pub struct SwfManager {
     state: Arc<Mutex<SwfManagerState>>,
     stop: Option<Arc<AtomicBool>>,
     out_tx: Option<mpsc::SyncSender<SwfOutboundCmd>>,
     worker: Option<thread::JoinHandle<()>>,
     peer_id: String,
+    session_id: u64,
     local_caps: (bool, bool),
     pub last_event_note: String,
 }
@@ -321,6 +428,7 @@ impl SwfManager {
             out_tx: None,
             worker: None,
             peer_id: String::new(),
+            session_id: 0,
             local_caps: (true, true),
             last_event_note: String::new(),
         }
@@ -338,6 +446,7 @@ impl SwfManager {
         self.out_tx = None;
         let old_worker = self.worker.take();
         self.peer_id.clear();
+        self.session_id = self.session_id.wrapping_add(1);
         self.last_event_note.clear();
         self.state = Arc::new(Mutex::new(SwfManagerState::disconnected()));
         if was_direct_host {
@@ -361,6 +470,7 @@ impl SwfManager {
         }
         self.out_tx = None;
         self.peer_id.clear();
+        self.session_id = self.session_id.wrapping_add(1);
         self.state = Arc::new(Mutex::new(SwfManagerState::disconnected()));
         if let Some(handle) = self.worker.take() {
             let started = Instant::now();
@@ -371,6 +481,10 @@ impl SwfManager {
                 let _ = handle.join();
             }
         }
+    }
+
+    pub fn session_id(&self) -> u64 {
+        self.session_id
     }
 
     pub fn is_connected(&self) -> bool {

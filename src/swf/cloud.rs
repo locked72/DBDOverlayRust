@@ -381,6 +381,7 @@ pub(super) fn spawn_cloud_room(
         let nick_clean = sanitize_nick(&nick);
 
         let mut local_snapshot = SwfRoomSnapshotWire::default();
+        let mut peer_hexes: Vec<(String, Vec<String>)> = Vec::new();
         let mut local_in_chase = false;
         let mut local_chase_ms = 0u64;
         let mut local_chase_updated_at = Instant::now();
@@ -586,6 +587,7 @@ pub(super) fn spawn_cloud_room(
                     match cmd {
                         SwfOutboundCmd::ClearSnapshot => {
                             local_snapshot = SwfRoomSnapshotWire::default();
+                            peer_hexes.clear();
                         }
                         SwfOutboundCmd::UpdateCaps {
                             can_scan_map: cm,
@@ -623,11 +625,13 @@ pub(super) fn spawn_cloud_room(
                                     local_snapshot.map = Some(data.clone());
                                 }
                                 SwfWireMsg::Hex { data, .. } => {
-                                    if data.active {
-                                        local_snapshot.hex = Some(data.clone());
-                                    } else {
-                                        local_snapshot.hex = None;
-                                    }
+                                    local_snapshot.hex = super::update_peer_hex_snapshot(
+                                        &mut peer_hexes,
+                                        &peer_id,
+                                        data.active,
+                                        &data.names,
+                                        data.sent_ms,
+                                    );
                                 }
                                 SwfWireMsg::Perks { data, .. } => {
                                     local_snapshot.perks = Some(data.clone());
@@ -699,6 +703,9 @@ pub(super) fn spawn_cloud_room(
                         id == &peer_id || seen.elapsed() < Duration::from_secs(MEMBER_STALE_SECS)
                     });
                     if roster.len() != before {
+                        peer_hexes.retain(|(id, _)| id.is_empty() || roster.contains_key(id));
+                        local_snapshot.hex =
+                            super::recompute_peer_hex_snapshot(&peer_hexes, now_epoch_ms());
                         push_roster(&roster);
                         crate::ui::notify_ui_repaint_if_visible();
                     }
@@ -738,10 +745,19 @@ pub(super) fn spawn_cloud_room(
                             SwfWireMsg::Hello { member, want_reply }
                                 if member.peer_id != peer_id =>
                             {
+                                let before_stale = roster.len();
                                 roster.retain(|id, (_, seen, _)| {
                                     id == &peer_id
                                         || seen.elapsed() < Duration::from_secs(MEMBER_STALE_SECS)
                                 });
+                                if roster.len() != before_stale {
+                                    peer_hexes
+                                        .retain(|(id, _)| id.is_empty() || roster.contains_key(id));
+                                    local_snapshot.hex = super::recompute_peer_hex_snapshot(
+                                        &peer_hexes,
+                                        now_epoch_ms(),
+                                    );
+                                }
                                 let is_new = !roster.contains_key(&member.peer_id);
                                 if is_new && roster.len() >= MAX_SWF_PEERS {
                                     // Existing 4 peers NEVER abort when a 5th newcomer sends
@@ -850,6 +866,40 @@ pub(super) fn spawn_cloud_room(
                                     .as_deref()
                                     .is_none_or(|t| t == peer_id) =>
                             {
+                                // Mirror received welcome snapshot into `local_snapshot` so if the
+                                // original host leaves and this peer becomes the new snapshot leader,
+                                // later joiners still inherit the active room state!
+                                if let Some(ref map) = snapshot.map {
+                                    local_snapshot.map = Some(map.clone());
+                                }
+                                if let Some(ref hex) = snapshot.hex {
+                                    if hex.active {
+                                        local_snapshot.hex = super::update_peer_hex_snapshot(
+                                            &mut peer_hexes,
+                                            "",
+                                            true,
+                                            &hex.names,
+                                            hex.sent_ms,
+                                        );
+                                    } else {
+                                        peer_hexes.retain(|(id, _)| id == &peer_id);
+                                        local_snapshot.hex = super::recompute_peer_hex_snapshot(
+                                            &peer_hexes,
+                                            now_epoch_ms(),
+                                        );
+                                    }
+                                } else {
+                                    // Authoritative leader snapshot reports no active Hex: drop any
+                                    // stale remote/anonymous Hex cached before reconnect!
+                                    peer_hexes.retain(|(id, _)| id == &peer_id);
+                                    local_snapshot.hex = super::recompute_peer_hex_snapshot(
+                                        &peer_hexes,
+                                        now_epoch_ms(),
+                                    );
+                                }
+                                if let Some(ref perks) = snapshot.perks {
+                                    local_snapshot.perks = Some(perks.clone());
+                                }
                                 let mut st = state.lock_or_recover();
                                 st.rx_count = st.rx_count.saturating_add(1);
                                 st.push_welcome_snapshot(snapshot);
@@ -857,6 +907,11 @@ pub(super) fn spawn_cloud_room(
                                 crate::ui::notify_ui_repaint_if_visible();
                             }
                             SwfWireMsg::Leave { peer_id: from } if from != peer_id => {
+                                local_snapshot.hex = super::remove_peer_hex_snapshot(
+                                    &mut peer_hexes,
+                                    &from,
+                                    now_epoch_ms(),
+                                );
                                 if roster.remove(&from).is_some() {
                                     push_roster(&roster);
                                     crate::ui::notify_ui_repaint_if_visible();
@@ -876,11 +931,18 @@ pub(super) fn spawn_cloud_room(
                                 crate::ui::notify_ui_repaint_if_visible();
                             }
                             SwfWireMsg::Hex { peer_id: from, data } if from != peer_id => {
-                                local_snapshot.hex = data.active.then(|| data.clone());
+                                local_snapshot.hex = super::update_peer_hex_snapshot(
+                                    &mut peer_hexes,
+                                    &from,
+                                    data.active,
+                                    &data.names,
+                                    data.sent_ms,
+                                );
                                 let mut st = state.lock_or_recover();
                                 st.rx_count = st.rx_count.saturating_add(1);
                                 let from_nick = st.nick_for(&from);
                                 st.inbound.push(SwfInboundEvent::Hex {
+                                    from_peer_id: from,
                                     from_nick,
                                     data,
                                     from_snapshot: false,
@@ -935,6 +997,8 @@ pub(super) fn spawn_cloud_room(
             local_in_chase = false;
             local_chase_ms = 0;
             local_last_chase = None;
+            local_snapshot = SwfRoomSnapshotWire::default();
+            peer_hexes.clear();
             if room_full_abort || stop.load(Ordering::Acquire) {
                 break;
             }

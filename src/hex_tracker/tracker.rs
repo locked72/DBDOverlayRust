@@ -20,10 +20,11 @@ pub enum HexSignal {
 #[derive(Default)]
 pub struct HexTracker {
     pub(super) names: Vec<&'static str>,
+    local_names: Vec<&'static str>,
+    remote_hexes: Vec<(String, Vec<&'static str>)>,
     last_notice: Vec<&'static str>,
     active: bool,
     local_active: bool,
-    remote_active: bool,
     seen_icon: bool,
     present_streak: Option<(Instant, Instant, u8)>,
     missing: Option<(Instant, Instant, u8)>,
@@ -47,40 +48,150 @@ impl HexTracker {
         !self.names.is_empty()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn names_snapshot(&self) -> Vec<String> {
         self.names.iter().map(|&n| n.to_string()).collect()
     }
 
-    /// Applies a teammate's SWF Hex update. Tracks remote vs local Hex activation independently so
-    /// neither a remote cleanse wipes a locally confirmed Hex NOR local `AbsentWithHud` wipes a
-    /// remote teammate's personal Hex (e.g. Hex: Plaything / Third Seal)!
-    pub fn apply_remote_hex_state(&mut self, active: bool, names: &[String]) -> bool {
-        if active {
-            let mut changed = !self.active;
-            self.remote_active = true;
-            self.active = true;
+    pub fn local_names_snapshot(&self) -> Vec<String> {
+        if self.local_active {
+            self.local_names.iter().map(|&n| n.to_string()).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn recompute_active_and_names(&mut self) -> bool {
+        let prev_active = self.active;
+        let prev_names = self.names.clone();
+        self.active = self.local_active || !self.remote_hexes.is_empty();
+        let mut union: Vec<&'static str> = Vec::new();
+        if self.local_active {
+            for &n in &self.local_names {
+                if union.len() < 8 && !union.contains(&n) {
+                    union.push(n);
+                }
+            }
+        }
+        for (_, peer_names) in &self.remote_hexes {
+            for &n in peer_names {
+                if union.len() < 8 && !union.contains(&n) {
+                    union.push(n);
+                }
+            }
+        }
+        // Preserve existing display order for still-active Hexes so overlay rows never jump
+        // when ownership transitions between welcome snapshot (""), remote peers, and local HUD.
+        self.names.retain(|n| union.contains(n));
+        for n in union {
+            if self.names.len() < 8 && !self.names.contains(&n) {
+                self.names.push(n);
+            }
+        }
+        self.active != prev_active || self.names != prev_names
+    }
+
+    /// Clears all remote teammate Hex entries (e.g. when leaving/switching SWF rooms) while
+    /// keeping any locally detected Hex intact.
+    pub fn clear_remote_hexes(&mut self) -> bool {
+        if self.remote_hexes.is_empty() {
+            return false;
+        }
+        self.remote_hexes.clear();
+        let changed = self.recompute_active_and_names();
+        if !self.active {
+            self.last_notice.clear();
             self.missing = None;
+        }
+        changed
+    }
+
+    /// Removes a specific departed teammate's remote Hex entry without touching other teammates,
+    /// the welcome snapshot bucket, or locally detected Hexes.
+    pub fn remove_remote_peer(&mut self, peer_id: &str) -> bool {
+        if peer_id.is_empty() {
+            return false;
+        }
+        let before = self.remote_hexes.len();
+        self.remote_hexes.retain(|(id, _)| id != peer_id);
+        if self.remote_hexes.len() == before {
+            return false;
+        }
+        let changed = self.recompute_active_and_names();
+        if !self.active {
+            self.last_notice.clear();
+            self.missing = None;
+        }
+        changed
+    }
+
+    /// Applies a teammate's SWF Hex update scoped by `peer_id`. Tracks local vs per-peer remote
+    /// Hex activation independently so neither one peer's cleanse wipes another peer's active Hex
+    /// (e.g. Bob cleansing Ruin while Carol still has Plaything) NOR local `AbsentWithHud` wipes
+    /// a remote teammate's personal Hex!
+    pub fn apply_remote_hex_state_from(
+        &mut self,
+        peer_id: &str,
+        active: bool,
+        names: &[String],
+    ) -> bool {
+        if active {
+            self.missing = None;
+            let mut canon_names = Vec::new();
             for raw in names {
                 if let Some(canon) = canonical_hex_name(raw) {
-                    if self.names.len() < 8 && !self.names.contains(&canon) {
-                        self.names.push(canon);
-                        changed = true;
+                    if canon_names.len() < 8 && !canon_names.contains(&canon) {
+                        canon_names.push(canon);
                     }
                 }
             }
-            changed
-        } else {
-            self.remote_active = false;
-            if self.active && !self.local_active && !self.seen_icon {
-                self.names.clear();
-                self.last_notice.clear();
-                self.active = false;
-                self.missing = None;
-                true
-            } else {
-                false
+            if !peer_id.is_empty() {
+                // Any names now explicitly owned by a live peer supersede the anonymous welcome
+                // snapshot bucket (`""`), preventing an orphaned `""` entry from staying stuck
+                // when that peer later cleanses!
+                let mut drop_anon = false;
+                if let Some((_, anon)) = self.remote_hexes.iter_mut().find(|(id, _)| id.is_empty()) {
+                    anon.retain(|n| !canon_names.contains(n));
+                    if anon.is_empty() {
+                        drop_anon = true;
+                    }
+                }
+                if drop_anon {
+                    self.remote_hexes.retain(|(id, _)| !id.is_empty());
+                }
             }
+            if let Some((_, existing)) = self.remote_hexes.iter_mut().find(|(id, _)| id == peer_id) {
+                if peer_id.is_empty() {
+                    for c in canon_names {
+                        if existing.len() < 8 && !existing.contains(&c) {
+                            existing.push(c);
+                        }
+                    }
+                } else {
+                    *existing = canon_names;
+                }
+            } else if self.remote_hexes.len() < 8 {
+                self.remote_hexes.push((peer_id.to_string(), canon_names));
+            }
+            self.recompute_active_and_names()
+        } else {
+            let before = self.remote_hexes.len();
+            self.remote_hexes.retain(|(id, _)| id != peer_id);
+            if self.remote_hexes.len() == before && !peer_id.is_empty() {
+                self.remote_hexes.retain(|(id, _)| !id.is_empty());
+            }
+            let changed = self.recompute_active_and_names();
+            if !self.active {
+                self.last_notice.clear();
+                self.missing = None;
+            }
+            changed
         }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn apply_remote_hex_state(&mut self, active: bool, names: &[String]) -> bool {
+        self.apply_remote_hex_state_from("", active, names)
     }
 
     pub fn clear(&mut self) -> bool {
@@ -206,7 +317,6 @@ impl HexTracker {
         }
         self.last_sample = Some(now);
 
-        let mut changed = false;
         let mut fresh_named_notice = false;
         if let Some(notice) = notice {
             for &name in &notice {
@@ -215,12 +325,11 @@ impl HexTracker {
                     fresh_named_notice |= fresh;
                 }
                 if !name.is_empty()
-                    && (fresh || signal == HexSignal::Present || self.active)
-                    && self.names.len() < 8
-                    && !self.names.contains(&name)
+                    && (fresh || signal == HexSignal::Present || self.local_active)
+                    && self.local_names.len() < 8
+                    && !self.local_names.contains(&name)
                 {
-                    self.names.push(name);
-                    changed = true;
+                    self.local_names.push(name);
                 }
             }
             self.last_notice = notice;
@@ -243,8 +352,6 @@ impl HexTracker {
         };
 
         if fresh_named_notice || confirmed_icon {
-            changed |= !self.active;
-            self.active = true;
             self.local_active = true;
             self.missing = None;
             self.seen_icon |= signal == HexSignal::Present;
@@ -253,8 +360,8 @@ impl HexTracker {
             && (self.seen_icon || self.last_notice.is_empty())
         {
             // Confirm the loss of the local Cursed status with consecutive fresh HUD frames.
-            // Only expire `local_active` here — if `remote_active` is still set (e.g. Plaything on
-            // a teammate), keep the remote Hex active until the teammate cleanses or match ends!
+            // Only expire `local_active` here — if remote teammates still hold active Hexes
+            // (e.g. Plaything on a teammate), keep those remote Hexes active until they cleanse!
             let (start, count) = self
                 .missing
                 .filter(|&(_, last, _)| now.saturating_duration_since(last) <= Duration::from_millis(1500))
@@ -267,19 +374,15 @@ impl HexTracker {
             };
             if count >= min_frames && now.saturating_duration_since(start) >= min_dur {
                 self.local_active = false;
+                self.local_names.clear();
+                self.last_notice.clear();
                 self.seen_icon = false;
                 self.missing = None;
-                if !self.remote_active {
-                    self.names.clear();
-                    self.last_notice.clear();
-                    self.active = false;
-                    changed = true;
-                }
             }
         } else {
             self.interrupt_observation();
         }
-        changed
+        self.recompute_active_and_names()
     }
 
     /// Applies delayed multi-language OCR notice lines for an already-observed frame WITHOUT
@@ -291,7 +394,6 @@ impl HexTracker {
         pages: &[Vec<crate::vision::OcrLine>],
     ) -> bool {
         let notice = Self::extract_positioned_notices(signal, pages);
-        let mut changed = false;
         let mut fresh_named_notice = false;
         for &name in &notice {
             let fresh = !self.last_notice.contains(&name);
@@ -299,23 +401,20 @@ impl HexTracker {
                 fresh_named_notice |= fresh;
             }
             if !name.is_empty()
-                && (fresh || signal == HexSignal::Present || self.active)
-                && self.names.len() < 8
-                && !self.names.contains(&name)
+                && (fresh || signal == HexSignal::Present || self.local_active)
+                && self.local_names.len() < 8
+                && !self.local_names.contains(&name)
             {
-                self.names.push(name);
-                changed = true;
+                self.local_names.push(name);
             }
         }
         self.last_notice = notice;
         if fresh_named_notice {
-            changed |= !self.active;
-            self.active = true;
             self.local_active = true;
             self.missing = None;
             self.seen_icon |= signal == HexSignal::Present;
         }
-        changed
+        self.recompute_active_and_names()
     }
 
     /// Merges Stage 2 sub-crop OCR results without clobbering `last_notice` when a targeted crop
@@ -326,7 +425,6 @@ impl HexTracker {
         pages: &[Vec<crate::vision::OcrLine>],
     ) -> bool {
         let notice = Self::extract_positioned_notices(signal, pages);
-        let mut changed = false;
         let mut fresh_named_notice = false;
         for &name in &notice {
             if name.is_empty() {
@@ -334,25 +432,22 @@ impl HexTracker {
             }
             let fresh = !self.last_notice.contains(&name);
             fresh_named_notice |= fresh;
-            if (fresh || signal == HexSignal::Present || self.active)
-                && self.names.len() < 8
-                && !self.names.contains(&name)
+            if (fresh || signal == HexSignal::Present || self.local_active)
+                && self.local_names.len() < 8
+                && !self.local_names.contains(&name)
             {
-                self.names.push(name);
-                changed = true;
+                self.local_names.push(name);
             }
             if fresh {
                 self.last_notice.push(name);
             }
         }
         if fresh_named_notice {
-            changed |= !self.active;
-            self.active = true;
             self.local_active = true;
             self.missing = None;
             self.seen_icon |= signal == HexSignal::Present;
         }
-        changed
+        self.recompute_active_and_names()
     }
 
     #[cfg(test)]

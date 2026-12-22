@@ -889,3 +889,33 @@ fn remote_hex_survives_local_absent_hud_and_clears_on_remote_cleanse() {
     assert!(tracker.apply_remote_hex_state(false, &[]));
     assert!(!tracker.is_active());
 }
+
+#[test]
+fn snapshot_hex_bucket_superseded_by_named_peer_clears_cleanly_and_departed_peer_prunes() {
+    let mut tracker = HexTracker::default();
+    // 1. Late joiner receives icon-only welcome snapshot ("") -> then Alice resolves Ruin -> then Alice cleanses.
+    assert!(tracker.apply_remote_hex_state_from("", true, &[]));
+    assert!(tracker.is_active() && !tracker.has_names());
+    assert!(tracker.apply_remote_hex_state_from("alice", true, &["Ruin".into()]));
+    assert_eq!(tracker.names_snapshot(), vec!["Погибель (Ruin)".to_string()]);
+    assert!(tracker.apply_remote_hex_state_from("alice", false, &[]));
+    assert!(!tracker.is_active(), "anonymous snapshot bucket must not stay orphaned after Alice cleanses");
+
+    // 2. Late joiner receives welcome snapshot with [Ruin, Plaything]; Bob updates [Ruin] and cleanses;
+    //    Plaything stays until Carol cleanses!
+    assert!(tracker.apply_remote_hex_state_from("", true, &["Ruin".into(), "Plaything".into()]));
+    assert!(!tracker.apply_remote_hex_state_from("bob", true, &["Ruin".into()]));
+    assert!(tracker.apply_remote_hex_state_from("bob", false, &[]));
+    assert!(tracker.is_active());
+    assert_eq!(tracker.names_snapshot(), vec!["Plaything".to_string()]);
+    assert!(tracker.apply_remote_hex_state_from("carol", false, &[]));
+    assert!(!tracker.is_active());
+
+    // 3. Departed peer pruning clears only the departed peer while keeping surviving peers intact.
+    assert!(tracker.apply_remote_hex_state_from("bob", true, &["Ruin".into()]));
+    assert!(tracker.apply_remote_hex_state_from("carol", true, &["Plaything".into()]));
+    assert!(tracker.remove_remote_peer("bob"));
+    assert_eq!(tracker.names_snapshot(), vec!["Plaything".to_string()]);
+    assert!(tracker.remove_remote_peer("carol"));
+    assert!(!tracker.is_active());
+}

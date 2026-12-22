@@ -622,6 +622,7 @@ pub(super) fn spawn_relay_client(
                                     st.rx_count = st.rx_count.saturating_add(1);
                                     let from_nick = st.nick_for(&from);
                                     st.inbound.push(SwfInboundEvent::Hex {
+                                        from_peer_id: from,
                                         from_nick,
                                         data,
                                         from_snapshot: false,

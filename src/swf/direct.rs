@@ -86,6 +86,7 @@ struct DirectHostHub {
     host_chase_updated_at: Instant,
     clients: Vec<DirectClientSlot>,
     snapshot: SwfRoomSnapshotWire,
+    peer_hexes: Vec<(String, Vec<String>)>,
 }
 
 impl DirectHostHub {
@@ -121,14 +122,25 @@ impl DirectHostHub {
         });
     }
 
+    fn clear_snapshot(&mut self) {
+        self.snapshot = SwfRoomSnapshotWire::default();
+        self.peer_hexes.clear();
+    }
+
     fn update_snapshot(&mut self, msg: &SwfWireMsg) {
         match msg {
             SwfWireMsg::Map { data, .. } => self.snapshot.map = Some(data.clone()),
-            SwfWireMsg::Hex { data, .. } => {
-                self.snapshot.hex = data.active.then(|| data.clone());
+            SwfWireMsg::Hex { peer_id, data } => {
+                self.snapshot.hex = super::update_peer_hex_snapshot(
+                    &mut self.peer_hexes,
+                    peer_id,
+                    data.active,
+                    &data.names,
+                    data.sent_ms,
+                );
             }
             SwfWireMsg::Perks { data, .. } => self.snapshot.perks = Some(data.clone()),
-            SwfWireMsg::ClearSnapshot { .. } => self.snapshot = SwfRoomSnapshotWire::default(),
+            SwfWireMsg::ClearSnapshot { .. } => self.clear_snapshot(),
             SwfWireMsg::Chase {
                 peer_id,
                 in_chase,
@@ -194,6 +206,7 @@ impl DirectHostHub {
         host_chase_updated_at: Instant::now(),
         clients: Vec::new(),
         snapshot: SwfRoomSnapshotWire::default(),
+        peer_hexes: Vec::new(),
     }));
 
     {
@@ -216,7 +229,7 @@ impl DirectHostHub {
             while !stop_out.load(Ordering::Acquire) {
                 match out_rx.recv_timeout(Duration::from_millis(120)) {
                     Ok(SwfOutboundCmd::ClearSnapshot) => {
-                        hub_out.lock_or_recover().snapshot = SwfRoomSnapshotWire::default();
+                        hub_out.lock_or_recover().clear_snapshot();
                     }
                     Ok(SwfOutboundCmd::UpdateCaps {
                         can_scan_map,
@@ -490,6 +503,7 @@ fn handle_direct_host_client(
                         let mut st = state.lock_or_recover();
                         st.rx_count = st.rx_count.saturating_add(1);
                         st.inbound.push(SwfInboundEvent::Hex {
+                            from_peer_id: peer_id.clone(),
                             from_nick: nick.clone(),
                             data,
                             from_snapshot: false,
@@ -568,7 +582,7 @@ fn handle_direct_host_client(
                         crate::ui::notify_ui_repaint_if_visible();
                     }
                     SwfWireMsg::ClearSnapshot { .. } => {
-                        hub.lock_or_recover().snapshot = SwfRoomSnapshotWire::default();
+                        hub.lock_or_recover().clear_snapshot();
                     }
                     _ => {}
                 }
@@ -600,10 +614,18 @@ fn remove_direct_host_client(
 ) {
     let members = {
         let mut h = hub.lock_or_recover();
+        let departed_id = h
+            .clients
+            .iter()
+            .find(|c| c.conn_id == conn_id)
+            .map(|c| c.member.peer_id.clone());
         let before = h.clients.len();
         h.clients.retain(|c| c.conn_id != conn_id);
         if h.clients.len() == before {
             return;
+        }
+        if let Some(pid) = departed_id {
+            h.snapshot.hex = super::remove_peer_hex_snapshot(&mut h.peer_hexes, &pid, now_epoch_ms());
         }
         let m = h.members_wire();
         h.broadcast_except(None, &SwfWireMsg::Members { members: m.clone() });
@@ -790,6 +812,7 @@ pub(super) fn spawn_direct_client(
                                     st.rx_count = st.rx_count.saturating_add(1);
                                     let from_nick = st.nick_for(&from);
                                     st.inbound.push(SwfInboundEvent::Hex {
+                                        from_peer_id: from,
                                         from_nick,
                                         data,
                                         from_snapshot: false,

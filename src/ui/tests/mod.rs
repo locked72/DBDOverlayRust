@@ -1,3 +1,4 @@
 mod match_lifecycle;
 mod tab_and_perks;
 mod ui_and_overlays;
+mod audit;
