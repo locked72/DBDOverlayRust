@@ -14,7 +14,7 @@ use super::codec::{
     MAX_WIRE_FRAME_BYTES, SWF_PROTOCOL_VERSION,
 };
 use super::direct::sleep_stoppable;
-use super::{SwfConnState, SwfInboundEvent, SwfManagerState};
+use super::{SwfConnState, SwfInboundEvent, SwfManagerState, SwfOutboundCmd};
 
 enum WsTransport {
     Plain(TcpStream),
@@ -423,12 +423,14 @@ pub(super) fn spawn_relay_client(
     room_code: String,
     peer_id: String,
     nick: String,
+    initial_caps: (bool, bool),
     stop: Arc<AtomicBool>,
-    out_rx: mpsc::Receiver<SwfWireMsg>,
+    out_rx: mpsc::Receiver<SwfOutboundCmd>,
     state: Arc<Mutex<SwfManagerState>>,
-) {
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         crate::set_background_thread_priority(false);
+        let (mut can_scan_map, mut can_scan_hex) = initial_caps;
         let parsed_url = match parse_relay_ws_url(&relay_url, &room_code) {
             Ok(u) => u,
             Err(err) => {
@@ -462,6 +464,8 @@ pub(super) fn spawn_relay_client(
                 peer_id: peer_id.clone(),
                 nick: sanitize_nick(&nick),
                 protocol: SWF_PROTOCOL_VERSION,
+                can_scan_map,
+                can_scan_hex,
             };
             if ws.send_json(&join).is_err() {
                 ws.close();
@@ -477,12 +481,29 @@ pub(super) fn spawn_relay_client(
             let mut last_ping_sent: Option<(u64, Instant)> = None;
 
             while !stop.load(Ordering::Acquire) {
-                while let Ok(msg) = out_rx.try_recv() {
-                    if ws.send_json(&msg).is_err() {
-                        welcomed = false;
-                        break;
+                while let Ok(cmd) = out_rx.try_recv() {
+                    match cmd {
+                        SwfOutboundCmd::Send(msg) => {
+                            if ws.send_json(&msg).is_err() {
+                                welcomed = false;
+                                break;
+                            }
+                            state.lock_or_recover().tx_count += 1;
+                        }
+                        SwfOutboundCmd::UpdateCaps {
+                            can_scan_map: m,
+                            can_scan_hex: h,
+                        } => {
+                            can_scan_map = m;
+                            can_scan_hex = h;
+                            let _ = ws.send_json(&SwfWireMsg::Caps {
+                                peer_id: peer_id.clone(),
+                                can_scan_map,
+                                can_scan_hex,
+                            });
+                        }
+                        SwfOutboundCmd::ClearSnapshot => {}
                     }
-                    state.lock_or_recover().tx_count += 1;
                 }
 
                 if welcomed && last_ping.elapsed() >= Duration::from_secs(10) {
@@ -625,7 +646,9 @@ pub(super) fn spawn_relay_client(
                             SwfWireMsg::Join { .. }
                             | SwfWireMsg::SyncReq { .. }
                             | SwfWireMsg::Hello { .. }
-                            | SwfWireMsg::Leave { .. } => {}
+                            | SwfWireMsg::Leave { .. }
+                            | SwfWireMsg::Snapshot { .. }
+                            | SwfWireMsg::Caps { .. } => {}
                         }
                     }
                     Err(_) => break,
@@ -646,5 +669,5 @@ pub(super) fn spawn_relay_client(
             sleep_stoppable(&stop, backoff_ms);
             backoff_ms = (backoff_ms * 2).min(5000);
         }
-    });
+    })
 }

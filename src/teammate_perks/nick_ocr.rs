@@ -559,6 +559,58 @@ pub(super) fn read_hud_nick_lines(region: &Frame, ocr: &WinOcr) -> Vec<String> {
     out
 }
 
+fn read_hud_slot_names_range(
+    hud: &Frame,
+    hud_scale: i32,
+    ocr: &WinOcr,
+    taken_hud_slots: u8,
+    excluded_rects: &[(i32, i32, i32, i32)],
+    start_slot: usize,
+) -> Vec<Vec<(String, bool)>> {
+    let scale = hud.ui_ref_scale() * (hud_scale as f32 / 100.0).clamp(0.65, 1.15);
+    HUD_PORTRAIT_Y[start_slot..]
+        .iter()
+        .enumerate()
+        .map(|(hi, &y)| {
+            let slot_idx = start_slot + hi;
+            if taken_hud_slots & (1 << slot_idx) != 0 {
+                return Vec::new();
+            }
+            let y = hud.hud_y_px(y, hud_scale);
+            let rx0 = (184.0 * scale).round() as i32;
+            let ry0 = (y + 3.0 * scale).round() as i32;
+            let orig_rx1 = rx0 + (216.0 * scale).round() as i32;
+            let mut rx1 = orig_rx1;
+            let rh = (23.0 * scale).round() as i32;
+            let min_unoccluded_w = (44.0 * scale).round() as i32;
+            for &(ex, ey, ew, eh) in excluded_rects {
+                if ry0 < ey + eh && ry0 + rh > ey && ex < rx1 && ex + ew > rx0 {
+                    if ex >= rx0 + min_unoccluded_w {
+                        rx1 = rx1.min(ex);
+                    } else if ex <= rx0 && ex + ew >= rx1 {
+                        return Vec::new();
+                    }
+                }
+            }
+            let rw = rx1 - rx0;
+            if rw < min_unoccluded_w {
+                return Vec::new();
+            }
+            let clipped = rx1 < orig_rx1;
+            let region = hud.crop(rx0, ry0, rw, rh);
+            read_hud_nick_lines(&region, ocr)
+                .iter()
+                .filter_map(|line| {
+                    let trimmed = line.trim_end();
+                    let truncated = clipped || trimmed.ends_with('.') || trimmed.ends_with('…');
+                    let norm = normalize_ocr_nick(line);
+                    (norm.chars().count() >= 3).then_some((norm, truncated))
+                })
+                .collect()
+        })
+        .collect()
+}
+
 pub(super) fn read_hud_slot_names(
     hud: &Frame,
     hud_scale: i32,
@@ -566,57 +618,24 @@ pub(super) fn read_hud_slot_names(
     taken_hud_slots: u8,
     excluded_rects: &[(i32, i32, i32, i32)],
 ) -> Vec<Vec<(String, bool)>> {
-    let scale = hud.ui_ref_scale() * (hud_scale as f32 / 100.0).clamp(0.65, 1.15);
-    HUD_PORTRAIT_Y[1..].iter().enumerate().map(|(hi, &y)| {
-        if taken_hud_slots & (1 << (hi + 1)) != 0 {
-            return Vec::new();
-        }
-        let y = hud.hud_y_px(y, hud_scale);
-        let rx0 = (184.0 * scale).round() as i32;
-        let ry0 = (y + 3.0 * scale).round() as i32;
-        let orig_rx1 = rx0 + (216.0 * scale).round() as i32;
-        let mut rx1 = orig_rx1;
-        let rh = (23.0 * scale).round() as i32;
-        let min_unoccluded_w = (44.0 * scale).round() as i32;
-        for &(ex, ey, ew, eh) in excluded_rects {
-            if ry0 < ey + eh && ry0 + rh > ey && ex < rx1 && ex + ew > rx0 {
-                if ex >= rx0 + min_unoccluded_w {
-                    rx1 = rx1.min(ex);
-                } else if ex <= rx0 && ex + ew >= rx1 {
-                    return Vec::new();
-                }
-            }
-        }
-        let rw = rx1 - rx0;
-        if rw < min_unoccluded_w {
-            return Vec::new();
-        }
-        let clipped = rx1 < orig_rx1;
-        let region = hud.crop(rx0, ry0, rw, rh);
-        read_hud_nick_lines(&region, ocr)
-            .iter()
-            .filter_map(|line| {
-                let trimmed = line.trim_end();
-                let truncated = clipped || trimmed.ends_with('.') || trimmed.ends_with('…');
-                let norm = normalize_ocr_nick(line);
-                (norm.chars().count() >= 3).then_some((norm, truncated))
-            })
-            .collect()
-    }).collect()
+    read_hud_slot_names_range(hud, hud_scale, ocr, taken_hud_slots, excluded_rects, 1)
 }
 
-pub(super) fn match_tab_names_to_hud_slots(
+fn match_tab_names_to_hud_slots_n(
     tab_names_per_row: &[Vec<String>],
     hud_names: &[Vec<(String, bool)>],
     row_mask: [bool; 4],
-) -> [Option<usize>; 3] {
-    let mut sim_matrix = [[0.0f32; 3]; 3];
-    for ri in 0..3.min(tab_names_per_row.len()) {
+    slot_offset: usize,
+) -> [Option<usize>; 4] {
+    let n = tab_names_per_row.len().min(4);
+    let m = hud_names.len().min(4);
+    let mut sim_matrix = [[0.0f32; 4]; 4];
+    for ri in 0..n {
         if !row_mask[ri] {
             continue;
         }
         let names = &tab_names_per_row[ri];
-        for (hi, slot_names) in hud_names.iter().enumerate().take(3) {
+        for (hi, slot_names) in hud_names.iter().enumerate().take(m) {
             let mut best = 0.0f32;
             for (hname, truncated) in slot_names {
                 let min_req = if hname.chars().count() <= 4 { 0.80 } else { 0.65 };
@@ -630,15 +649,15 @@ pub(super) fn match_tab_names_to_hud_slots(
             sim_matrix[ri][hi] = best;
         }
     }
-    let mut out = [None; 3];
-    for ri in 0..3 {
+    let mut out = [None; 4];
+    for ri in 0..n {
         if !row_mask[ri] {
             continue;
         }
         let mut best_hi = None;
         let mut best_sc = 0.0f32;
         let mut second_sc = 0.0f32;
-        for hi in 0..3 {
+        for hi in 0..m {
             let sc = sim_matrix[ri][hi];
             if sc > best_sc {
                 second_sc = best_sc;
@@ -651,12 +670,21 @@ pub(super) fn match_tab_names_to_hud_slots(
         if let Some(hi) = best_hi.filter(|&hi| {
             best_sc >= 0.65
                 && best_sc - second_sc >= 0.15
-                && (0..3).all(|other_r| other_r == ri || sim_matrix[other_r][hi] + 0.15 <= best_sc)
+                && (0..n).all(|other_r| other_r == ri || sim_matrix[other_r][hi] + 0.15 <= best_sc)
         }) {
-            out[ri] = Some(hi + 1);
+            out[ri] = Some(hi + slot_offset);
         }
     }
     out
+}
+
+pub(super) fn match_tab_names_to_hud_slots(
+    tab_names_per_row: &[Vec<String>],
+    hud_names: &[Vec<(String, bool)>],
+    row_mask: [bool; 4],
+) -> [Option<usize>; 3] {
+    let full = match_tab_names_to_hud_slots_n(tab_names_per_row, hud_names, row_mask, 1);
+    [full[0], full[1], full[2]]
 }
 
 impl TabReadAnalysis {
@@ -719,6 +747,27 @@ impl TabReadAnalysis {
                 self.rows[ri].name_slot = Some(s);
             }
         }
+        self.extract_own_duplicate_tab_name(ocr);
+    }
+
+    /// Extracts `own_row.tab_names` ONLY when the local player's portrait duplicates a teammate's
+    /// character (similarity >= 0.86), so SWF friends can still disambiguate duplicate characters!
+    fn extract_own_duplicate_tab_name(&mut self, ocr: &WinOcr) {
+        let Some(own) = self.own_row.as_mut() else {
+            return;
+        };
+        if !own.tab_names.is_empty() || !own.name_region.is_valid() {
+            return;
+        }
+        let duplicates_teammate = own.portrait.as_ref().is_some_and(|op| {
+            self.rows
+                .iter()
+                .any(|r| r.portrait.as_ref().is_some_and(|rp| op.similarity(rp) >= 0.86))
+        });
+        if duplicates_teammate {
+            let raw_lines = read_tab_nick_lines(&own.name_region, ocr);
+            own.tab_names = extract_tab_names_from_lines(&raw_lines);
+        }
     }
 
     /// Extracts and caches normalized Tab nicknames for unresolved rows even if no HUD frame is
@@ -733,11 +782,13 @@ impl TabReadAnalysis {
                 row.tab_names = extract_tab_names_from_lines(&raw_lines);
             }
         }
+        self.extract_own_duplicate_tab_name(ocr);
     }
 }
 
 /// Runs HUD-only nickname OCR against already-cached Tab nicknames for unresolved duplicate-portrait
-/// rows (used lazily after Tab closes if the initial HUD strip was unreadable over blinding snow).
+/// rows (supports both 3-row local Tab reads on HUD slots `1..=3` AND 4-row SWF synced payloads on
+/// HUD slots `0..=3`!).
 pub fn resolve_cached_tab_names_against_hud(
     tab_names_per_row: &[Vec<String>],
     hud: &Frame,
@@ -746,10 +797,13 @@ pub fn resolve_cached_tab_names_against_hud(
     row_mask: [bool; 4],
     taken_hud_slots: u8,
     excluded_rects: &[(i32, i32, i32, i32)],
-) -> [Option<usize>; 3] {
-    if !hud.is_valid() || tab_names_per_row.len() != 3 || !(0..3).any(|i| row_mask[i]) {
-        return [None; 3];
+) -> [Option<usize>; 4] {
+    let n = tab_names_per_row.len();
+    if !hud.is_valid() || !matches!(n, 3 | 4) || !(0..n).any(|i| row_mask[i]) {
+        return [None; 4];
     }
-    let hud_names = read_hud_slot_names(hud, hud_scale, ocr, taken_hud_slots, excluded_rects);
-    match_tab_names_to_hud_slots(tab_names_per_row, &hud_names, row_mask)
+    let start_slot = if n == 4 { 0 } else { 1 };
+    let hud_names =
+        read_hud_slot_names_range(hud, hud_scale, ocr, taken_hud_slots, excluded_rects, start_slot);
+    match_tab_names_to_hud_slots_n(tab_names_per_row, &hud_names, row_mask, start_slot)
 }

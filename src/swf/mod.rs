@@ -9,7 +9,8 @@ mod tests;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::sync_util::MutexExt;
 
@@ -39,6 +40,15 @@ pub enum SwfConnState {
     Error,
 }
 
+pub(super) enum SwfOutboundCmd {
+    Send(Box<SwfWireMsg>),
+    ClearSnapshot,
+    UpdateCaps {
+        can_scan_map: bool,
+        can_scan_hex: bool,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct SwfMemberView {
     pub peer_id: String,
@@ -49,6 +59,8 @@ pub struct SwfMemberView {
     pub chase_elapsed_ms: u64,
     pub chase_updated_at: Instant,
     pub last_chase_sec: Option<f64>,
+    pub can_scan_map: bool,
+    pub can_scan_hex: bool,
 }
 
 impl SwfMemberView {
@@ -75,6 +87,7 @@ pub struct SwfStatusSnapshot {
     pub members: Vec<SwfMemberView>,
     pub tx_count: u64,
     pub rx_count: u64,
+    pub failover_used: bool,
 }
 
 impl SwfStatusSnapshot {
@@ -82,11 +95,18 @@ impl SwfStatusSnapshot {
         self.state == SwfConnState::Connected
     }
 
-    pub fn render_signature(&self, now: Instant, only_in_chase: bool, preview: bool) -> u64 {
+    pub fn render_signature(
+        &self,
+        now: Instant,
+        only_in_chase: bool,
+        pablo_enabled: bool,
+        preview: bool,
+    ) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64
             ^ ((self.state as u64) << 8)
             ^ u64::from(only_in_chase)
-            ^ (u64::from(preview) << 1);
+            ^ (u64::from(preview) << 1)
+            ^ (u64::from(pablo_enabled) << 2);
         let mut mix = |v: u64| {
             h ^= v;
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
@@ -95,8 +115,9 @@ impl SwfStatusSnapshot {
             mix(u64::from(b));
         }
         mix(self.rtt_ms.map_or(u64::MAX, u64::from));
+        let suppress_solo_local = only_in_chase && !preview && (pablo_enabled || self.members.len() <= 1);
         for m in &self.members {
-            if only_in_chase && !preview && !m.in_chase {
+            if only_in_chase && !preview && (!m.in_chase || (suppress_solo_local && m.is_local)) {
                 continue;
             }
             for &b in m.nick.as_bytes() {
@@ -147,6 +168,7 @@ pub(super) struct SwfManagerState {
     pub(super) inbound: Vec<SwfInboundEvent>,
     pub(super) tx_count: u64,
     pub(super) rx_count: u64,
+    pub(super) failover_used: bool,
 }
 
 impl SwfManagerState {
@@ -164,6 +186,7 @@ impl SwfManagerState {
             inbound: Vec::new(),
             tx_count: 0,
             rx_count: 0,
+            failover_used: false,
         }
     }
 
@@ -181,6 +204,8 @@ impl SwfManagerState {
                 chase_elapsed_ms: m.chase_elapsed_ms,
                 chase_updated_at: now,
                 last_chase_sec: m.last_chase_sec,
+                can_scan_map: m.can_scan_map,
+                can_scan_hex: m.can_scan_hex,
             })
             .collect();
     }
@@ -247,6 +272,7 @@ impl SwfManagerState {
             members: self.members.clone(),
             tx_count: self.tx_count,
             rx_count: self.rx_count,
+            failover_used: self.failover_used,
         }
     }
 }
@@ -254,8 +280,10 @@ impl SwfManagerState {
 pub struct SwfManager {
     state: Arc<Mutex<SwfManagerState>>,
     stop: Option<Arc<AtomicBool>>,
-    out_tx: Option<mpsc::SyncSender<SwfWireMsg>>,
+    out_tx: Option<mpsc::SyncSender<SwfOutboundCmd>>,
+    worker: Option<thread::JoinHandle<()>>,
     peer_id: String,
+    local_caps: (bool, bool),
     pub last_event_note: String,
 }
 
@@ -277,37 +305,108 @@ impl SwfManager {
             state: Arc::new(Mutex::new(SwfManagerState::disconnected())),
             stop: None,
             out_tx: None,
+            worker: None,
             peer_id: String::new(),
+            local_caps: (true, true),
             last_event_note: String::new(),
         }
     }
 
+    /// Instant non-blocking disconnect: signals the old worker to stop and swaps `self.state`
+    /// to a brand-new `Arc` so a slow old connect/reconnect thread can NEVER overwrite a new room!
     pub fn leave(&mut self) {
         if let Some(stop) = self.stop.take() {
             stop.store(true, Ordering::Release);
         }
         self.out_tx = None;
+        self.worker = None;
         self.peer_id.clear();
-        let mut st = self.state.lock_or_recover();
-        *st = SwfManagerState::disconnected();
+        self.last_event_note.clear();
+        self.state = Arc::new(Mutex::new(SwfManagerState::disconnected()));
+    }
+
+    /// Graceful app-exit shutdown: signals `stop` and waits up to `max_wait` (e.g. 180 ms) so
+    /// the worker flushes MQTT `Leave` + `DISCONNECT` before process exit instead of waiting for LWT!
+    pub fn shutdown_graceful(&mut self, max_wait: Duration) {
+        if let Some(stop) = self.stop.take() {
+            stop.store(true, Ordering::Release);
+        }
+        self.out_tx = None;
+        self.peer_id.clear();
+        self.state = Arc::new(Mutex::new(SwfManagerState::disconnected()));
+        if let Some(handle) = self.worker.take() {
+            let started = Instant::now();
+            while !handle.is_finished() && started.elapsed() < max_wait {
+                thread::sleep(Duration::from_millis(12));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+        }
     }
 
     pub fn is_connected(&self) -> bool {
         self.state.lock_or_recover().state == SwfConnState::Connected
     }
 
-    pub fn is_active(&self) -> bool {
-        self.state.lock_or_recover().mode != SwfMode::Disconnected
+    pub fn is_connecting_or_reconnecting(&self) -> bool {
+        matches!(
+            self.state.lock_or_recover().state,
+            SwfConnState::Connecting | SwfConnState::Reconnecting
+        )
     }
 
-    pub fn has_remote_peers(&self) -> bool {
+    pub fn has_remote_map_scanner(&self) -> bool {
         let st = self.state.lock_or_recover();
-        st.state == SwfConnState::Connected && st.members.len() > 1
+        st.state == SwfConnState::Connected
+            && st
+                .members
+                .iter()
+                .any(|m| !m.is_local && m.can_scan_map)
+    }
+
+    pub fn has_remote_hex_scanner(&self) -> bool {
+        let st = self.state.lock_or_recover();
+        st.state == SwfConnState::Connected
+            && st
+                .members
+                .iter()
+                .any(|m| !m.is_local && m.can_scan_hex)
     }
 
     pub fn any_in_chase(&self) -> bool {
         let st = self.state.lock_or_recover();
         st.state == SwfConnState::Connected && st.members.iter().any(|m| m.in_chase)
+    }
+
+    pub fn any_visible_chase_for_overlay(&self, pablo_enabled: bool) -> bool {
+        let st = self.state.lock_or_recover();
+        if st.state != SwfConnState::Connected {
+            return false;
+        }
+        let suppress_local = pablo_enabled || st.members.len() <= 1;
+        st.members
+            .iter()
+            .any(|m| m.in_chase && (!suppress_local || !m.is_local))
+    }
+
+    pub fn set_local_capabilities(&mut self, can_scan_map: bool, can_scan_hex: bool) {
+        if self.local_caps == (can_scan_map, can_scan_hex) {
+            return;
+        }
+        self.local_caps = (can_scan_map, can_scan_hex);
+        if let Some(tx) = &self.out_tx {
+            let _ = tx.try_send(SwfOutboundCmd::UpdateCaps {
+                can_scan_map,
+                can_scan_hex,
+            });
+        }
+    }
+
+    pub fn clear_local_snapshot(&self) {
+        if let Some(tx) = &self.out_tx {
+            let _ = tx.try_send(SwfOutboundCmd::ClearSnapshot);
+        }
     }
 
     pub fn snapshot(&self) -> SwfStatusSnapshot {
@@ -338,7 +437,7 @@ impl SwfManager {
             .unwrap_or_else(generate_room_code);
         let peer_id = generate_peer_id();
         let stop = Arc::new(AtomicBool::new(false));
-        let (out_tx, out_rx) = mpsc::sync_channel::<SwfWireMsg>(64);
+        let (out_tx, out_rx) = mpsc::sync_channel::<SwfOutboundCmd>(64);
 
         {
             let mut st = self.state.lock_or_recover();
@@ -349,17 +448,18 @@ impl SwfManager {
             st.error = None;
         }
 
-        let bound_port = match direct::spawn_direct_host(
+        let (bound_port, handle) = match direct::spawn_direct_host(
             bind_host,
             port,
             code.clone(),
             peer_id.clone(),
             nick,
+            self.local_caps,
             Arc::clone(&stop),
             out_rx,
             Arc::clone(&self.state),
         ) {
-            Ok(p) => p,
+            Ok(res) => res,
             Err(e) => {
                 let mut st = self.state.lock_or_recover();
                 st.mode = SwfMode::Disconnected;
@@ -373,6 +473,7 @@ impl SwfManager {
         self.state.lock_or_recover().invite_text = invite.clone();
         self.stop = Some(stop);
         self.out_tx = Some(out_tx);
+        self.worker = Some(handle);
         self.peer_id = peer_id;
         Ok(invite)
     }
@@ -382,7 +483,7 @@ impl SwfManager {
         self.leave();
         let peer_id = generate_peer_id();
         let stop = Arc::new(AtomicBool::new(false));
-        let (out_tx, out_rx) = mpsc::sync_channel::<SwfWireMsg>(64);
+        let (out_tx, out_rx) = mpsc::sync_channel::<SwfOutboundCmd>(64);
         let invite = format_direct_invite(&host, port, &room_code);
         {
             let mut st = self.state.lock_or_recover();
@@ -394,18 +495,20 @@ impl SwfManager {
             st.invite_text = invite;
             st.error = None;
         }
-        direct::spawn_direct_client(
+        let handle = direct::spawn_direct_client(
             host,
             port,
             room_code,
             peer_id.clone(),
             nick,
+            self.local_caps,
             Arc::clone(&stop),
             out_rx,
             Arc::clone(&self.state),
         );
         self.stop = Some(stop);
         self.out_tx = Some(out_tx);
+        self.worker = Some(handle);
         self.peer_id = peer_id;
     }
 
@@ -427,7 +530,7 @@ impl SwfManager {
         self.leave();
         let peer_id = generate_peer_id();
         let stop = Arc::new(AtomicBool::new(false));
-        let (out_tx, out_rx) = mpsc::sync_channel::<SwfWireMsg>(64);
+        let (out_tx, out_rx) = mpsc::sync_channel::<SwfOutboundCmd>(64);
         {
             let mut st = self.state.lock_or_recover();
             st.mode = SwfMode::Relay;
@@ -437,17 +540,19 @@ impl SwfManager {
             st.invite_text = code.clone();
             st.error = None;
         }
-        ws::spawn_relay_client(
+        let handle = ws::spawn_relay_client(
             relay_url,
             code.clone(),
             peer_id.clone(),
             nick,
+            self.local_caps,
             Arc::clone(&stop),
             out_rx,
             Arc::clone(&self.state),
         );
         self.stop = Some(stop);
         self.out_tx = Some(out_tx);
+        self.worker = Some(handle);
         self.peer_id = peer_id;
         Ok(code)
     }
@@ -527,7 +632,7 @@ impl SwfManager {
         self.leave();
         let peer_id = generate_peer_id();
         let stop = Arc::new(AtomicBool::new(false));
-        let (out_tx, out_rx) = mpsc::sync_channel::<SwfWireMsg>(64);
+        let (out_tx, out_rx) = mpsc::sync_channel::<SwfOutboundCmd>(64);
         {
             let mut st = self.state.lock_or_recover();
             st.mode = SwfMode::Cloud;
@@ -537,18 +642,20 @@ impl SwfManager {
             st.invite_text = code.clone();
             st.error = None;
         }
-        cloud::spawn_cloud_room(
+        let handle = cloud::spawn_cloud_room(
             endpoint,
             code,
             peer_id.clone(),
             nick,
             is_host,
+            self.local_caps,
             Arc::clone(&stop),
             out_rx,
             Arc::clone(&self.state),
         );
         self.stop = Some(stop);
         self.out_tx = Some(out_tx);
+        self.worker = Some(handle);
         self.peer_id = peer_id;
     }
 
@@ -589,7 +696,7 @@ impl SwfManager {
 
     fn send_outbound(&self, msg: SwfWireMsg) {
         if let Some(tx) = &self.out_tx {
-            let _ = tx.try_send(msg);
+            let _ = tx.try_send(SwfOutboundCmd::Send(Box::new(msg)));
         }
     }
 

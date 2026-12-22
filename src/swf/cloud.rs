@@ -16,7 +16,7 @@ use super::codec::{
     MAX_WIRE_FRAME_BYTES,
 };
 use super::direct::sleep_stoppable;
-use super::{SwfConnState, SwfInboundEvent, SwfManagerState};
+use super::{SwfConnState, SwfInboundEvent, SwfManagerState, SwfOutboundCmd};
 
 /// Built-in zero-config TLS brokers (global, free, CA-signed TLS, verified reachable from RU/EU/US).
 /// Standard 6-char codes (`K7M9P2`) route to EMQX; if EMQX is unreachable when creating a room,
@@ -368,10 +368,11 @@ pub(super) fn spawn_cloud_room(
     peer_id: String,
     nick: String,
     is_host: bool,
+    init_caps: (bool, bool),
     stop: Arc<AtomicBool>,
-    out_rx: mpsc::Receiver<SwfWireMsg>,
+    out_rx: mpsc::Receiver<SwfOutboundCmd>,
     state: Arc<Mutex<SwfManagerState>>,
-) {
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         crate::set_background_thread_priority(false);
         let mut active_code = room_code;
@@ -385,6 +386,7 @@ pub(super) fn spawn_cloud_room(
         let mut local_in_chase = false;
         let mut local_chase_ms = 0u64;
         let mut local_last_chase: Option<f64> = None;
+        let (mut can_scan_map, mut can_scan_hex) = init_caps;
 
         let mut backoff_ms = 1000u64;
         while !stop.load(Ordering::Acquire) {
@@ -417,12 +419,18 @@ pub(super) fn spawn_cloud_room(
                         if !active_code.starts_with("H-") {
                             active_code = format!("H-{active_code}");
                         }
-                        let mut st = state.lock_or_recover();
-                        st.room_code = active_code.clone();
-                        st.invite_text = active_code.clone();
-                        drop(st);
-                        crate::ui::notify_ui_repaint_if_visible();
+                        if !stop.load(Ordering::Acquire) {
+                            let mut st = state.lock_or_recover();
+                            st.room_code = active_code.clone();
+                            st.invite_text = active_code.clone();
+                            st.failover_used = true;
+                            drop(st);
+                            crate::ui::notify_ui_repaint_if_visible();
+                        }
                         continue;
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        break;
                     }
                     let mut st = state.lock_or_recover();
                     st.state = SwfConnState::Reconnecting;
@@ -435,8 +443,16 @@ pub(super) fn spawn_cloud_room(
                 }
             };
 
+            if stop.load(Ordering::Acquire) {
+                mqtt.disconnect_clean(&room_topic, &leave_sealed);
+                break;
+            }
+
             if let Err(err) = mqtt.subscribe_and_wait(1, &room_topic) {
                 mqtt.disconnect_clean(&room_topic, &leave_sealed);
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
                 let mut st = state.lock_or_recover();
                 st.state = SwfConnState::Reconnecting;
                 st.error = Some(err);
@@ -454,27 +470,39 @@ pub(super) fn spawn_cloud_room(
                 client.publish(&room_topic, &sealed)
             };
 
-            let make_self_member = |in_chase: bool, elapsed_ms: u64, last_sec: Option<f64>| {
-                SwfMemberWire {
-                    peer_id: peer_id.clone(),
-                    nick: nick_clean.clone(),
-                    is_host,
-                    in_chase,
-                    chase_elapsed_ms: elapsed_ms,
-                    last_chase_sec: last_sec,
-                }
-            };
+            let make_self_member =
+                |in_chase: bool, elapsed_ms: u64, last_sec: Option<f64>, cmap: bool, chex: bool| {
+                    SwfMemberWire {
+                        peer_id: peer_id.clone(),
+                        nick: nick_clean.clone(),
+                        is_host,
+                        in_chase,
+                        chase_elapsed_ms: elapsed_ms,
+                        last_chase_sec: last_sec,
+                        can_scan_map: cmap,
+                        can_scan_hex: chex,
+                    }
+                };
 
             let mut roster: HashMap<String, (SwfMemberWire, Instant)> = HashMap::new();
             roster.insert(
                 peer_id.clone(),
                 (
-                    make_self_member(local_in_chase, local_chase_ms, local_last_chase),
+                    make_self_member(
+                        local_in_chase,
+                        local_chase_ms,
+                        local_last_chase,
+                        can_scan_map,
+                        can_scan_hex,
+                    ),
                     Instant::now(),
                 ),
             );
 
             let push_roster = |roster: &HashMap<String, (SwfMemberWire, Instant)>| {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
                 let mut list: Vec<SwfMemberWire> =
                     roster.values().map(|(m, _)| m.clone()).collect();
                 list.sort_by(|a, b| {
@@ -489,7 +517,13 @@ pub(super) fn spawn_cloud_room(
 
             // Announce presence and ask existing peers to reply immediately (1-RTT roster sync!).
             let hello = SwfWireMsg::Hello {
-                member: make_self_member(local_in_chase, local_chase_ms, local_last_chase),
+                member: make_self_member(
+                    local_in_chase,
+                    local_chase_ms,
+                    local_last_chase,
+                    can_scan_map,
+                    can_scan_hex,
+                ),
                 want_reply: true,
             };
             if publish_msg(&mut mqtt, &hello).is_err() {
@@ -498,7 +532,7 @@ pub(super) fn spawn_cloud_room(
                 continue;
             }
 
-            {
+            if !stop.load(Ordering::Acquire) {
                 let mut st = state.lock_or_recover();
                 st.state = SwfConnState::Connected;
                 st.error = None;
@@ -506,7 +540,9 @@ pub(super) fn spawn_cloud_room(
                 st.invite_text = active_code.clone();
             }
             push_roster(&roster);
-            crate::ui::notify_ui_repaint_if_visible();
+            if !stop.load(Ordering::Acquire) {
+                crate::ui::notify_ui_repaint_if_visible();
+            }
             backoff_ms = 1000;
 
             let mut ping_sent_at: Option<Instant> = None;
@@ -519,38 +555,84 @@ pub(super) fn spawn_cloud_room(
             let mut room_full_abort = false;
 
             while !stop.load(Ordering::Acquire) {
-                // 1. Drain outbound publishes from Engine/UI.
+                // 1. Drain outbound publishes & control commands from Engine/UI.
                 let mut send_failed = false;
-                while let Ok(msg) = out_rx.try_recv() {
-                    match &msg {
-                        SwfWireMsg::Map { data, .. } => local_snapshot.map = Some(data.clone()),
-                        SwfWireMsg::Hex { data, .. } => local_snapshot.hex = Some(data.clone()),
-                        SwfWireMsg::Perks { data, .. } => local_snapshot.perks = Some(data.clone()),
-                        SwfWireMsg::Chase {
-                            in_chase,
-                            elapsed_ms,
-                            last_sec,
-                            ..
+                while let Ok(cmd) = out_rx.try_recv() {
+                    match cmd {
+                        SwfOutboundCmd::ClearSnapshot => {
+                            local_snapshot = SwfRoomSnapshotWire::default();
+                        }
+                        SwfOutboundCmd::UpdateCaps {
+                            can_scan_map: cm,
+                            can_scan_hex: ch,
                         } => {
-                            local_in_chase = *in_chase;
-                            local_chase_ms = *elapsed_ms;
-                            if last_sec.is_some() {
-                                local_last_chase = *last_sec;
-                            }
-                            if let Some((m, at)) = roster.get_mut(&peer_id) {
-                                m.in_chase = local_in_chase;
-                                m.chase_elapsed_ms = local_chase_ms;
-                                m.last_chase_sec = local_last_chase;
-                                *at = Instant::now();
+                            if can_scan_map != cm || can_scan_hex != ch {
+                                can_scan_map = cm;
+                                can_scan_hex = ch;
+                                if let Some((m, at)) = roster.get_mut(&peer_id) {
+                                    m.can_scan_map = cm;
+                                    m.can_scan_hex = ch;
+                                    *at = Instant::now();
+                                }
+                                let hb = SwfWireMsg::Hello {
+                                    member: make_self_member(
+                                        local_in_chase,
+                                        local_chase_ms,
+                                        local_last_chase,
+                                        can_scan_map,
+                                        can_scan_hex,
+                                    ),
+                                    want_reply: false,
+                                };
+                                if publish_msg(&mut mqtt, &hb).is_err() {
+                                    send_failed = true;
+                                    break;
+                                }
+                                push_roster(&roster);
                             }
                         }
-                        _ => {}
+                        SwfOutboundCmd::Send(msg) => {
+                            match msg.as_ref() {
+                                SwfWireMsg::Map { data, .. } => {
+                                    local_snapshot.map = Some(data.clone());
+                                }
+                                SwfWireMsg::Hex { data, .. } => {
+                                    if data.active {
+                                        local_snapshot.hex = Some(data.clone());
+                                    } else {
+                                        local_snapshot.hex = None;
+                                    }
+                                }
+                                SwfWireMsg::Perks { data, .. } => {
+                                    local_snapshot.perks = Some(data.clone());
+                                }
+                                SwfWireMsg::Chase {
+                                    in_chase,
+                                    elapsed_ms,
+                                    last_sec,
+                                    ..
+                                } => {
+                                    local_in_chase = *in_chase;
+                                    local_chase_ms = *elapsed_ms;
+                                    if last_sec.is_some() {
+                                        local_last_chase = *last_sec;
+                                    }
+                                    if let Some((m, at)) = roster.get_mut(&peer_id) {
+                                        m.in_chase = local_in_chase;
+                                        m.chase_elapsed_ms = local_chase_ms;
+                                        m.last_chase_sec = local_last_chase;
+                                        *at = Instant::now();
+                                    }
+                                }
+                                _ => {}
+                            }
+                            if publish_msg(&mut mqtt, &msg).is_err() {
+                                send_failed = true;
+                                break;
+                            }
+                            state.lock_or_recover().tx_count += 1;
+                        }
                     }
-                    if publish_msg(&mut mqtt, &msg).is_err() {
-                        send_failed = true;
-                        break;
-                    }
-                    state.lock_or_recover().tx_count += 1;
                 }
                 if send_failed {
                     break;
@@ -569,7 +651,13 @@ pub(super) fn spawn_cloud_room(
                 }
                 if last_hello_hb.elapsed() >= Duration::from_secs(20) {
                     let hb = SwfWireMsg::Hello {
-                        member: make_self_member(local_in_chase, local_chase_ms, local_last_chase),
+                        member: make_self_member(
+                            local_in_chase,
+                            local_chase_ms,
+                            local_last_chase,
+                            can_scan_map,
+                            can_scan_hex,
+                        ),
                         want_reply: false,
                     };
                     if publish_msg(&mut mqtt, &hb).is_err() {
@@ -633,42 +721,42 @@ pub(super) fn spawn_cloud_room(
                                             local_in_chase,
                                             local_chase_ms,
                                             local_last_chase,
+                                            can_scan_map,
+                                            can_scan_hex,
                                         ),
                                         want_reply: false,
                                     };
                                     let _ = publish_msg(&mut mqtt, &reply);
                                 }
                                 if want_reply && is_host {
-                                    if let Some(ref map) = local_snapshot.map {
-                                        let _ = publish_msg(
-                                            &mut mqtt,
-                                            &SwfWireMsg::Map {
-                                                peer_id: peer_id.clone(),
-                                                data: map.clone(),
+                                    let has_snap = local_snapshot.map.is_some()
+                                        || local_snapshot.hex.as_ref().is_some_and(|h| h.active)
+                                        || local_snapshot.perks.is_some();
+                                    if has_snap {
+                                        let snap_msg = SwfWireMsg::Snapshot {
+                                            peer_id: peer_id.clone(),
+                                            snapshot: SwfRoomSnapshotWire {
+                                                map: local_snapshot.map.clone(),
+                                                hex: local_snapshot
+                                                    .hex
+                                                    .clone()
+                                                    .filter(|h| h.active),
+                                                perks: local_snapshot.perks.clone(),
                                             },
-                                        );
-                                    }
-                                    if let Some(ref hex) = local_snapshot.hex {
-                                        if hex.active {
-                                            let _ = publish_msg(
-                                                &mut mqtt,
-                                                &SwfWireMsg::Hex {
-                                                    peer_id: peer_id.clone(),
-                                                    data: hex.clone(),
-                                                },
-                                            );
-                                        }
-                                    }
-                                    if let Some(ref perks) = local_snapshot.perks {
-                                        let _ = publish_msg(
-                                            &mut mqtt,
-                                            &SwfWireMsg::Perks {
-                                                peer_id: peer_id.clone(),
-                                                data: perks.clone(),
-                                            },
-                                        );
+                                        };
+                                        let _ = publish_msg(&mut mqtt, &snap_msg);
                                     }
                                 }
+                            }
+                            SwfWireMsg::Snapshot {
+                                peer_id: from,
+                                snapshot,
+                            } if from != peer_id => {
+                                let mut st = state.lock_or_recover();
+                                st.rx_count = st.rx_count.saturating_add(1);
+                                st.push_welcome_snapshot(snapshot);
+                                drop(st);
+                                crate::ui::notify_ui_repaint_if_visible();
                             }
                             SwfWireMsg::Leave { peer_id: from } if from != peer_id => {
                                 if roster.remove(&from).is_some() {
@@ -757,5 +845,5 @@ pub(super) fn spawn_cloud_room(
             sleep_stoppable(&stop, backoff_ms);
             backoff_ms = (backoff_ms * 2).min(5000);
         }
-    });
+    })
 }

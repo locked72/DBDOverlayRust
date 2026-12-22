@@ -65,7 +65,7 @@ impl EngineState {
                             *last_frame != map.picture.playback(now_tick).0
                         }),
                 s.cfg.swf_party.enabled
-                    && s.swf.any_in_chase()
+                    && s.swf.any_visible_chase_for_overlay(s.cfg.chase_timer.enabled)
                     && self.last_swf_party_push.elapsed() >= Duration::from_secs(1),
             )
         };

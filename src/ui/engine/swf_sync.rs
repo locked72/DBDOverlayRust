@@ -2,25 +2,32 @@ use std::time::{Duration, Instant};
 
 use super::super::*;
 use super::EngineState;
+use crate::map_overlay::fold;
 use crate::swf::{SwfHexWire, SwfInboundEvent, SwfMapWire};
 
 #[derive(Default)]
 pub(in crate::ui) struct SwfSyncTracker {
     was_connected: bool,
+    was_confirmed_lobby: bool,
     last_epoch: u64,
-    last_pub_map_path: Option<String>,
-    last_recv_map_path: Option<String>,
+    last_pub_map_id: Option<(String, String)>,
+    last_recv_map_id: Option<(String, String)>,
     last_pub_hex: Option<(bool, Vec<String>)>,
     last_pub_perks_sig: Option<u64>,
     last_pub_chase: Option<(bool, Option<u64>)>,
     last_chase_heartbeat: Option<Instant>,
 }
 
+fn map_identity(realm: &str, name_en: &str) -> (String, String) {
+    (fold(realm), fold(name_en))
+}
+
 impl SwfSyncTracker {
     fn reset_connection(&mut self) {
         self.was_connected = false;
-        self.last_pub_map_path = None;
-        self.last_recv_map_path = None;
+        self.was_confirmed_lobby = false;
+        self.last_pub_map_id = None;
+        self.last_recv_map_id = None;
         self.last_pub_hex = None;
         self.last_pub_perks_sig = None;
         self.last_pub_chase = None;
@@ -30,7 +37,7 @@ impl SwfSyncTracker {
     fn reset_match_boundary(&mut self) {
         self.last_pub_hex = None;
         self.last_pub_perks_sig = None;
-        self.last_recv_map_path = None;
+        self.last_recv_map_id = None;
     }
 }
 
@@ -46,8 +53,17 @@ impl SwfSyncTracker {
         shared: &Arc<RwLock<SharedRuntime>>,
         egui_ctx: &egui::Context,
     ) {
+        // Keep local scanner capability flags synced even before/during connection so Economy Mode
+        // peers always know accurately whether at least one teammate is scanning Map & Hex!
         let (is_connected, inbound) = {
-            let s = shared.read_or_recover();
+            let mut s = shared.write_or_recover();
+            let can_scan_map = s.cfg.map.enabled
+                && s.cfg.map_auto_detect
+                && s.cfg.swf_sync_map
+                && !s.cfg.swf_economy_mode;
+            let can_scan_hex =
+                s.cfg.pablo_hex_tracker && s.cfg.swf_sync_hex && !s.cfg.swf_economy_mode;
+            s.swf.set_local_capabilities(can_scan_map, can_scan_hex);
             (s.swf.is_connected(), s.swf.poll_inbound())
         };
 
@@ -67,9 +83,15 @@ impl SwfSyncTracker {
             // IMPORTANT: Acquire a single write lock (NEVER hold a read lock while calling write_or_recover!).
             let mut s = shared.write_or_recover();
             self.last_epoch = s.match_state.epoch;
+            self.was_confirmed_lobby = s.match_state.is_confirmed_lobby();
             if !s.match_state.map_read_for_match {
-                self.last_pub_map_path =
-                    s.loaded_map.as_ref().map(|m| m.file_path.clone());
+                self.last_pub_map_id = s.loaded_map.as_ref().map(|m| {
+                    let entry = s.map_catalog.by_file_path(&m.file_path);
+                    map_identity(
+                        entry.map_or("", |e| e.realm.as_str()),
+                        entry.map_or(m.title.as_str(), |e| e.name_en.as_str()),
+                    )
+                });
             }
             s.overlays_dirty = true;
         }
@@ -89,7 +111,8 @@ impl SwfSyncTracker {
                         from_snapshot,
                     } => {
                         let mut s = shared.write_or_recover();
-                        if !s.cfg.swf_sync_map {
+                        // Respect both the SWF sync toggle AND the Map overlay master switch.
+                        if !s.cfg.swf_sync_map || !s.cfg.map.enabled {
                             continue;
                         }
                         if from_snapshot
@@ -110,25 +133,43 @@ impl SwfSyncTracker {
                             )
                             .cloned();
                         if let Some(entry) = matched {
+                            let incoming_id = map_identity(&entry.realm, &entry.name_en);
+                            let current_id = s.loaded_map.as_ref().map(|m| {
+                                let cur_e = s.map_catalog.by_file_path(&m.file_path);
+                                map_identity(
+                                    cur_e.map_or("", |e| e.realm.as_str()),
+                                    cur_e.map_or(m.title.as_str(), |e| e.name_en.as_str()),
+                                )
+                            });
+                            let same_map = current_id.as_ref() == Some(&incoming_id);
                             let same_loaded = s
                                 .loaded_map
                                 .as_ref()
                                 .is_some_and(|m| m.file_path == entry.file_path);
-                            if !same_loaded || s.cfg.map_hidden {
+                            // Never force-unhide a map the user explicitly hid manually (`Ctrl+H`)
+                            // if the incoming update is for the exact same map!
+                            let should_unhide = s.cfg.map_hidden
+                                && s.cfg.map_auto_show_on_detect
+                                && (s.cfg.map_auto_hidden || !same_map);
+                            if !same_loaded || should_unhide {
                                 let now = Instant::now();
-                                if s.has_stale_match_state_for_intro()
+                                // Never wipe an active mid-match player's DS/Hex/Perks/Pablo if a
+                                // teammate in Lobby clicked another map manually!
+                                if !from_snapshot
+                                    && !s.match_state.has_strong_match_hud()
                                     && !s.match_state.map_read_for_match
+                                    && s.has_stale_match_state_for_intro()
                                 {
                                     s.confirm_new_map_intro(now);
                                 }
-                                if s.cfg.map_auto_show_on_detect && s.cfg.map_hidden {
+                                if should_unhide {
                                     s.cfg.map_hidden = false;
                                     s.cfg.map_auto_hidden = false;
                                     s.match_state.hidden_by_endgame_at = None;
                                 }
                                 s.match_state.map_read_for_match = true;
-                                self.last_recv_map_path = Some(entry.file_path.clone());
-                                self.last_pub_map_path = Some(entry.file_path.clone());
+                                self.last_recv_map_id = Some(incoming_id.clone());
+                                self.last_pub_map_id = Some(incoming_id);
                                 s.ocr_status = format!(
                                     "SWF ({from_nick}): {}",
                                     entry.display_title_for(s.cfg.ui_lang)
@@ -137,11 +178,15 @@ impl SwfSyncTracker {
                                     "{from_nick} → {}",
                                     entry.overlay_title_for(s.cfg.ui_lang)
                                 );
-                                request_map(shared, &mut s, entry);
+                                if !same_loaded {
+                                    request_map(shared, &mut s, entry);
+                                }
                                 s.overlays_dirty = true;
                                 needs_ui_repaint = true;
                             } else {
                                 s.match_state.map_read_for_match = true;
+                                self.last_recv_map_id = Some(incoming_id.clone());
+                                self.last_pub_map_id = Some(incoming_id);
                             }
                         } else if let Some(unavail) = data.unavailable_name {
                             s.match_state.map_read_for_match = true;
@@ -216,6 +261,7 @@ impl SwfSyncTracker {
         // 2. Publish local state transitions (Map, Hex, Teammate Perks, Chase) without echo loops.
         let (
             epoch,
+            confirmed_lobby,
             sync_map,
             sync_hex,
             sync_perks,
@@ -229,12 +275,15 @@ impl SwfSyncTracker {
             let map_cand = if s.cfg.swf_sync_map && s.cfg.map.enabled && !s.cfg.map_hidden {
                 s.loaded_map.as_ref().map(|m| {
                     let entry = s.map_catalog.by_file_path(&m.file_path);
+                    let name_en = entry.map_or_else(|| m.title.clone(), |e| e.name_en.clone());
+                    let realm = entry.map_or_default(|e| e.realm.clone());
+                    let id = map_identity(&realm, &name_en);
                     (
-                        m.file_path.clone(),
+                        id,
                         SwfMapWire {
-                            name_en: entry.map_or_else(|| m.title.clone(), |e| e.name_en.clone()),
+                            name_en,
                             name_ru: entry.map_or_default(|e| e.name_ru.clone()),
-                            realm: entry.map_or_default(|e| e.realm.clone()),
+                            realm,
                             file_path: m.file_path.clone(),
                             unavailable_name: None,
                             sent_ms: 0,
@@ -272,6 +321,7 @@ impl SwfSyncTracker {
             };
             (
                 s.match_state.epoch,
+                s.match_state.is_confirmed_lobby(),
                 s.cfg.swf_sync_map,
                 s.cfg.swf_sync_hex,
                 s.cfg.swf_sync_perks,
@@ -283,18 +333,27 @@ impl SwfSyncTracker {
             )
         };
 
-        if epoch != self.last_epoch {
+        let entered_lobby = confirmed_lobby && !self.was_confirmed_lobby;
+        self.was_confirmed_lobby = confirmed_lobby;
+        let epoch_changed = epoch != self.last_epoch;
+        if epoch_changed {
             self.last_epoch = epoch;
             self.reset_match_boundary();
         }
 
         let s = shared.read_or_recover();
+        // Wipe host/peer cached room snapshot on Lobby return or match boundary so late joiners
+        // or reconnecting teammates NEVER receive stale previous-match Map/Hex/Perks!
+        if epoch_changed || entered_lobby {
+            s.swf.clear_local_snapshot();
+        }
+
         if sync_map {
-            if let Some((fp, wire)) = map_candidate {
-                let already_sent = self.last_pub_map_path.as_deref() == Some(fp.as_str());
-                let came_from_peer = self.last_recv_map_path.as_deref() == Some(fp.as_str());
+            if let Some((map_id, wire)) = map_candidate {
+                let already_sent = self.last_pub_map_id.as_ref() == Some(&map_id);
+                let came_from_peer = self.last_recv_map_id.as_ref() == Some(&map_id);
                 if !already_sent && !came_from_peer {
-                    self.last_pub_map_path = Some(fp);
+                    self.last_pub_map_id = Some(map_id);
                     s.swf.publish_map(wire);
                 }
             }
@@ -343,7 +402,17 @@ impl SwfSyncTracker {
                     self.last_chase_heartbeat = running.then(Instant::now);
                     s.swf.publish_chase(running, elapsed_ms, last_sec);
                 }
+            } else if self.last_pub_chase.is_some_and(|(was_running, _)| was_running) {
+                // Pablo was disabled mid-chase: clear remote chase indicator so teammates don't see a stuck timer!
+                self.last_pub_chase = None;
+                self.last_chase_heartbeat = None;
+                s.swf.publish_chase(false, 0, None);
             }
+        } else if self.last_pub_chase.is_some_and(|(was_running, _)| was_running) {
+            // Chase sync toggle was switched OFF mid-chase: clear remote chase indicator!
+            self.last_pub_chase = None;
+            self.last_chase_heartbeat = None;
+            s.swf.publish_chase(false, 0, None);
         }
     }
 }

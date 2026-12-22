@@ -16,6 +16,7 @@ impl DbdSuiteApp {
         let ips_id = egui::Id::new("swf_detected_local_ips");
         let ip_idx_id = egui::Id::new("swf_selected_ip_idx");
         let copied_id = egui::Id::new("swf_copied_at");
+        let last_copied_code_id = egui::Id::new("swf_last_copied_code");
         let err_id = egui::Id::new("swf_action_err");
         let adv_id = egui::Id::new("swf_show_advanced");
 
@@ -104,6 +105,40 @@ impl DbdSuiteApp {
             ui.add_space(10.0);
 
             if active {
+                // If primary broker failed over to backup (`H-...`), auto-update clipboard so user
+                // never pastes the stale pre-failover code into Discord!
+                if snap.failover_used && !snap.invite_text.is_empty() {
+                    let prev_copied: String = ctx
+                        .data(|d| d.get_temp::<String>(last_copied_code_id))
+                        .unwrap_or_default();
+                    if prev_copied != snap.invite_text {
+                        ctx.copy_text(snap.invite_text.clone());
+                        ctx.data_mut(|d| {
+                            d.insert_temp(last_copied_code_id, snap.invite_text.clone());
+                            d.insert_temp(copied_id, Instant::now());
+                        });
+                    }
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 18))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(245, 158, 11, 96),
+                        ))
+                        .corner_radius(CornerRadius::same(R_CONTROL))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(lang.t(
+                                    "Основной сервер недоступен — комната открыта на резервном сервере (обновлённый код скопирован в буфер).",
+                                    "Primary server unavailable — room opened on backup server (updated code copied to clipboard).",
+                                ))
+                                .size(11.0)
+                                .color(STATUS_WARN),
+                            );
+                        });
+                    ui.add_space(6.0);
+                }
+
                 let is_direct = matches!(snap.mode, SwfMode::DirectHost | SwfMode::DirectClient);
                 ui.label(
                     RichText::new(if is_direct {
@@ -145,7 +180,10 @@ impl DbdSuiteApp {
                     };
                     if primary_button(ui, copy_lbl, Vec2::new(128.0, 32.0)).clicked() {
                         ctx.copy_text(snap.invite_text.clone());
-                        ctx.data_mut(|d| d.insert_temp(copied_id, Instant::now()));
+                        ctx.data_mut(|d| {
+                            d.insert_temp(last_copied_code_id, snap.invite_text.clone());
+                            d.insert_temp(copied_id, Instant::now());
+                        });
                     }
                     if danger_button(ui, lang.t("Выйти", "Leave"), Vec2::new(92.0, 32.0)).clicked() {
                         s.swf.leave();
@@ -205,8 +243,11 @@ impl DbdSuiteApp {
                         let relay = s.cfg.swf_relay_url.clone();
                         match s.swf.create_room(&relay, nick) {
                             Ok(code) => {
-                                ctx.copy_text(code);
-                                ctx.data_mut(|d| d.insert_temp(copied_id, Instant::now()));
+                                ctx.copy_text(code.clone());
+                                ctx.data_mut(|d| {
+                                    d.insert_temp(last_copied_code_id, code);
+                                    d.insert_temp(copied_id, Instant::now());
+                                });
                                 action_err = None;
                                 s.overlays_dirty = true;
                             }
@@ -392,13 +433,39 @@ impl DbdSuiteApp {
                     "Guest Economy Mode (0% Map & Hex OCR)",
                 ),
                 Some(lang.t(
-                    "Пока в комнате 2+ игрока, ваш ПК отключает локальный OCR интро карты и полосы порч — экономит CPU/GPU",
-                    "While 2+ players are in the room, skips local Map Intro OCR & Hex strip capture — saves CPU/GPU",
+                    "Пока в пати есть другой игрок со сканером, ваш ПК отключает локальный OCR интро карты и полосы порч — экономит CPU/GPU",
+                    "While another party member has scanning enabled, skips local Map Intro OCR & Hex strip capture — saves CPU/GPU",
                 )),
                 None,
                 &mut s.cfg.swf_economy_mode,
             ) {
                 changed_cfg = true;
+            }
+            if s.cfg.swf_economy_mode && snap.state == SwfConnState::Connected {
+                let has_map_peer = s.swf.has_remote_map_scanner();
+                let has_hex_peer = s.swf.has_remote_hex_scanner();
+                let active_econ = (s.cfg.swf_sync_map && has_map_peer)
+                    || (s.cfg.swf_sync_hex && has_hex_peer);
+                ui.add_space(4.0);
+                if active_econ {
+                    ui.label(
+                        RichText::new(lang.t(
+                            "✓ Эконом-режим активен: локальный OCR пропускается (сканирует тиммейт).",
+                            "✓ Economy Mode active: local OCR skipped (covered by teammate).",
+                        ))
+                        .size(11.0)
+                        .color(STATUS_OK),
+                    );
+                } else if snap.members.len() > 1 {
+                    ui.label(
+                        RichText::new(lang.t(
+                            "⚠ У остальных в пати тоже включён эконом-режим (или выключен детектор) — локальный OCR остаётся активен автоматически.",
+                            "⚠ All peers also have Economy Mode on (or detectors off) — local OCR stays active automatically.",
+                        ))
+                        .size(11.0)
+                        .color(STATUS_WARN),
+                    );
+                }
             }
         });
 

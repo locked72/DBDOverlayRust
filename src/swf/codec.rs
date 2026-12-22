@@ -279,6 +279,10 @@ pub fn detect_local_ips() -> Vec<LocalIpCandidate> {
 
 // ── Wire Protocol (shared identically between Direct TCP NDJSON & WebSocket Relay) ──
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SwfMemberWire {
     pub peer_id: String,
@@ -291,6 +295,10 @@ pub struct SwfMemberWire {
     pub chase_elapsed_ms: u64,
     #[serde(default)]
     pub last_chase_sec: Option<f64>,
+    #[serde(default = "default_true")]
+    pub can_scan_map: bool,
+    #[serde(default = "default_true")]
+    pub can_scan_hex: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -357,6 +365,10 @@ pub enum SwfWireMsg {
         nick: String,
         #[serde(default = "default_proto_ver")]
         protocol: u8,
+        #[serde(default = "default_true")]
+        can_scan_map: bool,
+        #[serde(default = "default_true")]
+        can_scan_hex: bool,
     },
     Welcome {
         room: String,
@@ -407,6 +419,15 @@ pub enum SwfWireMsg {
     },
     Leave {
         peer_id: String,
+    },
+    Snapshot {
+        peer_id: String,
+        snapshot: SwfRoomSnapshotWire,
+    },
+    Caps {
+        peer_id: String,
+        can_scan_map: bool,
+        can_scan_hex: bool,
     },
 }
 

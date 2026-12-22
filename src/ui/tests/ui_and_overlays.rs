@@ -1001,6 +1001,163 @@ fn swf_engine_tick_never_deadlocks_on_connect_or_leave() {
 }
 
 #[test]
+fn swf_sync_tracker_protects_mid_match_clears_stuck_chase_and_respects_manual_hide() {
+    use crate::swf::{SwfManager, SwfMapWire};
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = Config::default();
+    cfg.map.enabled = false;
+    cfg.swf_sync_map = true;
+    cfg.swf_sync_chase = true;
+    cfg.chase_timer.enabled = true;
+    let shared = Arc::new(RwLock::new(SharedRuntime::new(
+        cfg,
+        &root,
+        MapCatalog::load(&root),
+        None,
+    )));
+    let egui_ctx = egui::Context::default();
+    let mut tracker = crate::ui::engine::SwfSyncTracker::default();
+
+    // Start local Direct host + remote peer.
+    let port = {
+        let mut s = shared.write_or_recover();
+        let _ = s
+            .swf
+            .start_direct_host("127.0.0.1", "127.0.0.1", 0, "Alice".into(), Some("GUARD1".into()))
+            .unwrap();
+        s.swf.snapshot().host_port
+    };
+    let mut peer = SwfManager::new();
+    peer.join_direct("127.0.0.1".into(), port, "GUARD1".into(), "Bob".into());
+    let wait = |mut pred: Box<dyn FnMut() -> bool>| {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(3) {
+            if pred() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        pred()
+    };
+    assert!(wait(Box::new(|| {
+        peer.is_connected() && shared.read_or_recover().swf.snapshot().members.len() == 2
+    })));
+    tracker.tick(&shared, &egui_ctx);
+
+    // 1. Bug #2a: When Map overlay is disabled, incoming SWF map is ignored cleanly.
+    peer.publish_map(SwfMapWire {
+        name_en: "Coal Tower".into(),
+        name_ru: "Угольная башня".into(),
+        realm: "The MacMillan Estate".into(),
+        file_path: String::new(),
+        unavailable_name: None,
+        sent_ms: 100,
+    });
+    std::thread::sleep(Duration::from_millis(120));
+    tracker.tick(&shared, &egui_ctx);
+    assert!(
+        shared.read_or_recover().loaded_map.is_none(),
+        "disabled map module must not load or trigger download from SWF map event"
+    );
+
+    // 2. Bug #2b & #2c: Manual Ctrl+H hide on same map stays hidden, and mid-match strong HUD
+    // is NEVER wiped (`confirm_new_map_intro` skipped) by an incoming SWF map!
+    {
+        let mut s = shared.write_or_recover();
+        s.cfg.map.enabled = true;
+        s.cfg.map_hidden = true;
+        s.cfg.map_auto_hidden = false;
+        s.cfg.map_auto_show_on_detect = true;
+        let entry = s
+            .map_catalog
+            .match_tab_map(&["SILENT HILL - MIDWICH ELEMENTARY SCHOOL".into()], "Hens333", &[])
+            .unwrap()
+            .clone();
+        s.loaded_map = Some(LoadedMapImage {
+            file_path: entry.file_path,
+            md5: entry.md5,
+            creator: entry.creator,
+            title: entry.name_en,
+            picture: crate::map_overlay::decode_map(include_bytes!(
+                "../../../tests/fixtures/map-ocr/hens-midwich.webp"
+            ))
+            .unwrap(),
+        });
+        // Mark mid-match with active Hex so any accidental confirm_new_map_intro would wipe it!
+        s.match_state.phase = crate::match_state::MatchPhase::InMatch {
+            entered_at: Instant::now(),
+            hud_kind: crate::match_state::MatchHudKind::StrongFourSurv,
+            recent_gap: None,
+        };
+        s.hex.apply_remote_hex_state(true, &["Ruin".into()]);
+        assert!(s.match_state.has_strong_match_hud());
+        assert!(s.hex.is_active());
+    }
+    // Same map ("Midwich") must NOT unhide manual Ctrl+H!
+    peer.publish_map(SwfMapWire {
+        name_en: "Midwich Elementary School".into(),
+        name_ru: "Начальная школа Мидвича".into(),
+        realm: "Silent Hill".into(),
+        file_path: String::new(),
+        unavailable_name: None,
+        sent_ms: 101,
+    });
+    std::thread::sleep(Duration::from_millis(120));
+    tracker.tick(&shared, &egui_ctx);
+    {
+        let s = shared.read_or_recover();
+        assert!(s.cfg.map_hidden, "manual Ctrl+H hide on same map must be preserved");
+        assert!(s.hex.is_active(), "mid-match Hex must not be wiped");
+    }
+    // Different map ("Coal Tower") during active strong HUD unhides the new map WITHOUT wiping mid-match Hex!
+    {
+        let mut s = shared.write_or_recover();
+        s.match_state.map_read_for_match = false;
+    }
+    peer.publish_map(SwfMapWire {
+        name_en: "Coal Tower".into(),
+        name_ru: "Угольная башня".into(),
+        realm: "The MacMillan Estate".into(),
+        file_path: String::new(),
+        unavailable_name: None,
+        sent_ms: 102,
+    });
+    std::thread::sleep(Duration::from_millis(120));
+    tracker.tick(&shared, &egui_ctx);
+    {
+        let s = shared.read_or_recover();
+        assert!(!s.cfg.map_hidden, "different map must auto-unhide when map_auto_show_on_detect is enabled");
+        assert!(s.hex.is_active(), "mid-match Hex must NOT be wiped by teammate sending a different map");
+    }
+
+    // 3. Bug #4: Disabling Pablo mid-chase immediately clears the remote chase indicator!
+    {
+        let mut s = shared.write_or_recover();
+        s.chase_timer.toggle_manual();
+        assert!(s.chase_timer.running);
+    }
+    tracker.tick(&shared, &egui_ctx);
+    assert!(
+        wait(Box::new(|| peer.any_in_chase())),
+        "peer observes Alice's active chase"
+    );
+    // Now turn Pablo OFF mid-chase -> tracker must publish in_chase = false!
+    {
+        let mut s = shared.write_or_recover();
+        s.cfg.chase_timer.enabled = false;
+    }
+    tracker.tick(&shared, &egui_ctx);
+    assert!(
+        wait(Box::new(|| !peer.any_in_chase())),
+        "disabling Pablo mid-chase must immediately clear remote chase indicator"
+    );
+
+    peer.leave();
+    shared.write_or_recover().swf.leave();
+}
+
+#[test]
 #[ignore = "renders visual UI previews when UI_PREVIEW_DIR is set"]
 fn render_visual_redesign_previews() {
     let out_dir = PathBuf::from(

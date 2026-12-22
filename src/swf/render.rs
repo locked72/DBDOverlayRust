@@ -60,8 +60,12 @@ pub fn render_swf_party_overlay(
 
     if snap.state == SwfConnState::Connected && !snap.members.is_empty() {
         header_code = snap.room_code.clone();
+        // When "Only during chase" is enabled, don't duplicate your own chase pill when Pablo is
+        // already on screen or when you're alone in the room!
+        let suppress_local =
+            cfg.swf_party_only_in_chase && !preview && (cfg.chase_timer.enabled || snap.members.len() <= 1);
         for m in &snap.members {
-            if cfg.swf_party_only_in_chase && !preview && !m.in_chase {
+            if cfg.swf_party_only_in_chase && !preview && (!m.in_chase || (suppress_local && m.is_local)) {
                 continue;
             }
             let right_text = if m.in_chase {

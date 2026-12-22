@@ -535,6 +535,8 @@ fn rfc6455_websocket_client_handshake_and_bidirectional_sync_work_on_loopback() 
                         in_chase: false,
                         chase_elapsed_ms: 0,
                         last_chase_sec: None,
+                        can_scan_map: true,
+                        can_scan_hex: true,
                     },
                     SwfMemberWire {
                         peer_id: "remote01".into(),
@@ -543,6 +545,8 @@ fn rfc6455_websocket_client_handshake_and_bidirectional_sync_work_on_loopback() 
                         in_chase: true,
                         chase_elapsed_ms: 9_000,
                         last_chase_sec: None,
+                        can_scan_map: true,
+                        can_scan_hex: true,
                     },
                 ],
                 snapshot: SwfRoomSnapshotWire::default(),
@@ -630,6 +634,7 @@ fn party_overlay_renders_cleanly_in_both_themes_and_languages() {
         room_code: "K7M9P2".into(),
         host_port: SWF_DEFAULT_PORT,
         invite_text: "dbdswf://26.1.2.3/K7M9P2".into(),
+        failover_used: false,
         rtt_ms: Some(18),
         error: None,
         members: vec![
@@ -642,6 +647,8 @@ fn party_overlay_renders_cleanly_in_both_themes_and_languages() {
                 chase_elapsed_ms: 0,
                 chase_updated_at: Instant::now(),
                 last_chase_sec: None,
+                can_scan_map: true,
+                can_scan_hex: true,
             },
             SwfMemberView {
                 peer_id: "peer2".into(),
@@ -652,6 +659,8 @@ fn party_overlay_renders_cleanly_in_both_themes_and_languages() {
                 chase_elapsed_ms: 24_000,
                 chase_updated_at: Instant::now(),
                 last_chase_sec: None,
+                can_scan_map: true,
+                can_scan_hex: true,
             },
         ],
         tx_count: 1,
@@ -663,9 +672,32 @@ fn party_overlay_renders_cleanly_in_both_themes_and_languages() {
             cfg.ui_theme = theme;
             cfg.ui_lang = lang;
             cfg.swf_party_only_in_chase = true;
+            cfg.chase_timer.enabled = true;
             let pm = render_swf_party_overlay(&cfg, &snap, Instant::now(), false)
                 .expect("overlay renders when teammate is in chase");
             assert!(pm.width() >= 170 && pm.height() >= 48);
+
+            // Bug #10: When only local player is in chase & Pablo is enabled, don't duplicate Pablo!
+            let mut local_only = snap.clone();
+            local_only.members[0].in_chase = true;
+            local_only.members[1].in_chase = false;
+            assert!(
+                render_swf_party_overlay(&cfg, &local_only, Instant::now(), false).is_none(),
+                "local-only chase must stay hidden when Pablo timer is active"
+            );
+            // If Pablo is disabled and there are teammates in the room, local chase renders.
+            cfg.chase_timer.enabled = false;
+            assert!(
+                render_swf_party_overlay(&cfg, &local_only, Instant::now(), false).is_some(),
+                "local chase renders in multi-member party when Pablo is disabled"
+            );
+            // Solo room (only 1 member) never flashes a solo-self chase bar.
+            let mut solo = local_only.clone();
+            solo.members.truncate(1);
+            assert!(
+                render_swf_party_overlay(&cfg, &solo, Instant::now(), false).is_none(),
+                "solo room must not render local-only chase pill"
+            );
 
             // Preview renders even when disconnected.
             let disc = SwfStatusSnapshot {
@@ -677,6 +709,97 @@ fn party_overlay_renders_cleanly_in_both_themes_and_languages() {
             assert!(render_swf_party_overlay(&cfg, &disc, Instant::now(), true).is_some());
         }
     }
+}
+
+#[test]
+fn swf_bugfixes_snapshot_clear_fast_leave_isolation_and_economy_capabilities() {
+    // 1. Bug #3 (Fast Leave -> immediate Rejoin isolation):
+    // Rapidly leaving Room A and immediately opening Room B must never let old worker state bleed into B.
+    let mut host = SwfManager::new();
+    let _ = host
+        .start_direct_host("127.0.0.1", "127.0.0.1", 0, "Alice".into(), Some("ROOMA1".into()))
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(2), || host.is_connected()));
+    host.leave();
+    assert_eq!(host.snapshot().state, SwfConnState::Disconnected);
+    let _ = host
+        .start_direct_host("127.0.0.1", "127.0.0.1", 0, "Alice".into(), Some("ROOMB2".into()))
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(2), || {
+        let s = host.snapshot();
+        s.state == SwfConnState::Connected && s.room_code == "ROOMB2"
+    }));
+    let port = host.snapshot().host_port;
+
+    // 2. Bug #5 (Economy Mode capability negotiation):
+    // Both Alice and Bob turn scanning OFF -> neither sees a remote scanner (no deadlock!).
+    host.set_local_capabilities(false, false);
+    let mut bob = SwfManager::new();
+    bob.set_local_capabilities(false, false);
+    bob.join_direct("127.0.0.1".into(), port, "ROOMB2".into(), "Bob".into());
+    assert!(wait_until(Duration::from_secs(3), || {
+        bob.is_connected() && host.snapshot().members.len() == 2 && bob.snapshot().members.len() == 2
+    }));
+    assert!(!bob.has_remote_map_scanner(), "zero-scanner deadlock prevented for Bob");
+    assert!(!bob.has_remote_hex_scanner());
+    assert!(!host.has_remote_map_scanner(), "zero-scanner deadlock prevented for Alice");
+
+    // Once Alice enables scanning, Bob sees an active remote Map & Hex scanner!
+    host.set_local_capabilities(true, true);
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            bob.has_remote_map_scanner() && bob.has_remote_hex_scanner()
+        }),
+        "Bob detects Alice's updated scanner capabilities live"
+    );
+    // And Alice still knows Bob is in Economy Mode (no remote scanner for Alice).
+    assert!(!host.has_remote_map_scanner());
+
+    // 3. Bug #1 (ClearSnapshot across match boundary):
+    // Alice publishes Match 1 Map + Hex, then clears snapshot (as on Lobby return / new match epoch).
+    host.publish_map(SwfMapWire {
+        name_en: "Coal Tower".into(),
+        name_ru: "Угольная башня".into(),
+        realm: "The MacMillan Estate".into(),
+        file_path: String::new(),
+        unavailable_name: None,
+        sent_ms: 1000,
+    });
+    host.publish_hex(SwfHexWire {
+        active: true,
+        names: vec!["Ruin".into()],
+        sent_ms: 1001,
+    });
+    assert!(wait_until(Duration::from_secs(2), || {
+        bob.poll_inbound()
+            .into_iter()
+            .any(|ev| matches!(ev, SwfInboundEvent::Hex { .. }))
+    }));
+    host.clear_local_snapshot();
+    thread::sleep(Duration::from_millis(80));
+
+    // Late joiner Charlie connects AFTER snapshot clear -> must receive NO stale Match 1 Map or Hex!
+    let mut charlie = SwfManager::new();
+    charlie.join_direct("127.0.0.1".into(), port, "ROOMB2".into(), "Charlie".into());
+    assert!(wait_until(Duration::from_secs(3), || {
+        charlie.is_connected() && charlie.snapshot().members.len() == 3
+    }));
+    let stale_events: Vec<_> = charlie
+        .poll_inbound()
+        .into_iter()
+        .filter(|ev| !matches!(ev, SwfInboundEvent::MembersChanged))
+        .collect();
+    assert!(
+        stale_events.is_empty(),
+        "late joiner must NOT receive stale previous-match snapshot: {stale_events:?}"
+    );
+
+    // 4. Bug #7 (Graceful shutdown finishes promptly without hanging).
+    let t0 = Instant::now();
+    charlie.shutdown_graceful(Duration::from_millis(250));
+    bob.shutdown_graceful(Duration::from_millis(250));
+    host.shutdown_graceful(Duration::from_millis(250));
+    assert!(t0.elapsed() < Duration::from_secs(2));
 }
 
 #[test]

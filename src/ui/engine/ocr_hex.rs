@@ -308,7 +308,7 @@ impl EngineState {
             let hex_job = {
                 let s = self.shared.read_or_recover();
                 let swf_skip_hex =
-                    s.cfg.swf_economy_mode && s.cfg.swf_sync_hex && s.swf.has_remote_peers();
+                    s.cfg.swf_economy_mode && s.cfg.swf_sync_hex && s.swf.has_remote_hex_scanner();
                 (s.cfg.pablo_hex_tracker && !swf_skip_hex).then(|| {
                     let recent = s.match_state.hex_match_hud_recent(now);
                     (

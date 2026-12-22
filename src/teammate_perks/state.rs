@@ -285,19 +285,20 @@ impl TeammatePerksState {
     }
 
     /// Returns cached `(tab_names_per_row, row_mask, taken_hud_slots)` when pending Tab rows still
-    /// need lazy HUD nickname OCR (e.g., initial HUD frame was over blinding Ormond snow).
+    /// need lazy HUD nickname OCR (supports both 3-row local Tab AND 4-row SWF payloads!).
     pub fn pending_lazy_name_ocr_spec(&self) -> Option<(Vec<Vec<String>>, [bool; 4], u8)> {
-        if self.pending_rows.len() != 3 || !self.unresolved_rows {
+        if !matches!(self.pending_rows.len(), 3 | 4) || !self.unresolved_rows {
             return None;
         }
+        let is_four = self.pending_rows.len() == 4;
         let mut mask = [false; 4];
         let mut taken = 0u8;
         let mut any = false;
-        let mut tab_names = Vec::with_capacity(3);
+        let mut tab_names = Vec::with_capacity(self.pending_rows.len());
         for (i, row) in self.pending_rows.iter().enumerate() {
             tab_names.push(row.tab_names.clone());
             if let Some(slot) = row.bound_slot {
-                if (1..=3).contains(&slot) {
+                if (is_four && slot < 4) || (!is_four && (1..=3).contains(&slot)) {
                     taken |= 1 << slot;
                 }
             } else if !row.tab_names.is_empty() && row.tiles.iter().any(Option::is_some) {
@@ -309,8 +310,8 @@ impl TeammatePerksState {
     }
 
     /// Applies lazy HUD nickname OCR matches back into `pending_rows` and triggers re-assignment.
-    pub fn apply_lazy_name_slots(&mut self, matched: [Option<usize>; 3]) -> bool {
-        if self.pending_rows.len() != 3 {
+    pub fn apply_lazy_name_slots(&mut self, matched: [Option<usize>; 4]) -> bool {
+        if !matches!(self.pending_rows.len(), 3 | 4) {
             return false;
         }
         let mut updated = false;
@@ -879,6 +880,10 @@ impl TeammatePerksState {
     /// Applies a teammate's synced Tab rows (up to 4 survivors) and remaps them against this
     /// player's own HUD slots `0..4`, automatically excluding own slot `0` and binding slots `1..3`!
     pub fn apply_swf_perks(&mut self, data: &crate::swf::SwfPerksWire, from_nick: &str) -> bool {
+        // Fast-exit when this player already has all 3 teammates and all 12 perks bound locally.
+        if !self.is_demo && self.all_teammates_assigned() && self.hud_summary().0 >= 12 {
+            return false;
+        }
         let mut rows: Vec<TabRow> = Vec::with_capacity(4);
         for wr in data.rows.iter().take(4) {
             let portrait = wr

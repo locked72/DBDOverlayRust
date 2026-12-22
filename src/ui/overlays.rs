@@ -67,7 +67,12 @@ pub(in crate::ui) fn push_swf_party_overlay(
     let now = Instant::now();
     let active_game = s.hud_window(game);
     let desktop = virtual_screen_bounds();
-    let swf_sig = snap.render_signature(now, s.cfg.swf_party_only_in_chase, preview);
+    let swf_sig = snap.render_signature(
+        now,
+        s.cfg.swf_party_only_in_chase,
+        s.cfg.chase_timer.enabled,
+        preview,
+    );
     let key = SwfPartyRenderKey {
         theme: s.cfg.ui_theme,
         lang: s.cfg.ui_lang,

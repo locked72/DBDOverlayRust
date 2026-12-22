@@ -604,11 +604,7 @@ pub fn analyze_tab_scoreboard(frame: &Frame, ui_scale_pct: i32) -> TabReadAnalys
         }
         let (name_x, name_y) = tab_pt(710.0, ry - 70.0);
         let (name_right, name_bottom) = tab_pt(1285.0, ry - 32.0);
-        let name_region = if is_own {
-            Frame::empty()
-        } else {
-            frame.crop(name_x, name_y, name_right - name_x, name_bottom - name_y)
-        };
+        let name_region = frame.crop(name_x, name_y, name_right - name_x, name_bottom - name_y);
         let row = TabRow {
             portrait,
             tiles,

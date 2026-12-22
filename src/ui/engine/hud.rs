@@ -172,11 +172,12 @@ impl EngineState {
             let new_match_win = s.match_state.hud_absent_since().is_some()
                 || s.has_recent_new_match_gap(now_ocr)
                 || s.match_state.in_match_early_intro_burst(now_ocr);
-            // SWF Economy Mode: when connected with >=1 remote teammate, skip local Map Intro OCR
-            // and local Hex strip capture/OCR (zero extra CPU/GPU overhead — teammates broadcast both!).
-            let swf_econ = s.cfg.swf_economy_mode && s.swf.has_remote_peers();
-            let swf_skip_map = swf_econ && s.cfg.swf_sync_map;
-            let swf_skip_hex = swf_econ && s.cfg.swf_sync_hex;
+            // SWF Economy Mode: only skip local Map Intro OCR / Hex strip capture when at least one
+            // remote teammate is actively scanning that subsystem (prevents 0-detector deadlock!).
+            let swf_skip_map =
+                s.cfg.swf_economy_mode && s.cfg.swf_sync_map && s.swf.has_remote_map_scanner();
+            let swf_skip_hex =
+                s.cfg.swf_economy_mode && s.cfg.swf_sync_hex && s.swf.has_remote_hex_scanner();
             // DBD Map Intro only appears in the first ~18s of a match; stop background lower-left
             // probing once uninterrupted InMatch exceeds 25s (Tab and manual Ctrl+F8 stay active).
             let past_intro_window = s.match_state.in_match_past_intro_window(now_ocr) && !new_match_win;

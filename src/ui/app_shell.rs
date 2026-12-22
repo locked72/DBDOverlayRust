@@ -26,7 +26,10 @@ impl eframe::App for DbdSuiteApp {
         crate::glass_scene::save_normal_window_geometry_if_dirty();
         crate::ui_lens_gl::shutdown(gl);
         self.bw_ctrl.lock_or_recover().shutdown();
-        self.shared.write_or_recover().swf.leave();
+        self.shared
+            .write_or_recover()
+            .swf
+            .shutdown_graceful(Duration::from_millis(180));
         let (saver, cfg, needs_flush) = {
             let s = self.shared.read_or_recover();
             let pending = s.config_saver.has_pending_or_inflight();
@@ -97,7 +100,8 @@ impl eframe::App for DbdSuiteApp {
             let live_1v1 = s.cfg.timer.enabled && s.timer.state == OneVOneState::Running && self.tab == Tab::Timer1v1;
             let live_pablo = s.cfg.chase_timer.enabled && s.chase_timer.running && self.tab == Tab::Pablo;
             let live_ds = s.cfg.ds.enabled && s.ds.any_active_for(s.cfg.ds_duration_sec) && self.tab == Tab::Ds;
-            let live_swf = self.tab == Tab::Swf && s.swf.is_active();
+            let live_swf = self.tab == Tab::Swf
+                && (s.swf.any_in_chase() || s.swf.is_connecting_or_reconnecting());
             (
                 live_1v1
                     || live_pablo
