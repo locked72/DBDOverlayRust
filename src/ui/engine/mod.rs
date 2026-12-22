@@ -177,6 +177,8 @@ pub(super) struct EngineState {
     pub(super) last_lazy_tp_ocr: Instant,
     pub(super) lazy_tp_ocr_state: Option<(TabRevision, Option<Instant>, u8)>,
     pub(super) prev_hud_visible: bool,
+    pub(super) prev_pablo_slot: usize,
+    pub(super) prev_pablo_single_surv: bool,
     pub(super) prev_1v1_match_hud: bool,
 
     // OCR, Hex & Map refresh timers
@@ -307,6 +309,8 @@ impl EngineState {
             last_lazy_tp_ocr: past,
             lazy_tp_ocr_state: None,
             prev_hud_visible: false,
+            prev_pablo_slot: 0,
+            prev_pablo_single_surv: false,
             prev_1v1_match_hud: false,
             last_map_index_refresh: now,
             last_ocr_scan: past,

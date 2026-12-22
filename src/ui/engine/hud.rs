@@ -299,7 +299,7 @@ impl EngineState {
         let mut cached_left_hud: Option<Frame> = None;
         let mut lobby_play_bar = false;
         let mut post_match_continue_bar = false;
-        let mut menu_esc_bar = false;
+        let mut menu_esc_bar = self.prev_menu_esc_bar;
         if !need_hud_strip || tick.tab_covering_hud {
             self.last_hud_scan = Instant::now();
         } else {
@@ -405,14 +405,19 @@ impl EngineState {
                                     && s.cfg.pablo_auto_timer
                                     && s.chase_detector.in_chase
                                 {
-                                    let empty = Frame::empty();
-                                    let (chase_ev, chase_diag) = s.chase_detector.update_with_health(
-                                        &empty,
-                                        hud_scale,
-                                        self.prev_hud_visible && !self.prev_menu_esc_bar,
-                                        SurvivorHudStatus::Other,
-                                        now,
-                                    );
+                                    let (chase_ev, chase_diag) = if self.prev_menu_esc_bar {
+                                        s.chase_detector.observe_hud_hidden(now)
+                                    } else {
+                                        let empty = Frame::empty();
+                                        s.chase_detector.update_with_health_slot(
+                                            &empty,
+                                            self.prev_pablo_slot,
+                                            hud_scale,
+                                            self.prev_hud_visible && !self.prev_menu_esc_bar,
+                                            SurvivorHudStatus::Other,
+                                            now,
+                                        )
+                                    };
                                     let log_on = s.cfg.diag_log_enabled;
                                     let epoch = s.match_state.epoch;
                                     s.diag_log.record_pablo_throttled(log_on, now, epoch, chase_diag);
@@ -476,8 +481,8 @@ impl EngineState {
 
             self.last_hud_scan = scan_started_at;
             if run_mode == AsyncHudMode::PabloOnly {
-                // Intermediate 65ms Pablo chase tick on the SAME unified zero-stall async queue
-                // (~16ms latency, 0% ring desync, live single-slot-0 glyph check <0.1ms!).
+                // Intermediate 60ms Pablo chase tick on the SAME unified zero-stall async queue
+                // (~16ms latency, 0% ring desync, live single-slot glyph & strip HUD check <0.1ms!).
                 let frame = vp.normalize_roi_frame(batch.left, 0, 0, pablo_w, vp.logical_h);
                 let frame_at = Instant::now();
                 let fresh_pablo_frame =
@@ -488,46 +493,75 @@ impl EngineState {
                     menu_esc_bar = is_menu_esc_bar(&frame);
                     self.prev_menu_esc_bar = menu_esc_bar;
                 }
-                let pablo_hud_visible = self.prev_hud_visible && !menu_esc_bar;
-                let (own_occluders, prev_hooked0) = if fresh_pablo_frame && !menu_esc_bar {
+                let pablo_slot = self.prev_pablo_slot.min(3);
+                let (own_occluders, prev_hooked_slot) = if fresh_pablo_frame && !menu_esc_bar {
                     let s = self.shared.read_or_recover();
-                    (s.own_hud_occluders_for(&frame, Some(vp)), s.ds.hooked_slots()[0])
+                    (
+                        s.own_hud_occluders_for(&frame, Some(vp)),
+                        s.ds.hooked_slots()[pablo_slot],
+                    )
                 } else {
                     (Vec::new(), false)
                 };
-                let slot0_status = if fresh_pablo_frame && !menu_esc_bar {
-                    self.hud_det
-                        .classify_slot0_masked(&frame, hud_scale, &own_occluders, prev_hooked0)
+                let slot_status = if fresh_pablo_frame && !menu_esc_bar {
+                    self.hud_det.classify_slot_masked(
+                        &frame,
+                        pablo_slot,
+                        hud_scale,
+                        &own_occluders,
+                        prev_hooked_slot,
+                    )
                 } else {
                     SurvivorHudStatus::Other
                 };
+                // Verify live HUD presence directly on the 316px strip so Post-Match Tally /
+                // Sacrifice fade-out NEVER coasts on stale 220ms-old `prev_hud_visible == true`!
+                let live_strip_hud = if fresh_pablo_frame && !menu_esc_bar {
+                    slot_status != SurvivorHudStatus::Other
+                        || if self.prev_pablo_single_surv || pablo_slot == 3 {
+                            self.hud_det
+                                .single_survivor_hud_slot(&frame, hud_scale, &own_occluders)
+                                .is_some()
+                        } else {
+                            self.hud_det
+                                .quick_hud_visible_on_strip(&frame, hud_scale, &own_occluders)
+                        }
+                } else {
+                    false
+                };
+                let pablo_hud_visible = self.prev_hud_visible && live_strip_hud && !menu_esc_bar;
                 let mut s = self.shared.write_or_recover();
                 if s.cfg.chase_timer.enabled
                     && s.cfg.pablo_auto_timer
                     && (!s.match_state.is_confirmed_lobby() || s.chase_detector.in_chase)
                     && (!fresh_pablo_frame || self.last_pablo_frame_at.is_none_or(|at| frame.captured_at > at))
                 {
-                    if fresh_pablo_frame {
-                        self.last_pablo_frame_at = Some(frame.captured_at);
-                    }
                     let sample_at = if fresh_pablo_frame { frame.captured_at } else { frame_at };
                     let block_start = menu_esc_bar
                         || (!pablo_hud_visible
                             && s.match_state.hud_absent_for(Duration::from_millis(850), sample_at));
                     if !s.chase_detector.in_chase && block_start {
                         s.chase_detector.clear_pending_start();
+                    } else if menu_esc_bar {
+                        let (chase_ev, chase_diag) = s.chase_detector.observe_hud_hidden(sample_at);
+                        let log_on = s.cfg.diag_log_enabled;
+                        let epoch = s.match_state.epoch;
+                        s.diag_log.record_pablo_throttled(log_on, frame_at, epoch, chase_diag);
+                        if let ChaseEvent::Ended(result) = chase_ev {
+                            s.overlays_dirty |= s.chase_timer.on_chase_ended_after(result);
+                        }
                     } else {
+                        if fresh_pablo_frame {
+                            self.last_pablo_frame_at = Some(frame.captured_at);
+                        }
                         let empty = Frame::empty();
-                        let pablo_frame = if fresh_pablo_frame && !menu_esc_bar {
-                            &frame
-                        } else {
-                            &empty
-                        };
-                        let (chase_ev, chase_diag) = s.chase_detector.update_with_health(
+                        let pablo_frame = if fresh_pablo_frame { &frame } else { &empty };
+                        let (chase_ev, chase_diag) = s.chase_detector.update_with_health_slot(
                             pablo_frame,
+                            pablo_slot,
                             hud_scale,
                             pablo_hud_visible,
-                            slot0_status,
+                            slot_status,
                             sample_at,
                         );
                         let log_on = s.cfg.diag_log_enabled;
@@ -637,12 +671,17 @@ impl EngineState {
                     && killer_match_hud_visible(&frame, hud_scale);
                 // 1v1 as Survivor has only 1 survivor portrait (bottom slot `REF_PORTRAIT_Y[3]` or slot 0)
                 // and no killer hook counter: confirm via portrait + nickname + bottom-left generator counter!
-                let mut one_surv_hud_for_1v1 = new_hud_sample
+                let mut one_surv_slot_for_1v1 = if new_hud_sample
                     && !menu_or_lobby
                     && want_1v1_or_solo_hud
                     && !strong_hud
                     && !killer_hud_for_1v1
-                    && self.hud_det.has_single_survivor_hud(&frame, hud_scale, &own_occluders);
+                {
+                    self.hud_det
+                        .single_survivor_hud_slot(&frame, hud_scale, &own_occluders)
+                } else {
+                    None
+                };
                 let mut auto_detected_scale: Option<i32> = None;
                 if new_hud_sample && !menu_or_lobby {
                     if has_scale_override && self.last_pref_scale_recheck.elapsed() >= Duration::from_secs(5) {
@@ -663,7 +702,7 @@ impl EngineState {
                             auto_detected_scale = Some(cfg_hud_scale);
                         }
                     }
-                    if (hud_vis && strong_hud) || one_surv_hud_for_1v1 || killer_hud_for_1v1 {
+                    if (hud_vis && strong_hud) || one_surv_slot_for_1v1.is_some() || killer_hud_for_1v1 {
                         self.hud_miss_since = None;
                         self.weak_hud_since = None;
                     } else {
@@ -704,12 +743,14 @@ impl EngineState {
                                 self.weak_hud_since = None;
                                 auto_detected_scale = Some(alt_scale);
                                 killer_hud_for_1v1 = false;
-                                one_surv_hud_for_1v1 = false;
+                                one_surv_slot_for_1v1 = None;
                             }
                         }
                     }
                 }
-                let match_hud = hud_vis || killer_hud_for_1v1 || one_surv_hud_for_1v1;
+                let one_surv_hud_for_1v1 = one_surv_slot_for_1v1.is_some();
+                let match_hud_surv = hud_vis || one_surv_hud_for_1v1;
+                let match_hud = match_hud_surv || killer_hud_for_1v1;
                 let tp_needs_obs = need_tp && self.shared.read_or_recover().tp.has_unresolved_ambiguous_rows();
                 // Full HUD scan is already decoupled to 220-240ms (~4 Hz), so run live Obsession
                 // detection directly on each full HUD sample (never replay stale cached reads into `STABLE_READS = 2`!).
@@ -804,7 +845,7 @@ impl EngineState {
                     let ds_hud_vis = match_hud && !s.match_state.is_confirmed_lobby();
                     s.ds.set_duration_sec(ds_dur);
                     s.ds.update_full(statuses, scores, slot_occluded, ds_hud_vis, need_ds, obsession_slot);
-                    if s.ds.state_signature() != prev_ds_sig || hud_vis != self.prev_hud_visible {
+                    if s.ds.state_signature() != prev_ds_sig || match_hud_surv != self.prev_hud_visible {
                         *hud_overlays_dirty = true;
                     }
 
@@ -997,7 +1038,33 @@ impl EngineState {
                         }
                     }
 
-                    self.prev_hud_visible = hud_vis || one_surv_hud_for_1v1;
+                    self.prev_hud_visible = match_hud_surv;
+                    if s.match_state.is_confirmed_lobby() {
+                        self.prev_pablo_slot = 0;
+                        self.prev_pablo_single_surv = false;
+                    } else {
+                        // In a 1v1 Survivor match anchored at bottom slot 3, Dying/Carried/Hooked/Dead
+                        // sets `any_glyph = true` -> `hud_vis = true` & `strong_hud = true` while
+                        // `one_surv_slot_for_1v1` is skipped: preserve slot 3 so Pablo sees the Down!
+                        let slot3_only_glyph = hud_vis
+                            && portrait_slots <= 1
+                            && statuses[3] != SurvivorHudStatus::Other
+                            && statuses[0..3].iter().all(|&st| st == SurvivorHudStatus::Other)
+                            && (self.prev_pablo_slot == 3 || !self.prev_hud_visible);
+                        if slot3_only_glyph {
+                            self.prev_pablo_slot = 3;
+                            self.prev_pablo_single_surv = true;
+                        } else if hud_vis {
+                            self.prev_pablo_slot = 0;
+                            self.prev_pablo_single_surv = self.prev_pablo_single_surv
+                                && portrait_slots <= 1
+                                && statuses[0] != SurvivorHudStatus::Other
+                                && statuses[1..4].iter().all(|&st| st == SurvivorHudStatus::Other);
+                        } else if let Some(slot) = one_surv_slot_for_1v1 {
+                            self.prev_pablo_slot = slot;
+                            self.prev_pablo_single_surv = true;
+                        }
+                    }
                     self.prev_1v1_match_hud = strict_match_hud && !lobby_play_bar;
                 }
                 if tick.fast_chase_scan && !frame.is_valid() {
@@ -1009,18 +1076,16 @@ impl EngineState {
                 } else {
                     self.fast_retry_used = false;
                 }
-                let fresh_pablo_frame = fresh_hud;
+                let fresh_pablo_frame = new_hud_sample;
                 if chase_detect_on
                     && s.cfg.chase_timer.enabled
                     && s.cfg.pablo_auto_timer
                     && (!s.match_state.is_confirmed_lobby() || s.chase_detector.in_chase)
                     && (!fresh_pablo_frame || self.last_pablo_frame_at.is_none_or(|at| frame.captured_at > at))
                 {
-                    if fresh_pablo_frame {
-                        self.last_pablo_frame_at = Some(frame.captured_at);
-                    }
                     let sample_at = if fresh_pablo_frame { frame.captured_at } else { frame_at };
-                    let pablo_hud_vis = (hud_vis || one_surv_hud_for_1v1) && !menu_or_lobby;
+                    let pablo_slot = self.prev_pablo_slot.min(3);
+                    let pablo_hud_vis = match_hud_surv && !menu_or_lobby;
                     // Never feed post-match Tally/Lobby/Menu screens OR frames after sustained
                     // HUD absence (escape/sacrifice camera) into a fresh chase start!
                     let block_start = menu_or_lobby
@@ -1028,18 +1093,26 @@ impl EngineState {
                             && s.match_state.hud_absent_for(Duration::from_millis(850), sample_at));
                     if !s.chase_detector.in_chase && block_start {
                         s.chase_detector.clear_pending_start();
+                    } else if menu_or_lobby {
+                        let (chase_ev, chase_diag) = s.chase_detector.observe_hud_hidden(sample_at);
+                        let log_on = s.cfg.diag_log_enabled;
+                        let epoch = s.match_state.epoch;
+                        s.diag_log.record_pablo_throttled(log_on, frame_at, epoch, chase_diag);
+                        if let ChaseEvent::Ended(result) = chase_ev {
+                            s.overlays_dirty |= s.chase_timer.on_chase_ended_after(result);
+                        }
                     } else {
+                        if fresh_pablo_frame {
+                            self.last_pablo_frame_at = Some(frame.captured_at);
+                        }
                         let empty = Frame::empty();
-                        let pablo_frame = if fresh_pablo_frame && !menu_or_lobby {
-                            &frame
-                        } else {
-                            &empty
-                        };
-                        let (chase_ev, chase_diag) = s.chase_detector.update_with_health(
+                        let pablo_frame = if fresh_pablo_frame { &frame } else { &empty };
+                        let (chase_ev, chase_diag) = s.chase_detector.update_with_health_slot(
                             pablo_frame,
+                            pablo_slot,
                             hud_scale,
                             pablo_hud_vis,
-                            statuses[0],
+                            statuses[pablo_slot],
                             sample_at,
                         );
                         let log_on = s.cfg.diag_log_enabled;

@@ -53,10 +53,11 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetLayeredWindowAttributes,
-    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, HWND_TOPMOST, LWA_ALPHA, SWP_NOACTIVATE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, HTTRANSPARENT, HWND_TOPMOST, LWA_ALPHA,
+    SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use super::OverlayId;
@@ -231,10 +232,10 @@ pub(super) fn swizzle_premul_rgba_to_bgra(src_rgba: &[u8], dst_bgra: &mut [u32],
     } else {
         let sc = u32::from(opacity);
         for (s, d) in src_rgba.chunks_exact(4).zip(dst_bgra.iter_mut()) {
-            let r = (u32::from(s[0]) * sc + 127) / 255;
-            let g = (u32::from(s[1]) * sc + 127) / 255;
-            let b = (u32::from(s[2]) * sc + 127) / 255;
             let a = (u32::from(s[3]) * sc + 127) / 255;
+            let r = ((u32::from(s[0]) * sc + 127) / 255).min(a);
+            let g = ((u32::from(s[1]) * sc + 127) / 255).min(a);
+            let b = ((u32::from(s[2]) * sc + 127) / 255).min(a);
             *d = b | (g << 8) | (r << 16) | (a << 24);
         }
     }
@@ -296,10 +297,10 @@ pub(super) fn blend_layer_over_bgra(
                     let dg = (prev >> 8) & 0xFF;
                     let dr = (prev >> 16) & 0xFF;
                     let da = prev >> 24;
-                    let ob = (u32::from(s[2]) + (db * inv + 127) / 255).min(255);
-                    let og = (u32::from(s[1]) + (dg * inv + 127) / 255).min(255);
-                    let or = (u32::from(s[0]) + (dr * inv + 127) / 255).min(255);
                     let oa = (u32::from(sa) + (da * inv + 127) / 255).min(255);
+                    let ob = (u32::from(s[2]) + (db * inv + 127) / 255).min(oa);
+                    let og = (u32::from(s[1]) + (dg * inv + 127) / 255).min(oa);
+                    let or = (u32::from(s[0]) + (dr * inv + 127) / 255).min(oa);
                     *d = ob | (og << 8) | (or << 16) | (oa << 24);
                 }
             }
@@ -313,19 +314,19 @@ pub(super) fn blend_layer_over_bgra(
                 if sa == 0 {
                     continue;
                 }
-                let sr = (u32::from(s[0]) * sc + 127) / 255;
-                let sg = (u32::from(s[1]) * sc + 127) / 255;
-                let sb = (u32::from(s[2]) * sc + 127) / 255;
+                let sr = ((u32::from(s[0]) * sc + 127) / 255).min(sa);
+                let sg = ((u32::from(s[1]) * sc + 127) / 255).min(sa);
+                let sb = ((u32::from(s[2]) * sc + 127) / 255).min(sa);
                 let inv = 255 - sa;
                 let prev = *d;
                 let db = prev & 0xFF;
                 let dg = (prev >> 8) & 0xFF;
                 let dr = (prev >> 16) & 0xFF;
                 let da = prev >> 24;
-                let ob = (sb + (db * inv + 127) / 255).min(255);
-                let og = (sg + (dg * inv + 127) / 255).min(255);
-                let or = (sr + (dr * inv + 127) / 255).min(255);
                 let oa = (sa + (da * inv + 127) / 255).min(255);
+                let ob = (sb + (db * inv + 127) / 255).min(oa);
+                let og = (sg + (dg * inv + 127) / 255).min(oa);
+                let or = (sr + (dr * inv + 127) / 255).min(oa);
                 *d = ob | (og << 8) | (or << 16) | (oa << 24);
             }
         }
@@ -374,7 +375,7 @@ pub(super) fn windows_build_number() -> u32 {
     })
 }
 
-pub(super) fn supports_exclude_from_capture_os() -> bool {
+pub fn supports_exclude_from_capture_os() -> bool {
     let build = windows_build_number();
     build == 0 || build >= 19041
 }
@@ -412,12 +413,14 @@ fn find_adapter_for_monitor(target_mon: HMONITOR) -> Option<(IDXGIAdapter1, i64)
 }
 
 /// Pure monitor partitioner: given visible overlay `(id, monitor_handle, monitor_rect)` entries,
-/// selects the primary gaming monitor (hosting the largest count of visible overlays, preferring
-/// the first in `GAMEPLAY_Z_ORDER` on ties) and returns `(primary_monitor, primary_rect, overflow_ids)`.
+/// selects the primary gaming monitor (hosting the largest count of visible overlays; on ties,
+/// keeps `preferred_mon` sticky so transient overlays never bounce the swapchain across displays,
+/// otherwise preferring the FIRST monitor in `GAMEPLAY_Z_ORDER`).
 /// Overlays sitting on a secondary monitor stay in `overflow_ids` so a single full-monitor MPO
 /// plane NEVER stretches across two physical displays (which would break MPO on both monitors!).
 pub(super) fn partition_monitor_overlays(
     entries: &[(OverlayId, isize, DirtyRect)],
+    preferred_mon: isize,
 ) -> Option<(isize, DirtyRect, Vec<OverlayId>)> {
     if entries.is_empty() {
         return None;
@@ -430,7 +433,21 @@ pub(super) fn partition_monitor_overlays(
             counts.push((mon, rect, 1));
         }
     }
-    let &(primary_mon, primary_rect, _) = counts.iter().max_by_key(|(_, _, c)| *c)?;
+    let &(primary_mon, primary_rect, _) = counts.iter().fold(
+        None,
+        |best: Option<&(isize, DirtyRect, usize)>, item| match best {
+            None => Some(item),
+            Some(b) => {
+                if item.2 > b.2
+                    || (item.2 == b.2 && preferred_mon != 0 && item.0 == preferred_mon && b.0 != preferred_mon)
+                {
+                    Some(item)
+                } else {
+                    Some(b)
+                }
+            }
+        },
+    )?;
     if !primary_rect.is_valid()
         || primary_rect.w > MAX_CANVAS_DIM
         || primary_rect.h > MAX_CANVAS_DIM
@@ -456,7 +473,10 @@ pub(super) struct MonitorCanvasPlan {
 /// Resolves the exact monitor-aligned canvas for `UnifiedDCompHost` from current visible gameplay
 /// layers. Even if an overlay slightly overhangs a monitor edge (e.g. `x = -4` or `bottom = 1084`),
 /// its center still resolves to the monitor rect so the swapchain NEVER resizes mid-match!
-pub(super) fn plan_monitor_canvas(layers: &HashMap<OverlayId, LayerState>) -> Option<MonitorCanvasPlan> {
+pub(super) fn plan_monitor_canvas(
+    layers: &HashMap<OverlayId, LayerState>,
+    preferred_mon: isize,
+) -> Option<MonitorCanvasPlan> {
     let mut entries: Vec<(OverlayId, isize, DirtyRect)> = Vec::with_capacity(GAMEPLAY_Z_ORDER.len());
     for id in GAMEPLAY_Z_ORDER {
         let Some(sr) = layers.get(&id).and_then(LayerState::screen_rect) else {
@@ -483,7 +503,8 @@ pub(super) fn plan_monitor_canvas(layers: &HashMap<OverlayId, LayerState>) -> Op
             entries.push((id, mon.0 as isize, rect));
         }
     }
-    let (primary_raw, primary_rect, overflow_ids) = partition_monitor_overlays(&entries)?;
+    let (primary_raw, primary_rect, overflow_ids) =
+        partition_monitor_overlays(&entries, preferred_mon)?;
     let dcomp_ids: Vec<OverlayId> = entries
         .iter()
         .filter(|&&(_, mon, _)| mon == primary_raw)
@@ -511,6 +532,8 @@ unsafe extern "system" fn dcomp_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
+        WM_ERASEBKGND => return LRESULT(1),
         WM_DPICHANGED => return LRESULT(0),
         WM_DISPLAYCHANGE => {
             DCOMP_DISPLAY_CHANGED.store(true, Ordering::Release);
@@ -989,8 +1012,17 @@ impl UnifiedDCompHost {
                 self.prev_frame_dirty = cur_local_dirty;
             } else {
                 self.draw_dirty_rects(layers, target_canvas, dcomp_ids, &draw_rects)?;
-                self.present_dirty(&draw_rects)?;
-                self.prev_frame_dirty = cur_local_dirty;
+                if self.try_present_dirty(&draw_rects)? {
+                    self.prev_frame_dirty = cur_local_dirty;
+                } else {
+                    // Present1 rejected dirty rects (non-device-lost): redraw a clean full frame
+                    // before Present(0, 0) so we NEVER show stale/partially-drawn backbuffer pixels!
+                    self.supports_dirty_present = false;
+                    self.draw_full_frame(layers, target_canvas, dcomp_ids)?;
+                    self.present_full()?;
+                    self.full_present_remaining = 0;
+                    self.prev_frame_dirty.clear();
+                }
             }
         }
 
@@ -1010,24 +1042,34 @@ impl UnifiedDCompHost {
                 let _ = self.dcomp.Commit();
                 // Re-apply WDA_EXCLUDEFROMCAPTURE after hidden->visible DComp commit so Windows 10
                 // (2004-22H2) never drops affinity on restored WS_EX_NOREDIRECTIONBITMAP targets!
-                if self.exclude_capture {
-                    let _ = SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE);
+                // If re-apply fails, clear `self.exclude_capture` so OpticalHost never self-captures.
+                if self.exclude_capture
+                    && SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE).is_err()
+                {
+                    self.exclude_capture = false;
                 }
             }
             self.visible = true;
             became_visible = true;
-        } else if bounds_changed {
+        } else if bounds_changed || force_full {
             unsafe {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    HWND::default(),
-                    target_canvas.x,
-                    target_canvas.y,
-                    target_canvas.w,
-                    target_canvas.h,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+                if bounds_changed {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND::default(),
+                        target_canvas.x,
+                        target_canvas.y,
+                        target_canvas.w,
+                        target_canvas.h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
                 let _ = self.dcomp.Commit();
+                if self.exclude_capture
+                    && SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE).is_err()
+                {
+                    self.exclude_capture = false;
+                }
             }
         }
         Ok(became_visible)
@@ -1089,9 +1131,13 @@ impl UnifiedDCompHost {
                 continue;
             }
             // Collect all visible layers whose canvas-local rect intersects `dr` in Z-order.
-            let mut hitting: [Option<(i32, i32, u8, &Pixmap)>; 9] = [None; 9];
+            let mut hitting: [Option<(i32, i32, u8, &Pixmap)>; GAMEPLAY_Z_ORDER.len()] =
+                [None; GAMEPLAY_Z_ORDER.len()];
             let mut hit_count = 0usize;
             for &id in dcomp_ids {
+                if hit_count >= hitting.len() {
+                    break;
+                }
                 if let Some(ls) = layers.get(&id) {
                     if let (Some(sr), Some(pm)) = (ls.screen_rect(), ls.pixmap.as_deref()) {
                         let lr = DirtyRect {
@@ -1220,7 +1266,11 @@ impl UnifiedDCompHost {
         Ok(())
     }
 
-    fn present_dirty(&mut self, dirty_rects: &[DirtyRect]) -> Result<(), bool> {
+    /// Attempts `Present1` with dirty rects.
+    /// Returns `Ok(true)` on success, `Ok(false)` if `Present1` rejected dirty rects for a
+    /// non-device-lost reason (caller must redraw full frame before `present_full()`), or
+    /// `Err(true)` on device loss.
+    fn try_present_dirty(&mut self, dirty_rects: &[DirtyRect]) -> Result<bool, bool> {
         let mut win_rects: Vec<RECT> = dirty_rects
             .iter()
             .map(|r| RECT {
@@ -1243,17 +1293,22 @@ impl UnifiedDCompHost {
             {
                 return Err(true);
             }
-            // If Present1 fails for a non-device-lost reason, fall back cleanly to full Present!
-            self.supports_dirty_present = false;
-            return self.present_full();
+            return Ok(false);
         }
-        Ok(())
+        Ok(true)
     }
 }
 
 impl Drop for UnifiedDCompHost {
     fn drop(&mut self) {
+        self.rtv = None;
+        self.back_tex = None;
         unsafe {
+            let _ = self._visual.SetContent(None);
+            let _ = self._target.SetRoot(None);
+            let _ = self.dcomp.Commit();
+            self.ctx.ClearState();
+            self.ctx.Flush();
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             let _ = DestroyWindow(self.hwnd);
         }
@@ -1321,30 +1376,46 @@ mod tests {
 
     #[test]
     fn partition_monitor_overlays_handles_single_overhang_and_multi_monitor_split() {
-        assert_eq!(partition_monitor_overlays(&[]), None);
+        assert_eq!(partition_monitor_overlays(&[], 0), None);
         let mon1 = DirtyRect { x: 0, y: 0, w: 1920, h: 1080 };
         let mon2 = DirtyRect { x: 1920, y: 0, w: 2560, h: 1440 };
 
         // All 3 widgets on primary monitor -> 0 overflow
-        let (m, rc, ov) = partition_monitor_overlays(&[
-            (OverlayId::Map, 1, mon1),
-            (OverlayId::ChaseTimer, 1, mon1),
-            (OverlayId::TeammatePerks, 1, mon1),
-        ])
+        let (m, rc, ov) = partition_monitor_overlays(
+            &[
+                (OverlayId::Map, 1, mon1),
+                (OverlayId::ChaseTimer, 1, mon1),
+                (OverlayId::TeammatePerks, 1, mon1),
+            ],
+            0,
+        )
         .expect("single monitor plan");
         assert_eq!((m, rc), (1, mon1));
         assert!(ov.is_empty());
 
         // 3 widgets on gaming monitor + 1 widget moved to secondary monitor -> split cleanly!
-        let (m, rc, ov) = partition_monitor_overlays(&[
-            (OverlayId::Map, 1, mon1),
-            (OverlayId::ChaseTimer, 1, mon1),
-            (OverlayId::TeammatePerks, 1, mon1),
-            (OverlayId::SwfParty, 2, mon2),
-        ])
+        let (m, rc, ov) = partition_monitor_overlays(
+            &[
+                (OverlayId::Map, 1, mon1),
+                (OverlayId::ChaseTimer, 1, mon1),
+                (OverlayId::TeammatePerks, 1, mon1),
+                (OverlayId::SwfParty, 2, mon2),
+            ],
+            0,
+        )
         .expect("multi monitor split plan");
         assert_eq!((m, rc), (1, mon1));
         assert_eq!(ov, vec![OverlayId::SwfParty]);
+
+        // Tie (2 vs 2) stays sticky on `preferred_mon` and otherwise picks first monitor deterministically.
+        let tie = [
+            (OverlayId::Map, 1, mon1),
+            (OverlayId::ChaseTimer, 1, mon1),
+            (OverlayId::HexTracker, 2, mon2),
+            (OverlayId::SwfParty, 2, mon2),
+        ];
+        assert_eq!(partition_monitor_overlays(&tie, 0).unwrap().0, 1);
+        assert_eq!(partition_monitor_overlays(&tie, 2).unwrap().0, 2);
     }
 
     #[test]
@@ -1452,9 +1523,17 @@ mod tests {
             },
         );
 
-        let plan = plan_monitor_canvas(&layers).expect("primary monitor canvas");
+        let plan = plan_monitor_canvas(&layers, 0).expect("primary monitor canvas");
         let ox = plan.rect.x;
         let oy = plan.rect.y;
+        let pref_mon = plan.monitor.0 as isize;
+        // Shift layers relative to detected monitor origin so the test passes even if primary
+        // monitor origin is shifted or negative in exotic multi-monitor topologies.
+        for ls in layers.values_mut() {
+            ls.x += ox;
+            ls.y += oy;
+        }
+        let plan = plan_monitor_canvas(&layers, pref_mon).expect("monitor-anchored canvas");
         let px_at = |h: &UnifiedDCompHost, sx: i32, sy: i32| {
             read_backbuffer_pixel(h, (sx - ox) as u32, (sy - oy) as u32)
         };
@@ -1478,17 +1557,17 @@ mod tests {
             &layers,
             plan.rect,
             &plan.dcomp_ids,
-            &[DirtyRect { x: 300, y: 20, w: 160, h: 70 }],
+            &[DirtyRect { x: ox + 300, y: oy + 20, w: 160, h: 70 }],
             false,
         )
         .expect("frame 1");
         if host.supports_dirty_present {
             // Inspect Buffer 0 (exact Frame 0 state): BGRA bytes!
-            assert_eq!(px_at(&host, 50, 50), [40, 30, 200, 255], "Map red on buf0");
-            assert_eq!(px_at(&host, 340, 40), [200, 40, 20, 255], "Pablo blue on buf0");
-            let perks_px = px_at(&host, 50, 260);
+            assert_eq!(px_at(&host, ox + 50, oy + 50), [40, 30, 200, 255], "Map red on buf0");
+            assert_eq!(px_at(&host, ox + 340, oy + 40), [200, 40, 20, 255], "Pablo blue on buf0");
+            let perks_px = px_at(&host, ox + 50, oy + 260);
             assert_eq!(perks_px[3], 200, "Perks opacity=200 alpha on buf0");
-            assert_eq!(px_at(&host, 200, 200), [0, 0, 0, 0], "empty transparent background on buf0");
+            assert_eq!(px_at(&host, ox + 200, oy + 200), [0, 0, 0, 0], "empty transparent background on buf0");
         }
 
         // Frame 2 (dirty Present1!): Pablo -> purple, Perks HIDDEN -> draws into Buffer 0; Buffer 1 (= Frame 1) is now GetBuffer(0)!
@@ -1496,22 +1575,22 @@ mod tests {
             Some(solid_premul_pixmap(160, 70, 180, 20, 180, 255));
         layers.get_mut(&OverlayId::TeammatePerks).unwrap().visible = false;
         layers.get_mut(&OverlayId::TeammatePerks).unwrap().pixmap = None;
-        let plan2 = plan_monitor_canvas(&layers).expect("plan2");
+        let plan2 = plan_monitor_canvas(&layers, pref_mon).expect("plan2");
         host.sync_and_present(
             &layers,
             plan2.rect,
             &plan2.dcomp_ids,
             &[
-                DirtyRect { x: 300, y: 20, w: 160, h: 70 },
-                DirtyRect { x: 20, y: 220, w: 140, h: 180 },
+                DirtyRect { x: ox + 300, y: oy + 20, w: 160, h: 70 },
+                DirtyRect { x: ox + 20, y: oy + 220, w: 140, h: 180 },
             ],
             false,
         )
         .expect("frame 2 dirty");
         if host.supports_dirty_present {
             // Buffer 1 (= Frame 1): yellow Pablo, Map still red
-            assert_eq!(px_at(&host, 50, 50), [40, 30, 200, 255], "Map red on buf1");
-            assert_eq!(px_at(&host, 340, 40), [10, 200, 220, 255], "Pablo yellow on buf1");
+            assert_eq!(px_at(&host, ox + 50, oy + 50), [40, 30, 200, 255], "Map red on buf1");
+            assert_eq!(px_at(&host, ox + 340, oy + 40), [10, 200, 220, 255], "Pablo yellow on buf1");
         }
 
         // Frame 3 (dirty Present1!): Pablo -> white; draws into Buffer 1 (also clearing Perks via prev_frame_dirty!); Buffer 0 (= Frame 2) is now GetBuffer(0)!
@@ -1521,31 +1600,81 @@ mod tests {
             &layers,
             plan2.rect,
             &plan2.dcomp_ids,
-            &[DirtyRect { x: 300, y: 20, w: 160, h: 70 }],
+            &[DirtyRect { x: ox + 300, y: oy + 20, w: 160, h: 70 }],
             false,
         )
         .expect("frame 3 dirty");
         if host.supports_dirty_present {
             // Buffer 0 (= Frame 2): Map untouched, Pablo purple, hidden Perks MUST be 0,0,0,0 (zero ghosts!)
-            assert_eq!(px_at(&host, 50, 50), [40, 30, 200, 255], "Map red preserved on buf0");
-            assert_eq!(px_at(&host, 340, 40), [180, 20, 180, 255], "Pablo purple on buf0");
-            assert_eq!(px_at(&host, 50, 260), [0, 0, 0, 0], "Perks cleared to zero on buf0");
+            assert_eq!(px_at(&host, ox + 50, oy + 50), [40, 30, 200, 255], "Map red preserved on buf0");
+            assert_eq!(px_at(&host, ox + 340, oy + 40), [180, 20, 180, 255], "Pablo purple on buf0");
+            assert_eq!(px_at(&host, ox + 50, oy + 260), [0, 0, 0, 0], "Perks cleared to zero on buf0");
         }
 
-        // Frame 4 (dirty Present1!): Map -> teal; Buffer 1 (= Frame 3) rotates to GetBuffer(0) -> verify Perks cleared on BOTH buffers!
-        layers.get_mut(&OverlayId::Map).unwrap().pixmap =
-            Some(solid_premul_pixmap(120, 120, 10, 190, 190, 255));
+        // Frame 4 (dirty Present1!): Place semi-transparent SwfParty OVER Map (multi-layer hit_count > 1 SrcOver!),
+        // then verify Buffer 1 (= Frame 3) has Perks cleared on BOTH buffers!
+        layers.insert(
+            OverlayId::SwfParty,
+            LayerState {
+                visible: true,
+                x: ox + 40,
+                y: oy + 40,
+                w: 80,
+                h: 80,
+                opacity: 255,
+                pixmap: Some(solid_premul_pixmap(80, 80, 0, 128, 0, 128)),
+                ..Default::default()
+            },
+        );
+        let plan3 = plan_monitor_canvas(&layers, pref_mon).expect("plan3");
         host.sync_and_present(
             &layers,
-            plan2.rect,
-            &plan2.dcomp_ids,
-            &[DirtyRect { x: 20, y: 20, w: 120, h: 120 }],
+            plan3.rect,
+            &plan3.dcomp_ids,
+            &[DirtyRect { x: ox + 40, y: oy + 40, w: 80, h: 80 }],
+            true,
+        )
+        .expect("frame 4 overlap");
+        // Frame 5: hide SwfParty -> Map underneath must be restored cleanly on Buffer 0/1!
+        layers.get_mut(&OverlayId::SwfParty).unwrap().visible = false;
+        layers.get_mut(&OverlayId::SwfParty).unwrap().pixmap = None;
+        let plan4 = plan_monitor_canvas(&layers, pref_mon).expect("plan4");
+        host.sync_and_present(
+            &layers,
+            plan4.rect,
+            &plan4.dcomp_ids,
+            &[DirtyRect { x: ox + 40, y: oy + 40, w: 80, h: 80 }],
+            true,
+        )
+        .expect("frame 5 unoverlap");
+        if host.supports_dirty_present {
+            // Buffer from Frame 4 (just rotated to GetBuffer(0)) must show exact SrcOver blend of
+            // 50% green SwfParty over red Map (200,30,40) at (ox+60, oy+60) and untouched Map at (ox+25, oy+25)!
+            assert_eq!(px_at(&host, ox + 25, oy + 25), [40, 30, 200, 255], "unoverlapped Map corner");
+            let blended = px_at(&host, ox + 60, oy + 60);
+            assert_eq!(blended[3], 255, "SrcOver opaque alpha");
+            assert!(blended[1] >= 140 && blended[2] <= 105, "SrcOver green+red blend: {blended:?}");
+        }
+        // Frame 6: verify Frame 5 unoverlapped pixel restored Map completely!
+        host.sync_and_present(
+            &layers,
+            plan4.rect,
+            &plan4.dcomp_ids,
+            &[DirtyRect { x: ox + 300, y: oy + 20, w: 160, h: 70 }],
             false,
         )
-        .expect("frame 4 dirty");
+        .expect("frame 6 verify");
         if host.supports_dirty_present {
-            assert_eq!(px_at(&host, 340, 40), [240, 240, 240, 255], "Pablo white on buf1");
-            assert_eq!(px_at(&host, 50, 260), [0, 0, 0, 0], "Perks cleared to zero on buf1 (no ghost!)");
+            assert_eq!(
+                px_at(&host, ox + 60, oy + 60),
+                [40, 30, 200, 255],
+                "hiding overlapping top layer must restore underlying Map pixel-exact"
+            );
+            assert_eq!(px_at(&host, ox + 50, oy + 260), [0, 0, 0, 0], "Perks stayed cleared");
+        }
+        if host.supports_dirty_present {
+            assert_eq!(px_at(&host, ox + 340, oy + 40), [240, 240, 240, 255], "Pablo white on buf1");
+            assert_eq!(px_at(&host, ox + 50, oy + 260), [0, 0, 0, 0], "Perks cleared to zero on buf1 (no ghost!)");
         }
 
         // Capture exclusion toggle + hide VRAM reclaim

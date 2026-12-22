@@ -803,6 +803,284 @@ fn swf_bugfixes_snapshot_clear_fast_leave_isolation_and_economy_capabilities() {
 }
 
 #[test]
+fn swf_hardening_split_ndjson_fragmented_ws_cloud_5th_peer_rehost_and_chase_reset() {
+    use std::io::BufReader;
+    use std::net::TcpStream;
+
+    // 1. Direct TCP `read_ndjson_line` preserves partial bytes across `TimedOut`!
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sender = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.write_all(b"{\"type\":\"ping\",").unwrap();
+            s.flush().unwrap();
+            thread::sleep(Duration::from_millis(90));
+            s.write_all(b"\"ts_ms\":42}\n").unwrap();
+            s.flush().unwrap();
+        });
+        let client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_millis(30))).unwrap();
+        let mut reader = BufReader::new(client);
+        let mut line_buf = Vec::new();
+        let mut got = None;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            match super::direct::read_ndjson_line(&mut reader, &mut line_buf) {
+                Ok(Some(line)) => {
+                    got = Some(line);
+                    break;
+                }
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {}
+                other => panic!("unexpected ndjson result: {other:?}"),
+            }
+        }
+        assert_eq!(got.as_deref(), Some("{\"type\":\"ping\",\"ts_ms\":42}"));
+        sender.join().unwrap();
+    }
+
+    // 2. RFC 6455 `WsClient::poll_frame` reassembles fragmented text frames across timeouts AND
+    //    interleaved control `Ping` frames without hanging or corrupting payload!
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sender = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            // Fragment 1 (FIN=0, opcode=1 "hello ")
+            s.write_all(&[0x01, 6]).unwrap();
+            s.write_all(b"hello ").unwrap();
+            s.flush().unwrap();
+            thread::sleep(Duration::from_millis(60));
+            // Interleaved Ping control frame (FIN=1, opcode=9 "hi")
+            s.write_all(&[0x89, 2, b'h', b'i']).unwrap();
+            s.flush().unwrap();
+            thread::sleep(Duration::from_millis(60));
+            // Fragment 2 (FIN=1, opcode=0 "world")
+            s.write_all(&[0x80, 5]).unwrap();
+            s.write_all(b"world").unwrap();
+            s.flush().unwrap();
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_millis(25))).unwrap();
+        let mut ws = super::ws::WsClient::from_plain_stream(stream);
+        let mut saw_ping = false;
+        let mut text = None;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            match ws.poll_frame().unwrap() {
+                None => {}
+                Some(super::ws::WsFrame::Ping(p)) => {
+                    assert_eq!(p, b"hi");
+                    saw_ping = true;
+                }
+                Some(super::ws::WsFrame::Text(t)) => {
+                    text = Some(t);
+                    break;
+                }
+                other => panic!("unexpected ws frame: {other:?}"),
+            }
+        }
+        assert!(saw_ping, "interleaved Ping during fragmented text must be delivered");
+        assert_eq!(text.as_deref(), Some("hello world"));
+        sender.join().unwrap();
+    }
+
+    // 3. Fixed-port DirectHost `leave()` + immediate re-host on the EXACT same port succeeds (no WSAEADDRINUSE)!
+    {
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fixed_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let mut host = SwfManager::new();
+        host.start_direct_host("127.0.0.1", "127.0.0.1", fixed_port, "Host".into(), Some("FIX001".into()))
+            .expect("first bind on fixed port");
+        host.leave();
+        host.start_direct_host("127.0.0.1", "127.0.0.1", fixed_port, "Host".into(), Some("FIX002".into()))
+            .expect("immediate re-host on same fixed port must succeed after leave()");
+        host.leave();
+    }
+
+    // 4. `any_visible_chase_for_overlay` matches renderer when `only_in_chase = false` & `pablo_enabled = true`,
+    //    `apply_member_chase` clears `last_chase_sec` on `(!in_chase, None)`, `set_members_from_wire` preserves
+    //    `chase_updated_at`, and `swf_party_default_position` never panics on tiny windows!
+    {
+        let (x, y) = swf_party_default_position((0, 0, 320, 90), (220, 80));
+        assert!(x >= 0 && y >= 0);
+
+        let mut st = SwfManagerState::disconnected();
+        st.state = SwfConnState::Connected;
+        st.peer_id = "p1".into();
+        st.set_members_from_wire(vec![SwfMemberWire {
+            peer_id: "p1".into(),
+            nick: "Me".into(),
+            is_host: true,
+            in_chase: true,
+            chase_elapsed_ms: 5000,
+            last_chase_sec: Some(22.0),
+            can_scan_map: true,
+            can_scan_hex: true,
+        }]);
+        let t_first = st.members[0].chase_updated_at;
+        thread::sleep(Duration::from_millis(20));
+        // Re-applying identical wire state must preserve `chase_updated_at` (no backwards timer jump!).
+        st.set_members_from_wire(vec![SwfMemberWire {
+            peer_id: "p1".into(),
+            nick: "Me".into(),
+            is_host: true,
+            in_chase: true,
+            chase_elapsed_ms: 5000,
+            last_chase_sec: Some(22.0),
+            can_scan_map: true,
+            can_scan_hex: true,
+        }]);
+        assert_eq!(st.members[0].chase_updated_at, t_first);
+        // Clearing chase with `last_sec = None` must wipe stale `last_chase_sec`!
+        st.apply_member_chase("p1", false, 0, None);
+        assert_eq!(st.members[0].last_chase_sec, None);
+
+        let mut mgr = SwfManager::new();
+        mgr.start_direct_host("127.0.0.1", "127.0.0.1", 0, "Solo".into(), Some("VIS001".into()))
+            .unwrap();
+        mgr.publish_chase(true, 1000, None);
+        assert!(
+            mgr.any_visible_chase_for_overlay(false, true),
+            "when only_in_chase=false, local chase MUST tick even when Pablo is enabled"
+        );
+        assert!(
+            !mgr.any_visible_chase_for_overlay(true, true),
+            "when only_in_chase=true and Pablo is enabled, solo local chase stays suppressed"
+        );
+        mgr.leave();
+    }
+
+    // 5. Cloud 5th-peer join rejects ONLY the 5th newcomer without booting established 4 players!
+    {
+        use std::sync::{Arc, Mutex};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let clients: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+        let clients_bg = Arc::clone(&clients);
+        let broker = thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_bg.load(std::sync::atomic::Ordering::Acquire) {
+                if let Ok((sock, _)) = listener.accept() {
+                    let cs = Arc::clone(&clients_bg);
+                    let sc = Arc::clone(&stop_bg);
+                    thread::spawn(move || {
+                        let _ = sock.set_nonblocking(false);
+                        let _ = sock.set_read_timeout(Some(Duration::from_millis(80)));
+                        let mut r = sock.try_clone().unwrap();
+                        let mut w = sock;
+                        while !sc.load(std::sync::atomic::Ordering::Acquire) {
+                            let mut first = [0u8; 1];
+                            match r.read_exact(&mut first) {
+                                Ok(()) => {}
+                                Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => continue,
+                                Err(_) => break,
+                            }
+                            let mut rem = 0usize;
+                            let mut mult = 1usize;
+                            loop {
+                                let mut b = [0u8; 1];
+                                if r.read_exact(&mut b).is_err() { return; }
+                                rem += ((b[0] & 0x7F) as usize) * mult;
+                                if (b[0] & 0x80) == 0 { break; }
+                                mult *= 128;
+                            }
+                            let mut body = vec![0u8; rem];
+                            if rem > 0 && r.read_exact(&mut body).is_err() { break; }
+                            match first[0] >> 4 {
+                                1 => { let _ = w.write_all(&[0x20, 0x02, 0x00, 0x00]); }
+                                8 => {
+                                    let _ = w.write_all(&[0x90, 0x03, body[0], body[1], 0x00]);
+                                    cs.lock().unwrap().push(w.try_clone().unwrap());
+                                }
+                                3 => {
+                                    let mut pkt = vec![0x30];
+                                    let mut len = body.len();
+                                    loop {
+                                        let mut b = (len % 128) as u8;
+                                        len /= 128;
+                                        if len > 0 { b |= 0x80; }
+                                        pkt.push(b);
+                                        if len == 0 { break; }
+                                    }
+                                    pkt.extend_from_slice(&body);
+                                    for c in cs.lock().unwrap().iter_mut() {
+                                        let _ = c.write_all(&pkt);
+                                    }
+                                }
+                                12 => { let _ = w.write_all(&[0xD0, 0x00]); }
+                                14 => break,
+                                _ => {}
+                            }
+                        }
+                    });
+                } else {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let mut p1 = SwfManager::new();
+        let mut p2 = SwfManager::new();
+        let mut p3 = SwfManager::new();
+        let mut p4 = SwfManager::new();
+        p1.join_cloud_endpoint("127.0.0.1", port, false, "FULL44".into(), "P1".into(), true);
+        assert!(wait_until(Duration::from_secs(3), || p1.is_connected()));
+        p2.join_cloud_endpoint("127.0.0.1", port, false, "FULL44".into(), "P2".into(), false);
+        p3.join_cloud_endpoint("127.0.0.1", port, false, "FULL44".into(), "P3".into(), false);
+        p4.join_cloud_endpoint("127.0.0.1", port, false, "FULL44".into(), "P4".into(), false);
+        assert!(wait_until(Duration::from_secs(4), || {
+            p1.snapshot().members.len() == 4
+                && p2.snapshot().members.len() == 4
+                && p3.snapshot().members.len() == 4
+                && p4.snapshot().members.len() == 4
+        }));
+
+        // 5th peer joins -> MUST self-abort with Error, while p1..p4 remain Connected with 4 members!
+        let mut p5 = SwfManager::new();
+        p5.join_cloud_endpoint("127.0.0.1", port, false, "FULL44".into(), "P5".into(), false);
+        assert!(
+            wait_until(Duration::from_secs(4), || p5.snapshot().state == SwfConnState::Error),
+            "5th peer must self-abort with room_full Error"
+        );
+        thread::sleep(Duration::from_millis(100));
+        assert!(p1.is_connected() && p1.snapshot().members.len() == 4, "host P1 must stay connected with 4 peers");
+        assert!(p2.is_connected() && p2.snapshot().members.len() == 4, "established P2 must stay connected");
+
+        p5.leave();
+        p4.leave();
+        p3.leave();
+        p2.leave();
+        p1.leave();
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = broker.join();
+    }
+
+    // 6. MQTT `subscribe_and_wait` fails on `SUBACK 0x80` (broker rejection)!
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 256];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(&[0x20, 0x02, 0x00, 0x00]); // CONNACK OK
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(&[0x90, 0x03, 0x00, 0x01, 0x80]); // SUBACK Failure 0x80
+        });
+        let mut client = super::cloud::MqttClient::connect("127.0.0.1", port, false, "cid", "t", b"w").unwrap();
+        assert!(
+            client.subscribe_and_wait(1, "dbd-swf/v1/test").is_err(),
+            "SUBACK 0x80 must be treated as subscription failure"
+        );
+        server.join().unwrap();
+    }
+}
+
+#[test]
 #[ignore = "live internet test against broker.emqx.io:8883"]
 fn live_cloud_six_char_room_syncs_two_peers_over_tls() {
     let mut host = SwfManager::new();

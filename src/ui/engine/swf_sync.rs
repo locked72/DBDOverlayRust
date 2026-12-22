@@ -13,6 +13,7 @@ pub(in crate::ui) struct SwfSyncTracker {
     last_pub_map_id: Option<(String, String)>,
     last_recv_map_id: Option<(String, String)>,
     last_pub_hex: Option<(bool, Vec<String>)>,
+    last_pub_hex_was_local: bool,
     last_pub_perks_sig: Option<u64>,
     last_pub_chase: Option<(bool, Option<u64>)>,
     last_chase_heartbeat: Option<Instant>,
@@ -29,6 +30,7 @@ impl SwfSyncTracker {
         self.last_pub_map_id = None;
         self.last_recv_map_id = None;
         self.last_pub_hex = None;
+        self.last_pub_hex_was_local = false;
         self.last_pub_perks_sig = None;
         self.last_pub_chase = None;
         self.last_chase_heartbeat = None;
@@ -36,6 +38,7 @@ impl SwfSyncTracker {
 
     fn reset_match_boundary(&mut self) {
         self.last_pub_hex = None;
+        self.last_pub_hex_was_local = false;
         self.last_pub_perks_sig = None;
         self.last_recv_map_id = None;
     }
@@ -168,6 +171,7 @@ impl SwfSyncTracker {
                                     s.match_state.hidden_by_endgame_at = None;
                                 }
                                 s.match_state.map_read_for_match = true;
+                                s.map_from_startup = false;
                                 self.last_recv_map_id = Some(incoming_id.clone());
                                 self.last_pub_map_id = Some(incoming_id);
                                 s.ocr_status = format!(
@@ -185,11 +189,13 @@ impl SwfSyncTracker {
                                 needs_ui_repaint = true;
                             } else {
                                 s.match_state.map_read_for_match = true;
+                                s.map_from_startup = false;
                                 self.last_recv_map_id = Some(incoming_id.clone());
                                 self.last_pub_map_id = Some(incoming_id);
                             }
                         } else if let Some(unavail) = data.unavailable_name {
                             s.match_state.map_read_for_match = true;
+                            s.map_from_startup = false;
                             s.show_map_unavailable(&unavail);
                             s.swf.last_event_note = format!("{from_nick} → {unavail}");
                             needs_ui_repaint = true;
@@ -212,7 +218,19 @@ impl SwfSyncTracker {
                         }
                         if s.hex.apply_remote_hex_state(data.active, &data.names) {
                             let cur = (s.hex.is_active(), s.hex.names_snapshot());
-                            self.last_pub_hex = Some(cur);
+                            // Only suppress re-publishing when the incoming update covers every
+                            // canonical Hex name we currently know; if we hold a merged local+remote
+                            // superset, keep publishing so teammates receive the extra Hex name too!
+                            let remote_covers_all = !data.active
+                                || cur.1.iter().all(|n| {
+                                    data.names
+                                        .iter()
+                                        .any(|r| crate::hex_tracker::canonical_hex_name(r) == Some(n.as_str()))
+                                });
+                            if remote_covers_all {
+                                self.last_pub_hex = Some(cur);
+                                self.last_pub_hex_was_local = s.hex.is_locally_active();
+                            }
                             s.swf.last_event_note = if data.active {
                                 let label = if data.names.is_empty() {
                                     "Hex".to_string()
@@ -272,7 +290,11 @@ impl SwfSyncTracker {
             chase_state,
         ) = {
             let s = shared.read_or_recover();
-            let map_cand = if s.cfg.swf_sync_map && s.cfg.map.enabled && !s.cfg.map_hidden {
+            let map_cand = if s.cfg.swf_sync_map
+                && s.cfg.map.enabled
+                && !s.cfg.map_hidden
+                && !s.map_from_startup
+            {
                 s.loaded_map.as_ref().map(|m| {
                     let entry = s.map_catalog.by_file_path(&m.file_path);
                     let name_en = entry.map_or_else(|| m.title.clone(), |e| e.name_en.clone());
@@ -296,6 +318,7 @@ impl SwfSyncTracker {
             let hex_cand = if s.cfg.swf_sync_hex && s.cfg.pablo_hex_tracker {
                 Some((
                     s.hex.is_active(),
+                    s.hex.is_locally_active(),
                     s.hex.names_snapshot(),
                     s.match_state.has_strong_match_hud(),
                 ))
@@ -360,22 +383,38 @@ impl SwfSyncTracker {
         }
 
         if sync_hex {
-            if let Some((active, names, strong_hud)) = hex_candidate {
+            if let Some((active, locally_active, names, strong_hud)) = hex_candidate {
                 let cur = (active, names.clone());
                 let changed = self.last_pub_hex.as_ref() != Some(&cur);
-                if changed {
-                    // Never broadcast Hex clear caused by returning to Lobby while friends may still be in match!
-                    let allow_send = active || (self.last_pub_hex.is_some() && strong_hud);
-                    if allow_send {
-                        self.last_pub_hex = Some(cur);
-                        s.swf.publish_hex(SwfHexWire {
-                            active,
-                            names,
-                            sent_ms: 0,
-                        });
-                    } else if !active {
-                        self.last_pub_hex = None;
-                    }
+                // Only broadcast a Hex cleanse if WE previously confirmed a local Hex AND we are
+                // still in an active match (never on Lobby exit or remote-only Hex!).
+                // Fire even when `active` is still `true` (via `remote_active`) so >=2 peers who
+                // both saw a shared Hex (e.g. Ruin) break the mutual cleanse deadlock cleanly!
+                let local_cleanse = self.last_pub_hex_was_local
+                    && !locally_active
+                    && !confirmed_lobby
+                    && strong_hud;
+                if active && changed {
+                    self.last_pub_hex = Some(cur);
+                    self.last_pub_hex_was_local |= locally_active;
+                    s.swf.publish_hex(SwfHexWire {
+                        active: true,
+                        names,
+                        sent_ms: 0,
+                    });
+                } else if local_cleanse {
+                    self.last_pub_hex = Some(if active { cur } else { (false, Vec::new()) });
+                    self.last_pub_hex_was_local = false;
+                    s.swf.publish_hex(SwfHexWire {
+                        active: false,
+                        names: Vec::new(),
+                        sent_ms: 0,
+                    });
+                } else if active && locally_active {
+                    self.last_pub_hex_was_local = true;
+                } else if !active && confirmed_lobby {
+                    self.last_pub_hex = None;
+                    self.last_pub_hex_was_local = false;
                 }
             }
         }

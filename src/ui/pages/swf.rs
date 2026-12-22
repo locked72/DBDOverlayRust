@@ -37,10 +37,64 @@ impl DbdSuiteApp {
             ),
         );
 
+        // Snapshot everything needed under a brief read lock so UI rendering, `detect_local_ips()`,
+        // and clipboard operations NEVER hold `self.shared` write lock against the 60 Hz engine!
+        let (
+            snap,
+            last_event_note,
+            has_map_peer,
+            has_hex_peer,
+            mut swf_nick,
+            mut swf_last_invite,
+            mut swf_relay_url,
+            mut swf_direct_port,
+            mut swf_sync_map,
+            mut swf_sync_hex,
+            mut swf_sync_perks,
+            mut swf_sync_chase,
+            mut swf_economy_mode,
+            mut swf_party_enabled,
+            mut swf_party_only_in_chase,
+            mut swf_party_scale,
+            mut swf_party_opacity,
+        ) = {
+            let s = self.shared.read_or_recover();
+            (
+                s.swf.snapshot(),
+                s.swf.last_event_note.clone(),
+                s.swf.has_remote_map_scanner(),
+                s.swf.has_remote_hex_scanner(),
+                s.cfg.swf_nick.clone(),
+                s.cfg.swf_last_invite.clone(),
+                s.cfg.swf_relay_url.clone(),
+                s.cfg.swf_direct_port,
+                s.cfg.swf_sync_map,
+                s.cfg.swf_sync_hex,
+                s.cfg.swf_sync_perks,
+                s.cfg.swf_sync_chase,
+                s.cfg.swf_economy_mode,
+                s.cfg.swf_party.enabled,
+                s.cfg.swf_party_only_in_chase,
+                s.cfg.swf_party.scale,
+                s.cfg.swf_party.opacity,
+            )
+        };
+
+        enum SwfUiAction {
+            Leave,
+            CreateRoom,
+            JoinAuto,
+            StartDirectHost { adv_ip: String },
+            SetAdvertisedIp(String),
+        }
+
         let mut changed_cfg = false;
-        let mut s = self.shared.write_or_recover();
-        let snap = s.swf.snapshot();
-        let active = snap.mode != SwfMode::Disconnected;
+        let mut overlays_dirty = false;
+        let mut reset_pos = false;
+        let mut pending_action: Option<SwfUiAction> = None;
+        // On fatal room errors (`room_full` / `wrong_code` / `version_mismatch`), return to the
+        // join/create form immediately alongside the error banner instead of trapping the user!
+        let active = snap.mode != SwfMode::Disconnected && snap.state != SwfConnState::Error;
 
         // ── Card 1: 1-Click Room Code (dbd-map-overlay style!) ──
         surface_card(ui, |ui| {
@@ -65,8 +119,11 @@ impl DbdSuiteApp {
                 ui.label(text_semibold(badge_text, 13.5, palette.text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if snap.state == SwfConnState::Connected {
+                        let is_local_host = snap.mode == SwfMode::DirectHost
+                            || snap.members.iter().any(|m| m.is_local && m.is_host);
                         let rtt_txt = match snap.rtt_ms {
-                            Some(0) => "HOST".to_string(),
+                            Some(0) if is_local_host => "HOST".to_string(),
+                            Some(0) => "<1 ms".to_string(),
                             Some(ms) => format!("{ms} ms"),
                             None => "…".to_string(),
                         };
@@ -87,7 +144,7 @@ impl DbdSuiteApp {
                 });
             });
 
-            if let Some(err) = snap.error.as_deref().or(action_err.as_deref()) {
+            if let Some(err) = action_err.as_deref().or(snap.error.as_deref()) {
                 ui.add_space(6.0);
                 egui::Frame::new()
                     .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 18))
@@ -186,21 +243,19 @@ impl DbdSuiteApp {
                         });
                     }
                     if danger_button(ui, lang.t("Выйти", "Leave"), Vec2::new(92.0, 32.0)).clicked() {
-                        s.swf.leave();
-                        s.overlays_dirty = true;
-                        action_err = None;
+                        pending_action = Some(SwfUiAction::Leave);
                     }
                 });
 
-                if !s.swf.last_event_note.is_empty() || snap.tx_count > 0 || snap.rx_count > 0 {
+                if !last_event_note.is_empty() || snap.tx_count > 0 || snap.rx_count > 0 {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if !s.swf.last_event_note.is_empty() {
+                        if !last_event_note.is_empty() {
                             ui.label(
                                 RichText::new(format!(
                                     "{}: {}",
                                     lang.t("Последнее событие", "Last sync"),
-                                    s.swf.last_event_note
+                                    last_event_note
                                 ))
                                 .size(11.0)
                                 .color(palette.secondary),
@@ -222,7 +277,7 @@ impl DbdSuiteApp {
                     ui.label(text_medium(lang.t("Ваш ник:", "Your nickname:"), 12.5, palette.text));
                     if ui
                         .add(
-                            egui::TextEdit::singleline(&mut s.cfg.swf_nick)
+                            egui::TextEdit::singleline(&mut swf_nick)
                                 .desired_width(210.0)
                                 .char_limit(24)
                                 .hint_text("Survivor"),
@@ -239,20 +294,7 @@ impl DbdSuiteApp {
                     )
                     .clicked()
                     {
-                        let nick = sanitize_nick(&s.cfg.swf_nick);
-                        let relay = s.cfg.swf_relay_url.clone();
-                        match s.swf.create_room(&relay, nick) {
-                            Ok(code) => {
-                                ctx.copy_text(code.clone());
-                                ctx.data_mut(|d| {
-                                    d.insert_temp(last_copied_code_id, code);
-                                    d.insert_temp(copied_id, Instant::now());
-                                });
-                                action_err = None;
-                                s.overlays_dirty = true;
-                            }
-                            Err(e) => action_err = Some(e),
-                        }
+                        pending_action = Some(SwfUiAction::CreateRoom);
                     }
                 });
 
@@ -269,7 +311,7 @@ impl DbdSuiteApp {
                 ui.horizontal(|ui| {
                     let field_w = (ui.available_width() - 135.0).max(180.0);
                     let resp = ui.add(
-                        egui::TextEdit::singleline(&mut s.cfg.swf_last_invite)
+                        egui::TextEdit::singleline(&mut swf_last_invite)
                             .desired_width(field_w)
                             .font(egui::FontId::monospace(14.0))
                             .hint_text(lang.t(
@@ -286,16 +328,7 @@ impl DbdSuiteApp {
                         .clicked()
                         || enter_pressed
                     {
-                        let input = s.cfg.swf_last_invite.clone();
-                        let relay = s.cfg.swf_relay_url.clone();
-                        let nick = sanitize_nick(&s.cfg.swf_nick);
-                        match s.swf.join_auto(&input, &relay, nick) {
-                            Ok(_) => {
-                                action_err = None;
-                                s.overlays_dirty = true;
-                            }
-                            Err(e) => action_err = Some(e),
-                        }
+                        pending_action = Some(SwfUiAction::JoinAuto);
                     }
                 });
             }
@@ -382,7 +415,7 @@ impl DbdSuiteApp {
                     "First teammate to detect the map shares it with everyone (using each player's own creator)",
                 )),
                 None,
-                &mut s.cfg.swf_sync_map,
+                &mut swf_sync_map,
             ) {
                 changed_cfg = true;
             }
@@ -395,7 +428,7 @@ impl DbdSuiteApp {
                     "Any Hex detected by one teammate appears immediately for the whole party",
                 )),
                 None,
-                &mut s.cfg.swf_sync_hex,
+                &mut swf_sync_hex,
             ) {
                 changed_cfg = true;
             }
@@ -408,7 +441,7 @@ impl DbdSuiteApp {
                     "Only one teammate needs to press Tab — perks remap onto everyone's HUD slots",
                 )),
                 None,
-                &mut s.cfg.swf_sync_perks,
+                &mut swf_sync_perks,
             ) {
                 changed_cfg = true;
             }
@@ -421,7 +454,7 @@ impl DbdSuiteApp {
                     "Shares when your chase starts/ends and displays who is currently being chased",
                 )),
                 None,
-                &mut s.cfg.swf_sync_chase,
+                &mut swf_sync_chase,
             ) {
                 changed_cfg = true;
             }
@@ -437,15 +470,13 @@ impl DbdSuiteApp {
                     "While another party member has scanning enabled, skips local Map Intro OCR & Hex strip capture — saves CPU/GPU",
                 )),
                 None,
-                &mut s.cfg.swf_economy_mode,
+                &mut swf_economy_mode,
             ) {
                 changed_cfg = true;
             }
-            if s.cfg.swf_economy_mode && snap.state == SwfConnState::Connected {
-                let has_map_peer = s.swf.has_remote_map_scanner();
-                let has_hex_peer = s.swf.has_remote_hex_scanner();
-                let active_econ = (s.cfg.swf_sync_map && has_map_peer)
-                    || (s.cfg.swf_sync_hex && has_hex_peer);
+            if swf_economy_mode && snap.state == SwfConnState::Connected {
+                let active_econ = (swf_sync_map && has_map_peer)
+                    || (swf_sync_hex && has_hex_peer);
                 ui.add_space(4.0);
                 if active_econ {
                     ui.label(
@@ -485,9 +516,9 @@ impl DbdSuiteApp {
                     "Compact live teammate chase pill (draggable in Move Mode / HUD Layout)",
                 )),
                 None,
-                &mut s.cfg.swf_party.enabled,
+                &mut swf_party_enabled,
             ) {
-                s.overlays_dirty = true;
+                overlays_dirty = true;
                 changed_cfg = true;
             }
             row_divider(ui);
@@ -499,17 +530,17 @@ impl DbdSuiteApp {
                     "Hides the pill when nobody is in chase — zero screen clutter",
                 )),
                 None,
-                &mut s.cfg.swf_party_only_in_chase,
+                &mut swf_party_only_in_chase,
             ) {
-                s.overlays_dirty = true;
+                overlays_dirty = true;
                 changed_cfg = true;
             }
             row_divider(ui);
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(text_medium(lang.t("Масштаб:", "Scale:"), 12.0, palette.secondary));
-                if clean_slider(ui, &mut s.cfg.swf_party.scale, 70..=160, "%", 130.0) {
-                    s.overlays_dirty = true;
+                if clean_slider(ui, &mut swf_party_scale, 70..=160, "%", 130.0) {
+                    overlays_dirty = true;
                     changed_cfg = true;
                 }
                 ui.add_space(14.0);
@@ -518,8 +549,8 @@ impl DbdSuiteApp {
                     12.0,
                     palette.secondary,
                 ));
-                if clean_slider(ui, &mut s.cfg.swf_party.opacity, 35..=100, "%", 130.0) {
-                    s.overlays_dirty = true;
+                if clean_slider(ui, &mut swf_party_opacity, 35..=100, "%", 130.0) {
+                    overlays_dirty = true;
                     changed_cfg = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -530,9 +561,8 @@ impl DbdSuiteApp {
                     )
                     .clicked()
                     {
-                        s.cfg.swf_party.x = -1;
-                        s.cfg.swf_party.y = -1;
-                        s.overlays_dirty = true;
+                        reset_pos = true;
+                        overlays_dirty = true;
                         changed_cfg = true;
                     }
                 });
@@ -581,7 +611,7 @@ impl DbdSuiteApp {
                     let field_w = (ui.available_width() - 20.0).max(160.0);
                     if ui
                         .add(
-                            egui::TextEdit::singleline(&mut s.cfg.swf_relay_url)
+                            egui::TextEdit::singleline(&mut swf_relay_url)
                                 .desired_width(field_w)
                                 .font(egui::FontId::monospace(12.0))
                                 .hint_text("wss://dbd-swf-relay.your-name.workers.dev"),
@@ -610,18 +640,18 @@ impl DbdSuiteApp {
                         12.0,
                         palette.secondary,
                     ));
-                    let mut port_val = s.cfg.swf_direct_port as i32;
+                    let mut port_val = swf_direct_port as i32;
                     if ui
                         .add(egui::DragValue::new(&mut port_val).range(1024..=65535))
                         .changed()
                     {
-                        s.cfg.swf_direct_port = port_val.clamp(1024, 65535) as u16;
+                        swf_direct_port = port_val.clamp(1024, 65535) as u16;
                         changed_cfg = true;
                     }
                     if secondary_button(ui, lang.t("По умолчанию", "Default"), Vec2::new(0.0, 24.0))
                         .clicked()
                     {
-                        s.cfg.swf_direct_port = SWF_DEFAULT_PORT;
+                        swf_direct_port = SWF_DEFAULT_PORT;
                         changed_cfg = true;
                     }
                     if secondary_button(
@@ -633,19 +663,9 @@ impl DbdSuiteApp {
                     {
                         let adv_ip = local_ips
                             .get(selected_ip_idx)
-                            .map(|c| c.ip.as_str())
-                            .unwrap_or("127.0.0.1");
-                        let nick = sanitize_nick(&s.cfg.swf_nick);
-                        let port = s.cfg.swf_direct_port;
-                        match s.swf.start_direct_host("0.0.0.0", adv_ip, port, nick, None) {
-                            Ok(invite) => {
-                                ctx.copy_text(invite);
-                                ctx.data_mut(|d| d.insert_temp(copied_id, Instant::now()));
-                                action_err = None;
-                                s.overlays_dirty = true;
-                            }
-                            Err(e) => action_err = Some(e),
-                        }
+                            .map(|c| c.ip.clone())
+                            .unwrap_or_else(|| "127.0.0.1".to_string());
+                        pending_action = Some(SwfUiAction::StartDirectHost { adv_ip });
                     }
                     if secondary_button(ui, lang.t("Обновить IP", "Refresh IPs"), Vec2::new(0.0, 24.0))
                         .clicked()
@@ -662,7 +682,7 @@ impl DbdSuiteApp {
                             let lbl = format!("{} ({})", lang.t(cand.label_ru, cand.label_en), cand.ip);
                             if filter_chip(ui, idx == selected_ip_idx, &lbl).clicked() {
                                 selected_ip_idx = idx;
-                                s.swf.set_host_advertised_ip(&cand.ip);
+                                pending_action = Some(SwfUiAction::SetAdvertisedIp(cand.ip.clone()));
                                 ctx.data_mut(|d| d.insert_temp(ip_idx_id, idx));
                             }
                         }
@@ -672,7 +692,89 @@ impl DbdSuiteApp {
             }
         });
 
-        drop(s);
+        let mut clipboard_copy: Option<(String, bool)> = None;
+        if changed_cfg || overlays_dirty || pending_action.is_some() {
+            let mut s = self.shared.write_or_recover();
+            if changed_cfg {
+                s.cfg.swf_nick = swf_nick;
+                s.cfg.swf_last_invite = swf_last_invite;
+                s.cfg.swf_relay_url = swf_relay_url;
+                s.cfg.swf_direct_port = swf_direct_port;
+                s.cfg.swf_sync_map = swf_sync_map;
+                s.cfg.swf_sync_hex = swf_sync_hex;
+                s.cfg.swf_sync_perks = swf_sync_perks;
+                s.cfg.swf_sync_chase = swf_sync_chase;
+                s.cfg.swf_economy_mode = swf_economy_mode;
+                s.cfg.swf_party.enabled = swf_party_enabled;
+                s.cfg.swf_party_only_in_chase = swf_party_only_in_chase;
+                s.cfg.swf_party.scale = swf_party_scale;
+                s.cfg.swf_party.opacity = swf_party_opacity;
+                if reset_pos {
+                    s.cfg.swf_party.x = -1;
+                    s.cfg.swf_party.y = -1;
+                }
+            }
+            if overlays_dirty {
+                s.overlays_dirty = true;
+            }
+            if let Some(act) = pending_action {
+                match act {
+                    SwfUiAction::Leave => {
+                        s.swf.leave();
+                        s.overlays_dirty = true;
+                        action_err = None;
+                    }
+                    SwfUiAction::CreateRoom => {
+                        let nick = sanitize_nick(&s.cfg.swf_nick);
+                        let relay = s.cfg.swf_relay_url.clone();
+                        match s.swf.create_room(&relay, nick) {
+                            Ok(code) => {
+                                clipboard_copy = Some((code, true));
+                                action_err = None;
+                                s.overlays_dirty = true;
+                            }
+                            Err(e) => action_err = Some(e),
+                        }
+                    }
+                    SwfUiAction::JoinAuto => {
+                        let input = s.cfg.swf_last_invite.clone();
+                        let relay = s.cfg.swf_relay_url.clone();
+                        let nick = sanitize_nick(&s.cfg.swf_nick);
+                        match s.swf.join_auto(&input, &relay, nick) {
+                            Ok(_) => {
+                                action_err = None;
+                                s.overlays_dirty = true;
+                            }
+                            Err(e) => action_err = Some(e),
+                        }
+                    }
+                    SwfUiAction::StartDirectHost { adv_ip } => {
+                        let nick = sanitize_nick(&s.cfg.swf_nick);
+                        let port = s.cfg.swf_direct_port;
+                        match s.swf.start_direct_host("0.0.0.0", &adv_ip, port, nick, None) {
+                            Ok(invite) => {
+                                clipboard_copy = Some((invite, false));
+                                action_err = None;
+                                s.overlays_dirty = true;
+                            }
+                            Err(e) => action_err = Some(e),
+                        }
+                    }
+                    SwfUiAction::SetAdvertisedIp(ip) => {
+                        s.swf.set_host_advertised_ip(&ip);
+                    }
+                }
+            }
+        }
+        if let Some((text, track_code)) = clipboard_copy {
+            ctx.copy_text(text.clone());
+            ctx.data_mut(|d| {
+                if track_code {
+                    d.insert_temp(last_copied_code_id, text);
+                }
+                d.insert_temp(copied_id, Instant::now());
+            });
+        }
         ctx.data_mut(|d| {
             d.insert_temp(err_id, action_err);
             d.insert_temp(adv_id, show_advanced);

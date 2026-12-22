@@ -1,5 +1,5 @@
 use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use crate::sync_util::MutexExt;
 
 use super::codec::{
-    now_epoch_ms, sanitize_nick, SwfMemberWire, SwfRoomSnapshotWire, SwfWireMsg, MAX_SWF_PEERS,
-    MAX_WIRE_FRAME_BYTES, SWF_PROTOCOL_VERSION,
+    connect_tcp_any, now_epoch_ms, sanitize_nick, SwfMemberWire, SwfRoomSnapshotWire, SwfWireMsg,
+    MAX_SWF_PEERS, MAX_WIRE_FRAME_BYTES, SWF_PROTOCOL_VERSION,
 };
 use super::{SwfConnState, SwfInboundEvent, SwfManagerState, SwfOutboundCmd};
 
@@ -21,8 +21,12 @@ fn write_ndjson_line(stream: &mut TcpStream, msg: &SwfWireMsg) -> std::io::Resul
     stream.flush()
 }
 
-fn read_ndjson_line(reader: &mut BufReader<TcpStream>) -> std::io::Result<Option<String>> {
-    let mut buf = Vec::with_capacity(256);
+/// Reads one newline-delimited JSON line into a caller-owned persistent buffer `line_buf`,
+/// preserving partial bytes across `TimedOut`/`WouldBlock` errors so split TCP frames never drop!
+pub(super) fn read_ndjson_line(
+    reader: &mut BufReader<TcpStream>,
+    line_buf: &mut Vec<u8>,
+) -> std::io::Result<Option<String>> {
     loop {
         let available = match reader.fill_buf() {
             Ok(b) => b,
@@ -30,59 +34,76 @@ fn read_ndjson_line(reader: &mut BufReader<TcpStream>) -> std::io::Result<Option
             Err(e) => return Err(e),
         };
         if available.is_empty() {
-            if buf.is_empty() {
+            if line_buf.is_empty() {
                 return Ok(None);
             }
             break;
         }
         if let Some(pos) = available.iter().position(|&b| b == b'\n') {
             let take = pos + 1;
-            if buf.len() + take > MAX_WIRE_FRAME_BYTES {
+            if line_buf.len() + take > MAX_WIRE_FRAME_BYTES {
+                line_buf.clear();
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "SWF message exceeds max frame size",
                 ));
             }
-            buf.extend_from_slice(&available[..pos]);
+            line_buf.extend_from_slice(&available[..pos]);
             reader.consume(take);
             break;
         }
         let len = available.len();
-        if buf.len() + len > MAX_WIRE_FRAME_BYTES {
+        if line_buf.len() + len > MAX_WIRE_FRAME_BYTES {
+            line_buf.clear();
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "SWF message exceeds max frame size",
             ));
         }
-        buf.extend_from_slice(available);
+        line_buf.extend_from_slice(available);
         reader.consume(len);
     }
-    if buf.last() == Some(&b'\r') {
-        buf.pop();
+    let mut raw = std::mem::take(line_buf);
+    if raw.last() == Some(&b'\r') {
+        raw.pop();
     }
-    String::from_utf8(buf)
+    String::from_utf8(raw)
         .map(Some)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 struct DirectClientSlot {
+    conn_id: u64,
     member: SwfMemberWire,
+    chase_updated_at: Instant,
     tx: mpsc::SyncSender<SwfWireMsg>,
 }
 
 struct DirectHostHub {
     room_code: String,
+    next_conn_id: u64,
     host_member: SwfMemberWire,
+    host_chase_updated_at: Instant,
     clients: Vec<DirectClientSlot>,
     snapshot: SwfRoomSnapshotWire,
 }
 
 impl DirectHostHub {
+    fn live_member(member: &SwfMemberWire, chase_updated_at: Instant) -> SwfMemberWire {
+        let mut out = member.clone();
+        if out.in_chase {
+            out.chase_elapsed_ms = out
+                .chase_elapsed_ms
+                .saturating_add(chase_updated_at.elapsed().as_millis() as u64);
+        }
+        out
+    }
+
     fn members_wire(&self) -> Vec<SwfMemberWire> {
         let mut out = Vec::with_capacity(1 + self.clients.len());
-        out.push(self.host_member.clone());
+        out.push(Self::live_member(&self.host_member, self.host_chase_updated_at));
         for c in &self.clients {
-            out.push(c.member.clone());
+            out.push(Self::live_member(&c.member, c.chase_updated_at));
         }
         out
     }
@@ -103,24 +124,30 @@ impl DirectHostHub {
     fn update_snapshot(&mut self, msg: &SwfWireMsg) {
         match msg {
             SwfWireMsg::Map { data, .. } => self.snapshot.map = Some(data.clone()),
-            SwfWireMsg::Hex { data, .. } => self.snapshot.hex = Some(data.clone()),
+            SwfWireMsg::Hex { data, .. } => {
+                self.snapshot.hex = data.active.then(|| data.clone());
+            }
             SwfWireMsg::Perks { data, .. } => self.snapshot.perks = Some(data.clone()),
+            SwfWireMsg::ClearSnapshot { .. } => self.snapshot = SwfRoomSnapshotWire::default(),
             SwfWireMsg::Chase {
                 peer_id,
                 in_chase,
                 elapsed_ms,
                 last_sec,
             } => {
+                let now = Instant::now();
                 if self.host_member.peer_id == *peer_id {
                     self.host_member.in_chase = *in_chase;
                     self.host_member.chase_elapsed_ms = *elapsed_ms;
-                    if last_sec.is_some() {
+                    self.host_chase_updated_at = now;
+                    if !*in_chase || last_sec.is_some() {
                         self.host_member.last_chase_sec = *last_sec;
                     }
                 } else if let Some(c) = self.clients.iter_mut().find(|c| c.member.peer_id == *peer_id) {
                     c.member.in_chase = *in_chase;
                     c.member.chase_elapsed_ms = *elapsed_ms;
-                    if last_sec.is_some() {
+                    c.chase_updated_at = now;
+                    if !*in_chase || last_sec.is_some() {
                         c.member.last_chase_sec = *last_sec;
                     }
                 }
@@ -162,7 +189,9 @@ impl DirectHostHub {
     };
     let hub = Arc::new(Mutex::new(DirectHostHub {
         room_code,
+        next_conn_id: 0,
         host_member: host_member.clone(),
+        host_chase_updated_at: Instant::now(),
         clients: Vec::new(),
         snapshot: SwfRoomSnapshotWire::default(),
     }));
@@ -241,7 +270,7 @@ impl DirectHostHub {
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(30));
+                    thread::sleep(Duration::from_millis(10));
                 }
                 Err(_) => {
                     thread::sleep(Duration::from_millis(80));
@@ -268,9 +297,10 @@ fn handle_direct_host_client(
         return;
     };
     let mut reader = BufReader::new(stream);
+    let mut line_buf = Vec::with_capacity(256);
 
     // 1. Expect Join handshake within 4 seconds.
-    let first_line = match read_ndjson_line(&mut reader) {
+    let first_line = match read_ndjson_line(&mut reader, &mut line_buf) {
         Ok(Some(line)) => line,
         _ => return,
     };
@@ -317,7 +347,7 @@ fn handle_direct_host_client(
     }
 
     let (client_tx, client_rx) = mpsc::sync_channel::<SwfWireMsg>(64);
-    let (welcome, updated_members) = {
+    let (conn_id, welcome, updated_members) = {
         let mut h = hub.lock_or_recover();
         if !h.room_code.eq_ignore_ascii_case(req_room.trim()) {
             drop(h);
@@ -343,6 +373,8 @@ fn handle_direct_host_client(
             );
             return;
         }
+        h.next_conn_id = h.next_conn_id.wrapping_add(1);
+        let conn_id = h.next_conn_id;
         let member = SwfMemberWire {
             peer_id: peer_id.clone(),
             nick: nick.clone(),
@@ -354,7 +386,9 @@ fn handle_direct_host_client(
             can_scan_hex,
         };
         h.clients.push(DirectClientSlot {
+            conn_id,
             member,
+            chase_updated_at: Instant::now(),
             tx: client_tx.clone(),
         });
         let members = h.members_wire();
@@ -369,11 +403,11 @@ fn handle_direct_host_client(
                 members: members.clone(),
             },
         );
-        (welcome, members)
+        (conn_id, welcome, members)
     };
 
     if write_ndjson_line(&mut writer_stream, &welcome).is_err() {
-        remove_direct_host_client(&hub, &state, &peer_id);
+        remove_direct_host_client(&hub, &state, conn_id);
         return;
     }
     {
@@ -405,7 +439,7 @@ fn handle_direct_host_client(
     let _ = reader.get_ref().set_read_timeout(Some(Duration::from_millis(200)));
     let mut last_seen = Instant::now();
     while !stop.load(Ordering::Acquire) {
-        match read_ndjson_line(&mut reader) {
+        match read_ndjson_line(&mut reader, &mut line_buf) {
             Ok(Some(line)) => {
                 last_seen = Instant::now();
                 if line.trim().is_empty() {
@@ -519,7 +553,7 @@ fn handle_direct_host_client(
                         let members = {
                             let mut h = hub.lock_or_recover();
                             if let Some(c) =
-                                h.clients.iter_mut().find(|c| c.member.peer_id == peer_id)
+                                h.clients.iter_mut().find(|c| c.conn_id == conn_id)
                             {
                                 c.member.can_scan_map = can_scan_map;
                                 c.member.can_scan_hex = can_scan_hex;
@@ -532,6 +566,9 @@ fn handle_direct_host_client(
                         st.set_members_from_wire(members);
                         st.inbound.push(SwfInboundEvent::MembersChanged);
                         crate::ui::notify_ui_repaint_if_visible();
+                    }
+                    SwfWireMsg::ClearSnapshot { .. } => {
+                        hub.lock_or_recover().snapshot = SwfRoomSnapshotWire::default();
                     }
                     _ => {}
                 }
@@ -553,18 +590,18 @@ fn handle_direct_host_client(
 
     drop(client_tx);
     let _ = writer_handle.join();
-    remove_direct_host_client(&hub, &state, &peer_id);
+    remove_direct_host_client(&hub, &state, conn_id);
 }
 
 fn remove_direct_host_client(
     hub: &Arc<Mutex<DirectHostHub>>,
     state: &Arc<Mutex<SwfManagerState>>,
-    peer_id: &str,
+    conn_id: u64,
 ) {
     let members = {
         let mut h = hub.lock_or_recover();
         let before = h.clients.len();
-        h.clients.retain(|c| c.member.peer_id != peer_id);
+        h.clients.retain(|c| c.conn_id != conn_id);
         if h.clients.len() == before {
             return;
         }
@@ -576,14 +613,6 @@ fn remove_direct_host_client(
     st.set_members_from_wire(members);
     st.inbound.push(SwfInboundEvent::MembersChanged);
     crate::ui::notify_ui_repaint_if_visible();
-}
-
-fn resolve_socket_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
-    (host, port)
-        .to_socket_addrs()
-        .map_err(|e| format!("Не удалось найти адрес {host}:{port}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("Адрес {host}:{port} не найден"))
 }
 
 /// Runs Direct TCP client worker with keepalive Ping/Pong RTT tracking and clean auto-reconnect.
@@ -603,20 +632,7 @@ pub(super) fn spawn_direct_client(
         let (mut can_scan_map, mut can_scan_hex) = initial_caps;
         let mut backoff_ms = 1000u64;
         while !stop.load(Ordering::Acquire) {
-            let addr = match resolve_socket_addr(&host, port) {
-                Ok(a) => a,
-                Err(err) => {
-                    let mut st = state.lock_or_recover();
-                    st.state = SwfConnState::Reconnecting;
-                    st.error = Some(err);
-                    drop(st);
-                    crate::ui::notify_ui_repaint_if_visible();
-                    sleep_stoppable(&stop, backoff_ms);
-                    backoff_ms = (backoff_ms * 2).min(5000);
-                    continue;
-                }
-            };
-            let stream = match TcpStream::connect_timeout(&addr, Duration::from_secs(4)) {
+            let stream = match connect_tcp_any(&host, port, Duration::from_secs(4)) {
                 Ok(s) => s,
                 Err(e) => {
                     let mut st = state.lock_or_recover();
@@ -637,6 +653,7 @@ pub(super) fn spawn_direct_client(
                 continue;
             };
             let mut reader = BufReader::new(stream);
+            let mut line_buf = Vec::with_capacity(256);
 
             let join = SwfWireMsg::Join {
                 room: room_code.clone(),
@@ -652,6 +669,7 @@ pub(super) fn spawn_direct_client(
                 continue;
             }
 
+            let connected_at = Instant::now();
             let mut welcomed = false;
             let mut fatal_err = false;
             let mut last_ping = Instant::now();
@@ -660,11 +678,12 @@ pub(super) fn spawn_direct_client(
 
             while !stop.load(Ordering::Acquire) {
                 // Drain outbound publishes immediately.
+                let mut send_failed = false;
                 while let Ok(cmd) = out_rx.try_recv() {
                     match cmd {
                         SwfOutboundCmd::Send(msg) => {
                             if write_ndjson_line(&mut writer, &msg).is_err() {
-                                welcomed = false;
+                                send_failed = true;
                                 break;
                             }
                             let mut st = state.lock_or_recover();
@@ -676,17 +695,29 @@ pub(super) fn spawn_direct_client(
                         } => {
                             can_scan_map = m;
                             can_scan_hex = h;
-                            let _ = write_ndjson_line(
+                            if write_ndjson_line(
                                 &mut writer,
                                 &SwfWireMsg::Caps {
                                     peer_id: peer_id.clone(),
                                     can_scan_map,
                                     can_scan_hex,
                                 },
-                            );
+                            )
+                            .is_err()
+                            {
+                                send_failed = true;
+                                break;
+                            }
                         }
                         SwfOutboundCmd::ClearSnapshot => {}
                     }
+                }
+                if send_failed {
+                    break;
+                }
+
+                if !welcomed && connected_at.elapsed() >= Duration::from_secs(6) {
+                    break;
                 }
 
                 // 10s keepalive Ping + RTT measurement.
@@ -702,7 +733,7 @@ pub(super) fn spawn_direct_client(
                     break;
                 }
 
-                match read_ndjson_line(&mut reader) {
+                match read_ndjson_line(&mut reader, &mut line_buf) {
                     Ok(Some(line)) => {
                         if line.trim().is_empty() {
                             continue;
@@ -825,6 +856,7 @@ pub(super) fn spawn_direct_client(
                             | SwfWireMsg::Hello { .. }
                             | SwfWireMsg::Leave { .. }
                             | SwfWireMsg::Snapshot { .. }
+                            | SwfWireMsg::ClearSnapshot { .. }
                             | SwfWireMsg::Caps { .. } => {}
                         }
                     }

@@ -22,6 +22,8 @@ pub struct HexTracker {
     pub(super) names: Vec<&'static str>,
     last_notice: Vec<&'static str>,
     active: bool,
+    local_active: bool,
+    remote_active: bool,
     seen_icon: bool,
     present_streak: Option<(Instant, Instant, u8)>,
     missing: Option<(Instant, Instant, u8)>,
@@ -31,6 +33,10 @@ pub struct HexTracker {
 impl HexTracker {
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    pub fn is_locally_active(&self) -> bool {
+        self.local_active
     }
 
     pub fn needs_name(&self) -> bool {
@@ -45,11 +51,13 @@ impl HexTracker {
         self.names.iter().map(|&n| n.to_string()).collect()
     }
 
-    /// Applies a teammate's SWF Hex update. Merges canonical Hex names without ever letting a
-    /// remote cleanse wipe a Hex that is still backed by this player's own local Cursed status icon!
+    /// Applies a teammate's SWF Hex update. Tracks remote vs local Hex activation independently so
+    /// neither a remote cleanse wipes a locally confirmed Hex NOR local `AbsentWithHud` wipes a
+    /// remote teammate's personal Hex (e.g. Hex: Plaything / Third Seal)!
     pub fn apply_remote_hex_state(&mut self, active: bool, names: &[String]) -> bool {
         if active {
             let mut changed = !self.active;
+            self.remote_active = true;
             self.active = true;
             self.missing = None;
             for raw in names {
@@ -61,14 +69,17 @@ impl HexTracker {
                 }
             }
             changed
-        } else if self.active && !self.seen_icon {
-            self.names.clear();
-            self.last_notice.clear();
-            self.active = false;
-            self.missing = None;
-            true
         } else {
-            false
+            self.remote_active = false;
+            if self.active && !self.local_active && !self.seen_icon {
+                self.names.clear();
+                self.last_notice.clear();
+                self.active = false;
+                self.missing = None;
+                true
+            } else {
+                false
+            }
         }
     }
 
@@ -223,7 +234,7 @@ impl HexTracker {
                 .filter(|&(_, last, _)| now.saturating_duration_since(last) <= Duration::from_millis(850))
                 .map_or((now, 1), |(start, _, count)| (start, count.saturating_add(1)));
             self.present_streak = Some((start, now, count));
-            self.active || (count >= 3 && now.saturating_duration_since(start) >= Duration::from_millis(500))
+            self.local_active || (count >= 3 && now.saturating_duration_since(start) >= Duration::from_millis(500))
         } else {
             if signal == HexSignal::AbsentWithHud {
                 self.present_streak = None;
@@ -234,18 +245,16 @@ impl HexTracker {
         if fresh_named_notice || confirmed_icon {
             changed |= !self.active;
             self.active = true;
+            self.local_active = true;
             self.missing = None;
             self.seen_icon |= signal == HexSignal::Present;
         } else if signal == HexSignal::AbsentWithHud
-            && self.active
+            && self.local_active
             && (self.seen_icon || self.last_notice.is_empty())
         {
-            // Confirm the loss of the shared Cursed status with consecutive fresh HUD frames.
-            // If the Cursed icon was confirmed (`seen_icon`), clear after 3s (8 frames).
-            // If revealed by OCR toast without ever seeing the icon AND the toast has faded,
-            // allow a longer 8s (24 frames) grace so a cleansed/missed-icon Hex never stays stuck forever!
-            // Keep a 1500ms gap tolerance so slow multi-language OCR bursts on `hex_worker`
-            // never reset cleanse expiry progress!
+            // Confirm the loss of the local Cursed status with consecutive fresh HUD frames.
+            // Only expire `local_active` here — if `remote_active` is still set (e.g. Plaything on
+            // a teammate), keep the remote Hex active until the teammate cleanses or match ends!
             let (start, count) = self
                 .missing
                 .filter(|&(_, last, _)| now.saturating_duration_since(last) <= Duration::from_millis(1500))
@@ -257,12 +266,15 @@ impl HexTracker {
                 (24u8, Duration::from_secs(8))
             };
             if count >= min_frames && now.saturating_duration_since(start) >= min_dur {
-                self.names.clear();
-                self.last_notice.clear();
-                self.active = false;
+                self.local_active = false;
                 self.seen_icon = false;
                 self.missing = None;
-                changed = true;
+                if !self.remote_active {
+                    self.names.clear();
+                    self.last_notice.clear();
+                    self.active = false;
+                    changed = true;
+                }
             }
         } else {
             self.interrupt_observation();
@@ -299,6 +311,7 @@ impl HexTracker {
         if fresh_named_notice {
             changed |= !self.active;
             self.active = true;
+            self.local_active = true;
             self.missing = None;
             self.seen_icon |= signal == HexSignal::Present;
         }
@@ -335,6 +348,7 @@ impl HexTracker {
         if fresh_named_notice {
             changed |= !self.active;
             self.active = true;
+            self.local_active = true;
             self.missing = None;
             self.seen_icon |= signal == HexSignal::Present;
         }

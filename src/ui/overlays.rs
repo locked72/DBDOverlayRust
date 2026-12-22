@@ -78,6 +78,7 @@ pub(in crate::ui) fn push_swf_party_overlay(
         lang: s.cfg.ui_lang,
         optical,
         studio,
+        edit_mode: s.cfg.edit_mode,
         preview,
         enabled,
         only_in_chase: s.cfg.swf_party_only_in_chase,
@@ -150,9 +151,15 @@ pub(in crate::ui) fn push_swf_party_only(
     dbd_fg: bool,
     game: Option<WindowRect>,
 ) {
-    let s = shared.read_or_recover();
-    let allow_vis = !s.cfg.only_when_dbd_active || dbd_fg || s.any_edit_mode();
-    let _ = push_swf_party_overlay(&s, caches, host, allow_vis, game);
+    let rect_upd = {
+        let s = shared.read_or_recover();
+        let allow_vis = !s.cfg.only_when_dbd_active || dbd_fg || s.any_edit_mode();
+        let rect = push_swf_party_overlay(&s, caches, host, allow_vis, game);
+        (rect != s.swf_overlay_rect).then_some(rect)
+    };
+    if let Some(rect) = rect_upd {
+        shared.write_or_recover().swf_overlay_rect = rect;
+    }
 }
 
 pub(in crate::ui) fn push_chase_timer_only(
@@ -712,7 +719,7 @@ pub(in crate::ui) fn push_all_overlays(
     {
         shared.write_or_recover().overlays_dirty = false;
     }
-    let (ds_rects_upd, ds_expired_mask, tp_rects_upd, hex_rect_upd, bar_rects_upd, cross_bounds_upd) = {
+    let (ds_rects_upd, ds_expired_mask, tp_rects_upd, hex_rect_upd, swf_rect_upd, bar_rects_upd, cross_bounds_upd) = {
         let s = shared.read_or_recover();
         let studio = s.layout_studio_mode;
         let edit = s.any_edit_mode();
@@ -955,9 +962,8 @@ pub(in crate::ui) fn push_all_overlays(
         }
 
         // 7. SWF Party mini-overlay (teammate live chase indicator & room roster)
-        if let Some(srect) = push_swf_party_overlay(&s, caches, host, allow_vis, game) {
-            bar_rects.push(srect);
-        }
+        let swf_rect = push_swf_party_overlay(&s, caches, host, allow_vis, game);
+        let swf_rect_upd = (swf_rect != s.swf_overlay_rect).then_some(swf_rect);
 
         // 8. Bloodweb Scanner Debug Preview (always click-through, excluded from screen capture!)
         if dbd_fg && s.cfg.bw_preview_enabled {
@@ -983,12 +989,13 @@ pub(in crate::ui) fn push_all_overlays(
             host.push(OverlayUpdate { id: OverlayId::BloodwebPreview, visible: false, x: 0, y: 0, opacity: 255, edit_mode: false, exclude_from_capture: true, surfaces: Vec::new(), pixmap: None });
         }
         let bar_rects_upd = (bar_rects != s.bar_overlay_rects).then_some(bar_rects);
-        (ds_rects_upd, ds_expired_mask, tp_rects_upd, hex_rect_upd, bar_rects_upd, cross_bounds_upd)
+        (ds_rects_upd, ds_expired_mask, tp_rects_upd, hex_rect_upd, swf_rect_upd, bar_rects_upd, cross_bounds_upd)
     };
     if ds_rects_upd.is_some()
         || ds_expired_mask != 0
         || tp_rects_upd.is_some()
         || hex_rect_upd.is_some()
+        || swf_rect_upd.is_some()
         || bar_rects_upd.is_some()
         || cross_bounds_upd.is_some()
     {
@@ -1004,6 +1011,9 @@ pub(in crate::ui) fn push_all_overlays(
         }
         if let Some(rect) = hex_rect_upd {
             s.hex_overlay_rect = rect;
+        }
+        if let Some(rect) = swf_rect_upd {
+            s.swf_overlay_rect = rect;
         }
         if let Some(rects) = bar_rects_upd {
             s.bar_overlay_rects = rects;

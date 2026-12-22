@@ -219,6 +219,7 @@ fn apply_tab_map_outcome(
         s.match_state.map_observed_at = Some(job.frame.captured_at);
         s.show_map_unavailable(&name);
         s.match_state.map_read_for_match = true;
+        s.map_from_startup = false;
         return TabMapOutcome::Applied;
     }
     let should_unhide = s.cfg.map_auto_show_on_detect
@@ -243,6 +244,7 @@ fn apply_tab_map_outcome(
     }
     s.match_state.map_observed_at = Some(job.frame.captured_at);
     s.match_state.map_read_for_match = true;
+    s.map_from_startup = false;
     TabMapOutcome::Applied
 }
 
@@ -505,7 +507,10 @@ impl TabWorker {
                         let s = shared_bg.read_or_recover();
                         s.cfg.tp_enabled
                             && s.accepts_tab_revision(job.revision, job.frame.captured_at)
-                            && s.tp.unresolved_row_mask_and_taken(&analysis).0.iter().any(|&b| b)
+                            && (s.tp.unresolved_row_mask_and_taken(&analysis).0.iter().any(|&b| b)
+                                || (s.swf.is_connected()
+                                    && s.cfg.swf_sync_perks
+                                    && analysis.own_duplicates_teammate()))
                     };
                     if defer_slow_ocr
                         && job.map_generation.is_some()
@@ -773,14 +778,17 @@ impl TabWorker {
                 // 3. Finish slow nickname OCR ONLY for rows that are STILL unresolved after Map OCR!
                 if let Some((mut analysis, analysis_captured_at)) = pending_name_ocr {
                     // Re-check live HUD portraits in case the engine loop populated them during Map OCR!
-                    let (mask_for_names, hud_and_mask) = {
+                    let (mask_for_names, hud_and_mask, swf_own_dup_only) = {
                         let s = shared_bg.read_or_recover();
                         if !s.cfg.tp_enabled || !s.accepts_tab_revision(job.revision, analysis_captured_at) {
-                            ([false; 4], None)
+                            ([false; 4], None, false)
                         } else {
                             let (fresh_mask, fresh_taken) = s.tp.unresolved_row_mask_and_taken(&analysis);
+                            let need_own_dup = s.swf.is_connected()
+                                && s.cfg.swf_sync_perks
+                                && analysis.own_duplicates_teammate();
                             if !fresh_mask.iter().any(|&b| b) {
-                                ([false; 4], None)
+                                ([false; 4], None, need_own_dup)
                             } else {
                                 let hud = s
                                     .latest_tp_hud
@@ -792,7 +800,7 @@ impl TabWorker {
                                     .map(|(_, frame, scale, occ)| {
                                         (frame.clone(), *scale, fresh_mask, fresh_taken, occ.clone())
                                     });
-                                (fresh_mask, hud)
+                                (fresh_mask, hud, false)
                             }
                         }
                     };
@@ -812,6 +820,10 @@ impl TabWorker {
                             ocr.get_or_insert_with(WinOcr::new),
                             mask_for_names,
                         );
+                    } else if swf_own_dup_only {
+                        // All 3 local teammates resolved visually, but own character duplicates a
+                        // teammate's character: cache Tab names for those two rows for SWF friends!
+                        analysis.extract_own_duplicate_tab_name(ocr.get_or_insert_with(WinOcr::new));
                     }
 
                     {

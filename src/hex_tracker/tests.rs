@@ -865,3 +865,27 @@ fn russian_occluded_hex_prefix_stage2_merge_1500ms_cleanse_and_resolved_header_s
     let unresolved_crops = hex_toast_fallback_crops_for_engine(&dummy_roi, &unresolved_page, false, true);
     assert_eq!(unresolved_crops.len(), 1, "unresolved CURSED header must produce 1 Stage 2 fallback crop");
 }
+
+#[test]
+fn remote_hex_survives_local_absent_hud_and_clears_on_remote_cleanse() {
+    let mut tracker = HexTracker::default();
+    let t0 = Instant::now();
+    // Teammate shares a personal Hex (e.g. Hex: Plaything) that does NOT appear on local HUD.
+    assert!(tracker.apply_remote_hex_state(true, &["Hex: Plaything".into()]));
+    assert!(tracker.is_active());
+    assert!(!tracker.is_locally_active());
+
+    // 40 consecutive local `AbsentWithHud` samples spanning 16 seconds MUST NOT wipe the remote Hex!
+    for i in 1..=40u64 {
+        assert!(!tracker.observe_positioned(
+            t0 + Duration::from_millis(i * 400),
+            HexSignal::AbsentWithHud,
+            Some(&[]),
+        ));
+        assert!(tracker.is_active(), "local AbsentWithHud must never wipe remote SWF Hex at tick {i}");
+    }
+
+    // Remote teammate cleanses the totem -> clears immediately!
+    assert!(tracker.apply_remote_hex_state(false, &[]));
+    assert!(!tracker.is_active());
+}

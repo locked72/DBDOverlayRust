@@ -6,6 +6,7 @@ mod tracker;
 #[cfg(test)]
 mod tests;
 
+pub use aliases::canonical_hex_name;
 #[cfg(test)]
 pub use detector::hex_notice_has_toast_text;
 pub use detector::{

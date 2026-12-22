@@ -842,7 +842,7 @@ fn swf_cross_player_perks_hex_and_map_sync_preserve_local_preferences() {
 
     // Build 4 visually distinct synthetic 64x64 survivor portraits (different spatial color gradients)
     // so Lab cosine similarity cleanly distinguishes all 4 players after int8 quantization!
-    let make_portrait = |seed: usize| -> PortraitFeature {
+    let make_portrait_bgra = |seed: usize| -> Vec<u8> {
         let (w, h) = (64u32, 64u32);
         let mut bgra = vec![0u8; (w * h * 4) as usize];
         for y in 0..h {
@@ -864,7 +864,10 @@ fn swf_cross_player_perks_hex_and_map_sync_preserve_local_preferences() {
                 bgra[off + 3] = 255;
             }
         }
-        let frame = Frame::from_bgra(w, h, bgra);
+        bgra
+    };
+    let make_portrait = |seed: usize| -> PortraitFeature {
+        let frame = Frame::from_bgra(64, 64, make_portrait_bgra(seed));
         PortraitFeature::extract(&frame, 32, 32, 30).expect("extract portrait")
     };
 
@@ -921,10 +924,44 @@ fn swf_cross_player_perks_hex_and_map_sync_preserve_local_preferences() {
         sent_ms: 100,
     };
 
+    // Build a synthetic 1920x1080 HUD frame for Player B where slot 0 = p1 (Bob),
+    // slot 1 = p0 (Alice), slot 2 = p2 (Charlie), slot 3 = p3 (Dana) and assert exact remapping!
+    let mut hud_b = Frame::from_bgra(1920, 1080, vec![20u8; 1920 * 1080 * 4]);
+    let hud_ys = [454i32, 543, 630, 719];
+    for (slot, seed) in [1usize, 0, 2, 3].into_iter().enumerate() {
+        let patch = make_portrait_bgra(seed);
+        let cx = 128i32;
+        let cy = hud_ys[slot];
+        let raw = hud_b.bgra_mut();
+        for py in 0..64i32 {
+            let dy = cy - 32 + py;
+            for px in 0..64i32 {
+                let dx = cx - 32 + px;
+                let soff = ((py * 64 + px) * 4) as usize;
+                let doff = ((dy * 1920 + dx) * 4) as usize;
+                raw[doff..doff + 4].copy_from_slice(&patch[soff..soff + 4]);
+            }
+        }
+    }
     let mut tp_b = TeammatePerksState::new();
-    // Pre-populate Player B's HUD portraits via a composite synthetic HUD frame isn't needed;
-    // verify `apply_swf_perks` accepts & builds crisp catalog artwork tiles cleanly and sets pending state.
+    let _ = tp_b.update_hud_portraits(&hud_b, 100, [false; 4]);
     assert!(tp_b.apply_swf_perks(&wire, "Alice"));
+    assert!(tp_b.slots[0].is_none(), "Player B's own slot 0 (Bob) must be excluded");
+    assert_eq!(
+        tp_b.slots[1].as_ref().unwrap().tiles[0].as_ref().unwrap().catalog_id,
+        Some("perk_survivor_dead_hard"),
+        "HUD slot 1 must receive Alice's (p0) perks"
+    );
+    assert_eq!(
+        tp_b.slots[2].as_ref().unwrap().tiles[0].as_ref().unwrap().catalog_id,
+        Some("perk_survivor_sprint_burst"),
+        "HUD slot 2 must receive Charlie's (p2) perks"
+    );
+    assert_eq!(
+        tp_b.slots[3].as_ref().unwrap().tiles[0].as_ref().unwrap().catalog_id,
+        Some("perk_survivor_lithe"),
+        "HUD slot 3 must receive Dana's (p3) perks"
+    );
     let exported = tp_b.export_swf_perks().expect("exported swf perks");
     assert_eq!(exported.1.rows.len(), 4);
     assert!(exported.1.rows[0].perk_ids[0].is_some());
@@ -1155,6 +1192,90 @@ fn swf_sync_tracker_protects_mid_match_clears_stuck_chase_and_respects_manual_hi
 
     peer.leave();
     shared.write_or_recover().swf.leave();
+}
+
+#[test]
+fn swf_hex_mutual_cleanse_breaks_deadlock_between_two_local_detectors() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let make_runtime = || {
+        let mut cfg = Config::default();
+        cfg.pablo_hex_tracker = true;
+        cfg.swf_sync_hex = true;
+        let mut rt = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+        rt.match_state.phase = crate::match_state::MatchPhase::InMatch {
+            entered_at: Instant::now(),
+            hud_kind: crate::match_state::MatchHudKind::StrongFourSurv,
+            recent_gap: None,
+        };
+        Arc::new(RwLock::new(rt))
+    };
+    let a = make_runtime();
+    let b = make_runtime();
+    let ctx = egui::Context::default();
+    let mut tr_a = crate::ui::engine::SwfSyncTracker::default();
+    let mut tr_b = crate::ui::engine::SwfSyncTracker::default();
+
+    let port = {
+        let mut s = a.write_or_recover();
+        let _ = s
+            .swf
+            .start_direct_host("127.0.0.1", "127.0.0.1", 0, "Alice".into(), Some("HEX001".into()))
+            .unwrap();
+        s.swf.snapshot().host_port
+    };
+    b.write_or_recover()
+        .swf
+        .join_direct("127.0.0.1".into(), port, "HEX001".into(), "Bob".into());
+
+    let t_wait = Instant::now();
+    while t_wait.elapsed() < Duration::from_secs(3) {
+        if b.read_or_recover().swf.is_connected()
+            && a.read_or_recover().swf.snapshot().members.len() == 2
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(b.read_or_recover().swf.is_connected());
+    tr_a.tick(&a, &ctx);
+    tr_b.tick(&b, &ctx);
+
+    // Both Alice and Bob detect Hex: Ruin locally and exchange broadcasts -> both hold `local_active && remote_active`.
+    let t0 = Instant::now();
+    let ruin_page = vec![vec![
+        crate::vision::OcrLine { text: "CURSED".into(), bounds: (10.0, 10.0, 120.0, 32.0) },
+        crate::vision::OcrLine { text: "HEX: RUIN".into(), bounds: (10.0, 36.0, 180.0, 60.0) },
+    ]];
+    assert!(a.write_or_recover().hex.observe_positioned(t0, HexSignal::Present, Some(&ruin_page)));
+    assert!(b.write_or_recover().hex.observe_positioned(t0, HexSignal::Present, Some(&ruin_page)));
+    tr_a.tick(&a, &ctx);
+    tr_b.tick(&b, &ctx);
+    std::thread::sleep(Duration::from_millis(80));
+    tr_a.tick(&a, &ctx);
+    tr_b.tick(&b, &ctx);
+    assert!(a.read_or_recover().hex.is_active() && b.read_or_recover().hex.is_active());
+
+    // Totem is cleansed: both Alice and Bob see 10 AbsentWithHud ticks over 4s.
+    for i in 1..=10u64 {
+        let ts = t0 + Duration::from_millis(i * 420);
+        let _ = a.write_or_recover().hex.observe_positioned(ts, HexSignal::AbsentWithHud, Some(&[]));
+        let _ = b.write_or_recover().hex.observe_positioned(ts, HexSignal::AbsentWithHud, Some(&[]));
+    }
+    // Pump sync ticks until both peers exchange `Hex { active: false }` and clear cleanly (zero deadlock!).
+    let t_clear = Instant::now();
+    while t_clear.elapsed() < Duration::from_secs(3) {
+        tr_a.tick(&a, &ctx);
+        tr_b.tick(&b, &ctx);
+        if !a.read_or_recover().hex.is_active() && !b.read_or_recover().hex.is_active() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!a.read_or_recover().hex.is_active(), "Alice must clear shared Hex after both cleanse");
+    assert!(!b.read_or_recover().hex.is_active(), "Bob must clear shared Hex after both cleanse");
+
+    b.write_or_recover().swf.leave();
+    a.write_or_recover().swf.leave();
 }
 
 #[test]

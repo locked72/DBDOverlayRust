@@ -23,17 +23,24 @@ impl<'a> PatchView<'a> {
     }
 }
 
-fn with_normalized_patch<R>(patch_raw: &Frame, f: impl FnOnce(PatchView<'_>) -> R) -> R {
+fn with_normalized_patch<R>(patch_raw: &Frame, f: impl FnOnce(PatchView<'_>) -> R) -> Option<R> {
+    if !patch_raw.is_valid() {
+        return None;
+    }
     if patch_raw.width == PATCH_SIZE && patch_raw.height == PATCH_SIZE {
-        return f(PatchView::Frame(patch_raw));
+        return Some(f(PatchView::Frame(patch_raw)));
     }
     thread_local! {
         static PATCH_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     PATCH_BUF.with(|cell| {
         let mut buf = cell.borrow_mut();
-        crate::vision::resize_bgra_into(patch_raw, PATCH_SIZE, PATCH_SIZE, &mut buf);
-        f(PatchView::Flat(&buf))
+        if !crate::vision::resize_bgra_into(patch_raw, PATCH_SIZE, PATCH_SIZE, &mut buf)
+            || buf.len() != PATCH_SIDE * PATCH_SIDE * 4
+        {
+            return None;
+        }
+        Some(f(PatchView::Flat(&buf)))
     })
 }
 
@@ -317,14 +324,15 @@ impl HudGlyphDetector {
     /// 3-slot public-match quorum never triggers): DBD anchors a lone survivor at the bottom HUD slot
     /// (`REF_PORTRAIT_Y[3]`, right above the generator counter), with fallback to `REF_PORTRAIT_Y[0]`.
     /// Requires balanced portrait contrast + nickname text strokes AND bottom-left generator/objective counter strokes.
-    pub fn has_single_survivor_hud(
+    /// Returns the matched HUD slot index (`Some(3)` or `Some(0)`).
+    pub fn single_survivor_hud_slot(
         &self,
         frame: &Frame,
         hud_scale_pct: i32,
         excluded_rects: &[(i32, i32, i32, i32)],
-    ) -> bool {
+    ) -> Option<usize> {
         if !frame.is_valid() {
-            return false;
+            return None;
         }
         let is_excluded = |fx: i32, fy: i32| -> bool {
             excluded_rects
@@ -339,7 +347,7 @@ impl HudGlyphDetector {
         let v_step = (3.0 * h_scale).round().clamp(2.0, 5.0) as u32;
 
         // 1 + 2. Check bottom-anchored lone-survivor slot (`REF_PORTRAIT_Y[3]`) first, then `REF_PORTRAIT_Y[0]`.
-        let slot_matched = [3usize, 0usize].into_iter().any(|slot| {
+        let matched_slot = [3usize, 0usize].into_iter().find(|&slot| {
             let py_f = frame.hud_y_px(REF_PORTRAIT_Y[slot], hud_scale_pct);
             let py = py_f.round() as i32;
             let patch_raw = frame.crop(px - half, py - half, half * 2, half * 2);
@@ -449,10 +457,7 @@ impl HudGlyphDetector {
             (0.003..=0.38).contains(&e_frac)
                 && (((0.004..=0.65).contains(&b_frac) && (d_frac >= 0.06 || e_frac >= 0.005))
                     || ((0.008..=0.55).contains(&g_frac) && (0.14..=0.98).contains(&d_frac)))
-        });
-        if !slot_matched {
-            return false;
-        }
+        })?;
 
         // 3. Bottom-left generator objective counter strip (anchored identically to Killer hook counter
         //    at `x = 65..195, y = 788..868` in 1080p) must exhibit crisp HUD icon/digit strokes!
@@ -462,7 +467,7 @@ impl HudGlyphDetector {
         let gh = (76.0 * h_scale).round().max(24.0) as i32;
         let gen_roi = frame.crop(gx0, gy - gh / 2, gw, gh);
         if !gen_roi.is_valid() {
-            return false;
+            return None;
         }
         let mut g_edges = 0u32;
         let mut g_total = 0u32;
@@ -490,7 +495,19 @@ impl HudGlyphDetector {
                 }
             }
         }
-        g_total >= 100 && (0.008..=0.42).contains(&(g_edges as f32 / g_total as f32))
+        (g_total >= 100 && (0.008..=0.42).contains(&(g_edges as f32 / g_total as f32)))
+            .then_some(matched_slot)
+    }
+
+    #[cfg(test)]
+    pub fn has_single_survivor_hud(
+        &self,
+        frame: &Frame,
+        hud_scale_pct: i32,
+        excluded_rects: &[(i32, i32, i32, i32)],
+    ) -> bool {
+        self.single_survivor_hud_slot(frame, hud_scale_pct, excluded_rects)
+            .is_some()
     }
 
     #[cfg(test)]
@@ -530,12 +547,24 @@ impl HudGlyphDetector {
         (statuses, scores, occluded, hud_visible, strong_in_match_hud, portrait_slots)
     }
 
-    /// Ultra-lightweight (<0.1ms) single-slot glyph classification for intermediate 65ms Pablo chase
-    /// ticks so `ChaseDetector::update_with_health` always receives a fresh live slot-0 health status
-    /// without replaying stale cached statuses or scanning all 4 slots + nickname strips.
+    /// Ultra-lightweight (<0.1ms) single-slot glyph classification for intermediate 60ms Pablo chase
+    /// ticks so `ChaseDetector::update_with_health_slot` always receives a fresh live health status
+    /// (slot 0 in 4v1, or slot 3 in bottom-anchored 1v1 Survivor) without replaying stale statuses!
+    #[allow(dead_code)]
     pub fn classify_slot0_masked(
         &self,
         frame: &Frame,
+        hud_scale_pct: i32,
+        excluded_rects: &[(i32, i32, i32, i32)],
+        prev_hooked: bool,
+    ) -> SurvivorHudStatus {
+        self.classify_slot_masked(frame, 0, hud_scale_pct, excluded_rects, prev_hooked)
+    }
+
+    pub fn classify_slot_masked(
+        &self,
+        frame: &Frame,
+        slot: usize,
         hud_scale_pct: i32,
         excluded_rects: &[(i32, i32, i32, i32)],
         prev_hooked: bool,
@@ -548,7 +577,9 @@ impl HudGlyphDetector {
         let h_scale = res_k * hud_s;
         let half = (PATCH_HALF as f32 * h_scale).round().max(10.0) as i32;
         let px = (REF_PORTRAIT_X * h_scale).round() as i32;
-        let py = frame.hud_y_px(REF_PORTRAIT_Y[0], hud_scale_pct).round() as i32;
+        let py = frame
+            .hud_y_px(REF_PORTRAIT_Y[slot.min(3)], hud_scale_pct)
+            .round() as i32;
         let patch_raw = frame.crop(px - half, py - half, half * 2, half * 2);
         if !patch_raw.is_valid() {
             return SurvivorHudStatus::Other;
@@ -614,6 +645,217 @@ impl HudGlyphDetector {
             }
             st
         })
+        .unwrap_or(SurvivorHudStatus::Other)
+    }
+
+    /// Lightweight (<0.05ms) live HUD visibility check directly on the 316px `PabloOnly` strip so
+    /// intermediate 60ms Pablo ticks immediately detect Post-Match Tally / Sacrifice camera HUD loss
+    /// instead of trusting a stale 220ms-old `prev_hud_visible = true`!
+    pub fn quick_hud_visible_on_strip(
+        &self,
+        frame: &Frame,
+        hud_scale_pct: i32,
+        excluded_rects: &[(i32, i32, i32, i32)],
+    ) -> bool {
+        if !frame.is_valid() {
+            return false;
+        }
+        let is_excluded = |fx: i32, fy: i32| -> bool {
+            excluded_rects
+                .iter()
+                .any(|&(rx, ry, rw, rh)| fx >= rx && fx < rx + rw && fy >= ry && fy < ry + rh)
+        };
+        let rect_overlaps_excluded = |x0: i32, y0: i32, w: i32, h: i32| -> bool {
+            excluded_rects
+                .iter()
+                .any(|&(rx, ry, rw, rh)| x0 < rx + rw && x0 + w > rx && y0 < ry + rh && y0 + h > ry)
+        };
+        let res_k = frame.ui_ref_scale();
+        let hud_s = (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15);
+        let h_scale = res_k * hud_s;
+        let v_step = (3.0 * h_scale).round().clamp(2.0, 5.0) as u32;
+        let nx0 = (178.0 * h_scale).round() as i32;
+        let nw = (108.0 * h_scale).round().max(24.0) as i32;
+        let nh = (26.0 * h_scale).round().max(8.0) as i32;
+
+        let mut bright_names = 0u8;
+        let mut gray_names = 0u8;
+        let mut stroke_names = 0u8;
+        let mut edge_names = 0u8;
+        let mut occluded_name_strips = 0u8;
+
+        for slot in 0..4 {
+            let py_f = frame.hud_y_px(REF_PORTRAIT_Y[slot], hud_scale_pct);
+            let ny = (py_f + 13.0 * h_scale).round() as i32;
+            let strip = frame.crop(nx0, ny - nh / 2, nw, nh);
+            if !strip.is_valid() {
+                continue;
+            }
+            let strip_x0 = strip.origin_x - frame.origin_x;
+            let strip_y0 = strip.origin_y - frame.origin_y;
+            let has_strip_occ =
+                rect_overlaps_excluded(strip_x0, strip_y0, strip.width as i32, strip.height as i32);
+            let mut bright_px = 0u32;
+            let mut gray_px = 0u32;
+            let mut dark_px = 0u32;
+            let mut stroke_px = 0u32;
+            let mut text_edge_px = 0u32;
+            let mut unmasked_px = 0u32;
+            let total = (strip.width * strip.height).max(1);
+            for (y, row) in strip.rows().enumerate() {
+                let y_u = y as u32;
+                let fy = strip_y0 + y as i32;
+                let can_v = y_u >= v_step && y_u + v_step < strip.height;
+                let can_adj = y_u >= 1 && y_u + 1 < strip.height;
+                for (x, px) in row.chunks_exact(4).enumerate() {
+                    let fx = strip_x0 + x as i32;
+                    if has_strip_occ && is_excluded(fx, fy) {
+                        continue;
+                    }
+                    unmasked_px += 1;
+                    let min_c = px[0].min(px[1]).min(px[2]);
+                    let max_c = px[0].max(px[1]).max(px[2]);
+                    let luma = ((u16::from(px[0]) * 29 + u16::from(px[1]) * 150 + u16::from(px[2]) * 77) >> 8) as u8;
+                    let chroma = max_c - min_c;
+                    if (min_c > 175) || (luma >= 188 && chroma <= 78) {
+                        bright_px += 1;
+                    } else if (min_c >= 125 && chroma <= 48) || (luma >= 136 && chroma <= 72) {
+                        gray_px += 1;
+                    } else if max_c < 125 || luma < 118 {
+                        dark_px += 1;
+                    }
+                    let mut is_edge = false;
+                    if can_v
+                        && (!has_strip_occ
+                            || (!is_excluded(fx, fy - v_step as i32) && !is_excluded(fx, fy + v_step as i32)))
+                    {
+                        let (ub, ug, ur) = strip.pixel_bgr(x as u32, y_u - v_step);
+                        let (db, dg, dr) = strip.pixel_bgr(x as u32, y_u + v_step);
+                        let bg_above = ((u16::from(ub) * 29 + u16::from(ug) * 150 + u16::from(ur) * 77) >> 8) as u8;
+                        let bg_below = ((u16::from(db) * 29 + u16::from(dg) * 150 + u16::from(dr) * 77) >> 8) as u8;
+                        let bright_text_tone = (min_c >= 96 && chroma <= 65) || (luma >= 104 && chroma <= 82);
+                        if bright_text_tone
+                            && luma >= bg_above.saturating_add(30)
+                            && luma >= bg_below.saturating_add(30)
+                        {
+                            stroke_px += 1;
+                            is_edge = true;
+                        } else if bright_text_tone
+                            && luma >= bg_above.saturating_add(24)
+                            && luma >= bg_below.saturating_add(24)
+                        {
+                            is_edge = true;
+                        } else if luma <= 155
+                            && bg_above >= 135
+                            && bg_below >= 135
+                            && bg_above >= luma.saturating_add(22)
+                            && bg_below >= luma.saturating_add(22)
+                        {
+                            is_edge = true;
+                        }
+                    }
+                    if !is_edge
+                        && can_adj
+                        && luma >= 175
+                        && chroma <= 80
+                        && (!has_strip_occ || (!is_excluded(fx, fy - 1) && !is_excluded(fx, fy + 1)))
+                    {
+                        let (ub, ug, ur) = strip.pixel_bgr(x as u32, y_u - 1);
+                        let (db, dg, dr) = strip.pixel_bgr(x as u32, y_u + 1);
+                        let up_l = ((u16::from(ub) * 29 + u16::from(ug) * 150 + u16::from(ur) * 77) >> 8) as u8;
+                        let dn_l = ((u16::from(db) * 29 + u16::from(dg) * 150 + u16::from(dr) * 77) >> 8) as u8;
+                        if luma >= up_l.saturating_add(38) || luma >= dn_l.saturating_add(38) {
+                            is_edge = true;
+                        }
+                    }
+                    if is_edge {
+                        text_edge_px += 1;
+                    }
+                }
+            }
+            if unmasked_px * 4 < total {
+                occluded_name_strips += 1;
+                continue;
+            }
+            let denom = unmasked_px as f32;
+            let frac = bright_px as f32 / denom;
+            let gray_frac = (bright_px + gray_px) as f32 / denom;
+            let stroke_frac = stroke_px as f32 / denom;
+            let edge_frac = text_edge_px as f32 / denom;
+            let dark_frac = dark_px as f32 / denom;
+            let has_text_edges = (0.003..=0.38).contains(&edge_frac);
+            if has_text_edges {
+                edge_names += 1;
+            }
+            if ((0.004..=0.65).contains(&frac) && (dark_frac >= 0.06 || has_text_edges))
+                || (frac > 0.65 && (0.002..=0.45).contains(&dark_frac))
+            {
+                bright_names += 1;
+            }
+            if (0.008..=0.55).contains(&gray_frac) && (0.14..=0.98).contains(&dark_frac) {
+                gray_names += 1;
+            }
+            if (0.0035..=0.35).contains(&stroke_frac) && dark_frac >= 0.16 {
+                stroke_names += 1;
+            }
+        }
+
+        if bright_names >= 2 || stroke_names >= 2 || (gray_names >= 3 && edge_names >= 2) {
+            return true;
+        }
+        if !(bright_names >= 1 || gray_names >= 1 || edge_names >= 2 || occluded_name_strips >= 2) {
+            return false;
+        }
+        let half = (PATCH_HALF as f32 * h_scale).round().max(10.0) as i32;
+        let px = (REF_PORTRAIT_X * h_scale).round() as i32;
+        let mut portrait_slots = 0u8;
+        for slot in 0..4 {
+            let py = frame.hud_y_px(REF_PORTRAIT_Y[slot], hud_scale_pct).round() as i32;
+            let patch_raw = frame.crop(px - half, py - half, half * 2, half * 2);
+            let matched = with_normalized_patch(&patch_raw, |patch| {
+                let (mut p_sum, mut p_sq, mut p_cnt, mut p_min, mut p_max) =
+                    (0.0f64, 0.0f64, 0u32, 255u8, 0u8);
+                let (mut l_sum, mut l_sq, mut l_cnt) = (0.0f64, 0.0f64, 0u32);
+                let (mut r_sum, mut r_sq, mut r_cnt) = (0.0f64, 0.0f64, 0u32);
+                for sy in (8..PATCH_SIZE.saturating_sub(8)).step_by(4) {
+                    for sx in (8..PATCH_SIZE.saturating_sub(8)).step_by(4) {
+                        let (b, g, r) = patch.pixel_bgr(sx, sy);
+                        let luma = ((u16::from(b) * 29 + u16::from(g) * 150 + u16::from(r) * 77) >> 8) as u8;
+                        p_min = p_min.min(luma);
+                        p_max = p_max.max(luma);
+                        let lf = f64::from(luma);
+                        p_sum += lf;
+                        p_sq += lf * lf;
+                        p_cnt += 1;
+                        if sx < PATCH_SIZE / 2 {
+                            l_sum += lf;
+                            l_sq += lf * lf;
+                            l_cnt += 1;
+                        } else {
+                            r_sum += lf;
+                            r_sq += lf * lf;
+                            r_cnt += 1;
+                        }
+                    }
+                }
+                if p_cnt < 16 || l_cnt < 8 || r_cnt < 8 {
+                    return false;
+                }
+                let mean = p_sum / f64::from(p_cnt);
+                let std = (p_sq / f64::from(p_cnt) - mean * mean).max(0.0).sqrt();
+                let lm = l_sum / f64::from(l_cnt);
+                let ls = (l_sq / f64::from(l_cnt) - lm * lm).max(0.0).sqrt();
+                let rm = r_sum / f64::from(r_cnt);
+                let rs = (r_sq / f64::from(r_cnt) - rm * rm).max(0.0).sqrt();
+                std >= 18.0 && ls >= 12.0 && rs >= 12.0 && p_min <= 145 && p_max >= 90
+            })
+            .unwrap_or(false);
+            if matched {
+                portrait_slots += 1;
+            }
+        }
+        portrait_slots >= 3
+            && (bright_names >= 1 || gray_names >= 1 || edge_names >= 2 || occluded_name_strips >= 2)
     }
 
     pub(super) fn scan_frame_metrics(
@@ -1163,7 +1405,10 @@ impl HudGlyphDetector {
         allowed: Option<&[bool]>,
         min_floor: f32,
     ) -> (SurvivorHudStatus, f32, f32) {
-        self.classify_patch_view_masked_with_floor(PatchView::Frame(patch), allowed, min_floor)
+        with_normalized_patch(patch, |view| {
+            self.classify_patch_view_masked_with_floor(view, allowed, min_floor)
+        })
+        .unwrap_or((SurvivorHudStatus::Other, 0.0, 0.0))
     }
 
     fn classify_patch_view_masked_with_floor(

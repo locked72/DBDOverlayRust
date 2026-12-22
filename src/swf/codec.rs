@@ -1,6 +1,6 @@
-use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -34,28 +34,87 @@ fn next_entropy_u64() -> u64 {
 }
 
 pub fn random_bytes(len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(len);
-    while out.len() < len {
+    let mut out = vec![0u8; len];
+    if len == 0 {
+        return out;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Security::Cryptography::{
+            BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        };
+        // SAFETY: `out` is a valid writable byte slice and BCRYPT_USE_SYSTEM_PREFERRED_RNG
+        // uses the OS CSPRNG without requiring an open algorithm provider handle.
+        if unsafe { BCryptGenRandom(None, &mut out, BCRYPT_USE_SYSTEM_PREFERRED_RNG).is_ok() } {
+            return out;
+        }
+    }
+    let mut off = 0usize;
+    while off < len {
         let chunk = next_entropy_u64().to_le_bytes();
-        let take = (len - out.len()).min(chunk.len());
-        out.extend_from_slice(&chunk[..take]);
+        let take = (len - off).min(chunk.len());
+        out[off..off + take].copy_from_slice(&chunk[..take]);
+        off += take;
     }
     out
 }
 
 pub fn generate_room_code() -> String {
-    let mut val = next_entropy_u64();
+    let rnd = random_bytes(6);
     let mut code = String::with_capacity(6);
-    for _ in 0..6 {
-        let idx = (val as usize) % ROOM_ALPHABET.len();
-        code.push(ROOM_ALPHABET[idx] as char);
-        val = (val >> 5) ^ next_entropy_u64().rotate_left(7);
+    for b in rnd {
+        // ROOM_ALPHABET has length 32 (power of 2) => zero modulo bias.
+        code.push(ROOM_ALPHABET[(b & 31) as usize] as char);
     }
     code
 }
 
 pub fn generate_peer_id() -> String {
-    format!("{:08x}", (next_entropy_u64() & 0xFFFF_FFFF) as u32)
+    let rnd = random_bytes(4);
+    format!(
+        "{:08x}",
+        u32::from_le_bytes([rnd[0], rnd[1], rnd[2], rnd[3]])
+    )
+}
+
+/// Resolves all DNS addresses for `host:port`, trying up to 2 IPv4 addresses then 2 IPv6
+/// within a strict overall `timeout` deadline so blackholed multi-IP hosts fail over promptly!
+pub(super) fn connect_tcp_any(host: &str, port: u16, timeout: Duration) -> std::io::Result<TcpStream> {
+    let raw: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    if raw.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("no addresses resolved for {host}:{port}"),
+        ));
+    }
+    let mut addrs: Vec<SocketAddr> = Vec::with_capacity(4);
+    for a in raw.iter().filter(|a| a.is_ipv4()).take(2) {
+        addrs.push(*a);
+    }
+    for a in raw.iter().filter(|a| a.is_ipv6()).take(2) {
+        addrs.push(*a);
+    }
+    let deadline = Instant::now() + timeout;
+    let total = addrs.len() as u32;
+    let per_try = if total > 1 {
+        (timeout / total).max(Duration::from_millis(900))
+    } else {
+        timeout
+    };
+    let mut last_err = None;
+    for addr in addrs {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&addr, per_try.min(remaining)) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "tcp connect timed out")
+    }))
 }
 
 pub fn default_swf_nick() -> String {
@@ -422,7 +481,12 @@ pub enum SwfWireMsg {
     },
     Snapshot {
         peer_id: String,
+        #[serde(default)]
+        target_peer_id: Option<String>,
         snapshot: SwfRoomSnapshotWire,
+    },
+    ClearSnapshot {
+        peer_id: String,
     },
     Caps {
         peer_id: String,
@@ -630,11 +694,53 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = sha256(key);
+        key_block[..32].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + data.len());
+    for &b in &key_block {
+        inner.push(b ^ 0x36);
+    }
+    inner.extend_from_slice(data);
+    let inner_hash = sha256(&inner);
+
+    let mut outer = [0u8; 96];
+    for i in 0..64 {
+        outer[i] = key_block[i] ^ 0x5c;
+    }
+    outer[64..96].copy_from_slice(&inner_hash);
+    sha256(&outer)
+}
+
+fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut first = Vec::with_capacity(salt.len() + 4);
+    first.extend_from_slice(salt);
+    first.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256(password, &first);
+    let mut out = u;
+    for _ in 1..iterations {
+        u = hmac_sha256(password, &u);
+        for (o, &b) in out.iter_mut().zip(u.iter()) {
+            *o ^= b;
+        }
+    }
+    out
+}
+
+const SWF_KDF_ITERATIONS: u32 = 20_000;
+
 pub fn room_topic_id(room_code: &str) -> String {
-    let mut input = Vec::with_capacity(32 + room_code.len());
-    input.extend_from_slice(b"DBDOverlaySuite-SWF-Topic-v1:");
-    input.extend_from_slice(room_code.trim().to_ascii_uppercase().as_bytes());
-    let digest = sha256(&input);
+    let norm = room_code.trim().to_ascii_uppercase();
+    let digest = pbkdf2_hmac_sha256(
+        norm.as_bytes(),
+        b"DBDOverlaySuite-SWF-Topic-v2",
+        SWF_KDF_ITERATIONS,
+    );
     let mut hex = String::with_capacity(24);
     for &b in &digest[..12] {
         hex.push_str(&format!("{b:02x}"));
@@ -643,62 +749,72 @@ pub fn room_topic_id(room_code: &str) -> String {
 }
 
 pub fn room_cipher_key(room_code: &str) -> [u8; 32] {
-    let mut input = Vec::with_capacity(32 + room_code.len());
-    input.extend_from_slice(b"DBDOverlaySuite-SWF-Key-v1:");
-    input.extend_from_slice(room_code.trim().to_ascii_uppercase().as_bytes());
-    sha256(&input)
+    let norm = room_code.trim().to_ascii_uppercase();
+    pbkdf2_hmac_sha256(
+        norm.as_bytes(),
+        b"DBDOverlaySuite-SWF-Key-v2",
+        SWF_KDF_ITERATIONS,
+    )
 }
 
-fn xor_keystream(key: &[u8; 32], nonce: &[u8; 12], data: &mut [u8]) {
-    let mut block_in = [0u8; 48];
-    block_in[..32].copy_from_slice(key);
-    block_in[32..44].copy_from_slice(nonce);
+fn derive_subkeys(master: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
+    let enc_key = hmac_sha256(master, b"SWF-ENC-v2");
+    let mac_key = hmac_sha256(master, b"SWF-MAC-v2");
+    (enc_key, mac_key)
+}
+
+fn xor_keystream(enc_key: &[u8; 32], nonce: &[u8; 12], data: &mut [u8]) {
+    let mut block_in = [0u8; 16];
+    block_in[..12].copy_from_slice(nonce);
     for (ctr, chunk) in data.chunks_mut(32).enumerate() {
-        block_in[44..48].copy_from_slice(&(ctr as u32).to_be_bytes());
-        let ks = sha256(&block_in);
+        block_in[12..16].copy_from_slice(&(ctr as u32).to_be_bytes());
+        let ks = hmac_sha256(enc_key, &block_in);
         for (b, k) in chunk.iter_mut().zip(ks.iter()) {
             *b ^= *k;
         }
     }
 }
 
-fn compute_mac(key: &[u8; 32], nonce: &[u8; 12], ciphertext: &[u8]) -> [u8; 8] {
-    let mut mac_in = Vec::with_capacity(32 + 4 + 12 + ciphertext.len());
-    mac_in.extend_from_slice(key);
-    mac_in.extend_from_slice(b"MAC1");
+fn compute_mac(mac_key: &[u8; 32], nonce: &[u8; 12], ciphertext: &[u8]) -> [u8; 16] {
+    let mut mac_in = Vec::with_capacity(4 + 12 + 4 + ciphertext.len());
+    mac_in.extend_from_slice(b"MAC2");
     mac_in.extend_from_slice(nonce);
+    mac_in.extend_from_slice(&(ciphertext.len() as u32).to_be_bytes());
     mac_in.extend_from_slice(ciphertext);
-    let full = sha256(&mac_in);
-    let mut tag = [0u8; 8];
-    tag.copy_from_slice(&full[..8]);
+    let full = hmac_sha256(mac_key, &mac_in);
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&full[..16]);
     tag
 }
 
-/// Encrypts & authenticates a room payload: `[12B nonce][ciphertext][8B MAC]`.
+/// Encrypts & authenticates a room payload (Encrypt-then-MAC): `[12B CSPRNG nonce][ciphertext][16B HMAC-SHA256]`.
 pub fn seal_room_payload(key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
+    let (enc_key, mac_key) = derive_subkeys(key);
     let nonce_vec = random_bytes(12);
     let mut nonce = [0u8; 12];
     nonce.copy_from_slice(&nonce_vec);
     let mut ct = plaintext.to_vec();
-    xor_keystream(key, &nonce, &mut ct);
-    let tag = compute_mac(key, &nonce, &ct);
-    let mut out = Vec::with_capacity(12 + ct.len() + 8);
+    xor_keystream(&enc_key, &nonce, &mut ct);
+    let tag = compute_mac(&mac_key, &nonce, &ct);
+    let mut out = Vec::with_capacity(12 + ct.len() + 16);
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&ct);
     out.extend_from_slice(&tag);
     out
 }
 
-/// Authenticates & decrypts a room payload; rejects tampered or wrong-room messages!
-pub fn open_room_payload(key: &[u8; 32], sealed: &[u8]) -> Option<Vec<u8>> {
-    if sealed.len() < 20 {
+/// Authenticates & decrypts a room payload, returning `(nonce, plaintext)` so callers can enforce
+/// replay protection on public brokers. Rejects tampered or wrong-room messages in constant time.
+pub fn open_room_payload_with_nonce(key: &[u8; 32], sealed: &[u8]) -> Option<([u8; 12], Vec<u8>)> {
+    if sealed.len() < 28 {
         return None;
     }
+    let (enc_key, mac_key) = derive_subkeys(key);
     let mut nonce = [0u8; 12];
     nonce.copy_from_slice(&sealed[..12]);
-    let ct = &sealed[12..sealed.len() - 8];
-    let recv_tag = &sealed[sealed.len() - 8..];
-    let expected = compute_mac(key, &nonce, ct);
+    let ct = &sealed[12..sealed.len() - 16];
+    let recv_tag = &sealed[sealed.len() - 16..];
+    let expected = compute_mac(&mac_key, &nonce, ct);
     let mut diff = 0u8;
     for (&a, &b) in recv_tag.iter().zip(expected.iter()) {
         diff |= a ^ b;
@@ -707,6 +823,12 @@ pub fn open_room_payload(key: &[u8; 32], sealed: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut pt = ct.to_vec();
-    xor_keystream(key, &nonce, &mut pt);
-    Some(pt)
+    xor_keystream(&enc_key, &nonce, &mut pt);
+    Some((nonce, pt))
+}
+
+/// Authenticates & decrypts a room payload; rejects tampered or wrong-room messages!
+#[cfg(test)]
+pub fn open_room_payload(key: &[u8; 32], sealed: &[u8]) -> Option<Vec<u8>> {
+    open_room_payload_with_nonce(key, sealed).map(|(_, pt)| pt)
 }

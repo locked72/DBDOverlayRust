@@ -116,7 +116,12 @@ fn classify_56x56_health_patch<'a>(mut row_at: impl FnMut(usize) -> &'a [u8]) ->
         .then_some(LocalHealth::Healthy)
 }
 
-pub(super) fn local_survivor_health(frame: &Frame, hud_scale_pct: i32, glyph: SurvivorHudStatus) -> Option<LocalHealth> {
+pub(super) fn local_survivor_health_slot(
+    frame: &Frame,
+    slot: usize,
+    hud_scale_pct: i32,
+    glyph: SurvivorHudStatus,
+) -> Option<LocalHealth> {
     match glyph {
         SurvivorHudStatus::Dying => return Some(LocalHealth::Dying),
         SurvivorHudStatus::Carried | SurvivorHudStatus::Hooked | SurvivorHudStatus::Dead => {
@@ -129,7 +134,9 @@ pub(super) fn local_survivor_health(frame: &Frame, hud_scale_pct: i32, glyph: Su
     const CENTER: i32 = SIZE as i32 / 2;
     let k = frame.ui_ref_scale() * (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15);
     let cx = (REF_PORTRAIT_X * k).round() as i32;
-    let cy = frame.hud_y_px(REF_PORTRAIT_Y[0], hud_scale_pct).round() as i32;
+    let cy = frame
+        .hud_y_px(REF_PORTRAIT_Y[slot.min(3)], hud_scale_pct)
+        .round() as i32;
     let half = (CENTER as f32 * k).round().max(8.0) as i32;
     let patch = frame.crop(cx - half, cy - half, half * 2, half * 2);
     if patch.width as i32 != half * 2 || patch.height as i32 != half * 2 || !patch.is_valid() {
@@ -137,6 +144,11 @@ pub(super) fn local_survivor_health(frame: &Frame, hud_scale_pct: i32, glyph: Su
     }
     let patch = if half == CENTER { patch } else { resize_bgra(&patch, SIZE as u32, SIZE as u32) };
     classify_56x56_health_patch(|y| patch.row_bytes(y as u32))
+}
+
+#[cfg(test)]
+pub(super) fn local_survivor_health(frame: &Frame, hud_scale_pct: i32, glyph: SurvivorHudStatus) -> Option<LocalHealth> {
+    local_survivor_health_slot(frame, 0, hud_scale_pct, glyph)
 }
 
 #[inline(always)]
@@ -181,6 +193,7 @@ pub struct ChaseDetector {
     active_horn_frames: u8,
     unmatched_frames: u8,
     hud_miss_streak: u8,
+    static_hint_streak: u8,
     early_horn_hint: bool,
     steady_horns: Option<(Instant, Instant)>,
     last_horn_frame: Option<Instant>,
@@ -231,6 +244,7 @@ impl ChaseDetector {
             active_horn_frames: 0,
             unmatched_frames: 0,
             hud_miss_streak: 0,
+            static_hint_streak: 0,
             early_horn_hint: false,
             steady_horns: None,
             last_horn_frame: None,
@@ -246,10 +260,9 @@ impl ChaseDetector {
 
     pub fn wants_fast_poll(&self) -> bool {
         self.in_chase
-            || self.early_horn_hint
-            || self.active_horn_frames > 0
             || self.steady_horns.is_some()
             || !self.moving_hits.is_empty()
+            || (self.static_hint_streak < 6 && (self.early_horn_hint || self.active_horn_frames > 0))
     }
 
     /// Clears transient chase-onset buildup without stopping an already-active chase or wiping
@@ -262,11 +275,19 @@ impl ChaseDetector {
         self.steady_horns = None;
         self.last_continuing_at = None;
         self.first_horns_at = None;
+        self.last_horn_frame = None;
+        self.hud_hidden_since = None;
         self.moving_hits.clear();
         self.active_horn_frames = 0;
         self.unmatched_frames = 0;
+        self.hud_miss_streak = 0;
+        self.static_hint_streak = 0;
         self.prev_was_obsession = false;
+        self.health.pending = None;
         self.clear_horn_history();
+        if self.horn_left.is_some() && self.horn_right.is_some() {
+            self.set_status_str("Жду HUD выжившего");
+        }
     }
 
     /// Returns `true` if the detector holds any active chase or transient horn state worth resetting.
@@ -309,6 +330,7 @@ impl ChaseDetector {
         let result = self.stop_chase(None);
         self.hud_hidden_since = None;
         self.hud_miss_streak = 0;
+        self.static_hint_streak = 0;
         self.health = HealthConfirmation::default();
         if self.horn_left.is_some() && self.horn_right.is_some() {
             self.set_status_str("Детектор погони готов");
@@ -347,6 +369,7 @@ impl ChaseDetector {
         self.active_horn_frames = 0;
         self.unmatched_frames = 0;
         self.hud_miss_streak = 0;
+        self.static_hint_streak = 0;
         self.early_horn_hint = false;
         self.steady_horns = None;
         self.last_horn_frame = None;
@@ -382,7 +405,7 @@ impl ChaseDetector {
         k: f32,
     ) -> Option<(f32, f32, bool, bool, bool, GrayImage)> {
         let (ls, rs, aligned, aligned_cont, obsession, used_rs, _) =
-            self.sample_own_horns_internal(frame, hud_scale_pct, k)?;
+            self.sample_own_horns_internal(frame, 0, hud_scale_pct, k, true)?;
         let img = if used_rs {
             self.scratch_rs_white.clone()
         } else {
@@ -397,14 +420,18 @@ impl ChaseDetector {
     fn sample_own_horns_internal(
         &mut self,
         frame: &Frame,
+        slot: usize,
         hud_scale_pct: i32,
         k: f32,
+        hud_visible: bool,
     ) -> Option<(f32, f32, bool, bool, bool, bool, bool)> {
         let left = self.horn_left.as_ref()?;
         let right = self.horn_right.as_ref()?;
         let reach = (72.0 * k).round().max(20.0) as i32;
         let cx = (REF_PORTRAIT_X * k).round() as i32;
-        let cy = frame.hud_y_px(REF_PORTRAIT_Y[0], hud_scale_pct).round() as i32;
+        let cy = frame
+            .hud_y_px(REF_PORTRAIT_Y[slot.min(3)], hud_scale_pct)
+            .round() as i32;
         let patch = frame.crop(cx - reach, cy - reach, reach * 2, reach * 2);
         if !patch.is_valid() {
             return None;
@@ -622,7 +649,10 @@ impl ChaseDetector {
         // ReShade warm/cool LUT fallback: skip completely when widened thresholds add <6 contrasting
         // pixels or either side still cannot form a bilateral claw (<12 pixels), avoiding 2x NCC work
         // on every non-chase stock DBD frame while keeping 100% identical ReShade detection!
-        let worth_reshade = (!aligned || ls.min(rs) < 0.42)
+        // When `hud_visible == false`, allow ReShade rescue up to `0.58` so tinted muted-HUD chases
+        // aren't gated out below the `0.56` `own_hud_visible` threshold.
+        let reshade_ceil = if hud_visible { 0.48 } else { 0.58 };
+        let worth_reshade = (!aligned || ls.min(rs) < reshade_ceil)
             && (rs_extra[0] >= 6 || rs_extra[1] >= 6)
             && (stock_nz[0] + rs_extra[0] >= 12)
             && (stock_nz[1] + rs_extra[1] >= 12);
@@ -661,9 +691,83 @@ impl ChaseDetector {
         self.update_with_health(frame, hud_scale_pct, hud_visible, SurvivorHudStatus::Other, Instant::now())
     }
 
+    /// Records an explicit non-gameplay frame (menu/lobby/post-match bar visible) so an active chase
+    /// advances `HUD_HIDDEN_STOP_TIMEOUT` (5s) and `HORN_LOSS_TIMEOUT` (10s) cleanly instead of
+    /// feeding `Frame::empty()`, while immediately clearing any pending non-chase buildup.
+    pub fn observe_hud_hidden(&mut self, now: Instant) -> (ChaseEvent, PabloDiagSample) {
+        self.health.observe(None, now);
+        self.static_hint_streak = 0;
+        if !self.in_chase {
+            self.clear_pending_start();
+            return (ChaseEvent::None, self.unsampled_diag(false, PabloOutcome::RejectedHudHidden));
+        }
+        self.handle_hud_hidden(now)
+    }
+
+    fn handle_hud_hidden(&mut self, now: Instant) -> (ChaseEvent, PabloDiagSample) {
+        self.hud_miss_streak = self.hud_miss_streak.saturating_add(1);
+        self.static_hint_streak = 0;
+        // 1-frame grace prevents a single noisy/flash frame from wiping chase-start progress!
+        if self.hud_miss_streak >= 2
+            || self
+                .last_horn_frame
+                .is_none_or(|at| now.saturating_duration_since(at) > Self::STEADY_HORNS_MAX_GAP)
+        {
+            self.steady_horns = None;
+            self.last_continuing_at = None;
+            self.first_horns_at = None;
+            self.clear_horn_history();
+            self.prev_was_obsession = false;
+            self.moving_hits.clear();
+            self.active_horn_frames = 0;
+            self.unmatched_frames = 0;
+            self.early_horn_hint = false;
+        }
+        let since = *self.hud_hidden_since.get_or_insert(now);
+        let horns_timed_out = self.in_chase
+            && self
+                .last_chase_evidence
+                .is_some_and(|t| now.saturating_duration_since(t) > Self::HORN_LOSS_TIMEOUT);
+        if horns_timed_out || now.saturating_duration_since(since) >= Self::HUD_HIDDEN_STOP_TIMEOUT {
+            if let Some(result) = self.stop_chase(None) {
+                let outcome = if horns_timed_out {
+                    self.status.clear();
+                    let _ = write!(&mut self.status, "Погоня завершена ({:.1}с)", result.total_sec);
+                    PabloOutcome::EndedHornsLost
+                } else {
+                    self.status.clear();
+                    let _ = write!(
+                        &mut self.status,
+                        "HUD скрыт — погоня остановлена ({:.1}с)",
+                        result.total_sec
+                    );
+                    PabloOutcome::EndedHudHidden
+                };
+                return (ChaseEvent::Ended(result), self.unsampled_diag(false, outcome));
+            }
+        }
+        if !self.in_chase && self.horn_left.is_some() && self.horn_right.is_some() {
+            self.set_status_str("Жду HUD выжившего");
+        }
+        (ChaseEvent::None, self.unsampled_diag(false, PabloOutcome::RejectedHudHidden))
+    }
+
+    #[cfg(test)]
     pub fn update_with_health(
         &mut self,
         frame: &Frame,
+        hud_scale_pct: i32,
+        hud_visible: bool,
+        own_glyph: SurvivorHudStatus,
+        now: Instant,
+    ) -> (ChaseEvent, PabloDiagSample) {
+        self.update_with_health_slot(frame, 0, hud_scale_pct, hud_visible, own_glyph, now)
+    }
+
+    pub fn update_with_health_slot(
+        &mut self,
+        frame: &Frame,
+        slot: usize,
         hud_scale_pct: i32,
         hud_visible: bool,
         own_glyph: SurvivorHudStatus,
@@ -682,6 +786,7 @@ impl ChaseDetector {
                 self.active_horn_frames = 0;
                 self.unmatched_frames = 0;
                 self.hud_miss_streak = 0;
+                self.static_hint_streak = 0;
                 self.early_horn_hint = false;
             }
             self.set_status_str("Жду кадр игры");
@@ -693,7 +798,7 @@ impl ChaseDetector {
         }
         let res_k = frame.ui_ref_scale();
         let hud_s = (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15);
-        let horns = self.sample_own_horns_internal(frame, hud_scale_pct, res_k * hud_s);
+        let horns = self.sample_own_horns_internal(frame, slot, hud_scale_pct, res_k * hud_s, hud_visible);
         // When `hud_visible == false` and we are NOT already in a chase, require very strong
         // symmetric aligned claws (`>= 0.56`) before overriding HUD visibility. This prevents
         // post-match tally animations, sacrifice/escape camera glow, or lobby UI from starting
@@ -741,7 +846,7 @@ impl ChaseDetector {
                         &norm[start..start + 56 * 4]
                     })
                 }
-                SurvivorHudStatus::Other => local_survivor_health(frame, hud_scale_pct, own_glyph),
+                SurvivorHudStatus::Other => local_survivor_health_slot(frame, slot, hud_scale_pct, own_glyph),
             }
         } else {
             None
@@ -800,44 +905,7 @@ impl ChaseDetector {
 
         // Stop the detected chase once horns have been absent for HORN_LOSS_TIMEOUT or HUD disappears for 5s.
         if !own_hud_visible {
-            self.hud_miss_streak = self.hud_miss_streak.saturating_add(1);
-            // 1-frame grace prevents a single noisy/flash frame from wiping chase-start progress!
-            if self.hud_miss_streak >= 2
-                || self.last_horn_frame.is_none_or(|at| now.saturating_duration_since(at) > Self::STEADY_HORNS_MAX_GAP)
-            {
-                self.steady_horns = None;
-                self.last_continuing_at = None;
-                self.first_horns_at = None;
-                self.clear_horn_history();
-                self.prev_was_obsession = false;
-                self.moving_hits.clear();
-                self.active_horn_frames = 0;
-                self.unmatched_frames = 0;
-                self.early_horn_hint = false;
-            }
-            let since = *self.hud_hidden_since.get_or_insert(now);
-            let horns_timed_out = self.in_chase
-                && self
-                    .last_chase_evidence
-                    .is_some_and(|t| now.saturating_duration_since(t) > Self::HORN_LOSS_TIMEOUT);
-            if horns_timed_out || now.saturating_duration_since(since) >= Self::HUD_HIDDEN_STOP_TIMEOUT {
-                if let Some(result) = self.stop_chase(None) {
-                    let outcome = if horns_timed_out {
-                        self.status.clear();
-                        let _ = write!(&mut self.status, "Погоня завершена ({:.1}с)", result.total_sec);
-                        PabloOutcome::EndedHornsLost
-                    } else {
-                        self.status.clear();
-                        let _ = write!(&mut self.status, "HUD скрыт — погоня остановлена ({:.1}с)", result.total_sec);
-                        PabloOutcome::EndedHudHidden
-                    };
-                    return (ChaseEvent::Ended(result), self.unsampled_diag(false, outcome));
-                }
-            }
-            if !self.in_chase && self.horn_left.is_some() && self.horn_right.is_some() {
-                self.set_status_str("Жду HUD выжившего");
-            }
-            return (ChaseEvent::None, self.unsampled_diag(false, PabloOutcome::RejectedHudHidden));
+            return self.handle_hud_hidden(now);
         }
         self.hud_hidden_since = None;
         self.hud_miss_streak = 0;
@@ -1038,6 +1106,24 @@ impl ChaseDetector {
             let steady_start = self.steady_horns.filter(|_| strong_pair)
                 .map(|(first, _)| first)
                 .filter(|&first| now.saturating_duration_since(first) >= Self::STEADY_HORNS_MIN_AGE);
+
+            // If static Obsession claws hold steady without any motion for >= 6 samples, relax
+            // `wants_fast_poll()` back to calm 80ms polling instead of pinning 60ms all match!
+            if !self.in_chase
+                && (self.early_horn_hint || self.active_horn_frames > 0)
+                && !horns_moving
+                && !strong_pair
+                && self.moving_hits.is_empty()
+                && motion_frac < 0.06
+            {
+                self.static_hint_streak = self.static_hint_streak.saturating_add(1);
+            } else if horns_moving
+                || strong_pair
+                || !self.moving_hits.is_empty()
+                || (!self.early_horn_hint && self.active_horn_frames == 0)
+            {
+                self.static_hint_streak = 0;
+            }
 
             // At live 65ms polling (`dt < 110ms`), require >= 3 active horn frames alongside >= 2 moving hits!
             let min_active_frames = if prev_frame_dt.is_some_and(|dt| dt < Duration::from_millis(110)) { 3 } else { 2 };

@@ -764,7 +764,12 @@ impl NativeOpticalRenderer {
             } else {
                 WDA_NONE
             };
-            match unsafe { SetWindowDisplayAffinity(self.hwnd, aff) } {
+            let res = if scene.excluded && !crate::overlay::supports_exclude_from_capture_os() {
+                Err(windows::core::Error::from(windows::Win32::Foundation::E_NOTIMPL))
+            } else {
+                unsafe { SetWindowDisplayAffinity(self.hwnd, aff) }
+            };
+            match res {
                 Ok(()) => {
                     self.excluded = Some(scene.excluded);
                 }

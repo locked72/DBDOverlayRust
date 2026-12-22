@@ -34,7 +34,8 @@ pub fn swf_party_default_position(
     (pw, ph): (i32, i32),
 ) -> (i32, i32) {
     let x = gx + (gw - pw - 18).max(8);
-    let y = gy + (gh * 20 / 100).clamp(96, (gh - ph - 12).max(12));
+    let max_y = (gh - ph - 12).max(12);
+    let y = gy + (gh * 20 / 100).clamp(96.min(max_y), max_y);
     (x, y)
 }
 
@@ -182,11 +183,19 @@ pub fn render_swf_party_overlay(
         TextAlign::Left,
         false,
     );
-    let header_right = if let Some(rtt) = snap.rtt_ms.filter(|_| snap.state == SwfConnState::Connected) {
-        if rtt == 0 {
+    let is_local_host = snap.mode == super::SwfMode::DirectHost
+        || snap.members.iter().any(|m| m.is_local && m.is_host);
+    let header_right = if snap.state == SwfConnState::Connected {
+        if is_local_host {
             "HOST".to_string()
+        } else if let Some(rtt) = snap.rtt_ms {
+            if rtt == 0 {
+                "<1ms".to_string()
+            } else {
+                format!("{rtt}ms")
+            }
         } else {
-            format!("{rtt}ms")
+            format!("{}/4", rows.len().max(1))
         }
     } else {
         format!("{}/4", rows.len().max(1))
@@ -273,6 +282,19 @@ pub fn render_swf_party_overlay(
             right_col,
             TextAlign::Right,
             false,
+        );
+    }
+
+    if cfg.edit_mode {
+        stroke_round_rect(
+            &mut pm,
+            1.0,
+            1.0,
+            w as f32 - 2.0,
+            h as f32 - 2.0,
+            r_card,
+            2.0 * scale,
+            [245, 158, 11, 255],
         );
     }
 

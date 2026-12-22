@@ -98,7 +98,7 @@ pub(super) fn fuzzy_suffix_similarity_opt(tab_name: &str, hud_name: &str, allow_
     }
     let td = trailing_digits(tab_name);
     let hd = trailing_digits(hud_name);
-    if !allow_interior && !td.is_empty() && !hd.is_empty() && td != hd {
+    if !td.is_empty() && !hd.is_empty() && td != hd && !(allow_interior && td.starts_with(hd)) {
         return 0.0;
     }
     let tc: Vec<char> = tab_name.chars().collect();
@@ -750,23 +750,59 @@ impl TabReadAnalysis {
         self.extract_own_duplicate_tab_name(ocr);
     }
 
-    /// Extracts `own_row.tab_names` ONLY when the local player's portrait duplicates a teammate's
-    /// character (similarity >= 0.86), so SWF friends can still disambiguate duplicate characters!
-    fn extract_own_duplicate_tab_name(&mut self, ocr: &WinOcr) {
-        let Some(own) = self.own_row.as_mut() else {
+    /// Returns `true` when the local survivor's portrait matches one or more teammate rows
+    /// (`similarity >= 0.86`) and at least one of those rows still lacks cached Tab nicknames.
+    pub fn own_duplicates_teammate(&self) -> bool {
+        let Some(own) = self.own_row.as_ref() else {
+            return false;
+        };
+        let Some(op) = own.portrait.as_ref() else {
+            return false;
+        };
+        self.rows.iter().any(|r| {
+            r.portrait.as_ref().is_some_and(|rp| op.similarity(rp) >= 0.86)
+                && (own.tab_names.is_empty() || r.tab_names.is_empty())
+        })
+    }
+
+    /// Extracts `tab_names` for BOTH `own_row` AND any teammate row sharing `own_row`'s portrait
+    /// (`similarity >= 0.86`), so SWF friends who receive all 4 rows can still disambiguate
+    /// duplicate characters even when the local player's 3 teammates were all unique!
+    pub fn extract_own_duplicate_tab_name(&mut self, ocr: &WinOcr) {
+        let Some(op) = self
+            .own_row
+            .as_ref()
+            .and_then(|own| own.portrait.as_ref())
+            .cloned()
+        else {
             return;
         };
-        if !own.tab_names.is_empty() || !own.name_region.is_valid() {
+        let dup_indices: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(ri, r)| {
+                r.portrait
+                    .as_ref()
+                    .is_some_and(|rp| op.similarity(rp) >= 0.86)
+                    .then_some(ri)
+            })
+            .collect();
+        if dup_indices.is_empty() {
             return;
         }
-        let duplicates_teammate = own.portrait.as_ref().is_some_and(|op| {
-            self.rows
-                .iter()
-                .any(|r| r.portrait.as_ref().is_some_and(|rp| op.similarity(rp) >= 0.86))
-        });
-        if duplicates_teammate {
-            let raw_lines = read_tab_nick_lines(&own.name_region, ocr);
-            own.tab_names = extract_tab_names_from_lines(&raw_lines);
+        if let Some(own) = self.own_row.as_mut() {
+            if own.tab_names.is_empty() && own.name_region.is_valid() {
+                let raw_lines = read_tab_nick_lines(&own.name_region, ocr);
+                own.tab_names = extract_tab_names_from_lines(&raw_lines);
+            }
+        }
+        for ri in dup_indices {
+            let row = &mut self.rows[ri];
+            if row.tab_names.is_empty() && row.name_region.is_valid() {
+                let raw_lines = read_tab_nick_lines(&row.name_region, ocr);
+                row.tab_names = extract_tab_names_from_lines(&raw_lines);
+            }
         }
     }
 

@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -11,9 +11,9 @@ use native_tls::{TlsConnector, TlsStream};
 use crate::sync_util::MutexExt;
 
 use super::codec::{
-    now_epoch_ms, open_room_payload, room_cipher_key, room_topic_id, sanitize_nick,
-    seal_room_payload, SwfMemberWire, SwfRoomSnapshotWire, SwfWireMsg, MAX_SWF_PEERS,
-    MAX_WIRE_FRAME_BYTES,
+    connect_tcp_any, now_epoch_ms, open_room_payload_with_nonce, room_cipher_key, room_topic_id,
+    sanitize_nick, seal_room_payload, SwfMemberWire, SwfRoomSnapshotWire, SwfWireMsg,
+    MAX_SWF_PEERS, MAX_WIRE_FRAME_BYTES,
 };
 use super::direct::sleep_stoppable;
 use super::{SwfConnState, SwfInboundEvent, SwfManagerState, SwfOutboundCmd};
@@ -115,7 +115,7 @@ pub(super) struct MqttClient {
 #[derive(Debug)]
 pub(super) enum MqttPacket {
     ConnAck(u8),
-    SubAck,
+    SubAck(u8),
     PingResp,
     Publish { payload: Vec<u8> },
     Other,
@@ -130,12 +130,7 @@ impl MqttClient {
         will_topic: &str,
         will_payload: &[u8],
     ) -> Result<Self, String> {
-        let addr = (host, port)
-            .to_socket_addrs()
-            .map_err(|e| format!("Не удалось найти сервер {host}:{port} ({e})"))?
-            .next()
-            .ok_or_else(|| format!("Сервер {host}:{port} не найден"))?;
-        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(4))
+        let tcp = connect_tcp_any(host, port, Duration::from_secs(4))
             .map_err(|e| format!("Нет подключения к {host}:{port} ({e})"))?;
         let _ = tcp.set_nodelay(true);
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(4)));
@@ -218,7 +213,10 @@ impl MqttClient {
         let started = Instant::now();
         while started.elapsed() < Duration::from_secs(4) {
             match self.poll_packet() {
-                Ok(Some(MqttPacket::SubAck)) => return Ok(()),
+                Ok(Some(MqttPacket::SubAck(rc))) if rc != 0x80 => return Ok(()),
+                Ok(Some(MqttPacket::SubAck(_))) => {
+                    return Err("Сервер отклонил подписку на комнату (SUBACK 0x80)".into());
+                }
                 Ok(Some(_)) | Ok(None) => {}
                 Err(e) => return Err(format!("Ошибка ожидания SUBACK: {e}")),
             }
@@ -323,7 +321,7 @@ impl MqttClient {
 fn decode_mqtt_packet(first: u8, ptype: u8, body: Vec<u8>) -> MqttPacket {
     match ptype {
         2 => MqttPacket::ConnAck(*body.get(1).unwrap_or(&255)),
-        9 => MqttPacket::SubAck,
+        9 => MqttPacket::SubAck(*body.get(2).unwrap_or(&0x80)),
         13 => MqttPacket::PingResp,
         3 => {
             if body.len() < 2 {
@@ -385,6 +383,7 @@ pub(super) fn spawn_cloud_room(
         let mut local_snapshot = SwfRoomSnapshotWire::default();
         let mut local_in_chase = false;
         let mut local_chase_ms = 0u64;
+        let mut local_chase_updated_at = Instant::now();
         let mut local_last_chase: Option<f64> = None;
         let (mut can_scan_map, mut can_scan_hex) = init_caps;
 
@@ -471,40 +470,65 @@ pub(super) fn spawn_cloud_room(
             };
 
             let make_self_member =
-                |in_chase: bool, elapsed_ms: u64, last_sec: Option<f64>, cmap: bool, chex: bool| {
+                |in_chase: bool,
+                 elapsed_ms: u64,
+                 chase_at: Instant,
+                 last_sec: Option<f64>,
+                 cmap: bool,
+                 chex: bool| {
+                    let live_ms = if in_chase {
+                        elapsed_ms.saturating_add(chase_at.elapsed().as_millis() as u64)
+                    } else {
+                        0
+                    };
                     SwfMemberWire {
                         peer_id: peer_id.clone(),
                         nick: nick_clean.clone(),
                         is_host,
                         in_chase,
-                        chase_elapsed_ms: elapsed_ms,
+                        chase_elapsed_ms: live_ms,
                         last_chase_sec: last_sec,
                         can_scan_map: cmap,
                         can_scan_hex: chex,
                     }
                 };
 
-            let mut roster: HashMap<String, (SwfMemberWire, Instant)> = HashMap::new();
+            let connected_at = Instant::now();
+            let mut seen_nonces: VecDeque<[u8; 12]> = VecDeque::with_capacity(256);
+            // Map peer_id -> (member, last_seen, chase_updated_at)
+            let mut roster: HashMap<String, (SwfMemberWire, Instant, Instant)> = HashMap::new();
             roster.insert(
                 peer_id.clone(),
                 (
                     make_self_member(
                         local_in_chase,
                         local_chase_ms,
+                        local_chase_updated_at,
                         local_last_chase,
                         can_scan_map,
                         can_scan_hex,
                     ),
-                    Instant::now(),
+                    connected_at,
+                    local_chase_updated_at,
                 ),
             );
 
-            let push_roster = |roster: &HashMap<String, (SwfMemberWire, Instant)>| {
+            let push_roster = |roster: &HashMap<String, (SwfMemberWire, Instant, Instant)>| {
                 if stop.load(Ordering::Acquire) {
                     return;
                 }
-                let mut list: Vec<SwfMemberWire> =
-                    roster.values().map(|(m, _)| m.clone()).collect();
+                let mut list: Vec<SwfMemberWire> = roster
+                    .values()
+                    .map(|(m, _, chase_at)| {
+                        let mut item = m.clone();
+                        if item.in_chase {
+                            item.chase_elapsed_ms = item
+                                .chase_elapsed_ms
+                                .saturating_add(chase_at.elapsed().as_millis() as u64);
+                        }
+                        item
+                    })
+                    .collect();
                 list.sort_by(|a, b| {
                     (!a.is_host)
                         .cmp(&(!b.is_host))
@@ -520,6 +544,7 @@ pub(super) fn spawn_cloud_room(
                 member: make_self_member(
                     local_in_chase,
                     local_chase_ms,
+                    local_chase_updated_at,
                     local_last_chase,
                     can_scan_map,
                     can_scan_hex,
@@ -569,7 +594,7 @@ pub(super) fn spawn_cloud_room(
                             if can_scan_map != cm || can_scan_hex != ch {
                                 can_scan_map = cm;
                                 can_scan_hex = ch;
-                                if let Some((m, at)) = roster.get_mut(&peer_id) {
+                                if let Some((m, at, _)) = roster.get_mut(&peer_id) {
                                     m.can_scan_map = cm;
                                     m.can_scan_hex = ch;
                                     *at = Instant::now();
@@ -578,6 +603,7 @@ pub(super) fn spawn_cloud_room(
                                     member: make_self_member(
                                         local_in_chase,
                                         local_chase_ms,
+                                        local_chase_updated_at,
                                         local_last_chase,
                                         can_scan_map,
                                         can_scan_hex,
@@ -612,16 +638,19 @@ pub(super) fn spawn_cloud_room(
                                     last_sec,
                                     ..
                                 } => {
+                                    let now = Instant::now();
                                     local_in_chase = *in_chase;
                                     local_chase_ms = *elapsed_ms;
-                                    if last_sec.is_some() {
+                                    local_chase_updated_at = now;
+                                    if !*in_chase || last_sec.is_some() {
                                         local_last_chase = *last_sec;
                                     }
-                                    if let Some((m, at)) = roster.get_mut(&peer_id) {
+                                    if let Some((m, at, chase_at)) = roster.get_mut(&peer_id) {
                                         m.in_chase = local_in_chase;
                                         m.chase_elapsed_ms = local_chase_ms;
                                         m.last_chase_sec = local_last_chase;
-                                        *at = Instant::now();
+                                        *at = now;
+                                        *chase_at = now;
                                     }
                                 }
                                 _ => {}
@@ -654,6 +683,7 @@ pub(super) fn spawn_cloud_room(
                         member: make_self_member(
                             local_in_chase,
                             local_chase_ms,
+                            local_chase_updated_at,
                             local_last_chase,
                             can_scan_map,
                             can_scan_hex,
@@ -665,7 +695,7 @@ pub(super) fn spawn_cloud_room(
                     }
                     last_hello_hb = Instant::now();
                     let before = roster.len();
-                    roster.retain(|id, (_, seen)| {
+                    roster.retain(|id, (_, seen, _)| {
                         id == &peer_id || seen.elapsed() < Duration::from_secs(MEMBER_STALE_SECS)
                     });
                     if roster.len() != before {
@@ -685,14 +715,22 @@ pub(super) fn spawn_cloud_room(
                             crate::ui::notify_ui_repaint_if_visible();
                         }
                     }
-                    Ok(Some(MqttPacket::SubAck | MqttPacket::ConnAck(_) | MqttPacket::Other)) => {
+                    Ok(Some(MqttPacket::SubAck(_) | MqttPacket::ConnAck(_) | MqttPacket::Other)) => {
                         last_pong = Instant::now();
                     }
                     Ok(Some(MqttPacket::Publish { payload })) => {
                         last_pong = Instant::now();
-                        let Some(plain) = open_room_payload(&key, &payload) else {
+                        let Some((nonce, plain)) = open_room_payload_with_nonce(&key, &payload) else {
                             continue;
                         };
+                        // Reject replayed encrypted frames on public brokers.
+                        if seen_nonces.contains(&nonce) {
+                            continue;
+                        }
+                        if seen_nonces.len() >= 256 {
+                            seen_nonces.pop_front();
+                        }
+                        seen_nonces.push_back(nonce);
                         let Ok(msg) = serde_json::from_slice::<SwfWireMsg>(&plain) else {
                             continue;
                         };
@@ -700,26 +738,68 @@ pub(super) fn spawn_cloud_room(
                             SwfWireMsg::Hello { member, want_reply }
                                 if member.peer_id != peer_id =>
                             {
+                                roster.retain(|id, (_, seen, _)| {
+                                    id == &peer_id
+                                        || seen.elapsed() < Duration::from_secs(MEMBER_STALE_SECS)
+                                });
                                 let is_new = !roster.contains_key(&member.peer_id);
-                                roster.insert(member.peer_id.clone(), (member, Instant::now()));
-                                if roster.len() > MAX_SWF_PEERS {
-                                    room_full_abort = true;
-                                    let mut st = state.lock_or_recover();
-                                    st.state = SwfConnState::Error;
-                                    st.error =
-                                        Some("Комната заполнена (максимум 4 игрока)".into());
-                                    drop(st);
-                                    crate::ui::notify_ui_repaint_if_visible();
-                                    break;
+                                if is_new && roster.len() >= MAX_SWF_PEERS {
+                                    // Existing 4 peers NEVER abort when a 5th newcomer sends
+                                    // `Hello { want_reply: true }`: they keep their seats and reply
+                                    // with `Hello { want_reply: false }`. Only the newly joining
+                                    // non-host peer receiving 4+ `!want_reply` responses aborts!
+                                    if !want_reply
+                                        && !is_host
+                                        && connected_at.elapsed() < Duration::from_secs(5)
+                                    {
+                                        room_full_abort = true;
+                                        let mut st = state.lock_or_recover();
+                                        st.state = SwfConnState::Error;
+                                        st.error = Some(
+                                            "Комната заполнена (максимум 4 игрока)".into(),
+                                        );
+                                        drop(st);
+                                        crate::ui::notify_ui_repaint_if_visible();
+                                        break;
+                                    }
+                                    if want_reply {
+                                        let reply = SwfWireMsg::Hello {
+                                            member: make_self_member(
+                                                local_in_chase,
+                                                local_chase_ms,
+                                                local_chase_updated_at,
+                                                local_last_chase,
+                                                can_scan_map,
+                                                can_scan_hex,
+                                            ),
+                                            want_reply: false,
+                                        };
+                                        let _ = publish_msg(&mut mqtt, &reply);
+                                    }
+                                    continue;
                                 }
+                                let now = Instant::now();
+                                let peer_for_snap = member.peer_id.clone();
+                                let prev_chase_at = roster
+                                    .get(&member.peer_id)
+                                    .filter(|(old, _, _)| {
+                                        old.in_chase == member.in_chase
+                                            && old.chase_elapsed_ms == member.chase_elapsed_ms
+                                    })
+                                    .map(|(_, _, cat)| *cat)
+                                    .unwrap_or(now);
+                                roster.insert(member.peer_id.clone(), (member, now, prev_chase_at));
                                 push_roster(&roster);
                                 crate::ui::notify_ui_repaint_if_visible();
 
-                                if want_reply || is_new {
+                                if want_reply
+                                    || (is_new && connected_at.elapsed() >= Duration::from_secs(2))
+                                {
                                     let reply = SwfWireMsg::Hello {
                                         member: make_self_member(
                                             local_in_chase,
                                             local_chase_ms,
+                                            local_chase_updated_at,
                                             local_last_chase,
                                             can_scan_map,
                                             can_scan_hex,
@@ -728,13 +808,26 @@ pub(super) fn spawn_cloud_room(
                                     };
                                     let _ = publish_msg(&mut mqtt, &reply);
                                 }
-                                if want_reply && is_host {
+                                // Host replies with targeted Snapshot; if original host left (or is
+                                // the reconnecting peer requesting a snapshot), the deterministic
+                                // leader among EXISTING peers (excluding `peer_for_snap`) replies!
+                                let is_snap_leader = is_host
+                                    || (!roster
+                                        .iter()
+                                        .any(|(k, (m, _, _))| k != &peer_for_snap && m.is_host)
+                                        && roster
+                                            .keys()
+                                            .filter(|k| *k != &peer_for_snap)
+                                            .min()
+                                            .is_some_and(|k| k == &peer_id));
+                                if want_reply && is_snap_leader {
                                     let has_snap = local_snapshot.map.is_some()
                                         || local_snapshot.hex.as_ref().is_some_and(|h| h.active)
                                         || local_snapshot.perks.is_some();
                                     if has_snap {
                                         let snap_msg = SwfWireMsg::Snapshot {
                                             peer_id: peer_id.clone(),
+                                            target_peer_id: Some(peer_for_snap),
                                             snapshot: SwfRoomSnapshotWire {
                                                 map: local_snapshot.map.clone(),
                                                 hex: local_snapshot
@@ -750,8 +843,13 @@ pub(super) fn spawn_cloud_room(
                             }
                             SwfWireMsg::Snapshot {
                                 peer_id: from,
+                                target_peer_id,
                                 snapshot,
-                            } if from != peer_id => {
+                            } if from != peer_id
+                                && target_peer_id
+                                    .as_deref()
+                                    .is_none_or(|t| t == peer_id) =>
+                            {
                                 let mut st = state.lock_or_recover();
                                 st.rx_count = st.rx_count.saturating_add(1);
                                 st.push_welcome_snapshot(snapshot);
@@ -778,7 +876,7 @@ pub(super) fn spawn_cloud_room(
                                 crate::ui::notify_ui_repaint_if_visible();
                             }
                             SwfWireMsg::Hex { peer_id: from, data } if from != peer_id => {
-                                local_snapshot.hex = Some(data.clone());
+                                local_snapshot.hex = data.active.then(|| data.clone());
                                 let mut st = state.lock_or_recover();
                                 st.rx_count = st.rx_count.saturating_add(1);
                                 let from_nick = st.nick_for(&from);
@@ -809,13 +907,15 @@ pub(super) fn spawn_cloud_room(
                                 elapsed_ms,
                                 last_sec,
                             } if from != peer_id => {
-                                if let Some((m, seen)) = roster.get_mut(&from) {
+                                let now = Instant::now();
+                                if let Some((m, seen, chase_at)) = roster.get_mut(&from) {
                                     m.in_chase = in_chase;
                                     m.chase_elapsed_ms = elapsed_ms;
-                                    if last_sec.is_some() {
+                                    if !in_chase || last_sec.is_some() {
                                         m.last_chase_sec = last_sec;
                                     }
-                                    *seen = Instant::now();
+                                    *seen = now;
+                                    *chase_at = now;
                                 }
                                 let mut st = state.lock_or_recover();
                                 st.rx_count = st.rx_count.saturating_add(1);
@@ -832,6 +932,9 @@ pub(super) fn spawn_cloud_room(
             }
 
             mqtt.disconnect_clean(&room_topic, &leave_sealed);
+            local_in_chase = false;
+            local_chase_ms = 0;
+            local_last_chase = None;
             if room_full_abort || stop.load(Ordering::Acquire) {
                 break;
             }

@@ -340,6 +340,7 @@ where
                         }
                         s.match_state.map_observed_at = Some(frame.captured_at);
                         s.match_state.map_read_for_match = true;
+                        s.map_from_startup = false;
                         if is_new {
                             s.match_state.hidden_by_endgame_at = None;
                             if s.cfg.map_auto_show_on_detect || force_ocr {
@@ -366,6 +367,7 @@ where
                         s.match_state.map_observed_at = Some(frame.captured_at);
                         s.show_map_unavailable(&name);
                         s.match_state.map_read_for_match = true;
+                        s.map_from_startup = false;
                     } else if force_ocr {
                         let preview_txt = if lines.is_empty() {
                             "текст не распознан".to_string()

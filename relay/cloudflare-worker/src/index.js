@@ -6,8 +6,8 @@ const MAX_MSG_BYTES = 96 * 1024;
 const PROTOCOL_VERSION = 1;
 
 function sanitizeCode(raw) {
-  const clean = (raw || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
-  return clean.length >= 4 && clean.length <= 12 ? clean : null;
+  const clean = (raw || "").toUpperCase().replace(/[^A-Z0-9-]/g, "");
+  return clean.length >= 4 && clean.length <= 14 ? clean : null;
 }
 
 function sanitizeNick(raw) {
@@ -21,7 +21,7 @@ export default {
     if (url.pathname === "/health") {
       return new Response("ok", { status: 200 });
     }
-    const match = url.pathname.match(/^\/ws\/([A-Za-z0-9]{4,12})$/);
+    const match = url.pathname.match(/^\/ws\/([A-Za-z0-9-]{4,14})$/);
     if (!match) {
       return new Response("DBD Overlay Suite SWF Relay. Connect via /ws/<ROOM_CODE>", {
         status: 404,
@@ -63,7 +63,10 @@ export class SwfRoom {
       is_host: false,
       in_chase: false,
       chase_elapsed_ms: 0,
+      chase_updated_ms: 0,
       last_chase_sec: null,
+      can_scan_map: true,
+      can_scan_hex: true,
     });
 
     return new Response(null, { status: 101, webSocket: client });
@@ -81,14 +84,22 @@ export class SwfRoom {
   }
 
   _membersList() {
-    return this._joinedSockets().map(({ att }) => ({
-      peer_id: att.peer_id,
-      nick: att.nick,
-      is_host: !!att.is_host,
-      in_chase: !!att.in_chase,
-      chase_elapsed_ms: Number(att.chase_elapsed_ms || 0),
-      last_chase_sec: att.last_chase_sec ?? null,
-    }));
+    const now = Date.now();
+    return this._joinedSockets().map(({ att }) => {
+      const baseMs = Number(att.chase_elapsed_ms || 0);
+      const updatedMs = Number(att.chase_updated_ms || now);
+      const liveMs = att.in_chase ? baseMs + Math.max(0, now - updatedMs) : baseMs;
+      return {
+        peer_id: att.peer_id,
+        nick: att.nick,
+        is_host: !!att.is_host,
+        in_chase: !!att.in_chase,
+        chase_elapsed_ms: liveMs,
+        last_chase_sec: att.last_chase_sec ?? null,
+        can_scan_map: att.can_scan_map !== false,
+        can_scan_hex: att.can_scan_hex !== false,
+      };
+    });
   }
 
   _send(ws, obj) {
@@ -146,9 +157,12 @@ export class SwfRoom {
       const nick = sanitizeNick(msg.nick);
       if (!peerId) return;
 
-      // Replace duplicate peer_id on quick reconnect
+      // Replace duplicate peer_id on quick reconnect (mark old socket unjoined first so
+      // `this._joinedSockets()` immediately excludes it before checking `MAX_PEERS`!).
       for (const existing of this._joinedSockets()) {
         if (existing.ws !== ws && existing.att.peer_id === peerId) {
+          existing.att.joined = false;
+          existing.ws.serializeAttachment(existing.att);
           try {
             existing.ws.close(1000, "replaced");
           } catch (_) {}
@@ -176,7 +190,10 @@ export class SwfRoom {
         is_host: current.length === 0,
         in_chase: false,
         chase_elapsed_ms: 0,
+        chase_updated_ms: Date.now(),
         last_chase_sec: null,
+        can_scan_map: msg.can_scan_map !== false,
+        can_scan_hex: msg.can_scan_hex !== false,
       };
       ws.serializeAttachment(nextAtt);
       const members = this._membersList();
@@ -196,7 +213,7 @@ export class SwfRoom {
       this.snapshot.map = msg.data;
       this._broadcast({ type: "map", peer_id: att.peer_id, data: msg.data }, ws);
     } else if (msg.type === "hex" && msg.data && typeof msg.data === "object") {
-      this.snapshot.hex = msg.data;
+      this.snapshot.hex = msg.data.active ? msg.data : null;
       this._broadcast({ type: "hex", peer_id: att.peer_id, data: msg.data }, ws);
     } else if (msg.type === "perks" && msg.data && typeof msg.data === "object") {
       if (Array.isArray(msg.data.rows) && msg.data.rows.length > 4) {
@@ -204,11 +221,21 @@ export class SwfRoom {
       }
       this.snapshot.perks = msg.data;
       this._broadcast({ type: "perks", peer_id: att.peer_id, data: msg.data }, ws);
+    } else if (msg.type === "clear_snapshot") {
+      if (att.is_host) {
+        this.snapshot = { map: null, hex: null, perks: null };
+      }
+    } else if (msg.type === "caps") {
+      att.can_scan_map = msg.can_scan_map !== false;
+      att.can_scan_hex = msg.can_scan_hex !== false;
+      ws.serializeAttachment(att);
+      this._broadcast({ type: "members", members: this._membersList() });
     } else if (msg.type === "chase") {
       att.in_chase = !!msg.in_chase;
       att.chase_elapsed_ms = Number(msg.elapsed_ms || 0);
-      if (msg.last_sec != null) {
-        att.last_chase_sec = Number(msg.last_sec);
+      att.chase_updated_ms = Date.now();
+      if (!att.in_chase || msg.last_sec != null) {
+        att.last_chase_sec = msg.last_sec == null ? null : Number(msg.last_sec);
       }
       ws.serializeAttachment(att);
       this._broadcast(
@@ -235,12 +262,18 @@ export class SwfRoom {
   _onLeave(ws) {
     const att = ws.deserializeAttachment();
     if (!att || !att.joined) return;
+    const wasHost = !!att.is_host;
     att.joined = false;
+    att.is_host = false;
     ws.serializeAttachment(att);
     const remaining = this._joinedSockets();
     if (remaining.length === 0) {
       this.snapshot = { map: null, hex: null, perks: null };
       return;
+    }
+    if (wasHost && !remaining.some((e) => e.att.is_host)) {
+      remaining[0].att.is_host = true;
+      remaining[0].ws.serializeAttachment(remaining[0].att);
     }
     this._broadcast({ type: "members", members: this._membersList() });
   }

@@ -134,6 +134,7 @@ pub(in crate::ui) struct SwfPartyRenderKey {
     pub(in crate::ui) lang: UiLang,
     pub(in crate::ui) optical: bool,
     pub(in crate::ui) studio: bool,
+    pub(in crate::ui) edit_mode: bool,
     pub(in crate::ui) preview: bool,
     pub(in crate::ui) enabled: bool,
     pub(in crate::ui) only_in_chase: bool,
@@ -335,6 +336,7 @@ pub struct SharedRuntime {
     pub(in crate::ui) tp_overlay_rects: Vec<(i32, i32, i32, i32)>,
     pub(in crate::ui) ds_overlay_rects: Vec<(i32, i32, i32, i32)>,
     pub(in crate::ui) hex_overlay_rect: Option<(i32, i32, i32, i32)>,
+    pub(in crate::ui) swf_overlay_rect: Option<(i32, i32, i32, i32)>,
     pub(in crate::ui) bar_overlay_rects: Vec<(i32, i32, i32, i32)>,
     pub chase_detector: ChaseDetector,
     pub diag_log: DiagLog,
@@ -345,6 +347,7 @@ pub struct SharedRuntime {
     pub(in crate::ui) overlay_error: Option<String>,
     pub(in crate::ui) optical_status: String,
     pub loaded_map: Option<LoadedMapImage>,
+    pub(in crate::ui) map_from_startup: bool,
     pub(in crate::ui) map_requests: MapRequests,
     pub(in crate::ui) loaded_portrait: Option<StreakPortrait>,
     pub(in crate::ui) portrait_gen: u64,
@@ -399,6 +402,7 @@ impl SharedRuntime {
             tp_overlay_rects: Vec::new(),
             ds_overlay_rects: Vec::new(),
             hex_overlay_rect: None,
+            swf_overlay_rect: None,
             bar_overlay_rects: Vec::new(),
             chase_detector: ChaseDetector::load(root),
             diag_log: DiagLog::new(),
@@ -409,6 +413,7 @@ impl SharedRuntime {
             overlay_error: None,
             optical_status: String::new(),
             loaded_map: None,
+            map_from_startup: false,
             map_requests: MapRequests::default(),
             loaded_portrait,
             portrait_gen: 0,
@@ -665,13 +670,17 @@ impl SharedRuntime {
             self.bar_overlay_rects.len()
                 + self.tp_overlay_rects.len()
                 + self.ds_overlay_rects.len()
-                + usize::from(self.hex_overlay_rect.is_some()),
+                + usize::from(self.hex_overlay_rect.is_some())
+                + usize::from(self.swf_overlay_rect.is_some()),
         );
         out.extend_from_slice(&self.bar_overlay_rects);
         out.extend_from_slice(&self.tp_overlay_rects);
         out.extend_from_slice(&self.ds_overlay_rects);
         if let Some(hr) = self.hex_overlay_rect {
             out.push(hr);
+        }
+        if let Some(sr) = self.swf_overlay_rect {
+            out.push(sr);
         }
         out
     }
@@ -934,7 +943,9 @@ pub(in crate::ui) fn refresh_map_index(shared: &Arc<RwLock<SharedRuntime>>, show
                         })
                     };
                     if outdated {
+                        let was_startup = s.map_from_startup;
                         request_map(&shared, &mut s, entry);
+                        s.map_from_startup = was_startup;
                     }
                 }
             }
@@ -1021,6 +1032,7 @@ fn map_fetch_queue() -> &'static (Mutex<Vec<MapFetchJob>>, Condvar) {
 }
 
 pub(in crate::ui) fn request_map(shared: &Arc<RwLock<SharedRuntime>>, s: &mut SharedRuntime, entry: MapEntry) {
+    s.map_from_startup = false;
     if s.loaded_map.as_ref().is_some_and(|loaded| loaded.file_path != entry.file_path) {
         s.loaded_map = None;
     }

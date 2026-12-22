@@ -69,8 +69,8 @@ pub struct OpticalHost {
 }
 
 impl OpticalHost {
-    pub fn set_overlays_excluded_confirmed(&self, ok: bool) {
-        self.overlays_excluded_confirmed.store(ok, Ordering::Release);
+    pub fn set_overlays_excluded_confirmed(&self, ok: bool) -> bool {
+        self.overlays_excluded_confirmed.swap(ok, Ordering::AcqRel) != ok
     }
 
     pub fn mark_excluded_unsupported(&self) -> bool {

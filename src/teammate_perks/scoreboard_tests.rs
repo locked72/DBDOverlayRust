@@ -1240,3 +1240,64 @@ fn swf_four_row_export_remaps_own_row_and_teammates_onto_peer_hud_slots() {
         .collect();
     assert_eq!(b_slot1_ids, own_ids, "Player B's HUD slot 1 must receive Player A's own_row perks");
 }
+
+#[test]
+fn swf_perks_export_sig_includes_names_partial_merge_and_slot0_guards() {
+    // 1. Anonymous trailing-digit guard holds even when `allow_interior == true` (clipped HUD strip),
+    //    while genuine truncated numeric prefixes ("player123" -> "player1") still match!
+    assert_eq!(
+        fuzzy_suffix_similarity_opt("megthomas01", "megthomas02", true),
+        0.0,
+        "anonymous mode megthomas01 vs megthomas02 must never fuzzy-match even when clipped"
+    );
+    assert!(
+        fuzzy_suffix_similarity_opt("player123", "player1", true) >= 0.90,
+        "genuine clipped numeric prefix must still match"
+    );
+
+    let frame = sample("pair02");
+    let mut tp = TeammatePerksState::new();
+    let _ = tp.update_hud_portraits(&frame, 100, [false; 4]);
+    let mut analysis = analyze_tab_for_overlay(&frame, 100);
+    let _ = tp.apply_tab_analysis(analysis.clone());
+
+    // 2. Adding `tab_names` to a row MUST change `export_swf_perks` signature so OCR'd names re-broadcast!
+    let (sig_before, _) = tp.export_swf_perks().expect("export before names");
+    analysis.rows[0].tab_names = vec!["alice".into()];
+    let _ = tp.apply_tab_analysis(analysis);
+    let (sig_after, wire_full) = tp.export_swf_perks().expect("export after names");
+    assert_ne!(sig_before, sig_after, "export_swf_perks signature must include tab_names");
+
+    // 3. `apply_swf_perks` merges partial 2-row payload without wiping existing 4-row pending state,
+    //    and returns `false` on identical repeat payloads (no echo/status churn!).
+    let mut guest = TeammatePerksState::new();
+    assert!(guest.apply_swf_perks(&wire_full, "Alice"));
+    assert!(!guest.apply_swf_perks(&wire_full, "Alice"), "identical repeat SWF perks must be a no-op");
+    let partial = crate::swf::SwfPerksWire {
+        rows: wire_full.rows[..2].to_vec(),
+        sent_ms: wire_full.sent_ms + 1,
+    };
+    let _ = guest.apply_swf_perks(&partial, "Bob");
+    assert_eq!(guest.pending_rows.len(), 4, "partial SWF perks must merge rather than wipe existing rows");
+
+    // 4. Slot-0 Obsession anchors cleanly on 4-row SWF payload (never skipped by `(1..=3)` filter!),
+    //    and slot 0 NEVER leaks into 3-row local Tab assignment!
+    let mut obs_state = TeammatePerksState::new();
+    obs_state.hud_portraits = tp.hud_portraits.clone();
+    obs_state.hud_obsession = Some(0);
+    let mut obs_wire = wire_full.clone();
+    // Make rows 0 and 1 share identical portraits (dup pair) where row 0 is the Obsession at HUD slot 0!
+    obs_wire.rows[0].portrait_q = obs_wire.rows[3].portrait_q.clone();
+    obs_wire.rows[1].portrait_q = obs_wire.rows[3].portrait_q.clone();
+    obs_wire.rows[0].is_obsession = true;
+    obs_wire.rows[1].is_obsession = false;
+    obs_wire.rows[2].is_obsession = false;
+    obs_wire.rows[3].is_obsession = false;
+    let _ = obs_state.apply_swf_perks(&obs_wire, "Alice");
+    assert_eq!(
+        obs_state.pending_rows[0].bound_slot,
+        Some(0),
+        "4-row SWF payload must anchor slot-0 Obsession to disambiguate duplicate portraits"
+    );
+    assert!(obs_state.slots[0].is_none(), "own slot 0 must never display perks");
+}

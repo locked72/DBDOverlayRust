@@ -277,6 +277,7 @@ impl DbdSuiteApp {
             if let Some(entry) = initial_entry {
                 let mut s = shared.write_or_recover();
                 request_map(&shared, &mut s, entry);
+                s.map_from_startup = true;
             }
             refresh_map_index(&shared, false);
         }

@@ -1,5 +1,5 @@
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -10,8 +10,8 @@ use native_tls::{TlsConnector, TlsStream};
 use crate::sync_util::MutexExt;
 
 use super::codec::{
-    base64_encode, now_epoch_ms, random_bytes, sanitize_nick, ws_accept_key, SwfWireMsg,
-    MAX_WIRE_FRAME_BYTES, SWF_PROTOCOL_VERSION,
+    base64_encode, connect_tcp_any, now_epoch_ms, random_bytes, sanitize_nick, ws_accept_key,
+    SwfWireMsg, MAX_WIRE_FRAME_BYTES, SWF_PROTOCOL_VERSION,
 };
 use super::direct::sleep_stoppable;
 use super::{SwfConnState, SwfInboundEvent, SwfManagerState, SwfOutboundCmd};
@@ -149,9 +149,11 @@ pub(super) fn parse_relay_ws_url(base_url: &str, room_code: &str) -> Result<Pars
 pub(super) struct WsClient {
     io: WsTransport,
     read_buf: Vec<u8>,
+    frag_buf: Vec<u8>,
+    in_fragment: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum WsFrame {
     Text(String),
     Ping(Vec<u8>),
@@ -160,14 +162,19 @@ pub(super) enum WsFrame {
 }
 
 impl WsClient {
+    #[cfg(test)]
+    pub(super) fn from_plain_stream(stream: TcpStream) -> Self {
+        Self {
+            io: WsTransport::Plain(stream),
+            read_buf: Vec::new(),
+            frag_buf: Vec::new(),
+            in_fragment: false,
+        }
+    }
+
     pub(super) fn connect(url: &ParsedWsUrl) -> Result<Self, String> {
-        let addr = (url.host.as_str(), url.port)
-            .to_socket_addrs()
-            .map_err(|e| format!("DNS/адрес Relay ({}): {e}", url.host))?
-            .next()
-            .ok_or_else(|| format!("Relay {} не найден", url.host))?;
-        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
-            .map_err(|e| format!("Не удалось подключиться к Relay: {e}"))?;
+        let tcp = connect_tcp_any(&url.host, url.port, Duration::from_secs(5))
+            .map_err(|e| format!("Не удалось подключиться к Relay ({}): {e}", url.host))?;
         let _ = tcp.set_nodelay(true);
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
@@ -236,6 +243,8 @@ impl WsClient {
         Ok(Self {
             io,
             read_buf: leftover,
+            frag_buf: Vec::new(),
+            in_fragment: false,
         })
     }
 
@@ -294,17 +303,13 @@ impl WsClient {
         Ok(true)
     }
 
-    /// Reads one complete WebSocket message (reassembling fragmented text frames).
+    /// Reads one complete WebSocket message (reassembling fragmented text frames cleanly across
+    /// short read timeouts and interleaved RFC 6455 Ping/Pong control frames).
     /// Returns `Ok(None)` on short read timeout so caller can flush outbound messages.
     pub(super) fn poll_frame(&mut self) -> std::io::Result<Option<WsFrame>> {
-        let mut assembled: Vec<u8> = Vec::new();
-        let mut fragmented = false;
         loop {
             if !self.ensure_bytes(2)? {
-                if !fragmented {
-                    return Ok(None);
-                }
-                continue;
+                return Ok(None);
             }
             let b0 = self.read_buf[0];
             let b1 = self.read_buf[1];
@@ -339,6 +344,8 @@ impl WsClient {
                         self.read_buf[9],
                     ]);
                     if raw > MAX_WIRE_FRAME_BYTES as u64 {
+                        self.frag_buf.clear();
+                        self.in_fragment = false;
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
                             "ws frame too large",
@@ -348,7 +355,11 @@ impl WsClient {
                 }
                 _ => unreachable!(),
             };
-            if payload_len > MAX_WIRE_FRAME_BYTES || assembled.len() + payload_len > MAX_WIRE_FRAME_BYTES {
+            let is_control = opcode >= 0x8;
+            let frag_base = if is_control { 0 } else { self.frag_buf.len() };
+            if payload_len > MAX_WIRE_FRAME_BYTES || frag_base + payload_len > MAX_WIRE_FRAME_BYTES {
+                self.frag_buf.clear();
+                self.in_fragment = false;
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "ws payload exceeds limit",
@@ -381,20 +392,24 @@ impl WsClient {
                 0x9 => return Ok(Some(WsFrame::Ping(payload))),
                 0xA => return Ok(Some(WsFrame::Pong)),
                 0x1 => {
-                    if fin && !fragmented {
+                    if fin {
+                        self.frag_buf.clear();
+                        self.in_fragment = false;
                         let text = String::from_utf8(payload).map_err(|e| {
                             std::io::Error::new(std::io::ErrorKind::InvalidData, e)
                         })?;
                         return Ok(Some(WsFrame::Text(text)));
                     }
-                    assembled.clear();
-                    assembled.extend_from_slice(&payload);
-                    fragmented = true;
+                    self.frag_buf.clear();
+                    self.frag_buf.extend_from_slice(&payload);
+                    self.in_fragment = true;
                 }
-                0x0 if fragmented => {
-                    assembled.extend_from_slice(&payload);
+                0x0 if self.in_fragment => {
+                    self.frag_buf.extend_from_slice(&payload);
                     if fin {
-                        let text = String::from_utf8(assembled).map_err(|e| {
+                        self.in_fragment = false;
+                        let data = std::mem::take(&mut self.frag_buf);
+                        let text = String::from_utf8(data).map_err(|e| {
                             std::io::Error::new(std::io::ErrorKind::InvalidData, e)
                         })?;
                         return Ok(Some(WsFrame::Text(text)));
@@ -402,7 +417,7 @@ impl WsClient {
                 }
                 _ => {
                     // Ignore binary or unsolicited continuation frames.
-                    if !fragmented {
+                    if !self.in_fragment {
                         return Ok(None);
                     }
                 }
@@ -474,6 +489,7 @@ pub(super) fn spawn_relay_client(
                 continue;
             }
 
+            let connected_at = Instant::now();
             let mut welcomed = false;
             let mut fatal_err = false;
             let mut last_ping = Instant::now();
@@ -481,11 +497,12 @@ pub(super) fn spawn_relay_client(
             let mut last_ping_sent: Option<(u64, Instant)> = None;
 
             while !stop.load(Ordering::Acquire) {
+                let mut send_failed = false;
                 while let Ok(cmd) = out_rx.try_recv() {
                     match cmd {
                         SwfOutboundCmd::Send(msg) => {
                             if ws.send_json(&msg).is_err() {
-                                welcomed = false;
+                                send_failed = true;
                                 break;
                             }
                             state.lock_or_recover().tx_count += 1;
@@ -496,14 +513,37 @@ pub(super) fn spawn_relay_client(
                         } => {
                             can_scan_map = m;
                             can_scan_hex = h;
-                            let _ = ws.send_json(&SwfWireMsg::Caps {
-                                peer_id: peer_id.clone(),
-                                can_scan_map,
-                                can_scan_hex,
-                            });
+                            if ws
+                                .send_json(&SwfWireMsg::Caps {
+                                    peer_id: peer_id.clone(),
+                                    can_scan_map,
+                                    can_scan_hex,
+                                })
+                                .is_err()
+                            {
+                                send_failed = true;
+                                break;
+                            }
                         }
-                        SwfOutboundCmd::ClearSnapshot => {}
+                        SwfOutboundCmd::ClearSnapshot => {
+                            if ws
+                                .send_json(&SwfWireMsg::ClearSnapshot {
+                                    peer_id: peer_id.clone(),
+                                })
+                                .is_err()
+                            {
+                                send_failed = true;
+                                break;
+                            }
+                        }
                     }
+                }
+                if send_failed {
+                    break;
+                }
+
+                if !welcomed && connected_at.elapsed() >= Duration::from_secs(6) {
+                    break;
                 }
 
                 if welcomed && last_ping.elapsed() >= Duration::from_secs(10) {
@@ -648,6 +688,7 @@ pub(super) fn spawn_relay_client(
                             | SwfWireMsg::Hello { .. }
                             | SwfWireMsg::Leave { .. }
                             | SwfWireMsg::Snapshot { .. }
+                            | SwfWireMsg::ClearSnapshot { .. }
                             | SwfWireMsg::Caps { .. } => {}
                         }
                     }

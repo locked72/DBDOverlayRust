@@ -193,19 +193,33 @@ impl SwfManagerState {
     pub(super) fn set_members_from_wire(&mut self, wire: Vec<SwfMemberWire>) {
         let now = Instant::now();
         let local_id = self.peer_id.clone();
+        let prev_members = std::mem::take(&mut self.members);
         self.members = wire
             .into_iter()
-            .map(|m| SwfMemberView {
-                is_local: m.peer_id == local_id,
-                peer_id: m.peer_id,
-                nick: m.nick,
-                is_host: m.is_host,
-                in_chase: m.in_chase,
-                chase_elapsed_ms: m.chase_elapsed_ms,
-                chase_updated_at: now,
-                last_chase_sec: m.last_chase_sec,
-                can_scan_map: m.can_scan_map,
-                can_scan_hex: m.can_scan_hex,
+            .map(|m| {
+                // Preserve existing `chase_updated_at` when `(in_chase, chase_elapsed_ms)` is
+                // unchanged so `Members` / `Hello` heartbeats never jump a live chase timer backwards!
+                let chase_updated_at = prev_members
+                    .iter()
+                    .find(|p| {
+                        p.peer_id == m.peer_id
+                            && p.in_chase == m.in_chase
+                            && p.chase_elapsed_ms == m.chase_elapsed_ms
+                    })
+                    .map(|p| p.chase_updated_at)
+                    .unwrap_or(now);
+                SwfMemberView {
+                    is_local: m.peer_id == local_id,
+                    peer_id: m.peer_id,
+                    nick: m.nick,
+                    is_host: m.is_host,
+                    in_chase: m.in_chase,
+                    chase_elapsed_ms: m.chase_elapsed_ms,
+                    chase_updated_at,
+                    last_chase_sec: m.last_chase_sec,
+                    can_scan_map: m.can_scan_map,
+                    can_scan_hex: m.can_scan_hex,
+                }
             })
             .collect();
     }
@@ -222,7 +236,7 @@ impl SwfManagerState {
             m.in_chase = in_chase;
             m.chase_elapsed_ms = elapsed_ms;
             m.chase_updated_at = now;
-            if last_sec.is_some() {
+            if !in_chase || last_sec.is_some() {
                 m.last_chase_sec = last_sec;
             }
         }
@@ -314,15 +328,29 @@ impl SwfManager {
 
     /// Instant non-blocking disconnect: signals the old worker to stop and swaps `self.state`
     /// to a brand-new `Arc` so a slow old connect/reconnect thread can NEVER overwrite a new room!
+    /// For a local `DirectHost`, waits briefly (<= 150ms, typically ~10ms) for the listening socket
+    /// to close so immediate re-hosting on the same TCP port never fails with `WSAEADDRINUSE`.
     pub fn leave(&mut self) {
+        let was_direct_host = self.state.lock_or_recover().mode == SwfMode::DirectHost;
         if let Some(stop) = self.stop.take() {
             stop.store(true, Ordering::Release);
         }
         self.out_tx = None;
-        self.worker = None;
+        let old_worker = self.worker.take();
         self.peer_id.clear();
         self.last_event_note.clear();
         self.state = Arc::new(Mutex::new(SwfManagerState::disconnected()));
+        if was_direct_host {
+            if let Some(handle) = old_worker {
+                let started = Instant::now();
+                while !handle.is_finished() && started.elapsed() < Duration::from_millis(150) {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                if handle.is_finished() {
+                    let _ = handle.join();
+                }
+            }
+        }
     }
 
     /// Graceful app-exit shutdown: signals `stop` and waits up to `max_wait` (e.g. 180 ms) so
@@ -379,12 +407,12 @@ impl SwfManager {
         st.state == SwfConnState::Connected && st.members.iter().any(|m| m.in_chase)
     }
 
-    pub fn any_visible_chase_for_overlay(&self, pablo_enabled: bool) -> bool {
+    pub fn any_visible_chase_for_overlay(&self, only_in_chase: bool, pablo_enabled: bool) -> bool {
         let st = self.state.lock_or_recover();
         if st.state != SwfConnState::Connected {
             return false;
         }
-        let suppress_local = pablo_enabled || st.members.len() <= 1;
+        let suppress_local = only_in_chase && (pablo_enabled || st.members.len() <= 1);
         st.members
             .iter()
             .any(|m| m.in_chase && (!suppress_local || !m.is_local))

@@ -314,9 +314,10 @@ impl TeammatePerksState {
         if !matches!(self.pending_rows.len(), 3 | 4) {
             return false;
         }
+        let is_four = self.pending_rows.len() == 4;
         let mut updated = false;
         for (row, slot) in self.pending_rows.iter_mut().zip(matched) {
-            if let Some(s) = slot {
+            if let Some(s) = slot.filter(|&j| (is_four && j < 4) || (!is_four && (1..=3).contains(&j))) {
                 if row.bound_slot.is_none() && row.name_slot != Some(s) {
                     row.name_slot = Some(s);
                     updated = true;
@@ -424,8 +425,11 @@ impl TeammatePerksState {
         let mut prev_bound = [None; 4];
         for (i, row) in analysis.rows.iter().enumerate() {
             let prev = previous_tab_player(row, &analysis.rows, &self.pending_rows);
-            name_overrides[i] = row.name_slot.or_else(|| prev.and_then(|p| p.name_slot));
-            prev_bound[i] = prev.and_then(|p| p.bound_slot);
+            name_overrides[i] = row
+                .name_slot
+                .filter(|&j| (1..=3).contains(&j))
+                .or_else(|| prev.and_then(|p| p.name_slot.filter(|&j| (1..=3).contains(&j))));
+            prev_bound[i] = prev.and_then(|p| p.bound_slot.filter(|&j| (1..=3).contains(&j)));
         }
         let (resolved, still_ambig) =
             self.solve_row_assignments(&analysis.rows, Some(&name_overrides), false);
@@ -519,10 +523,15 @@ impl TeammatePerksState {
         let retained: Vec<_> = rows.iter().map(|current| {
             previous_tab_player(current, &rows, &self.pending_rows)
         }).collect();
+        let allow_slot0 = rows.len() == 4;
         for (row, previous) in rows.iter_mut().zip(retained) {
+            let valid = |j: usize| (allow_slot0 && j < 4) || (!allow_slot0 && (1..=3).contains(&j));
             if let Some(previous) = previous {
-                row.name_slot = row.name_slot.or(previous.name_slot);
-                row.bound_slot = previous.bound_slot;
+                row.name_slot = row
+                    .name_slot
+                    .filter(|&j| valid(j))
+                    .or_else(|| previous.name_slot.filter(|&j| valid(j)));
+                row.bound_slot = previous.bound_slot.filter(|&j| valid(j));
                 if row.tab_names.is_empty() && !previous.tab_names.is_empty() {
                     row.tab_names = previous.tab_names.clone();
                 }
@@ -531,6 +540,9 @@ impl TeammatePerksState {
                         *tile = saved.clone();
                     }
                 }
+            } else {
+                row.name_slot = row.name_slot.filter(|&j| valid(j));
+                row.bound_slot = row.bound_slot.filter(|&j| valid(j));
             }
             row.name_region = Frame::empty();
         }
@@ -558,6 +570,7 @@ impl TeammatePerksState {
         }
 
         let backup_rows = self.pending_rows.clone();
+        let backup_own = self.own_row.clone();
         let backup_slots = self.slots.clone();
         let backup_complete = self.last_tab_read_complete;
         let backup_unresolved = self.unresolved_rows;
@@ -568,6 +581,13 @@ impl TeammatePerksState {
         self.pending_rows = rows;
         if let Some(mut own) = own_row {
             own.name_region = Frame::empty();
+            if own.tab_names.is_empty() {
+                if let Some(prev_own) = self.own_row.as_ref() {
+                    if !prev_own.tab_names.is_empty() {
+                        own.tab_names = prev_own.tab_names.clone();
+                    }
+                }
+            }
             let own_tiles = own.tiles.iter().flatten().count();
             let prev_own_tiles = self
                 .own_row
@@ -585,6 +605,7 @@ impl TeammatePerksState {
         {
             // Restore previous richer assignment so fading/partial Tab frames NEVER erase displayed perks!
             self.pending_rows = backup_rows;
+            self.own_row = backup_own;
             self.slots = backup_slots;
             self.last_tab_read_complete = backup_complete;
             self.unresolved_rows = backup_unresolved;
@@ -653,13 +674,16 @@ impl TeammatePerksState {
         if rows.is_empty() {
             return ([None; 4], [false; 4]);
         }
+        let valid_slot = |j: usize| if rows.len() == 4 { j < 4 } else { (1..=3).contains(&j) };
         let effective_name_slot = |i: usize| -> Option<usize> {
-            name_slot_overrides.map_or_else(|| rows[i].name_slot, |ov| ov[i])
+            name_slot_overrides
+                .map_or_else(|| rows[i].name_slot, |ov| ov[i])
+                .filter(|&j| valid_slot(j))
         };
         let mut scores = [[-1.0f32; 4]; 4];
         for (i, row) in rows.iter().enumerate() {
             for (j, hud) in self.hud_portraits.iter().enumerate() {
-                if j == 0 && rows.len() == 3 {
+                if !valid_slot(j) {
                     continue;
                 }
                 if let Some(tab) = &row.portrait {
@@ -672,7 +696,7 @@ impl TeammatePerksState {
             mask | effective_name_slot(i).map_or(0, |slot| 1 << slot)
         });
         let mut obsession_anchor: [Option<usize>; 4] = [None; 4];
-        if let Some(obs_slot) = self.hud_obsession.filter(|&j| (1..=3).contains(&j)) {
+        if let Some(obs_slot) = self.hud_obsession.filter(|&j| valid_slot(j)) {
             if name_slots & (1 << obs_slot) == 0 {
                 let obs_rows: Vec<usize> = rows
                     .iter()
@@ -700,7 +724,10 @@ impl TeammatePerksState {
             let row = rows.get(i)?;
             effective_name_slot(i)
                 .or(obsession_anchor[i])
-                .or_else(|| row.bound_slot.filter(|&j| name_slots & (1 << j) == 0))
+                .or_else(|| {
+                    row.bound_slot
+                        .filter(|&j| valid_slot(j) && name_slots & (1 << j) == 0)
+                })
         });
         let reserved = bound.into_iter().flatten().fold(0u8, |mask, slot| mask | (1 << slot));
         // An ambiguous row unlocks ONLY when a duplicate teammate row sharing its portrait has been
@@ -749,7 +776,7 @@ impl TeammatePerksState {
             }
             let Some(tab) = &row.portrait else { continue };
             for (j, looks) in self.hud_portraits.iter().enumerate() {
-                if (j == 0 && rows.len() == 3)
+                if !valid_slot(j)
                     || slots.contains(&Some(j))
                     || reserved & (1 << j) != 0
                 {
@@ -857,6 +884,13 @@ impl TeammatePerksState {
             }
             mix(u64::from(row.is_obsession));
             mix(u64::from(portrait_q.is_some()));
+            mix(row.tab_names.len() as u64);
+            for name in &row.tab_names {
+                mix(name.len() as u64);
+                for &b in name.as_bytes() {
+                    mix(u64::from(b));
+                }
+            }
             wire_rows.push(crate::swf::SwfPerkRowWire {
                 portrait_q,
                 perk_ids,
@@ -935,7 +969,164 @@ impl TeammatePerksState {
             let s = self.hud_summary();
             (s.0, s.1)
         };
+        let pending_tile_count = |list: &[TabRow]| -> usize {
+            list.iter().flat_map(|r| r.tiles.iter().flatten()).count()
+        };
+        let pending_snapshot = |list: &[TabRow]| -> Vec<(Vec<String>, bool, [Option<&'static str>; 4])> {
+            list.iter()
+                .map(|r| {
+                    (
+                        r.tab_names.clone(),
+                        r.is_obsession,
+                        std::array::from_fn(|k| r.tiles[k].as_ref().and_then(|t| t.catalog_id)),
+                    )
+                })
+                .collect()
+        };
+        let prev_pending_tiles = if self.is_demo { 0 } else { pending_tile_count(&self.pending_rows) };
+        let prev_pending_meta = if self.is_demo {
+            Vec::new()
+        } else {
+            pending_snapshot(&self.pending_rows)
+        };
+
+        // Merge incoming SWF rows with any existing local/remote rows (preserving tiles, cached
+        // Tab names, name_slot/bound_slot, and unmatched existing rows up to 4) so partial reads
+        // NEVER wipe richer perks or lose previously OCR'd nicknames!
+        if !self.is_demo && (!self.pending_rows.is_empty() || self.own_row.is_some()) {
+            let mut existing: Vec<TabRow> = self.pending_rows.clone();
+            if existing.len() < 4 {
+                if let Some(own) = self.own_row.as_ref() {
+                    if own.tiles.iter().any(Option::is_some) {
+                        existing.push(own.clone());
+                    }
+                }
+            }
+            let mut used_prev = vec![false; existing.len()];
+            let mut merged_rows = rows;
+            let inc_has_obs = merged_rows.iter().any(|r| r.is_obsession);
+            let row_perk_ids = |r: &TabRow| -> Vec<&'static str> {
+                let mut ids: Vec<&'static str> = r
+                    .tiles
+                    .iter()
+                    .flatten()
+                    .filter_map(|t| t.catalog_id)
+                    .collect();
+                ids.sort_unstable();
+                ids
+            };
+            for idx in 0..merged_rows.len() {
+                let matched_prev = {
+                    let row = &merged_rows[idx];
+                    // Prefer unique portrait match (same uniqueness logic as `previous_tab_player`),
+                    // falling back to overlapping `tab_names`, then exact perk-ID signature so
+                    // duplicate-portrait rows never duplicate or drop a 4th survivor!
+                    let mut chosen: Option<usize> = None;
+                    if let Some(p) = row.portrait.as_ref() {
+                        let dup_in_inc = merged_rows.iter().enumerate().any(|(j, other)| {
+                            j != idx && other.portrait.as_ref().is_some_and(|op| p.similarity(op) >= 0.86)
+                        });
+                        if !dup_in_inc {
+                            let cands: Vec<(usize, f32)> = existing
+                                .iter()
+                                .enumerate()
+                                .filter(|&(pi, _)| !used_prev[pi])
+                                .filter_map(|(pi, pr)| {
+                                    let sim = pr.portrait.as_ref().map(|pp| p.similarity(pp))?;
+                                    (sim >= 0.86).then_some((pi, sim))
+                                })
+                                .collect();
+                            if cands.len() == 1 {
+                                chosen = Some(cands[0].0);
+                            }
+                        }
+                    }
+                    if chosen.is_none() && !row.tab_names.is_empty() {
+                        chosen = existing
+                            .iter()
+                            .enumerate()
+                            .filter(|&(pi, _)| !used_prev[pi])
+                            .find_map(|(pi, pr)| {
+                                pr.tab_names
+                                    .iter()
+                                    .any(|pn| row.tab_names.contains(pn))
+                                    .then_some(pi)
+                            });
+                    }
+                    if chosen.is_none() {
+                        let inc_ids = row_perk_ids(row);
+                        if !inc_ids.is_empty() {
+                            chosen = existing
+                                .iter()
+                                .enumerate()
+                                .filter(|&(pi, _)| !used_prev[pi])
+                                .find_map(|(pi, pr)| {
+                                    let portrait_compat = match (&row.portrait, &pr.portrait) {
+                                        (Some(a), Some(b)) => a.similarity(b) >= 0.86,
+                                        _ => true,
+                                    };
+                                    (portrait_compat && row_perk_ids(pr) == inc_ids).then_some(pi)
+                                });
+                        }
+                    }
+                    chosen
+                };
+                if let Some(pi) = matched_prev {
+                    used_prev[pi] = true;
+                    let prev = &existing[pi];
+                    let row = &mut merged_rows[idx];
+                    if row.portrait.is_none() {
+                        row.portrait = prev.portrait.clone();
+                    }
+                    for (tile, saved) in row.tiles.iter_mut().zip(&prev.tiles) {
+                        if tile.is_none() {
+                            *tile = saved.clone();
+                        }
+                    }
+                    for name in &prev.tab_names {
+                        if !row.tab_names.contains(name) {
+                            row.tab_names.push(name.clone());
+                        }
+                    }
+                    row.name_slot = prev.name_slot.filter(|&j| j < 4);
+                    row.bound_slot = prev.bound_slot.filter(|&j| j < 4);
+                    if !inc_has_obs {
+                        row.is_obsession |= prev.is_obsession;
+                    }
+                }
+            }
+            for (pi, mut prev) in existing.into_iter().enumerate() {
+                if merged_rows.len() >= 4 {
+                    break;
+                }
+                if !used_prev[pi] && prev.tiles.iter().any(Option::is_some) {
+                    if inc_has_obs {
+                        prev.is_obsession = false;
+                    }
+                    merged_rows.push(prev);
+                }
+            }
+            rows = merged_rows;
+        }
+        let allow_slot0 = rows.len() == 4;
+        for i in 0..rows.len() {
+            if !allow_slot0 {
+                rows[i].name_slot = rows[i].name_slot.filter(|&j| (1..=3).contains(&j));
+                rows[i].bound_slot = rows[i].bound_slot.filter(|&j| (1..=3).contains(&j));
+            }
+            rows[i].portrait_ambiguous = rows[i].portrait.as_ref().is_some_and(|portrait| {
+                rows.iter().enumerate().any(|(j, other)| {
+                    j != i
+                        && other
+                            .portrait
+                            .as_ref()
+                            .is_some_and(|op| portrait.similarity(op) >= 0.86)
+                })
+            });
+        }
+
         let backup_rows = self.pending_rows.clone();
+        let backup_own = self.own_row.clone();
         let backup_slots = self.slots.clone();
         let backup_complete = self.last_tab_read_complete;
         let backup_unresolved = self.unresolved_rows;
@@ -943,12 +1134,17 @@ impl TeammatePerksState {
         let backup_is_demo = self.is_demo;
 
         self.pending_rows = rows;
+        if self.pending_rows.len() >= 4 {
+            self.own_row = None;
+        }
         let changed = self.assign_pending_rows();
         let (after_perks, after_teammates, _) = self.hud_summary();
-        if prev_teammates > 0
-            && (after_teammates < prev_teammates || after_perks < prev_perks)
+        let after_pending_tiles = pending_tile_count(&self.pending_rows);
+        if (prev_teammates > 0 && (after_teammates < prev_teammates || after_perks < prev_perks))
+            || (!backup_is_demo && after_pending_tiles < prev_pending_tiles)
         {
             self.pending_rows = backup_rows;
+            self.own_row = backup_own;
             self.slots = backup_slots;
             self.last_tab_read_complete = backup_complete;
             self.unresolved_rows = backup_unresolved;
@@ -956,16 +1152,17 @@ impl TeammatePerksState {
             self.is_demo = backup_is_demo;
             return false;
         }
+        let pending_changed = backup_is_demo || pending_snapshot(&self.pending_rows) != prev_pending_meta;
         if changed {
             self.status = format!(
                 "SWF ({from_nick}): синхронизировано {after_perks} перков для {after_teammates} тиммейтов"
             );
-        } else if !self.any_assigned() && !self.pending_rows.is_empty() {
+        } else if pending_changed && !self.any_assigned() && !self.pending_rows.is_empty() {
             self.status = format!(
                 "SWF ({from_nick}): получены перки — ожидаю портреты на HUD"
             );
         }
-        changed || (!backup_rows.is_empty() != !self.pending_rows.is_empty())
+        changed || pending_changed
     }
 
     pub(super) fn assign_pending_rows(&mut self) -> bool {

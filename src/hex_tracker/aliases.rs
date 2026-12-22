@@ -794,7 +794,7 @@ pub(super) fn parse_reveal(line: &str, next: Option<&str>) -> Option<&'static st
     None
 }
 
-pub(super) fn canonical_hex_name(raw: &str) -> Option<&'static str> {
+pub fn canonical_hex_name(raw: &str) -> Option<&'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;

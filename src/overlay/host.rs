@@ -269,7 +269,12 @@ unsafe fn apply_legacy_slot_update(
 
     if slot.exclude_capture != exclude_from_capture {
         let aff = if exclude_from_capture { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
-        match SetWindowDisplayAffinity(slot.hwnd, aff) {
+        let res = if exclude_from_capture && !crate::overlay::supports_exclude_from_capture_os() {
+            Err(windows::core::Error::from(windows::Win32::Foundation::E_NOTIMPL))
+        } else {
+            SetWindowDisplayAffinity(slot.hwnd, aff)
+        };
+        match res {
             Ok(()) => slot.exclude_capture = exclude_from_capture,
             Err(err) if id != OverlayId::BloodwebPreview => {
                 if let Ok(mut state) = last_error.lock() {
@@ -522,7 +527,11 @@ fn run_overlay_thread(
         };
         let mut layers: HashMap<OverlayId, LayerState> = HashMap::with_capacity(GAMEPLAY_Z_ORDER.len());
         let mut gameplay_excl = false;
+        let mut exclude_err_reported_for: Option<bool> = None;
         let mut prev_using_unified = unified_dcomp.is_some();
+        let mut prev_dcomp_monitor: isize = 0;
+        let mut prev_dcomp_ids: Vec<OverlayId> = Vec::new();
+        let mut prev_overflow_ids: Vec<OverlayId> = Vec::new();
 
         let mut last_z_pulse = Instant::now();
         let mut steady_z_clean = false;
@@ -656,20 +665,28 @@ fn run_overlay_thread(
                 .iter()
                 .any(|id| layers.get(id).is_some_and(|l| l.edit_mode));
             let display_changed = take_display_changed();
+            if display_changed {
+                if let Some(ref mut u) = unified_dcomp {
+                    u.invalidate_monitor_cache();
+                }
+            }
             let mut use_unified_now = !any_gameplay_edit && unified_dcomp.is_some();
 
             if use_unified_now
                 && (!updated_gameplay_ids.is_empty() || !prev_using_unified || display_changed)
             {
-                let plan_opt = plan_monitor_canvas(&layers);
+                let any_gameplay_visible = GAMEPLAY_Z_ORDER
+                    .iter()
+                    .any(|id| layers.get(id).is_some_and(|l| l.screen_rect().is_some()));
+                let plan_opt = plan_monitor_canvas(&layers, prev_dcomp_monitor);
                 if let Some(plan) = plan_opt {
-                    let mut force_full = !prev_using_unified || display_changed;
+                    let membership_changed =
+                        plan.dcomp_ids != prev_dcomp_ids || plan.overflow_ids != prev_overflow_ids;
+                    let mut force_full =
+                        !prev_using_unified || display_changed || plan.dcomp_ids != prev_dcomp_ids;
                     // On Optimus / AMD Hybrid laptops & multi-GPU desktops, ensure the DComp device
                     // lives on the exact GPU scanning out the target gaming monitor!
                     if let Some(ref mut u) = unified_dcomp {
-                        if display_changed {
-                            u.invalidate_monitor_cache();
-                        }
                         if !u.matches_monitor_adapter(plan.monitor) {
                             crate::log_step("Overlay host: monitor GPU changed, migrating DirectComposition device");
                             unified_dcomp = None;
@@ -682,14 +699,22 @@ fn run_overlay_thread(
                         }
                     }
 
+                    if exclude_err_reported_for != Some(gameplay_excl) {
+                        exclude_err_reported_for = None;
+                    }
                     let sync_res = if let Some(ref mut u) = unified_dcomp {
                         if let Err(err) = u.set_exclude_capture(gameplay_excl) {
-                            if let Ok(mut state) = last_error.lock() {
-                                *state = Some(format!(
-                                    "Не удалось изменить видимость в записи ({})",
-                                    err.code()
-                                ));
+                            if exclude_err_reported_for != Some(gameplay_excl) {
+                                exclude_err_reported_for = Some(gameplay_excl);
+                                if let Ok(mut state) = last_error.lock() {
+                                    *state = Some(format!(
+                                        "Не удалось изменить видимость в записи ({})",
+                                        err.code()
+                                    ));
+                                }
                             }
+                        } else {
+                            exclude_err_reported_for = None;
                         }
                         u.sync_and_present(
                             &layers,
@@ -718,7 +743,17 @@ fn run_overlay_thread(
                             match UnifiedDCompHost::create_for_monitor(Some(plan.monitor)) {
                                 Ok(mut rebuilt) => {
                                     optical.register_unified_hwnd(rebuilt.hwnd().0 as isize);
-                                    let _ = rebuilt.set_exclude_capture(gameplay_excl);
+                                    if let Err(err) = rebuilt.set_exclude_capture(gameplay_excl) {
+                                        if exclude_err_reported_for != Some(gameplay_excl) {
+                                            exclude_err_reported_for = Some(gameplay_excl);
+                                            if let Ok(mut state) = last_error.lock() {
+                                                *state = Some(format!(
+                                                    "Не удалось изменить видимость в записи ({})",
+                                                    err.code()
+                                                ));
+                                            }
+                                        }
+                                    }
                                     match rebuilt.sync_and_present(
                                         &layers,
                                         plan.rect,
@@ -745,6 +780,7 @@ fn run_overlay_thread(
                     };
 
                     if unified_ok {
+                        prev_dcomp_monitor = plan.monitor.0 as isize;
                         // Hide legacy gameplay HWNDs for overlays hosted inside DComp (and reclaim
                         // their GDI DIBs) AFTER DComp is visible (0 flicker!), while routing any
                         // secondary-monitor overflow overlays to dedicated WinSlots so the gaming
@@ -788,7 +824,7 @@ fn run_overlay_thread(
                                 slot.last_pixmap = None;
                             }
                         }
-                        if !prev_using_unified || display_changed {
+                        if !prev_using_unified || display_changed || membership_changed {
                             for id in GAMEPLAY_Z_ORDER {
                                 if !plan.overflow_ids.contains(&id) {
                                     if let Some(ls) = layers.get(&id) {
@@ -809,11 +845,17 @@ fn run_overlay_thread(
                                 }
                             }
                         }
+                        prev_dcomp_ids = plan.dcomp_ids;
+                        prev_overflow_ids = plan.overflow_ids;
                         prev_using_unified = true;
                     } else {
                         crate::log_step("Overlay host: falling back to legacy layered windows");
                         use_unified_now = false;
                     }
+                } else if any_gameplay_visible {
+                    // Monitor canvas exceeded MAX_CANVAS_DIM or GetMonitorInfoW failed transiently
+                    // during a display switch: fall back to legacy WinSlots so overlays NEVER vanish!
+                    use_unified_now = false;
                 } else {
                     // No visible gameplay overlays at all: hide unified DComp & any overflow WinSlots.
                     if let Some(ref mut u) = unified_dcomp {
@@ -834,6 +876,8 @@ fn run_overlay_thread(
                             optical_dirty = true;
                         }
                     }
+                    prev_dcomp_ids.clear();
+                    prev_overflow_ids.clear();
                     prev_using_unified = true;
                 }
             }
@@ -1019,7 +1063,9 @@ fn run_overlay_thread(
                     .values()
                     .filter(|slot| slot.visible)
                     .all(|slot| slot.exclude_capture);
-            optical.set_overlays_excluded_confirmed(all_visible_excluded);
+            if optical.set_overlays_excluded_confirmed(all_visible_excluded) {
+                optical_dirty = true;
+            }
 
             if promoted_any || optical_dirty {
                 optical.signal_z_sync();

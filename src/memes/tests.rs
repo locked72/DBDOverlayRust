@@ -1330,6 +1330,7 @@ use super::timer::{ChaseBreakdown, ChaseEvent, ChaseResult, ChaseTimerState};
 
         for &(glass, running) in &[(false, false), (false, true), (true, false), (true, true)] {
             let mut cfg = Config::default();
+            cfg.timer_show_ms = false;
             cfg.ui_theme = if glass {
                 crate::config::UiTheme::LiquidGlass
             } else {
@@ -1338,7 +1339,9 @@ use super::timer::{ChaseBreakdown, ChaseEvent, ChaseResult, ChaseTimerState};
             let mut ct = ChaseTimerState::new();
             ct.history.push(ChaseResult::elapsed(18.42));
             if running {
-                ct.on_chase_started_at(Instant::now() - Duration::from_secs(7));
+                // Anchor 250ms past an integer second so `format_time(..., false)` stays `"0:07"`
+                // identically across `full` and `split` renders!
+                ct.on_chase_started_at(Instant::now() - Duration::from_millis(7_250));
             }
             let t_str = crate::onevone::OneVOneLogic::format_time(ct.current_sec(), cfg.timer_show_ms);
             let full = render_chase_timer_overlay(&cfg, &ct);
@@ -1347,13 +1350,11 @@ use super::timer::{ChaseBreakdown, ChaseEvent, ChaseResult, ChaseTimerState};
             super::render::draw_chase_timer_digits(&mut split, &cfg, ct.running, has_bd, &t_str);
             assert_eq!(full.width(), split.width());
             assert_eq!(full.height(), split.height());
-            if !running {
-                assert_eq!(
-                    full.data(),
-                    split.data(),
-                    "split backdrop + digits must be pixel-identical to full render (glass={glass})"
-                );
-            }
+            assert_eq!(
+                full.data(),
+                split.data(),
+                "split backdrop + digits must be pixel-identical to full render (glass={glass}, running={running})"
+            );
         }
     }
 
@@ -1443,28 +1444,65 @@ use super::timer::{ChaseBreakdown, ChaseEvent, ChaseResult, ChaseTimerState};
         );
         fast_det.clear_pending_start();
         assert!(!fast_det.wants_fast_poll());
+        assert!(!fast_det.needs_reset(), "clear_pending_start must clear last_horn_frame so needs_reset is false");
 
-        // 3. Smooth 60ms onset (lagged 95..380ms window catches Frame 2 at 120ms cleanly!).
-        let full_a = make_claws(4, 0, None);
-        let full_b = make_claws(4, 2, None);
-        let full_c = make_claws(4, 4, None);
+        // 3. Smooth 60ms onset with moderate-NCC claws (< 0.66 so `steady_start` CANNOT fire!):
+        //    proves the lagged 95..380ms motion window triggers ChaseEvent::Started cleanly!
+        let mod_a = make_claws(7, 0, Some(30));
+        let mod_b = make_claws(7, 2, Some(30));
+        let mod_c = make_claws(7, 4, Some(30));
+        let (ml, mr, m_al, _, _, _) = probe.sample_own_horns(&mod_a, 100, 1.0).unwrap();
+        assert!(
+            m_al && ml.min(mr) >= 0.45 && ml.min(mr) < 0.66,
+            "expected moderate NCC in [0.45, 0.66) so steady_start cannot bypass motion test, got L={ml:.2} R={mr:.2}"
+        );
         assert_eq!(
-            fast_det.update_with_health(&full_a, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(100)).0,
+            fast_det.update_with_health(&mod_a, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(100)).0,
             ChaseEvent::None
         );
         assert_eq!(
-            fast_det.update_with_health(&full_b, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(160)).0,
+            fast_det.update_with_health(&mod_b, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(160)).0,
             ChaseEvent::None
         );
         let (ev_start, diag_start) = fast_det.update_with_health(
-            &full_c,
+            &mod_c,
             100,
             true,
             SurvivorHudStatus::Other,
             t0 + Duration::from_millis(220),
         );
-        assert_eq!(ev_start, ChaseEvent::Started, "smooth 60ms chase onset must start at 120ms: {diag_start:?}");
+        assert_eq!(ev_start, ChaseEvent::Started, "smooth 60ms chase onset must start at 120ms via motion: {diag_start:?}");
         // `clear_pending_start()` must NOT stop an already-active chase.
         fast_det.clear_pending_start();
         assert!(fast_det.in_chase);
+
+        // 4. `observe_hud_hidden` advances the 5s HUD_HIDDEN_STOP_TIMEOUT on menu/lobby/post-match frames!
+        let (ev_45, _) = fast_det.observe_hud_hidden(t0 + Duration::from_millis(300));
+        assert_eq!(ev_45, ChaseEvent::None);
+        let (ev_49, _) = fast_det.observe_hud_hidden(t0 + Duration::from_millis(4_800));
+        assert_eq!(ev_49, ChaseEvent::None, "must not stop before 5s HUD hidden timeout");
+        let (ev_50, diag_50) = fast_det.observe_hud_hidden(t0 + Duration::from_millis(5_350));
+        assert!(matches!(ev_50, ChaseEvent::Ended(_)), "observe_hud_hidden must stop chase at 5s: {diag_50:?}");
+        assert_eq!(diag_50.outcome, crate::diag_log::PabloOutcome::EndedHudHidden);
+
+        // 5. Static Obsession-like claws accelerate polling initially, then relax back to calm after 6 static frames!
+        let mut obs_det = ChaseDetector::load(root);
+        let t_obs = Instant::now();
+        for step in 0..8u64 {
+            let (ev, _) = obs_det.update_with_health(
+                &fade_in,
+                100,
+                true,
+                SurvivorHudStatus::Other,
+                t_obs + Duration::from_millis(step * 65),
+            );
+            assert_eq!(ev, ChaseEvent::None);
+            if step == 0 {
+                assert!(obs_det.wants_fast_poll(), "initial fade-in accelerates polling");
+            }
+        }
+        assert!(
+            !obs_det.wants_fast_poll(),
+            "6+ static non-moving frames must relax wants_fast_poll back to calm 80ms"
+        );
     }
