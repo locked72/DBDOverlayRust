@@ -18,9 +18,9 @@ impl BloodwebDetector {
         if node_ring_state(red, gold) == BwNodeState::Purchased {
             return true;
         }
-        // Purchased nodes shrink from full radius to ~66–76% radius immediately upon committing.
+        // Purchased nodes shrink from full radius to ~58–76% radius immediately upon committing.
         let mut prev_r = radius;
-        for frac in [0.76f32, 0.66f32] {
+        for frac in [0.76f32, 0.66f32, 0.58f32] {
             let shrunk_r = ((radius as f32 * frac).round() as i32).max(10);
             if shrunk_r < prev_r - 1 {
                 prev_r = shrunk_r;

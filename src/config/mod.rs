@@ -277,7 +277,7 @@ impl Default for Config {
             ],
 
             streak_title: "4K STREAK".to_string(),
-            streak_solo_heading: "SURVIVOR STREAK".into(),
+            streak_solo_heading: "KILLER STREAK".into(),
             streak_character: "The Blight (Мор)".to_string(),
             other_role_streak: None,
             streak_portrait_path: String::new(),
@@ -432,6 +432,18 @@ impl Config {
             if !obj.contains_key("pablo_auto_timer") {
                 if let Some(v) = obj.get("memes_chase_auto_timer").cloned() {
                     obj.insert("pablo_auto_timer".to_string(), v);
+                }
+            }
+            // Match default `streak_solo_heading` to the saved character's role when migrating
+            // older settings files that predated Solo Q.
+            if !obj.contains_key("streak_solo_heading") {
+                if let Some(ch) = obj.get("streak_character").and_then(|v| v.as_str()) {
+                    if StreakRole::for_character(ch) == StreakRole::Survivor {
+                        obj.insert(
+                            "streak_solo_heading".to_string(),
+                            serde_json::json!("SURVIVOR STREAK"),
+                        );
+                    }
                 }
             }
             // Sanitize unknown `active_profile` enum string (e.g. rollback from newer version).

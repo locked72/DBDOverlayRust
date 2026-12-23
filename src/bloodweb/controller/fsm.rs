@@ -62,19 +62,69 @@ impl LevelContext {
         self.settled = false;
     }
 
-    // A cached refresh or a fading icon can lose a previously seen target.
-    // Only a purchased/consumed node at the same position resolves it.
+    // Track seen priorities on the current level so a cached refresh cannot silently
+    // drop a live target before Center Auto-Buy. Also clear `preferred_retry_node` if
+    // a slightly delayed purchase already turned Purchased or was consumed by the Entity.
     pub(in crate::bloodweb) fn observe_priorities(&mut self, scan: &BwScanSummary, cfg: &Config) {
         let ids = cfg.priority_ids();
-        let tol = scan.center.map_or(4, |(_, _, r)| (r / 3).max(4));
+        let tol = scan.center.map_or(14, |(_, _, r)| (r / 3).max(14));
+        if let Some((rx, ry)) = self.preferred_retry_node {
+            let found = scan
+                .nodes
+                .iter()
+                .find(|n| (n.x - rx).abs() <= tol && (n.y - ry).abs() <= tol);
+            match found {
+                Some(n) if n.state == BwNodeState::Purchased => {
+                    self.preferred_retry_node = None;
+                    self.had_purchases = true;
+                }
+                None => {
+                    // Consumed by the Entity (or disappeared from the graph) — retry is obsolete.
+                    self.preferred_retry_node = None;
+                }
+                _ => {}
+            }
+        }
         for n in &scan.nodes {
             let at_node = |&(x, y): &(i32, i32)| (x - n.x).abs() <= tol && (y - n.y).abs() <= tol;
             if n.state == BwNodeState::Purchased {
                 self.pending_priorities.retain(|pt| !at_node(pt));
             } else if matches!(n.state, BwNodeState::Available | BwNodeState::Locked)
-                && preferred_in(n, cfg, ids) && !self.pending_priorities.iter().any(at_node)
+                && preferred_in(n, cfg, ids)
+                && !self.pending_priorities.iter().any(at_node)
             {
                 self.pending_priorities.push((n.x, n.y));
+            }
+        }
+    }
+
+    /// Reconciles tracked priorities against a freshly confirmed full icon scan (used inside
+    /// `handle_center_autobuy`): clears nodes that were consumed by the Entity (absent from
+    /// `full_scan`), already Purchased, re-matched as non-priority on full brightness, or removed
+    /// from the user's priority configuration.
+    pub(in crate::bloodweb) fn reconcile_priorities_on_full_scan(
+        &mut self,
+        full_scan: &BwScanSummary,
+        cfg: &Config,
+    ) {
+        let ids = cfg.priority_ids();
+        let tol = full_scan.center.map_or(14, |(_, _, r)| (r / 3).max(14));
+        self.pending_priorities.retain(|&(px, py)| {
+            full_scan.nodes.iter().any(|n| {
+                (n.x - px).abs() <= tol
+                    && (n.y - py).abs() <= tol
+                    && matches!(n.state, BwNodeState::Available | BwNodeState::Locked)
+                    && preferred_in(n, cfg, ids)
+            })
+        });
+        if let Some((rx, ry)) = self.preferred_retry_node {
+            let still_unbought = full_scan.nodes.iter().any(|n| {
+                (n.x - rx).abs() <= tol
+                    && (n.y - ry).abs() <= tol
+                    && matches!(n.state, BwNodeState::Available | BwNodeState::Locked)
+            });
+            if !still_unbought {
+                self.preferred_retry_node = None;
             }
         }
     }

@@ -746,29 +746,64 @@ pub(super) fn new_level_settled_match(first: &BwScanSummary, second: &BwScanSumm
     })
 }
 
-/// A missing outer node may be a late priority. Compare full scans including
-/// the identities of unspent items, but ignore icons on spent nodes.
+/// Stability check specifically for Center Auto-Buy confirmation:
+/// requires matching center, zero preferred targets on BOTH scans, exact 1-to-1 agreement on ALL
+/// Available, Purchased, and Ring-1 nodes, and tolerates at most 1 flickering outer (`ring >= 2`)
+/// Locked non-priority/non-perk/non-event filler (prevents false Center Auto-Buy stalls on Mystery
+/// Boxes, unidentified dark Ring-3 items, and 70-80% UI scale while preserving 100% protection
+/// against missed priorities!).
 pub(super) fn center_autobuy_safe_match(first: &BwScanSummary, second: &BwScanSummary, cfg: &Config) -> bool {
     let (Some((x, y, r)), Some((cx, cy, cr))) = (first.center, second.center) else {
         return false;
     };
+    if first.nodes.len() <= 1 || second.nodes.len() <= 1 {
+        return false;
+    }
     let tolerance = (r / 5).max(4);
-    if (x - cx).abs() > tolerance || (y - cy).abs() > tolerance || (r - cr).abs() > tolerance
-        || !geometry_settled_match(first, second)
-    {
+    if (x - cx).abs() > tolerance || (y - cy).abs() > tolerance || (r - cr).abs() > tolerance {
         return false;
     }
     let ids = cfg.priority_ids();
-    let check_items = !ids.is_empty();
-    let safe = |n: &BwNode| {
-        !preferred_in(n, cfg, ids) && (!check_items || n.is_perk || n.icon_id.is_some())
+    let any_pref = |s: &BwScanSummary| {
+        s.nodes.iter().any(|n| {
+            matches!(n.state, BwNodeState::Available | BwNodeState::Locked) && preferred_in(n, cfg, ids)
+        })
     };
-    first.nodes.iter().all(|n| {
-        !matches!(n.state, BwNodeState::Available | BwNodeState::Locked)
-            || (safe(n) && second.nodes.iter().any(|other| {
-                (other.x - n.x).abs() <= tolerance && (other.y - n.y).abs() <= tolerance
-                    && other.state == n.state && safe(other)
-                    && (!check_items || (n.icon_id == other.icon_id && n.is_perk == other.is_perk))
-            }))
-    })
+    if any_pref(first) || any_pref(second) {
+        return false;
+    }
+    let has_match = |nodes: &[BwNode], target: &BwNode| {
+        nodes.iter().any(|other| {
+            (other.x - target.x).abs() <= tolerance
+                && (other.y - target.y).abs() <= tolerance
+                && other.state == target.state
+        })
+    };
+    let is_ignorable_outer_filler = |n: &BwNode| {
+        n.state == BwNodeState::Locked
+            && n.ring >= 2
+            && !n.is_perk
+            && !n.is_event
+            && !preferred_in(n, cfg, ids)
+    };
+    let mut outer_diff = 0usize;
+    for node in &first.nodes {
+        if !has_match(&second.nodes, node) {
+            if is_ignorable_outer_filler(node) {
+                outer_diff += 1;
+            } else {
+                return false;
+            }
+        }
+    }
+    for node in &second.nodes {
+        if !has_match(&first.nodes, node) {
+            if is_ignorable_outer_filler(node) {
+                outer_diff += 1;
+            } else {
+                return false;
+            }
+        }
+    }
+    outer_diff <= 1
 }

@@ -312,7 +312,7 @@ impl BwWorkerCtx {
         let mut static_polls = 0u8;
         let mut settled = false;
 
-        for wait_ms in [50u64, 55, 70, 90] {
+        for wait_ms in [40u64, 45, 60, 80] {
             if self.sleep_stop(wait_ms) {
                 return Some(PhaseFlow::BreakRun);
             }
@@ -718,7 +718,7 @@ impl BwWorkerCtx {
         let hold_min = if is_retry {
             hold_max
         } else {
-            (hold_max * 62 / 100).max(185).min(hold_max)
+            (hold_max * 55 / 100).max(165).min(hold_max)
         };
         let mut hold_red_streak = 0u8;
         let mut last_probe_seq = 0u64;
@@ -776,9 +776,9 @@ impl BwWorkerCtx {
         let mut any_valid_roi = false;
         let mut web_vanished_streak = 0u8;
         let delays: &[u64] = if early_confirmed {
-            &[22, 42, 70, 110, 180]
+            &[10, 28, 55, 95, 160]
         } else {
-            &[25, 45, 70, 105, 150, 210]
+            &[18, 35, 60, 95, 140, 200]
         };
         for (probe_i, &delay) in delays.iter().enumerate() {
             if self.sleep_stop(delay) {
@@ -886,19 +886,32 @@ impl BwWorkerCtx {
         PhaseFlow::ContinueLoop
     }
 
-    fn retry_center_scan(&mut self) -> PhaseFlow {
+    fn retry_center_scan(&mut self, valid_avail_web: bool) -> PhaseFlow {
         self.session.level.cached_level = None;
         self.session.level.center_confirm_misses += 1;
+        if valid_avail_web && self.session.level.center_confirm_misses >= 6 {
+            // If visual animation/flicker prevents safe Center Auto-Buy confirmation on this level,
+            // fall back to individual node buying for this level only (never hard-stop the bot and
+            // never falsely trigger P0 permanent-disable!).
+            self.session.level.center_confirm_misses = 0;
+            self.session.level.center_autobuy_unavailable = true;
+            self.set_status("Перехожу на поузловую покупку на этом уровне...");
+            return PhaseFlow::ContinueLoop;
+        }
         if self.session.level.center_confirm_misses >= 24 {
             self.set_status("Остановлено: не удалось проверить все приоритеты паутины");
             return PhaseFlow::BreakRun;
         }
         self.set_status("Повторно проверяю предметы перед автопокупкой");
-        PhaseFlow::ContinueLoop
+        if self.sleep_stop(35) {
+            PhaseFlow::BreakRun
+        } else {
+            PhaseFlow::ContinueLoop
+        }
     }
 
     /// Executes verified Center Auto-Buy: double-checks priorities on a fresh scan, holds the center
-    /// reactively, tracks L49-50 sweep progress up to 6s, and auto-detects P0 locked Center Auto-Buy.
+    /// reactively, tracks L49-50 sweep progress up to 7s, and auto-detects P0 locked Center Auto-Buy.
     #[allow(clippy::too_many_arguments)]
     fn handle_center_autobuy(
         &mut self,
@@ -920,39 +933,61 @@ impl BwWorkerCtx {
         let has_priorities =
             !cfg.priority_ids().is_empty() || cfg.bw_prefer_events || cfg.bw_prefer_any_perk;
         if has_priorities {
-            let mut last_seq = initial_seq;
-            let mut previous = None;
-            for delay in [90, 110] {
-                if self.sleep_stop(delay) {
+            if self.sleep_stop(35) {
+                return PhaseFlow::BreakRun;
+            }
+            if !near_cursor(PhysicalMouse::position(), rest, 6) || !same_game_window(wr, dpi) {
+                return PhaseFlow::ContinueLoop;
+            }
+            let mut frame = self.capture_vp_fresh(vp);
+            // On 60Hz or momentarily static screens, DXGI shadow may reuse `initial_seq` once:
+            // retry once after 35ms and accept a valid static frame on the 2nd check (matching
+            // `handle_settle_new_level`) so a static Bloodweb never stalls or self-stops!
+            if frame.is_valid() && frame.present_seq != 0 && frame.present_seq == initial_seq {
+                if self.sleep_stop(35) {
                     return PhaseFlow::BreakRun;
                 }
                 if !near_cursor(PhysicalMouse::position(), rest, 6) || !same_game_window(wr, dpi) {
                     return PhaseFlow::ContinueLoop;
                 }
-                let frame = self.capture_vp_fresh(vp);
-                if !frame.is_valid() || (frame.present_seq != 0 && frame.present_seq == last_seq) {
-                    return self.retry_center_scan();
+                let second = self.capture_vp_fresh(vp);
+                if second.is_valid() {
+                    frame = second;
                 }
-                last_seq = frame.present_seq;
-                let (fresh, lay) = self.detector.scan_with_layout_hint(
-                    &frame, &self.catalog, &cfg.bw_role, &cfg.bw_character,
-                    self.session.center_hint, self.session.center_layout, cfg.ui_scale_pct,
-                );
-                if lay.is_some() {
-                    self.session.center_layout = lay;
-                }
-                self.session.level.observe_priorities(&fresh, cfg);
-                if !center_autobuy_safe_match(scan, &fresh, cfg)
-                    || previous.as_ref().is_some_and(|prev| !center_autobuy_safe_match(prev, &fresh, cfg))
-                    || !fresh.nodes.iter().any(|n| n.state == BwNodeState::Available)
-                    || choose_next_node_ex(&fresh, cfg, &self.session.level.blacklisted, true).is_some()
-                {
-                    return self.retry_center_scan();
-                }
-                previous = Some(fresh);
             }
+            if !frame.is_valid() {
+                return self.retry_center_scan(false);
+            }
+            let (fresh, lay) = self.detector.scan_with_layout_hint(
+                &frame,
+                &self.catalog,
+                &cfg.bw_role,
+                &cfg.bw_character,
+                self.session.center_hint,
+                self.session.center_layout,
+                cfg.ui_scale_pct,
+            );
+            if lay.is_some() {
+                self.session.center_layout = lay;
+            }
+            self.session.level.observe_priorities(&fresh, cfg);
+            let fresh_has_avail = fresh.nodes.iter().any(|n| n.state == BwNodeState::Available);
+            if choose_next_node_ex(&fresh, cfg, &self.session.level.blacklisted, true).is_some() {
+                // Fresh full scan spotted a live priority/perk/event — cache it so the next loop
+                // iteration buys it immediately without re-scanning!
+                self.session.level.center_confirm_misses = 0;
+                self.session.level.cached_level = Some(fresh);
+                return PhaseFlow::ContinueLoop;
+            }
+            if !fresh_has_avail || !center_autobuy_safe_match(scan, &fresh, cfg) {
+                return self.retry_center_scan(fresh_has_avail);
+            }
+            // Both `scan` and the fresh full icon scan `fresh` agree there are zero remaining
+            // preferred items: prune any tracked priorities that the Entity consumed, were already
+            // purchased, or re-matched cleanly as fillers.
+            self.session.level.reconcile_priorities_on_full_scan(&fresh, cfg);
             if !self.session.level.priorities_resolved() {
-                return self.retry_center_scan();
+                return self.retry_center_scan(fresh_has_avail);
             }
         }
         if self.stop.load(Ordering::Acquire) {
@@ -987,12 +1022,12 @@ impl BwWorkerCtx {
         let click_res = self.mouse.hold_click_reactive(
             sx,
             sy,
-            140,
+            120,
             hold_max,
             &self.stop,
             || same_game_window(wr, dpi),
             || {
-                if last_center_probe.elapsed() < Duration::from_millis(35) {
+                if last_center_probe.elapsed() < Duration::from_millis(25) {
                     return false;
                 }
                 last_center_probe = Instant::now();
@@ -1013,12 +1048,12 @@ impl BwWorkerCtx {
             ParkOutcome::Stopped => return PhaseFlow::BreakRun,
         }
 
-        // Reactive Center Auto-Buy confirmation: exits in ~100ms on fast level-ups while
-        // still tolerating up to 1.1s+ server lag!
+        // Reactive Center Auto-Buy confirmation: exits in ~65ms on fast level-ups while
+        // still tolerating up to ~1.0s server lag!
         let mut center_changed = false;
         let mut center_gone = false;
         let mut initial_post: Option<BwScanSummary> = None;
-        for (poll_i, wait_ms) in [100u64, 90, 110, 140, 180, 220, 260].into_iter().enumerate() {
+        for (poll_i, wait_ms) in [65u64, 75, 95, 125, 165, 210, 260].into_iter().enumerate() {
             if self.sleep_stop(wait_ms) {
                 return PhaseFlow::BreakRun;
             }
@@ -1104,7 +1139,7 @@ impl BwWorkerCtx {
             let mut sweep_scan = initial_post.unwrap_or_else(|| scan.clone());
             let mut last_sig = sweep_sig(&sweep_scan);
             while sweep_start.elapsed() < Duration::from_secs(7) {
-                if self.sleep_stop(100) {
+                if self.sleep_stop(70) {
                     return PhaseFlow::BreakRun;
                 }
                 if !same_game_window(wr, dpi) {
@@ -1125,7 +1160,7 @@ impl BwWorkerCtx {
                     if sig != last_sig {
                         last_sig = sig;
                         last_progress = Instant::now();
-                    } else if last_progress.elapsed() >= Duration::from_millis(950) {
+                    } else if last_progress.elapsed() >= Duration::from_millis(750) {
                         break;
                     }
                 } else if !self.detector.center_present_at_hint(
@@ -1163,7 +1198,7 @@ impl BwWorkerCtx {
                     if sig != last_sig {
                         last_sig = sig;
                         last_progress = Instant::now();
-                    } else if last_progress.elapsed() >= Duration::from_millis(950) {
+                    } else if last_progress.elapsed() >= Duration::from_millis(750) {
                         break;
                     }
                 }
@@ -1173,7 +1208,7 @@ impl BwWorkerCtx {
         self.session.record_center_autobuy_outcome(center_changed, center_gone);
         if !center_changed {
             self.set_status("Авто-покупка через центр недоступна на этом уровне — докачиваю по узлам...");
-        } else if !center_gone && self.sleep_stop(45) {
+        } else if !center_gone && self.sleep_stop(25) {
             return PhaseFlow::BreakRun;
         }
         PhaseFlow::ContinueLoop
@@ -1215,7 +1250,7 @@ impl BwWorkerCtx {
             if !near_cursor(PhysicalMouse::position(), rest, 6) {
                 match self.park_cursor(wr, vp, dpi) {
                     ParkOutcome::Ok => {
-                        if self.sleep_stop(60) {
+                        if self.sleep_stop(45) {
                             break;
                         }
                     }

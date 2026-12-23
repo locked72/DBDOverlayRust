@@ -186,7 +186,16 @@ fn backup_ignores_corrupt_scalar_and_recovery_preserves_valid_profiles() {
 #[test]
 fn streak_session_rate_handles_undo_reset_and_old_settings() {
     let mut cfg: Config = serde_json::from_str(r#"{"streak_theme":3,"streak_world_record":73}"#).unwrap();
+    assert_eq!(cfg.streak_role(), StreakRole::Killer);
+    assert_eq!(cfg.streak_solo_heading, "KILLER STREAK");
+    assert_eq!(cfg.streak_title, "4K STREAK");
+    // Switching Killer -> Survivor -> Killer keeps role-appropriate default titles & captions.
+    cfg.switch_streak_role(StreakRole::Survivor);
     assert_eq!(cfg.streak_solo_heading, "SURVIVOR STREAK");
+    assert_eq!(cfg.streak_title, "SOLO Q STREAK");
+    cfg.switch_streak_role(StreakRole::Killer);
+    assert_eq!(cfg.streak_solo_heading, "KILLER STREAK");
+    assert_eq!(cfg.streak_title, "4K STREAK");
     assert_eq!(cfg.session_win_rate(), 0);
     cfg.streak_win();
     assert_eq!(cfg.session_win_rate(), 100);
@@ -269,6 +278,7 @@ fn streak_roles_follow_portraits_and_leave_neutral_profiles_on_the_last_role() {
         "streak_character":"Survivor (Escape Streak)", "session_wins":3, "session_losses":1,
         "streak_current":2, "streak_best":6, "streak_theme":3
     }"#).unwrap();
+    assert_eq!(cfg.streak_solo_heading, "SURVIVOR STREAK");
     cfg.select_streak_character("Surv: Dwight Fairfield (Дуайт)");
     assert_eq!(cfg.session_win_rate(), 75);
     cfg.switch_mode_profile(ModeProfileId::Stream);

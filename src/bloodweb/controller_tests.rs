@@ -364,7 +364,7 @@ fn weighted_dijkstra_prefers_cheap_equal_hop_path_unlinked_and_perk_rarity_order
 }
 
 #[test]
-fn center_autobuy_rejects_unreadable_or_changing_priority_items() {
+fn center_autobuy_safe_match_ignores_filler_flicker_and_unidentified_nodes_but_rejects_priority_change() {
     let mut cfg = Config::default();
     cfg.bw_role = "survivor".into();
     cfg.bw_prefer_events = true;
@@ -376,12 +376,10 @@ fn center_autobuy_rejects_unreadable_or_changing_priority_items() {
         icon_id: None, icon_name: String::new(), icon_score: 0.0, rarity: "brown".into(),
         is_perk: false, is_event: false, gold_score: 1.0, red_score: 0.0,
     };
-    let first = BwScanSummary {
+    let mut first = BwScanSummary {
         center: Some((100, 120, 40)), nodes: vec![filler], edges: vec![],
         chosen_id: None, route: vec![], reason: String::new(),
     };
-
-    let mut first = first;
     let mut center = first.nodes[0].clone();
     center.id = 0;
     center.x = 100;
@@ -389,14 +387,15 @@ fn center_autobuy_rejects_unreadable_or_changing_priority_items() {
     center.state = BwNodeState::Center;
     first.nodes.push(center);
 
-    // An unidentified item might be selected in the priority list.
+    // Unidentified non-priority items (e.g. Mystery Box / dark Ring-3 item) and filler icon flicker
+    // across the 0.72 threshold MUST NOT stall or stop AutoBloodWeb Center Auto-Buy!
+    assert!(center_autobuy_safe_match(&first, &first, &cfg));
     let mut flicker = first.clone();
     flicker.nodes[0].icon_id = Some("bandages".into());
-    assert!(!center_autobuy_safe_match(&first, &flicker, &cfg));
-    assert!(!center_autobuy_safe_match(&first, &first, &cfg));
+    assert!(center_autobuy_safe_match(&first, &flicker, &cfg));
     let mut other = flicker.clone();
     other.nodes[0].icon_id = Some("toolbox".into());
-    assert!(!center_autobuy_safe_match(&other, &flicker, &cfg));
+    assert!(center_autobuy_safe_match(&other, &flicker, &cfg));
     let first = flicker;
     assert!(center_autobuy_safe_match(&first, &first, &cfg));
 
@@ -404,6 +403,7 @@ fn center_autobuy_rejects_unreadable_or_changing_priority_items() {
     let mut prio = first.clone();
     prio.nodes[0].icon_id = Some("marked".into());
     assert!(!center_autobuy_safe_match(&first, &prio, &cfg));
+    assert!(!center_autobuy_safe_match(&prio, &first, &cfg));
 
     // Event flag appearing when bw_prefer_events=true MUST block Center Auto-Buy
     let mut ev = first.clone();
@@ -1371,11 +1371,11 @@ fn center_autobuy_waits_for_outer_nodes_and_remembers_late_priorities() {
     };
 
     assert!(center_autobuy_safe_match(&base, &base, &cfg));
-    // A flickering Ring-3 node must settle even if it looks like a filler.
+    // 1 flickering Ring-3 Locked non-priority filler appearing on scan #2 -> SAFE (70-80% UI scale)!
     let mut plus_one_filler = base.clone();
     plus_one_filler.nodes.push(mk(3, 460, 720, 3, BwNodeState::Locked, Some("filler_c"), false, false));
-    assert!(!center_autobuy_safe_match(&base, &plus_one_filler, &cfg));
-    assert!(!center_autobuy_safe_match(&plus_one_filler, &base, &cfg));
+    assert!(center_autobuy_safe_match(&base, &plus_one_filler, &cfg));
+    assert!(center_autobuy_safe_match(&plus_one_filler, &base, &cfg));
 
     // 2 flickering Ring-3 Locked fillers (web still fading in!) -> REJECT!
     let mut plus_two_fillers = plus_one_filler.clone();
@@ -1386,19 +1386,43 @@ fn center_autobuy_waits_for_outer_nodes_and_remembers_late_priorities() {
     let mut plus_prio = base.clone();
     plus_prio.nodes.push(mk(3, 460, 720, 3, BwNodeState::Locked, Some("marked"), false, false));
     assert!(!center_autobuy_safe_match(&base, &plus_prio, &cfg));
+
     let mut session = ControllerSession::new(std::time::Instant::now());
     let level = &mut session.level;
+    // Fast-cache refresh dropping a live priority must stay unresolved until confirmed by purchase or full scan.
     level.observe_priorities(&plus_prio, &cfg);
     level.observe_priorities(&base, &cfg);
-    level.observe_priorities(&plus_one_filler, &cfg);
     assert!(!level.priorities_resolved());
+    // Entity consuming the priority (absent on confirmed fresh full scan!) MUST resolve so bot never self-stops!
+    level.reconcile_priorities_on_full_scan(&base, &cfg);
+    assert!(level.priorities_resolved());
+
+    // Priority re-matched as non-priority filler on full scan MUST also resolve cleanly!
+    level.observe_priorities(&plus_prio, &cfg);
+    assert!(!level.priorities_resolved());
+    level.reconcile_priorities_on_full_scan(&plus_one_filler, &cfg);
+    assert!(level.priorities_resolved());
+
+    // Normal purchase resolves tracked priority immediately on `observe_priorities`.
+    level.observe_priorities(&plus_prio, &cfg);
     let mut purchased = plus_prio.clone();
     purchased.nodes.last_mut().unwrap().state = BwNodeState::Purchased;
     level.observe_priorities(&purchased, &cfg);
     assert!(level.priorities_resolved());
-    level.preferred_retry_node = Some((10, 20));
+
+    // Delayed purchase of `preferred_retry_node` (already Purchased or Entity-consumed on next scan) MUST clear!
+    level.preferred_retry_node = Some((460, 720));
     assert!(!level.priorities_resolved());
+    level.observe_priorities(&purchased, &cfg);
+    assert!(level.priorities_resolved());
+    level.preferred_retry_node = Some((460, 720));
+    level.observe_priorities(&base, &cfg);
+    assert!(level.priorities_resolved());
+
+    // Still-unbought `preferred_retry_node` remains unresolved until purchased or gone!
+    level.preferred_retry_node = Some((460, 720));
     level.observe_priorities(&plus_prio, &cfg);
+    assert!(!level.priorities_resolved());
     level.reset_for_new_level(false);
     assert!(level.priorities_resolved());
 

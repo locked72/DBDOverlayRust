@@ -173,12 +173,12 @@ impl PhysicalMouse {
         }
 
         // Let Unreal Engine Slate observe pointer hover before clicking (45ms is plenty for UE5 Slate)
-        let settle_end = Instant::now() + Duration::from_millis(24);
+        let settle_end = Instant::now() + Duration::from_millis(16);
         while Instant::now() < settle_end {
             if stop.load(Ordering::Relaxed) || !guard() {
                 return Err("cancelled".into());
             }
-            std::thread::sleep(Duration::from_millis(4));
+            std::thread::sleep(Duration::from_millis(3));
         }
 
         // Re-verify cursor didn't get moved by user
@@ -246,12 +246,12 @@ impl PhysicalMouse {
             }
         }
 
-        let settle_end = Instant::now() + Duration::from_millis(24);
+        let settle_end = Instant::now() + Duration::from_millis(16);
         while Instant::now() < settle_end {
             if stop.load(Ordering::Relaxed) || !guard() {
                 return Err("cancelled".into());
             }
-            std::thread::sleep(Duration::from_millis(4));
+            std::thread::sleep(Duration::from_millis(3));
         }
 
         if let Some((ax, ay)) = Self::position() {
@@ -282,14 +282,14 @@ impl PhysicalMouse {
                 }
             }
             let now = Instant::now();
-            if now >= min_at && now.duration_since(last_probe) >= Duration::from_millis(16) {
+            if now >= min_at && now.duration_since(last_probe) >= Duration::from_millis(12) {
                 last_probe = now;
                 if early_confirmed() {
                     confirmed_during_hold = true;
                     break;
                 }
             }
-            std::thread::sleep(Duration::from_millis(4));
+            std::thread::sleep(Duration::from_millis(3));
         }
         self.release()?;
         Ok(confirmed_during_hold)

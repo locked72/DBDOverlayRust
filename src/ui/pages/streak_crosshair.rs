@@ -58,7 +58,7 @@ impl DbdSuiteApp {
                     };
                     let hint = if solo_survivor { "SOLO Q STREAK" } else { "" };
                     if ui.add(egui::TextEdit::singleline(&mut title).id_salt(("streak_title", is_survivor)).hint_text(hint).desired_width(220.0)).changed() {
-                        s.cfg.streak_title = if solo_survivor && title.is_empty() { "4K STREAK".into() } else { title };
+                        s.cfg.streak_title = if solo_survivor && title.is_empty() { "SOLO Q STREAK".into() } else { title };
                         changed = true;
                     }
                 });

@@ -10,7 +10,7 @@ pub enum StreakRole {
 
 impl StreakRole {
     // Character keys come from POPULAR_CHARACTERS, never from localized UI text.
-    fn for_character(character: &str) -> Self {
+    pub(super) fn for_character(character: &str) -> Self {
         let key = character.trim();
         let starts = |prefix: &str| {
             key.get(..prefix.len())
@@ -42,14 +42,18 @@ pub struct StoredStreak {
 
 impl StoredStreak {
     fn new(role: StreakRole) -> Self {
-        let (character, heading) = match role {
-            StreakRole::Survivor => ("Surv: Dwight Fairfield (Дуайт)", "SURVIVOR STREAK"),
-            StreakRole::Killer => ("The Blight (Мор)", "KILLER STREAK"),
+        let (character, heading, title) = match role {
+            StreakRole::Survivor => (
+                "Surv: Dwight Fairfield (Дуайт)",
+                "SURVIVOR STREAK",
+                "SOLO Q STREAK",
+            ),
+            StreakRole::Killer => ("The Blight (Мор)", "KILLER STREAK", "4K STREAK"),
         };
         Self {
             character: character.into(),
             heading: heading.into(),
-            title: "4K STREAK".into(),
+            title: title.into(),
             ..Self::default()
         }
     }
