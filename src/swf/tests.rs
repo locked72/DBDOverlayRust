@@ -1208,3 +1208,83 @@ fn live_cloud_six_char_room_syncs_two_peers_over_tls() {
     );
     host.leave();
 }
+
+#[test]
+fn welcome_hex_supports_legacy_owners_and_self_reconnect() {
+    let legacy: SwfRoomSnapshotWire =
+        serde_json::from_str(r#"{"hex":{"active":true,"names":["Ruin"]}}"#).unwrap();
+    let mut state = SwfManagerState::disconnected();
+    state.peer_id = "self".into();
+    state.push_welcome_snapshot(legacy.clone());
+    assert!(matches!(state.inbound.pop(), Some(SwfInboundEvent::Hex {
+        from_peer_id, from_snapshot: true, ..
+    }) if from_peer_id.is_empty()));
+
+    let snapshot = SwfRoomSnapshotWire {
+        hex_by_peer: vec![
+            ("self".into(), vec!["Ruin".into()]),
+            ("other".into(), vec!["Ruin".into()]),
+        ],
+        ..legacy
+    };
+    let encoded = serde_json::to_vec(&snapshot).unwrap();
+    state.push_welcome_snapshot(serde_json::from_slice(&encoded).unwrap());
+    assert_eq!(state.inbound.len(), 1);
+    assert!(matches!(state.inbound.pop(), Some(SwfInboundEvent::Hex {
+        from_peer_id, from_snapshot: true, data, ..
+    }) if from_peer_id == "other" && data.names == ["Ruin"]));
+}
+
+#[test]
+fn cloud_welcome_preserves_each_hex_owner() {
+    with_loopback_broker(|port| {
+        let join = |nick: &str, host: bool| {
+            let mut peer = SwfManager::new();
+            peer.join_cloud_endpoint("127.0.0.1", port, false, "K7M9P2".into(), nick.into(), host);
+            let startup = Duration::from_secs(if cfg!(debug_assertions) { 10 } else { 3 });
+            assert!(
+                wait_until(startup, || peer.is_connected()),
+                "Failed to connect {nick}"
+            );
+            peer
+        };
+        let alice = join("Alice", true);
+        let bob = join("Bob", false);
+        assert!(wait_until(Duration::from_secs(3), || alice
+            .snapshot()
+            .members
+            .len()
+            == 2));
+        let active = |name: &str| SwfHexWire {
+            active: true,
+            names: vec![name.to_string()],
+            sent_ms: 0,
+        };
+        alice.publish_hex(active("Ruin"));
+        bob.publish_hex(active("Plaything"));
+        assert!(wait_until(Duration::from_secs(3), || alice
+            .poll_inbound()
+            .iter()
+            .any(
+                |e| matches!(e, SwfInboundEvent::Hex { data, .. } if data.names == ["Plaything"])
+            )));
+        let late = join("Carol", false);
+        let mut owners = std::collections::HashMap::new();
+        assert!(wait_until(Duration::from_secs(3), || {
+            for event in late.poll_inbound() {
+                if let SwfInboundEvent::Hex {
+                    from_peer_id,
+                    from_snapshot: true,
+                    data,
+                    ..
+                } = event
+                {
+                    owners.insert(from_peer_id, data.names);
+                }
+            }
+            owners.len() == 2
+        }));
+        assert_eq!(owners[&alice.peer_id], ["Ruin"]);
+        assert_eq!(owners[&bob.peer_id], ["Plaything"]);
+    });
+}

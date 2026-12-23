@@ -42,6 +42,7 @@ pub(in crate::ui) fn handle_hotkey(
             let auto_m = s.cfg.timer_auto_mode;
             let dur = s.cfg.ds_duration_sec;
             let mut cfg_mutated = false;
+            let mut reload_portrait = false;
             let mut handled = true;
             match hk {
                 "edit" => {
@@ -55,7 +56,7 @@ pub(in crate::ui) fn handle_hotkey(
                 }
                 "profile_next" => {
                     let next = s.cfg.next_mode_profile_id();
-                    s.apply_mode_profile(next);
+                    reload_portrait = s.apply_mode_profile(next);
                     cfg_mutated = true;
                 }
                 "bw_preview" => {
@@ -126,26 +127,16 @@ pub(in crate::ui) fn handle_hotkey(
                     cfg_mutated = true;
                 }
                 "s_win" => {
-                    s.cfg.streak_current = s.cfg.streak_current.saturating_add(1);
-                    s.cfg.session_wins = s.cfg.session_wins.saturating_add(1);
-                    if s.cfg.streak_current > s.cfg.streak_best {
-                        s.cfg.streak_best = s.cfg.streak_current;
-                    }
+                    s.cfg.streak_win();
                     cfg_mutated = true;
                 }
                 "s_loss" => {
-                    s.cfg.streak_current = 0;
-                    s.cfg.session_losses = s.cfg.session_losses.saturating_add(1);
+                    s.cfg.streak_loss();
                     cfg_mutated = true;
                 }
                 "s_undo" => {
-                    if s.cfg.streak_current > 0 {
-                        s.cfg.streak_current -= 1;
-                        s.cfg.session_wins = (s.cfg.session_wins - 1).max(0);
-                        cfg_mutated = true;
-                    } else {
-                        handled = false;
-                    }
+                    handled = s.cfg.undo_streak_win();
+                    cfg_mutated = handled;
                 }
                 "c_toggle" => {
                     s.cfg.crosshair.enabled = !s.cfg.crosshair.enabled;
@@ -160,6 +151,10 @@ pub(in crate::ui) fn handle_hotkey(
             }
             if cfg_mutated {
                 s.save_config();
+            }
+            drop(s);
+            if reload_portrait {
+                reload_portrait_async(shared, crate::resolve_project_root());
             }
         }
     }

@@ -23,6 +23,7 @@ pub(in crate::bloodweb) struct LevelContext {
     pub(in crate::bloodweb) cached_level: Option<BwScanSummary>,
     pub(in crate::bloodweb) blacklisted: HashSet<(i32, i32)>,
     pub(in crate::bloodweb) confirm_stall: u32,
+    pending_priorities: Vec<(i32, i32)>,
     pub(in crate::bloodweb) preferred_retry_node: Option<(i32, i32)>,
     pub(in crate::bloodweb) consecutive_failed_passes: u32,
     pub(in crate::bloodweb) center_confirm_misses: u32,
@@ -36,6 +37,7 @@ impl LevelContext {
     pub(in crate::bloodweb) fn reset_for_new_level(&mut self, center_permanently_unavailable: bool) {
         self.cached_level = None;
         self.blacklisted.clear();
+        self.pending_priorities.clear();
         self.confirm_stall = 0;
         self.preferred_retry_node = None;
         self.consecutive_failed_passes = 0;
@@ -51,12 +53,34 @@ impl LevelContext {
     pub(in crate::bloodweb) fn invalidate_active_web(&mut self, center_permanently_unavailable: bool) {
         self.cached_level = None;
         self.blacklisted.clear();
+        self.pending_priorities.clear();
         self.confirm_stall = 0;
         self.preferred_retry_node = None;
         self.consecutive_failed_passes = 0;
         self.center_confirm_misses = 0;
         self.center_autobuy_unavailable = center_permanently_unavailable;
         self.settled = false;
+    }
+
+    // A cached refresh or a fading icon can lose a previously seen target.
+    // Only a purchased/consumed node at the same position resolves it.
+    pub(in crate::bloodweb) fn observe_priorities(&mut self, scan: &BwScanSummary, cfg: &Config) {
+        let ids = cfg.priority_ids();
+        let tol = scan.center.map_or(4, |(_, _, r)| (r / 3).max(4));
+        for n in &scan.nodes {
+            let at_node = |&(x, y): &(i32, i32)| (x - n.x).abs() <= tol && (y - n.y).abs() <= tol;
+            if n.state == BwNodeState::Purchased {
+                self.pending_priorities.retain(|pt| !at_node(pt));
+            } else if matches!(n.state, BwNodeState::Available | BwNodeState::Locked)
+                && preferred_in(n, cfg, ids) && !self.pending_priorities.iter().any(at_node)
+            {
+                self.pending_priorities.push((n.x, n.y));
+            }
+        }
+    }
+
+    pub(in crate::bloodweb) fn priorities_resolved(&self) -> bool {
+        self.preferred_retry_node.is_none() && self.pending_priorities.is_empty()
     }
 
     pub(in crate::bloodweb) fn record_confirmed_purchase(&mut self) {

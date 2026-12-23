@@ -1098,6 +1098,7 @@ pub(in crate::ui) fn push_all_overlays(
                 streak_theme: s.cfg.streak_theme,
                 character: s.cfg.streak_character.clone(),
                 title: s.cfg.streak_title.clone(),
+                solo_heading: s.cfg.streak_solo_heading.clone(),
                 current: s.cfg.streak_current,
                 best: s.cfg.streak_best,
                 world_record: s.cfg.streak_world_record,

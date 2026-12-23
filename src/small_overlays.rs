@@ -295,7 +295,7 @@ fn draw_classic_glass_contents(
     digit_font: &ab_glyph::FontArc,
     scale: f32,
     column: f32,
-    win_rate: i64,
+    win_rate: u8,
 ) {
     let s = |v: f32| v * scale;
     let x = if portrait.is_some() { GLASS_PADDING + GLASS_PORTRAIT_SLOT + GLASS_PORTRAIT_GAP } else { GLASS_PADDING };
@@ -401,6 +401,8 @@ mod streak_tests {
     }
 }
 
+mod solo_q;
+
 /// Renders the selected Winstreak widget and positions it on the game display.
 pub fn render_streak_overlay(
     cfg: &Config,
@@ -418,9 +420,7 @@ pub fn render_streak_layer(
 ) -> (Pixmap, i32, i32) {
     let mut scale = (cfg.streak.scale as f32 / 100.0).clamp(0.5, 2.0);
     let fb = fonts();
-    let wins = i64::from(cfg.session_wins);
-    let total = wins + i64::from(cfg.session_losses);
-    let wr_pct = if total > 0 { wins * 100 / total } else { 0 };
+    let wr_pct = cfg.session_win_rate();
     let acc = accent(cfg.accent_index);
     let digit_font = if cfg.use_square_font || cfg.streak_theme == 2 {
         &fb.square
@@ -428,6 +428,7 @@ pub fn render_streak_layer(
         &fb.ui_bold
     };
     let glass = cfg.ui_theme.is_glass();
+    let solo = cfg.streak_theme == 3;
     let classic_glass = glass && cfg.streak_theme == 2;
     let portrait = portrait.filter(|portrait| portrait.silhouette.is_some());
     let (gx, gy, sw, sh) = crate::capture::game_bounds(game);
@@ -436,7 +437,11 @@ pub fn render_streak_layer(
     let fit_w = if !cfg.streak_anchor_right && cfg.streak.x != -1 { vw } else { sw }.max(1);
     let fit_h = if cfg.streak.y != -1 { vh } else { sh }.max(1);
     let column = if classic_glass { classic_glass_column(digit_font) } else { 0.0 };
-    let (base_w, base_h) = if classic_glass {
+    let (base_w, base_h) = if solo {
+        let (width, height) = solo_q::size(portrait.is_some());
+        scale = scale.min(fit_w as f32 / width).min(fit_h as f32 / height);
+        (width, height)
+    } else if classic_glass {
         let width = 2.0 * GLASS_PADDING + 3.0 * column + 2.0 * GLASS_METRIC_GAP
             + if portrait.is_some() { GLASS_PORTRAIT_SLOT + GLASS_PORTRAIT_GAP } else { 0.0 };
         scale = scale.min(fit_w as f32 / width).min(fit_h as f32 / GLASS_PORTRAIT_HEIGHT);
@@ -448,7 +453,7 @@ pub fn render_streak_layer(
     };
     let w = (base_w * scale).ceil() as u32;
     let h = (base_h * scale).ceil() as u32;
-    let (w, h) = if classic_glass {
+    let (w, h) = if classic_glass || solo {
         // Floating point rounding must not add a pixel beyond a tight viewport.
         (w.max(1).min(fit_w as u32), h.max(1).min(fit_h as u32))
     } else {
@@ -457,10 +462,12 @@ pub fn render_streak_layer(
     let mut pm = Pixmap::new(w, h).unwrap();
     let s = |v: f32| v * scale;
 
-    if glass && draw_plate {
+    if glass && draw_plate && !solo {
         streak_glass_plate(&mut pm, s(1.0), s(1.0), s(base_w - 2.0), s(base_h - 2.0), s(15.0));
     }
-    if classic_glass {
+    if solo {
+        solo_q::draw(&mut pm, cfg, portrait, scale);
+    } else if classic_glass {
         draw_classic_glass_contents(&mut pm, cfg, portrait, digit_font, scale, column, wr_pct);
     } else if glass {
         let x = 17.0;
@@ -581,7 +588,7 @@ pub fn render_streak_layer(
     } else if cfg.streak_anchor_right && custom_xy && cfg.streak.y != -1 {
         cfg.streak.y.clamp(gy, (gy + sh - h as i32).max(gy))
     } else {
-        gy + if classic_glass { (sh - h as i32).clamp(0, 16) } else { 16 }
+        gy + if classic_glass || solo { (sh - h as i32).clamp(0, 16) } else { 16 }
     };
     (pm, ox, oy)
 }

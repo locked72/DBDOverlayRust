@@ -64,6 +64,7 @@ impl EngineState {
         mut hud_overlays_dirty: bool,
         tick_started: Instant,
     ) {
+        let push_start = crate::perf_diag::start();
         // 6. HUD changes refresh only the overlays positioned or populated by that HUD.
         let perks_visibility_changed = tick.perks_were_hidden != self.tab_hides_perks;
         let (
@@ -300,6 +301,7 @@ impl EngineState {
             }
         }
 
+        crate::perf_diag::record(crate::perf_diag::PerfMetric::OverlayPush, push_start);
         // Record pure engine-tick active work BEFORE sleeping (excluding idle wait time).
         crate::perf_diag::record(crate::perf_diag::PerfMetric::MainLoop, Some(tick_started));
 

@@ -886,6 +886,17 @@ impl BwWorkerCtx {
         PhaseFlow::ContinueLoop
     }
 
+    fn retry_center_scan(&mut self) -> PhaseFlow {
+        self.session.level.cached_level = None;
+        self.session.level.center_confirm_misses += 1;
+        if self.session.level.center_confirm_misses >= 24 {
+            self.set_status("Остановлено: не удалось проверить все приоритеты паутины");
+            return PhaseFlow::BreakRun;
+        }
+        self.set_status("Повторно проверяю предметы перед автопокупкой");
+        PhaseFlow::ContinueLoop
+    }
+
     /// Executes verified Center Auto-Buy: double-checks priorities on a fresh scan, holds the center
     /// reactively, tracks L49-50 sweep progress up to 6s, and auto-detects P0 locked Center Auto-Buy.
     #[allow(clippy::too_many_arguments)]
@@ -896,6 +907,7 @@ impl BwWorkerCtx {
         dpi: u32,
         cfg: &Config,
         scan: &mut BwScanSummary,
+        initial_seq: u64,
         avail_cnt: usize,
         purch_cnt: usize,
     ) -> PhaseFlow {
@@ -906,39 +918,48 @@ impl BwWorkerCtx {
         let rest = bloodweb_cursor_rest(vp.phys);
 
         let has_priorities =
-            !cfg.current_priorities().is_empty() || cfg.bw_prefer_events || cfg.bw_prefer_any_perk;
+            !cfg.priority_ids().is_empty() || cfg.bw_prefer_events || cfg.bw_prefer_any_perk;
         if has_priorities {
-            if self.sleep_stop(25) {
-                return PhaseFlow::BreakRun;
-            }
-            if !near_cursor(PhysicalMouse::position(), rest, 6) || !same_game_window(wr, dpi) {
-                return PhaseFlow::ContinueLoop;
-            }
-            let confirm_frame = self.capture_vp_fresh(vp);
-            let (confirm_scan, lay) = self.detector.scan_with_layout_hint(
-                &confirm_frame,
-                &self.catalog,
-                &cfg.bw_role,
-                &cfg.bw_character,
-                self.session.center_hint,
-                self.session.center_layout,
-                cfg.ui_scale_pct,
-            );
-            if lay.is_some() {
-                self.session.center_layout = lay;
-            }
-            if !center_autobuy_safe_match(scan, &confirm_scan, cfg)
-                || !confirm_scan.nodes.iter().any(|n| n.state == BwNodeState::Available)
-                || choose_next_node_ex(&confirm_scan, cfg, &self.session.level.blacklisted, true).is_some()
-            {
-                self.session.level.cached_level = None;
-                self.session.level.center_confirm_misses += 1;
-                if self.session.level.center_confirm_misses >= 24 {
-                    self.set_status("Остановлено: повторная проверка паутины не прошла");
+            let mut last_seq = initial_seq;
+            let mut previous = None;
+            for delay in [90, 110] {
+                if self.sleep_stop(delay) {
                     return PhaseFlow::BreakRun;
                 }
-                return PhaseFlow::ContinueLoop;
+                if !near_cursor(PhysicalMouse::position(), rest, 6) || !same_game_window(wr, dpi) {
+                    return PhaseFlow::ContinueLoop;
+                }
+                let frame = self.capture_vp_fresh(vp);
+                if !frame.is_valid() || (frame.present_seq != 0 && frame.present_seq == last_seq) {
+                    return self.retry_center_scan();
+                }
+                last_seq = frame.present_seq;
+                let (fresh, lay) = self.detector.scan_with_layout_hint(
+                    &frame, &self.catalog, &cfg.bw_role, &cfg.bw_character,
+                    self.session.center_hint, self.session.center_layout, cfg.ui_scale_pct,
+                );
+                if lay.is_some() {
+                    self.session.center_layout = lay;
+                }
+                self.session.level.observe_priorities(&fresh, cfg);
+                if !center_autobuy_safe_match(scan, &fresh, cfg)
+                    || previous.as_ref().is_some_and(|prev| !center_autobuy_safe_match(prev, &fresh, cfg))
+                    || !fresh.nodes.iter().any(|n| n.state == BwNodeState::Available)
+                    || choose_next_node_ex(&fresh, cfg, &self.session.level.blacklisted, true).is_some()
+                {
+                    return self.retry_center_scan();
+                }
+                previous = Some(fresh);
             }
+            if !self.session.level.priorities_resolved() {
+                return self.retry_center_scan();
+            }
+        }
+        if self.stop.load(Ordering::Acquire) {
+            return PhaseFlow::BreakRun;
+        }
+        if !near_cursor(PhysicalMouse::position(), rest, 6) || !same_game_window(wr, dpi) {
+            return PhaseFlow::ContinueLoop;
         }
         self.session.level.center_confirm_misses = 0;
 
@@ -1184,7 +1205,7 @@ impl BwWorkerCtx {
             if self.last_vp.is_some_and(|prev| prev != vp) {
                 self.session.center_hint = None;
                 self.session.center_layout = None;
-                self.session.level.cached_level = None;
+                self.session.level.invalidate_active_web(self.session.center_autobuy_permanently_unavailable);
             }
             self.last_vp = Some(vp);
             let dpi = wr.dpi();
@@ -1306,6 +1327,7 @@ impl BwWorkerCtx {
             }
             self.session.watchdog.on_level_ready();
 
+            self.session.level.observe_priorities(&scan, &cfg);
             // Pick next target using weighted Dijkstra Priority Planner
             let allow_center = !self.session.level.center_autobuy_unavailable
                 && !self.session.center_autobuy_permanently_unavailable;
@@ -1347,7 +1369,7 @@ impl BwWorkerCtx {
                     break;
                 }
             } else if self.session.can_use_center_autobuy(&cfg, avail_cnt) {
-                if self.handle_center_autobuy(wr, vp, dpi, &cfg, &mut scan, avail_cnt, purch_cnt)
+                if self.handle_center_autobuy(wr, vp, dpi, &cfg, &mut scan, frame.present_seq, avail_cnt, purch_cnt)
                     == PhaseFlow::BreakRun
                 {
                     break;

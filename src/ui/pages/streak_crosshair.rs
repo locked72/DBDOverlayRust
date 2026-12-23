@@ -1,3 +1,4 @@
+use crate::config::StreakRole;
 use crate::ui::*;
 
 impl DbdSuiteApp {
@@ -17,6 +18,7 @@ impl DbdSuiteApp {
 
         {
             let mut s = self.shared.write_or_recover();
+            let initial_role = s.cfg.streak_role();
             glass_section(ui, "streak");
             section_label(ui, lang.t("ВИНСТРИК", "WINSTREAK"));
             surface_card(ui, |ui| {
@@ -36,13 +38,32 @@ impl DbdSuiteApp {
                     &mut s.cfg.streak_anchor_right,
                 );
                 row_divider(ui);
+                let solo = s.cfg.streak_theme == 3;
+                let is_survivor = initial_role == StreakRole::Survivor;
+                if solo {
+                    setting_row(ui, lang.t("Верхняя надпись", "Top Caption"), None, None, |ui| {
+                        changed |= ui.add(egui::TextEdit::singleline(&mut s.cfg.streak_solo_heading)
+                            .id_salt(("streak_solo_heading", is_survivor))
+                            .hint_text(lang.t("Без надписи", "No caption"))
+                            .desired_width(220.0)).changed();
+                    });
+                    row_divider(ui);
+                }
                 setting_row(ui, lang.t("Заголовок карточки", "Card Title"), None, None, |ui| {
-                    changed |= ui
-                        .add(egui::TextEdit::singleline(&mut s.cfg.streak_title).desired_width(180.0))
-                        .changed();
+                    let solo_survivor = solo && is_survivor;
+                    let mut title = if solo_survivor && s.cfg.streak_title == "4K STREAK" {
+                        String::new()
+                    } else {
+                        s.cfg.streak_title.clone()
+                    };
+                    let hint = if solo_survivor { "SOLO Q STREAK" } else { "" };
+                    if ui.add(egui::TextEdit::singleline(&mut title).id_salt(("streak_title", is_survivor)).hint_text(hint).desired_width(220.0)).changed() {
+                        s.cfg.streak_title = if solo_survivor && title.is_empty() { "4K STREAK".into() } else { title };
+                        changed = true;
+                    }
                 });
                 row_divider(ui);
-                setting_row(ui, lang.t("Персонаж и портрет", "Character & Portrait"), None, None, |ui| {
+                setting_row(ui, lang.t("Роль и портрет", "Role & Portrait"), None, None, |ui| {
                     let selected_char_disp = crate::i18n::format_character_name(&s.cfg.streak_character, lang);
                     let combo = egui::ComboBox::from_id_salt("streak_char")
                         .selected_text(selected_char_disp)
@@ -82,8 +103,7 @@ impl DbdSuiteApp {
                                         shown += 1;
                                         let sel = s.cfg.streak_character == ch;
                                         if list_item_row(ui, sel, &disp, None).clicked() {
-                                            s.cfg.streak_character = ch.to_string();
-                                            s.cfg.streak_portrait_path.clear();
+                                            s.cfg.select_streak_character(ch);
                                             self.streak_char_search.clear();
                                             changed = true;
                                             reload_portrait = true;
@@ -97,12 +117,22 @@ impl DbdSuiteApp {
                                 });
                         });
                     if palette.glass { crate::glass_scene::control(ui,combo.response.rect,8.0); }
+                    let mut role = s.cfg.streak_role();
+                    if segmented(ui, &mut role, &[
+                        (lang.t("Выживший", "Survivor"), StreakRole::Survivor),
+                        (lang.t("Убийца", "Killer"), StreakRole::Killer),
+                    ]) {
+                        s.cfg.switch_streak_role(role);
+                        self.streak_char_search.clear();
+                        changed = true;
+                        reload_portrait = true;
+                    }
                 });
                 row_divider(ui);
                 setting_row(
                     ui,
                     lang.t("Набор портретов", "Portrait Pack"),
-                    Some(lang.t("Портрет отображается в режиме Classic (Портрет)", "Portrait is displayed in Classic (Portrait) card style")),
+                    Some(lang.t("Портрет виден в темах Classic и Solo Q", "Portraits appear in Classic and Solo Q")),
                     None,
                     |ui| {
                         if segmented(ui, &mut s.cfg.streak_portrait_set, &[
@@ -124,19 +154,29 @@ impl DbdSuiteApp {
                     changed |= segmented(
                         ui,
                         &mut s.cfg.streak_theme,
-                        &[("Flat Dark", 0), ("Neon Border", 1), (lang.t("Classic (Портрет)", "Classic (Portrait)"), 2)],
+                        &[("Flat Dark", 0), ("Neon Border", 1), ("Classic", 2), ("Solo Q", 3)],
                     );
                 });
                 row_divider(ui);
+                let counter_hint = if s.cfg.streak_theme == 3 {
+                    format!("{} · {}W / {}L", lang.t("Винрейт за сессию", "Session win rate"),
+                        s.cfg.session_wins, s.cfg.session_losses)
+                } else {
+                    lang.t("Текущий · Рекорд (PB) · Мировой (WR)", "Current · Personal Best (PB) · World Record (WR)").to_owned()
+                };
                 setting_row(
                     ui,
                     lang.t("Счётчики серии", "Streak Counters"),
-                    Some(lang.t("Текущий · Рекорд (PB) · Мировой (WR)", "Current · Personal Best (PB) · World Record (WR)")),
+                    Some(&counter_hint),
                     None,
                     |ui| {
-                        changed |= ui
-                            .add_sized([68.0, 24.0], egui::DragValue::new(&mut s.cfg.streak_world_record).range(0..=99999).prefix("WR "))
-                            .changed();
+                        if s.cfg.streak_theme == 3 {
+                            ui.label(RichText::new(format!("WR {}%", s.cfg.session_win_rate())).strong());
+                        } else {
+                            changed |= ui
+                                .add_sized([68.0, 24.0], egui::DragValue::new(&mut s.cfg.streak_world_record).range(0..=99999).prefix("WR "))
+                                .changed();
+                        }
                         changed |= ui
                             .add_sized([68.0, 24.0], egui::DragValue::new(&mut s.cfg.streak_best).range(0..=99999).prefix("PB "))
                             .changed();
@@ -147,39 +187,33 @@ impl DbdSuiteApp {
                 );
                 s.cfg.streak_best = s.cfg.streak_best.max(s.cfg.streak_current);
                 row_divider(ui);
-                setting_row(ui, lang.t("Масштаб", "Scale"), None, None, |ui| {
-                    changed |= clean_slider(ui, &mut s.cfg.streak.scale, 50..=180, "%", 160.0);
-                });
-                row_divider(ui);
                 ui.horizontal_wrapped(|ui| {
                     if primary_button(ui, &s.cfg.action_label("s_win", lang.t("+1 Победа", "+1 Win")), Vec2::new(0.0, 28.0)).clicked() {
-                        s.cfg.streak_current = s.cfg.streak_current.saturating_add(1);
-                        s.cfg.session_wins = s.cfg.session_wins.saturating_add(1);
-                        if s.cfg.streak_current > s.cfg.streak_best {
-                            s.cfg.streak_best = s.cfg.streak_current;
-                        }
+                        s.cfg.streak_win();
                         changed = true;
                     }
                     if danger_button(ui, &s.cfg.action_label("s_loss", lang.t("Поражение", "Loss")), Vec2::new(0.0, 28.0)).clicked() {
-                        s.cfg.streak_current = 0;
-                        s.cfg.session_losses = s.cfg.session_losses.saturating_add(1);
+                        s.cfg.streak_loss();
                         changed = true;
                     }
                     if secondary_button(ui, &s.cfg.action_label("s_undo", lang.t("Отменить (-1)", "Undo (-1)")), Vec2::new(0.0, 28.0)).clicked() {
-                        if s.cfg.streak_current > 0 {
-                            s.cfg.streak_current -= 1;
-                            s.cfg.session_wins = s.cfg.session_wins.saturating_sub(1);
-                            changed = true;
-                        }
+                        changed |= s.cfg.undo_streak_win();
                     }
                     if secondary_button(ui, lang.t("Сбросить сессию", "Reset Session"), Vec2::new(0.0, 28.0)).clicked() {
-                        s.cfg.session_wins = 0;
-                        s.cfg.session_losses = 0;
+                        s.cfg.reset_streak_session();
                         changed = true;
                     }
                 });
+                row_divider(ui);
+                setting_row(ui, lang.t("Масштаб", "Scale"), None, None, |ui| {
+                    changed |= clean_slider(ui, &mut s.cfg.streak.scale, 50..=180, "%", 160.0);
+                });
             });
 
+            if initial_role != s.cfg.streak_role() {
+                s.loaded_portrait = None;
+                s.portrait_status.clear();
+            }
             ui.add_space(14.0);
             glass_section(ui, "crosshair");
             section_label(ui, lang.t("ПРИЦЕЛ", "CROSSHAIR"));

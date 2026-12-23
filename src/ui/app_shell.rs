@@ -323,7 +323,10 @@ impl eframe::App for DbdSuiteApp {
                                 });
                             });
                         if let Some(id) = switch_to {
-                            self.shared.write_or_recover().apply_mode_profile(id);
+                            let reload = self.shared.write_or_recover().apply_mode_profile(id);
+                            if reload {
+                                reload_portrait_async(&self.shared, self.root.clone());
+                            }
                             topbar_changed = true;
                             ctx.request_repaint();
                         } else if let Some(id) = reset_id {

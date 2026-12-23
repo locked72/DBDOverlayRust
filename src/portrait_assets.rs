@@ -427,7 +427,7 @@ mod tests {
                 assert!(loaded.image.is_some(), "{character} · {}", loaded.status);
                 for ui_theme in [UiTheme::Graphite, UiTheme::LiquidGlass] {
                     cfg.ui_theme = ui_theme;
-                    for style in 0..=2 {
+                    for style in 0..=3 {
                         cfg.streak_theme = style;
                         let game = WindowRect {
                             hwnd: 0,

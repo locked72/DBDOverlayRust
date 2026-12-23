@@ -60,6 +60,7 @@ pub(in crate::ui) struct StreakRenderKey {
     pub(in crate::ui) streak_theme: i32,
     pub(in crate::ui) character: String,
     pub(in crate::ui) title: String,
+    pub(in crate::ui) solo_heading: String,
     pub(in crate::ui) current: i32,
     pub(in crate::ui) best: i32,
     pub(in crate::ui) world_record: i32,
@@ -237,6 +238,7 @@ pub(in crate::ui) struct ConfigSaverInner {
     pub(in crate::ui) in_flight: bool,
 }
 
+#[derive(Clone)]
 pub(in crate::ui) struct ConfigSaver {
     pub(in crate::ui) state: Arc<(Mutex<ConfigSaverInner>, Condvar)>,
     pub(in crate::ui) io_lock: Arc<Mutex<()>>,
@@ -254,46 +256,50 @@ impl ConfigSaver {
             Condvar::new(),
         ));
         let io_lock = Arc::new(Mutex::new(()));
+        let saver = Self { state, io_lock };
         #[cfg(not(test))]
         {
-            let bg = Arc::clone(&state);
-            let bg_io = Arc::clone(&io_lock);
+            let worker = saver.clone();
             std::thread::spawn(move || {
                 crate::set_background_thread_priority(true);
-                let (lock, cvar) = &*bg;
+                let (lock, cvar) = &*worker.state;
                 loop {
-                    let cfg = {
-                        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        while g.pending.is_none() && !g.shutdown {
-                            g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
-                        }
-                        if let Some(c) = g.pending.take() {
-                            g.in_flight = true;
-                            c
-                        } else if g.shutdown {
-                            break;
-                        } else {
-                            continue;
-                        }
-                    };
-                    let err = {
-                        let _io = bg_io.lock().unwrap_or_else(|e| e.into_inner());
-                        cfg.save().err()
-                    };
-                    let mut err_changed = false;
-                    if let Ok(mut g) = lock.lock() {
-                        err_changed = g.last_err != err;
-                        g.last_err = err;
-                        g.in_flight = false;
-                        cvar.notify_all();
+                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while g.pending.is_none() && !g.shutdown {
+                        g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
                     }
-                    if err_changed {
+                    if g.pending.is_none() && g.shutdown {
+                        break;
+                    }
+                    // Never wait for io_lock while holding the state lock.
+                    drop(g);
+                    if worker.write_pending_with(|cfg| cfg.save()) {
                         crate::ui::notify_ui_repaint_if_visible();
                     }
                 }
             });
         }
-        Self { state, io_lock }
+        saver
+    }
+
+    fn write_pending_with(&self, save: impl FnOnce(Config) -> Result<(), String>) -> bool {
+        // Take the snapshot only under the same lock as flush_sync. A wakeup is
+        // advisory: a final flush may already have superseded the queued value.
+        let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (lock, cvar) = &*self.state;
+        let cfg = {
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(cfg) = g.pending.take() else { return false };
+            g.in_flight = true;
+            cfg
+        };
+        let err = save(cfg).err();
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = g.last_err != err;
+        g.last_err = err;
+        g.in_flight = false;
+        cvar.notify_all();
+        changed
     }
 
     pub(in crate::ui) fn seed_error(&self, err: Option<String>) {
@@ -325,6 +331,9 @@ impl ConfigSaver {
         {
             let (lock, cvar) = &*self.state;
             let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if g.shutdown {
+                return g.last_err.clone();
+            }
             g.pending = Some(cfg);
             let prev_err = g.last_err.clone();
             cvar.notify_one();
@@ -337,30 +346,39 @@ impl ConfigSaver {
     }
 
     pub(in crate::ui) fn wait_idle(&self, shutdown: bool) {
-        // Always synchronize against any in-flight `cfg.save()` on `io_lock` so ExitProcess
-        // or the self-updater can NEVER terminate the writer thread mid-save/rename!
-        let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (lock, cvar) = &*self.state;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         if shutdown {
-            if let Ok(mut g) = self.state.0.lock() {
-                g.shutdown = true;
-                self.state.1.notify_all();
-            }
+            g.shutdown = true;
+            cvar.notify_all();
         }
+        while g.pending.is_some() || g.in_flight {
+            g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(g);
+        drop(self.io_lock.lock().unwrap_or_else(|e| e.into_inner()));
     }
 
-    pub(in crate::ui) fn flush_sync(&self, mut cfg: Config, shutdown: bool) -> Result<(), String> {
+    pub(in crate::ui) fn flush_sync(&self, cfg: Config, shutdown: bool) -> Result<(), String> {
+        self.flush_with(cfg, shutdown, |cfg| cfg.save())
+    }
+
+    fn flush_with(
+        &self,
+        mut cfg: Config,
+        shutdown: bool,
+        save: impl FnOnce(Config) -> Result<(), String>,
+    ) -> Result<(), String> {
         cfg.sync_active_profile_snapshot();
         // Serialize against any in-flight background `cfg.save()` via `io_lock` so an older
         // snapshot can NEVER race with or overwrite this final write!
         let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(mut g) = self.state.0.lock() {
             g.pending = None;
-            if shutdown {
-                g.shutdown = true;
-                self.state.1.notify_all();
-            }
+            g.shutdown |= shutdown;
+            self.state.1.notify_all();
         }
-        let res = cfg.save();
+        let res = save(cfg);
         if let Ok(mut g) = self.state.0.lock() {
             g.last_err = res.as_ref().err().cloned();
         }
@@ -799,10 +817,7 @@ impl SharedRuntime {
 
     pub(in crate::ui) fn clone_saver_and_cfg(&self) -> (ConfigSaver, Config) {
         (
-            ConfigSaver {
-                state: Arc::clone(&self.config_saver.state),
-                io_lock: Arc::clone(&self.config_saver.io_lock),
-            },
+            self.config_saver.clone(),
             self.cfg.clone(),
         )
     }
@@ -899,7 +914,9 @@ impl SharedRuntime {
         self.overlays_dirty = true;
     }
 
-    pub(in crate::ui) fn apply_mode_profile(&mut self, target: ModeProfileId) {
+    /// Returns true if the caller must reload the portrait after releasing the runtime lock.
+    pub(in crate::ui) fn apply_mode_profile(&mut self, target: ModeProfileId) -> bool {
+        let role = self.cfg.streak_role();
         let was_pablo = self.cfg.chase_timer.enabled;
         let was_1v1 = self.cfg.timer.enabled;
         let was_tp = self.cfg.tp_enabled;
@@ -907,6 +924,12 @@ impl SharedRuntime {
 
         self.cfg.switch_mode_profile(target);
         self.sync_runtime_after_profile_change(was_pablo, was_1v1, was_tp, was_hex);
+        let role_changed = role != self.cfg.streak_role();
+        if role_changed {
+            self.loaded_portrait = None;
+            self.portrait_status.clear();
+        }
+        role_changed
     }
 
     pub(in crate::ui) fn reset_mode_profile(&mut self, target: ModeProfileId) {
@@ -1124,7 +1147,11 @@ pub(in crate::ui) fn reload_portrait_async(shared: &Arc<RwLock<SharedRuntime>>, 
         }
         {
             let mut s = shared.write_or_recover();
-            if PORTRAIT_REQ_SEQ.load(Ordering::Acquire) != seq {
+            if PORTRAIT_REQ_SEQ.load(Ordering::Acquire) != seq
+                || s.cfg.streak_character != cfg.streak_character
+                || s.cfg.streak_portrait_path != cfg.streak_portrait_path
+                || s.cfg.streak_portrait_set != cfg.streak_portrait_set
+            {
                 return;
             }
             s.loaded_portrait = loaded.image;
@@ -1150,6 +1177,38 @@ pub(in crate::ui) fn select_map_creator(shared: &Arc<RwLock<SharedRuntime>>, s: 
         s.overlays_dirty = true;
         if !s.cfg.map_last_key.is_empty() {
             s.ocr_status = format!("У автора {} нет схемы этой карты", s.cfg.map_creator);
+        }
+    }
+}
+
+
+#[test]
+fn config_final_flush_supersedes_a_woken_background_writer() {
+    for shutdown in [true, false] {
+        let saver = ConfigSaver::new();
+        let old = Config { streak_current: 11, ..Default::default() };
+        let new = Config { streak_current: 22, ..old.clone() };
+        saver.state.0.lock().unwrap().pending = Some(old);
+        // Pause the writer between its wakeup and I/O lock acquisition.
+        let mut written = Vec::new();
+        saver.flush_with(new, shutdown, |cfg| {
+            written.push(cfg.streak_current);
+            Ok(())
+        }).unwrap();
+        saver.write_pending_with(|cfg| {
+            written.push(cfg.streak_current);
+            Ok(())
+        });
+        assert_eq!(written, [22]);
+        assert!(!saver.has_pending_or_inflight());
+        if !shutdown {
+            saver.state.0.lock().unwrap().pending =
+                Some(Config { streak_current: 33, ..Default::default() });
+            saver.write_pending_with(|cfg| {
+                written.push(cfg.streak_current);
+                Ok(())
+            });
+            assert_eq!(written, [22, 33]);
         }
     }
 }

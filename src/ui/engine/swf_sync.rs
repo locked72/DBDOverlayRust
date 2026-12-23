@@ -13,7 +13,6 @@ pub(in crate::ui) struct SwfSyncTracker {
     was_confirmed_lobby: bool,
     last_epoch: u64,
     last_pub_map_id: Option<(String, String)>,
-    last_recv_map_id: Option<(String, String)>,
     last_pub_hex: Option<(bool, Vec<String>)>,
     last_pub_hex_was_local: bool,
     last_pub_perks_sig: Option<u64>,
@@ -33,7 +32,6 @@ impl SwfSyncTracker {
         self.known_member_ids.clear();
         self.was_confirmed_lobby = false;
         self.last_pub_map_id = None;
-        self.last_recv_map_id = None;
         self.last_pub_hex = None;
         self.last_pub_hex_was_local = false;
         self.last_pub_perks_sig = None;
@@ -50,7 +48,6 @@ impl SwfSyncTracker {
         self.last_pub_perks_sig = None;
         self.last_checked_tp_rev = None;
         self.last_checked_map_path = None;
-        self.last_recv_map_id = None;
     }
 }
 
@@ -231,9 +228,7 @@ impl SwfSyncTracker {
                                     && s.has_stale_match_state_for_intro()
                                 {
                                     s.confirm_new_map_intro(now);
-                                    // Consume the epoch bump now BEFORE seeding `last_pub_map_id` /
-                                    // `last_recv_map_id`, so Step 2 of this same tick never wipes
-                                    // them, echoes Alice's map back, or clears the room snapshot!
+                                    // Consume the epoch bump before seeding the map deduplication key.
                                     self.last_epoch = s.match_state.epoch;
                                     self.reset_match_boundary();
                                 }
@@ -244,7 +239,6 @@ impl SwfSyncTracker {
                                 }
                                 s.match_state.map_read_for_match = true;
                                 s.map_from_startup = false;
-                                self.last_recv_map_id = Some(incoming_id.clone());
                                 self.last_pub_map_id = Some(incoming_id);
                                 s.ocr_status = format!(
                                     "SWF ({from_nick}): {}",
@@ -262,7 +256,6 @@ impl SwfSyncTracker {
                             } else {
                                 s.match_state.map_read_for_match = true;
                                 s.map_from_startup = false;
-                                self.last_recv_map_id = Some(incoming_id.clone());
                                 self.last_pub_map_id = Some(incoming_id);
                             }
                         } else if let Some(unavail) = data.unavailable_name {
@@ -372,7 +365,6 @@ impl SwfSyncTracker {
             self.reset_match_boundary();
         } else if entered_lobby {
             self.last_pub_map_id = None;
-            self.last_recv_map_id = None;
             self.last_checked_map_path = None;
         }
 
@@ -387,6 +379,7 @@ impl SwfSyncTracker {
             && s.cfg.map.enabled
             && !s.cfg.map_hidden
             && !s.map_from_startup
+            && !s.map_requests.pending
         {
             if let Some(m) = s.loaded_map.as_ref() {
                 if self.last_checked_map_path.as_deref() != Some(m.file_path.as_str()) {
@@ -396,8 +389,9 @@ impl SwfSyncTracker {
                     let realm = entry.map_or_default(|e| e.realm.clone());
                     let map_id = map_identity(&realm, &name_en);
                     let already_sent = self.last_pub_map_id.as_ref() == Some(&map_id);
-                    let came_from_peer = self.last_recv_map_id.as_ref() == Some(&map_id);
-                    if !already_sent && !came_from_peer {
+                    // An incoming map already seeds last_pub_map_id. A later
+                    // local selection supersedes it, including A -> B -> A.
+                    if !already_sent {
                         self.last_pub_map_id = Some(map_id);
                         s.swf.publish_map(SwfMapWire {
                             name_en,

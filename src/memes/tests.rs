@@ -825,12 +825,18 @@ use super::timer::{ChaseBreakdown, ChaseEvent, ChaseResult, ChaseTimerState};
 
         // If extracted frames from the user's real gameplay videos are present locally, verify full end-to-end timelines!
         let scratch = Path::new(r"C:\Users\Professional\.gemini\antigravity\brain\ab3ae201-49ef-4577-804f-8df11c70dd12\scratch\video_frames");
-        if !scratch.exists() {
+        // An explicitly supplied dataset must be complete. Older local caches
+        // can contain zero-byte overview thumbnails from interrupted exports.
+        let supplied = std::env::var_os("DBD_VIDEO_FRAMES_DIR").map(std::path::PathBuf::from);
+        let scratch = supplied.as_deref().unwrap_or(scratch);
+        if supplied.is_none() && !scratch.exists() {
             return;
         }
         let glyphs = HudGlyphDetector::load(&root.join("assets"));
         let load_png = |p: &Path| -> Frame {
-            let mut rgba = image::open(p).unwrap().to_rgba8();
+            let mut rgba = image::open(p)
+                .unwrap_or_else(|e| panic!("Could not decode gameplay frame {}: {e}", p.display()))
+                .to_rgba8();
             let (w, h) = rgba.dimensions();
             for px in rgba.pixels_mut() {
                 px.0.swap(0, 2);
@@ -944,7 +950,12 @@ use super::timer::{ChaseBreakdown, ChaseEvent, ChaseResult, ChaseTimerState};
         if ov_dir.exists() {
             let mut ov_files: Vec<_> = std::fs::read_dir(&ov_dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).collect();
             ov_files.sort();
+            let mut checked = 0;
             for p in &ov_files {
+                if supplied.is_none() && p.metadata().unwrap().len() == 0 {
+                    eprintln!("Incomplete optional overview frame, skipped {}", p.display());
+                    continue;
+                }
                 let ms: u64 = p.file_stem().unwrap().to_string_lossy().trim_start_matches("t_").trim_end_matches("ms").parse().unwrap();
                 if (355_000..=377_000).contains(&ms) || (490_000..=502_000).contains(&ms) {
                     continue;
@@ -953,11 +964,15 @@ use super::timer::{ChaseBreakdown, ChaseEvent, ChaseResult, ChaseTimerState};
                     continue;
                 }
                 let f = load_png(p);
+                checked += 1;
                 let (st, _, hud_vis) = glyphs.scan_frame(&f, 100);
                 let _ = det.update_with_health(&f, 100, hud_vis, st[0], t0 + Duration::from_millis(ms));
                 let (ev, sample) = det.update_with_health(&f, 100, hud_vis, st[0], t0 + Duration::from_millis(ms + 120));
                 assert_eq!(ev, ChaseEvent::None, "false chase on non-chase overview frame {ms}ms: {sample:?}");
             }
+            assert!(checked > 0, "No usable overview frames in {}", ov_dir.display());
+        } else if supplied.is_some() {
+            panic!("Missing overview directory {}", ov_dir.display());
         }
 
         // 4. Verify real endgame scoreboard OCR triggers match-end detection cleanly!

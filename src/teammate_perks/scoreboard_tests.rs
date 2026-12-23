@@ -195,6 +195,12 @@ fn live_match_recovers_late_portrait_and_keeps_perks_already_assigned() {
     assert_eq!(tp.slots[3].as_ref().unwrap().tiles.iter().flatten().count(), 4);
 
     assert!(tp.has_full_scoreboard_read());
+    // An OCR job started on an older frame may return after Eleven was assigned.
+    let mut stale = [None; 4];
+    let row = tp.pending_rows.iter().position(|row| row.bound_slot.is_none()).unwrap();
+    stale[row] = Some(3);
+    assert!(!tp.apply_lazy_name_slots(stale));
+    assert!(tp.pending_rows[row].name_slot.is_none());
     assert!(tp.update_hud_portraits(&hud, 100, [false, false, true, false]));
     assert_eq!(tp.slots[1].as_ref().unwrap().tiles.iter().flatten().count(), 4);
     assert_eq!(tp.slots[2].as_ref().unwrap().tiles.iter().flatten().count(), 4);
@@ -1300,4 +1306,72 @@ fn swf_perks_export_sig_includes_names_partial_merge_and_slot0_guards() {
         "4-row SWF payload must anchor slot-0 Obsession to disambiguate duplicate portraits"
     );
     assert!(obs_state.slots[0].is_none(), "own slot 0 must never display perks");
+}
+
+#[test]
+fn effect_ring_keeps_each_loadout_on_the_right_survivor() {
+    let tab = sample("pair02");
+    // pair02 contains portraits and the scoreboard but no HUD names. Use
+    // a real name strip so the live HUD visibility check runs as well.
+    let mut hud = judgment_frame(
+        include_bytes!("../../tests/fixtures/teammate-perks/judgment-hud-exits.png"),
+        1920, 0, 395,
+    );
+    for y in 410..765 {
+        let start = (y * 1920 + 88) * 4;
+        hud.bgra_mut()[start..start + 80*4].copy_from_slice(&tab.row_bytes(y as u32)[88*4..168*4]);
+    }
+    for cy in HUD_PORTRAIT_Y.into_iter().skip(1) {
+        for dy in -34i32..=34 {
+            for dx in -34i32..=34 {
+                if (20*20..=34*34).contains(&(dx*dx + dy*dy)) {
+                    let i = (((cy as i32 + dy) * 1920 + HUD_PORTRAIT_X as i32 + dx) * 4) as usize;
+                    hud.bgra_mut()[i..i+4].copy_from_slice(&[230, 45, 115, 255]);
+                }
+            }
+        }
+    }
+    let mut expected = TeammatePerksState::new();
+    expected.update_hud_portraits(&tab, 100, [false; 4]);
+    expected.try_read_tab_scoreboard(&tab, 100);
+    assert!(expected.has_all_twelve_perks());
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let detector = crate::ds_tracker::HudGlyphDetector::load(&root.join("assets"));
+    let (statuses, scores, _, visible, _, _) =
+        detector.scan_frame_with_portraits_masked_ex(&hud, 100, &[], [false; 4]);
+    assert!(visible);
+    let mut ds = crate::ds_tracker::DsTracker::new();
+    ds.update(statuses, scores, visible, true);
+    let mut tp = TeammatePerksState::new();
+    tp.update_hud_portraits(&hud, 100, ds.occluded_slots());
+    tp.try_read_tab_scoreboard(&tab, 100);
+    assert!(tp.has_all_twelve_perks(), "{statuses:?}");
+    for j in 1..4 {
+        for k in 0..4 {
+            let tile = |state: &TeammatePerksState| {
+                state.slots[j].as_ref().unwrap().tiles[k].as_ref().unwrap().rgba.clone()
+            };
+            assert!(tile(&expected) == tile(&tp), "slot {j} perk {k}");
+        }
+    }
+}
+
+#[test]
+fn partial_tab_with_one_nickname_cannot_erase_confirmed_perks() {
+    let tab = sample("pair02");
+    let mut tp = TeammatePerksState::new();
+    tp.update_hud_portraits(&tab, 100, [false; 4]);
+    tp.try_read_tab_scoreboard(&tab, 100);
+    assert!(tp.has_all_twelve_perks());
+    let mut weak = analyze_tab_scoreboard(&tab, 100);
+    for row in &mut weak.rows {
+        row.tiles[1..].fill(None);
+        row.portrait = None;
+        row.name_slot = None;
+        row.tab_names.clear();
+    }
+    weak.rows[0].name_slot = Some(2);
+    weak.read_perks = 3;
+    tp.apply_tab_analysis(weak);
+    assert!(tp.has_all_twelve_perks());
 }

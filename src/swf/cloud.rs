@@ -846,6 +846,7 @@ pub(super) fn spawn_cloud_room(
                                             target_peer_id: Some(peer_for_snap),
                                             snapshot: SwfRoomSnapshotWire {
                                                 map: local_snapshot.map.clone(),
+                                                hex_by_peer: peer_hexes.clone(),
                                                 hex: local_snapshot
                                                     .hex
                                                     .clone()
@@ -872,31 +873,27 @@ pub(super) fn spawn_cloud_room(
                                 if let Some(ref map) = snapshot.map {
                                     local_snapshot.map = Some(map.clone());
                                 }
-                                if let Some(ref hex) = snapshot.hex {
-                                    if hex.active {
-                                        local_snapshot.hex = super::update_peer_hex_snapshot(
-                                            &mut peer_hexes,
-                                            "",
-                                            true,
-                                            &hex.names,
-                                            hex.sent_ms,
-                                        );
-                                    } else {
-                                        peer_hexes.retain(|(id, _)| id == &peer_id);
-                                        local_snapshot.hex = super::recompute_peer_hex_snapshot(
-                                            &peer_hexes,
-                                            now_epoch_ms(),
+                                // Retain our own live observation across reconnects. A newer
+                                // leader provides owners, a legacy leader only an aggregate.
+                                peer_hexes.retain(|(id, _)| id == &peer_id);
+                                let sent_ms = snapshot.hex.as_ref().map_or(0, |h| h.sent_ms);
+                                if snapshot.hex_by_peer.is_empty() {
+                                    if let Some(hex) = snapshot.hex.as_ref().filter(|h| h.active) {
+                                        super::update_peer_hex_snapshot(
+                                            &mut peer_hexes, "", true, &hex.names, sent_ms,
                                         );
                                     }
                                 } else {
-                                    // Authoritative leader snapshot reports no active Hex: drop any
-                                    // stale remote/anonymous Hex cached before reconnect!
-                                    peer_hexes.retain(|(id, _)| id == &peer_id);
-                                    local_snapshot.hex = super::recompute_peer_hex_snapshot(
-                                        &peer_hexes,
-                                        now_epoch_ms(),
-                                    );
+                                    for (id, names) in snapshot.hex_by_peer.iter().take(8) {
+                                        if id != &peer_id {
+                                            super::update_peer_hex_snapshot(
+                                                &mut peer_hexes, id, true, names, sent_ms,
+                                            );
+                                        }
+                                    }
                                 }
+                                local_snapshot.hex =
+                                    super::recompute_peer_hex_snapshot(&peer_hexes, sent_ms);
                                 if let Some(ref perks) = snapshot.perks {
                                     local_snapshot.perks = Some(perks.clone());
                                 }

@@ -1270,7 +1270,9 @@ impl UnifiedDCompHost {
     }
 
     fn present_full(&mut self) -> Result<(), bool> {
+        let present_start = crate::perf_diag::start();
         let hr = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
+        crate::perf_diag::record(crate::perf_diag::PerfMetric::Present, present_start);
         if hr.is_err() {
             let lost = matches!(hr, DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET)
                 || self.is_device_lost();
@@ -1299,7 +1301,9 @@ impl UnifiedDCompHost {
             pScrollRect: std::ptr::null_mut(),
             pScrollOffset: std::ptr::null_mut(),
         };
+        let present_start = crate::perf_diag::start();
         let hr = unsafe { self.swap_chain.Present1(0, DXGI_PRESENT(0), &params) };
+        crate::perf_diag::record(crate::perf_diag::PerfMetric::Present, present_start);
         if hr.is_err() {
             if matches!(hr, DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET)
                 || self.is_device_lost()

@@ -182,3 +182,113 @@ fn backup_ignores_corrupt_scalar_and_recovery_preserves_valid_profiles() {
         "1 corrupt field inside public_killer must NOT wipe public_survivor profile!"
     );
 }
+
+#[test]
+fn streak_session_rate_handles_undo_reset_and_old_settings() {
+    let mut cfg: Config = serde_json::from_str(r#"{"streak_theme":3,"streak_world_record":73}"#).unwrap();
+    assert_eq!(cfg.streak_solo_heading, "SURVIVOR STREAK");
+    assert_eq!(cfg.session_win_rate(), 0);
+    cfg.streak_win();
+    assert_eq!(cfg.session_win_rate(), 100);
+    cfg.streak_loss();
+    assert_eq!(cfg.session_win_rate(), 50);
+    cfg.streak_win();
+    assert_eq!(cfg.session_win_rate(), 67);
+    assert!(cfg.undo_streak_win());
+    assert_eq!(cfg.session_win_rate(), 50);
+    cfg.streak_win();
+    cfg.session_wins = 0;
+    cfg.session_losses = 0;
+    assert!(cfg.undo_streak_win());
+    assert_eq!(cfg.session_wins, 0);
+    assert_eq!(cfg.session_win_rate(), 0);
+    cfg.streak_solo_heading = "Моя серия".into();
+    cfg.session_wins = i32::MAX;
+    cfg.session_losses = i32::MAX;
+    let saved: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(saved.streak_solo_heading, "Моя серия");
+    assert_eq!(saved.session_win_rate(), 50);
+    assert_eq!(saved.streak_world_record, 73);
+}
+
+#[test]
+fn streak_roles_keep_legacy_totals_once_and_round_trip_both_sides() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings.json");
+    std::fs::write(&file, r#"{
+        "streak_character":"The Blight (Мор)", "streak_title":"4K",
+        "streak_solo_heading":"Моя серия", "streak_current":4, "streak_best":14,
+        "streak_world_record":91, "session_wins":8, "session_losses":2,
+        "streak_portrait_path":"my-blight.png", "active_profile":"public_killer"
+    }"#).unwrap();
+    let mut cfg = Config::load_from(&file);
+    assert_eq!(cfg.streak_role(), StreakRole::Killer);
+    cfg.switch_mode_profile(ModeProfileId::PublicSurvivor);
+    assert_eq!(cfg.streak_role(), StreakRole::Survivor);
+    assert_eq!((cfg.streak_current, cfg.streak_best, cfg.streak_world_record), (0, 0, 0));
+    assert_eq!((cfg.session_wins, cfg.session_losses), (0, 0));
+    assert!(cfg.streak_portrait_path.is_empty());
+    cfg.streak_loss();
+    cfg.streak_win();
+    cfg.select_streak_character("Surv: Meg Thomas (Мэг)");
+    cfg.streak_win();
+    cfg.streak_title = "Побеги".into();
+    cfg.streak_solo_heading = "Дуо".into();
+    cfg.streak_world_record = 55;
+    assert_eq!(cfg.session_win_rate(), 67);
+    cfg.save_to(&file).unwrap();
+
+    let mut cfg = Config::load_from(&file);
+    assert_eq!(cfg.streak_character, "Surv: Meg Thomas (Мэг)");
+    cfg.switch_mode_profile(ModeProfileId::PublicKiller);
+    assert_eq!((cfg.streak_current, cfg.streak_best, cfg.streak_world_record), (4, 14, 91));
+    assert_eq!((cfg.session_wins, cfg.session_losses, cfg.session_win_rate()), (8, 2, 80));
+    assert_eq!(cfg.streak_title, "4K");
+    assert_eq!(cfg.streak_solo_heading, "Моя серия");
+    assert_eq!(cfg.streak_portrait_path, "my-blight.png");
+    assert!(cfg.undo_streak_win());
+    cfg.reset_streak_session();
+    cfg.save_to(&file).unwrap();
+
+    let mut cfg = Config::load_from(&file);
+    assert_eq!((cfg.streak_current, cfg.streak_best, cfg.session_win_rate()), (3, 14, 0));
+    cfg.switch_streak_role(StreakRole::Survivor);
+    assert_eq!((cfg.streak_current, cfg.streak_best, cfg.streak_world_record), (2, 2, 55));
+    assert_eq!((cfg.session_wins, cfg.session_losses, cfg.session_win_rate()), (2, 1, 67));
+    assert_eq!(cfg.streak_title, "Побеги");
+    assert_eq!(cfg.streak_solo_heading, "Дуо");
+    assert_eq!(cfg.streak_character, "Surv: Meg Thomas (Мэг)");
+    // The public profile was already active before the manual role override.
+    cfg.switch_mode_profile(ModeProfileId::PublicKiller);
+    assert_eq!((cfg.streak_current, cfg.session_wins, cfg.session_losses), (3, 0, 0));
+}
+
+#[test]
+fn streak_roles_follow_portraits_and_leave_neutral_profiles_on_the_last_role() {
+    let mut cfg = Config::parse_resilient(r#"{
+        "streak_character":"Survivor (Escape Streak)", "session_wins":3, "session_losses":1,
+        "streak_current":2, "streak_best":6, "streak_theme":3
+    }"#).unwrap();
+    cfg.select_streak_character("Surv: Dwight Fairfield (Дуайт)");
+    assert_eq!(cfg.session_win_rate(), 75);
+    cfg.switch_mode_profile(ModeProfileId::Stream);
+    cfg.switch_mode_profile(ModeProfileId::OneVOne);
+    assert_eq!(cfg.streak_role(), StreakRole::Survivor);
+    cfg.select_streak_character("All Killers (Общий)");
+    assert_eq!((cfg.streak_current, cfg.session_win_rate()), (0, 0));
+    cfg.streak_win();
+    cfg.select_streak_character("The Oni (Они)");
+    assert_eq!(cfg.streak_current, 1);
+    cfg.switch_mode_profile(ModeProfileId::PublicSurvivor);
+    assert_eq!((cfg.streak_current, cfg.streak_best, cfg.session_win_rate()), (2, 6, 75));
+    cfg.select_streak_character("Survivor (Escape Streak)");
+    cfg.switch_streak_role(StreakRole::Survivor);
+    assert_eq!(cfg.session_win_rate(), 75);
+    // A malformed unrelated setting must not drop the inactive role during recovery.
+    let mut raw = serde_json::to_value(&cfg).unwrap();
+    raw["hud_scale_pct"] = serde_json::json!("invalid");
+    let mut restored = Config::parse_resilient(&raw.to_string()).unwrap();
+    restored.switch_mode_profile(ModeProfileId::PublicKiller);
+    assert_eq!(restored.streak_character, "The Oni (Они)");
+    assert_eq!((restored.streak_current, restored.session_win_rate()), (1, 100));
+}

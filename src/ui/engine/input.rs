@@ -125,6 +125,12 @@ impl EngineState {
         // `GetAsyncKeyState(VK_TAB)` bit 0 (`tab_tapped`) before Tab capture sees it.
         // Also keep a 120ms Alt-release grace so releasing Alt slightly before Tab during Alt+Tab
         // never triggers a bogus Tab scoreboard scan or hides teammate perks.
+        // Foreground poll spacing includes sleep. Do not mix in Alt+Tab gaps.
+        let poll_at = if dbd_fg { crate::perf_diag::start() } else { None };
+        if poll_at.is_some() {
+            crate::perf_diag::record(crate::perf_diag::PerfMetric::InputGap, self.last_input_poll);
+        }
+        self.last_input_poll = poll_at;
         let alt_down = is_alt_down();
         if alt_down {
             self.last_alt_down_at = Some(Instant::now());

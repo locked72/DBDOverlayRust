@@ -1,4 +1,4 @@
-param([switch]$Test, [switch]$Optical)
+param([switch]$Test)
 
 $ErrorActionPreference = "Stop"
 Set-Location -LiteralPath $PSScriptRoot
@@ -10,15 +10,15 @@ if ((rustc -vV) -match '^host: x86_64-pc-windows-gnu$') {
 }
 
 if ($Test) {
-    $prevAppData = $env:APPDATA
+    $prevAppData = $env:DBD_OVERLAY_TEST_APPDATA
     $testAppData = Join-Path ([IO.Path]::GetTempPath()) ("dbd-overlay-test-appdata-" + [guid]::NewGuid())
     New-Item -ItemType Directory -Force -Path $testAppData | Out-Null
     try {
-        $env:APPDATA = $testAppData
+        $env:DBD_OVERLAY_TEST_APPDATA = $testAppData
         cargo test --locked --offline
         $code = $LASTEXITCODE
     } finally {
-        $env:APPDATA = $prevAppData
+        $env:DBD_OVERLAY_TEST_APPDATA = $prevAppData
         Remove-Item -LiteralPath $testAppData -Recurse -Force -ErrorAction SilentlyContinue
     }
     exit $code
@@ -40,14 +40,9 @@ $versionLine = Select-String -LiteralPath "Cargo.toml" -Pattern '^version = "([^
 if (!$versionLine) { throw "Could not read release version from Cargo.toml" }
 $version = $versionLine.Matches[0].Groups[1].Value
 $packageName = "DBDOverlaySuite-Portable"
-# Native Rust D3D11 + DirectComposition Liquid Glass is built directly into DBDOverlaySuite.exe;
-# no external Electron runtime is required. The `-Optical` switch is kept as a compatibility alias.
-if ($Optical) {
-    $packageName += "-LiquidGlass"
-}
 $dist = Join-Path $PSScriptRoot "dist"
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
-$entryPrefix = "DBDOverlaySuite-Portable/"
+$entryPrefix = "$packageName/"
 
 # Write a new ZIP first so a packaging failure preserves the previous archive.
 $zip = Join-Path $dist "$packageName.zip"
@@ -151,8 +146,8 @@ try {
         finally { $stream.Dispose() }
     } finally { $archive.Dispose() }
     if ($packedHash -ne (Get-FileHash -LiteralPath $dest).Hash) { throw "Portable executable hash mismatch" }
-    if (!$Optical -and (Get-Item -LiteralPath $tempZip).Length -gt 128MB) {
-        throw "The legacy auto-updater accepts a standard Portable archive of up to 128 MiB."
+    if ((Get-Item -LiteralPath $tempZip).Length -gt 128MB) {
+        throw "The auto-updater accepts a Portable archive of up to 128 MiB."
     }
     if ([IO.File]::Exists($zip)) {
         [IO.File]::Replace($tempZip, $zip, [NullString]::Value)

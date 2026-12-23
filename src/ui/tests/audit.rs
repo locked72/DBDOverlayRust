@@ -2,9 +2,13 @@ use super::super::*;
 use crate::swf::{SwfHexWire, SwfInboundEvent, SwfManager};
 use crate::ui::engine::SwfSyncTracker;
 
-fn wait(mut predicate: impl FnMut() -> bool) -> bool {
+fn wait(predicate: impl FnMut() -> bool) -> bool {
+    wait_for(Duration::from_secs(3), predicate)
+}
+
+fn wait_for(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(3) {
+    while start.elapsed() < timeout {
         if predicate() {
             return true;
         }
@@ -199,5 +203,131 @@ fn audit_economy_scanner_without_ocr() {
     assert!(
         !guest.has_remote_map_scanner(),
         "Host with no OCR advertised as a map scanner"
+    );
+}
+
+fn audit_late_client(shared: &Arc<RwLock<SharedRuntime>>) -> Arc<RwLock<SharedRuntime>> {
+    let late = runtime();
+    let port = shared.read_or_recover().swf.snapshot().host_port;
+    late.write_or_recover()
+        .swf
+        .join_direct("127.0.0.1".into(), port, "ROOM01".into(), "Dave".into());
+    assert!(wait(|| late.read_or_recover().swf.is_connected()));
+    late
+}
+
+fn check_late_hex(leave: bool) {
+    let shared = runtime();
+    let mut tracker = SwfSyncTracker::default();
+    let mut bob = join(&shared, "Bob");
+    let carol = join(&shared, "Carol");
+    let ctx = egui::Context::default();
+    tracker.tick(&shared, &ctx);
+    send_hex(&shared, &bob, &mut tracker, &["Ruin"]);
+    send_hex(&shared, &carol, &mut tracker, &["Plaything"]);
+    let late = audit_late_client(&shared);
+    let mut tr = SwfSyncTracker::default();
+    tr.tick(&late, &ctx);
+    assert_eq!(late.read_or_recover().hex.names_snapshot().len(), 2);
+    assert_eq!(late.read_or_recover().swf.snapshot().members.len(), 4);
+    let before = late.read_or_recover().swf.snapshot().rx_count;
+    if leave {
+        bob.leave();
+        let timeout = Duration::from_secs(if cfg!(debug_assertions) { 10 } else { 3 });
+        assert!(wait_for(timeout, || late
+            .read_or_recover()
+            .swf
+            .snapshot()
+            .members
+            .len()
+            == 3));
+    } else {
+        send_hex(&shared, &bob, &mut tracker, &[]);
+        assert!(wait(|| late.read_or_recover().swf.snapshot().rx_count > before));
+    }
+    tr.tick(&late, &ctx);
+    assert_eq!(
+        late.read_or_recover().hex.names_snapshot(),
+        vec!["Plaything".to_string()],
+        "A late joiner should keep exactly Carol's Hex"
+    );
+}
+
+#[test]
+fn audit48_late_hex_cleanse() {
+    check_late_hex(false);
+}
+
+#[test]
+fn audit48_late_hex_leave() {
+    check_late_hex(true);
+}
+
+fn audit_select_map(shared: &Arc<RwLock<SharedRuntime>>, name: &str) -> crate::swf::SwfMapWire {
+    let mut rt = shared.write_or_recover();
+    let e = rt
+        .map_catalog
+        .entries
+        .iter()
+        .find(|e| e.creator == "Hens333" && e.name_en == name)
+        .unwrap()
+        .clone();
+    let wire = crate::swf::SwfMapWire {
+        name_en: e.name_en.clone(),
+        name_ru: e.name_ru.clone(),
+        realm: e.realm.clone(),
+        file_path: e.file_path.clone(),
+        unavailable_name: None,
+        sent_ms: 0,
+    };
+    rt.cfg.map_last_key = e.file_path.clone();
+    rt.loaded_map = Some(LoadedMapImage {
+        file_path: e.file_path,
+        creator: e.creator,
+        title: e.name_en,
+        md5: e.md5,
+        picture: image::RgbaImage::new(16, 16).into(),
+    });
+    rt.map_from_startup = false;
+    rt.cfg.map_hidden = false;
+    wire
+}
+
+#[test]
+fn audit48_publish_local_return_to_remote_map() {
+    let shared = runtime();
+    let guest = join(&shared, "Bob");
+    let ctx = egui::Context::default();
+    let mut tracker = SwfSyncTracker::default();
+    tracker.tick(&shared, &ctx);
+    let a = "Nostromo Wreckage";
+    let b = "Midwich Elementary School";
+    let before = shared.read_or_recover().swf.snapshot().rx_count;
+    guest.publish_map(audit_select_map(&shared, a));
+    assert!(wait(|| shared.read_or_recover().swf.snapshot().rx_count > before));
+    tracker.tick(&shared, &ctx);
+    assert!(shared.read_or_recover().match_state.map_read_for_match);
+    for name in [b, a] {
+        audit_select_map(&shared, name);
+        tracker.tick(&shared, &ctx);
+        assert!(
+            wait(|| guest
+                .poll_inbound()
+                .iter()
+                .any(|e| matches!(e, SwfInboundEvent::Map { data, .. } if data.name_en == name))),
+            "Missing map after local selection of {name}"
+        );
+    }
+}
+
+#[test]
+fn audit48_idle_direct_leave_releases_slot() {
+    let shared = runtime();
+    let mut guest = join(&shared, "Bob");
+    assert!(wait(|| shared.read_or_recover().swf.snapshot().members.len() == 2));
+    guest.leave();
+    assert!(
+        wait(|| shared.read_or_recover().swf.snapshot().members.len() == 1),
+        "The host still lists the disconnected guest in an idle room"
     );
 }

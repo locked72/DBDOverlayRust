@@ -648,8 +648,12 @@ pub(super) fn bloodweb_cursor_rest(window: WindowRect) -> (i32, i32) {
 }
 
 pub(super) fn is_preferred_target(node: &BwNode, cfg: &Config) -> bool {
+    preferred_in(node, cfg, cfg.priority_ids())
+}
+
+pub(super) fn preferred_in(node: &BwNode, cfg: &Config, ids: &[String]) -> bool {
     cfg.bw_priority_mode != 2
-        && (node.icon_id.as_ref().is_some_and(|id| cfg.current_priorities().contains(id))
+        && (node.icon_id.as_ref().is_some_and(|id| ids.contains(id))
             || (cfg.bw_prefer_events && (node.is_event || node.rarity == "event"))
             || (cfg.bw_prefer_any_perk && node.is_perk))
 }
@@ -742,63 +746,29 @@ pub(super) fn new_level_settled_match(first: &BwScanSummary, second: &BwScanSumm
     })
 }
 
-/// Stability check specifically for Center Auto-Buy confirmation:
-/// requires matching center, zero preferred targets on BOTH scans, exact 1-to-1 agreement on ALL
-/// Available, Purchased, and Ring-1 nodes, and tolerates at most 1 flickering outer (`ring >= 2`)
-/// Locked non-priority/non-perk/non-event filler (prevents 24x confirmation stalls on small 70–80%
-/// UI scale Ring-3 dark circles while preserving 100% protection against missed priorities!).
+/// A missing outer node may be a late priority. Compare full scans including
+/// the identities of unspent items, but ignore icons on spent nodes.
 pub(super) fn center_autobuy_safe_match(first: &BwScanSummary, second: &BwScanSummary, cfg: &Config) -> bool {
-    let tolerance = first.center.map_or(4, |(_, _, r)| (r / 5).max(4));
-    match (first.center, second.center) {
-        (Some((x1, y1, _)), Some((x2, y2, _))) => {
-            if (x1 - x2).abs() > tolerance || (y1 - y2).abs() > tolerance {
-                return false;
-            }
-        }
-        (None, None) => {}
-        _ => return false,
-    }
-    let any_pref = |s: &BwScanSummary| {
-        s.nodes.iter().any(|n| {
-            matches!(n.state, BwNodeState::Available | BwNodeState::Locked) && is_preferred_target(n, cfg)
-        })
+    let (Some((x, y, r)), Some((cx, cy, cr))) = (first.center, second.center) else {
+        return false;
     };
-    if any_pref(first) || any_pref(second) {
+    let tolerance = (r / 5).max(4);
+    if (x - cx).abs() > tolerance || (y - cy).abs() > tolerance || (r - cr).abs() > tolerance
+        || !geometry_settled_match(first, second)
+    {
         return false;
     }
-    let has_match = |nodes: &[BwNode], target: &BwNode| {
-        nodes.iter().any(|other| {
-            (other.x - target.x).abs() <= tolerance
-                && (other.y - target.y).abs() <= tolerance
-                && other.state == target.state
-        })
+    let ids = cfg.priority_ids();
+    let check_items = !ids.is_empty();
+    let safe = |n: &BwNode| {
+        !preferred_in(n, cfg, ids) && (!check_items || n.is_perk || n.icon_id.is_some())
     };
-    let is_ignorable_outer_filler = |n: &BwNode| {
-        n.state == BwNodeState::Locked
-            && n.ring >= 2
-            && !n.is_perk
-            && !n.is_event
-            && !is_preferred_target(n, cfg)
-    };
-    let mut outer_diff = 0usize;
-    for node in &first.nodes {
-        if !has_match(&second.nodes, node) {
-            if is_ignorable_outer_filler(node) {
-                outer_diff += 1;
-            } else {
-                return false;
-            }
-        }
-    }
-    for node in &second.nodes {
-        if !has_match(&first.nodes, node) {
-            if is_ignorable_outer_filler(node) {
-                outer_diff += 1;
-            } else {
-                return false;
-            }
-        }
-    }
-    outer_diff <= 1
+    first.nodes.iter().all(|n| {
+        !matches!(n.state, BwNodeState::Available | BwNodeState::Locked)
+            || (safe(n) && second.nodes.iter().any(|other| {
+                (other.x - n.x).abs() <= tolerance && (other.y - n.y).abs() <= tolerance
+                    && other.state == n.state && safe(other)
+                    && (!check_items || (n.icon_id == other.icon_id && n.is_perk == other.is_perk))
+            }))
+    })
 }
-

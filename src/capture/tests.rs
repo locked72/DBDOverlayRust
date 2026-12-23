@@ -569,3 +569,18 @@ fn game_viewport_modes_and_stretched_projections() {
     let (ex, ey, ew, eh) = vp_1px.logical_to_phys_rect(1920, 1080, 10, 10);
     assert!(ex + ew <= vp_1px.phys.x + vp_1px.phys.width && ey + eh <= vp_1px.phys.y + vp_1px.phys.height);
 }
+
+#[test]
+fn hud_acquire_returns_to_input_polling_during_gameplay() {
+    let mut cap = ScreenCapturer::new();
+    cap.dupl_init_grace_probes = 3;
+    assert_eq!(cap.hud_acquire_timeout_ms(), 2);
+    cap.dupl_init_grace_probes = 0;
+    cap.last_live_present_at = Some(Instant::now());
+    assert_eq!(cap.hud_acquire_timeout_ms(), 0);
+    cap.last_live_present_at = None;
+    cap.frame_acquired = true;
+    assert_eq!(cap.hud_acquire_timeout_ms(), 0);
+    cap.frame_acquired = false;
+    assert_eq!(cap.hud_acquire_timeout_ms(), 1);
+}

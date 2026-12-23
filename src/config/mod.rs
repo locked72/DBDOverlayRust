@@ -1,4 +1,6 @@
 mod profiles;
+mod streak;
+pub use streak::{StreakRole, StoredStreak};
 #[cfg(test)]
 mod tests;
 
@@ -130,7 +132,9 @@ pub struct Config {
 
     // Winstreak
     pub streak_title: String,
+    pub streak_solo_heading: String,
     pub streak_character: String,
+    pub other_role_streak: Option<StoredStreak>,
     pub streak_portrait_path: String,
     pub streak_portrait_set: StreakPortraitSet,
     pub streak_current: i32,
@@ -138,7 +142,7 @@ pub struct Config {
     pub streak_world_record: i32,
     pub session_wins: i32,
     pub session_losses: i32,
-    pub streak_theme: i32, // 0 = Flat Dark, 1 = Neon Border, 2 = Killer Streak Classic (Portrait + Badges)
+    pub streak_theme: i32, // 0 = Flat Dark, 1 = Neon Border, 2 = Classic, 3 = Solo Q
     pub streak_anchor_right: bool,
     pub streak_right_margin: i32,
 
@@ -273,7 +277,9 @@ impl Default for Config {
             ],
 
             streak_title: "4K STREAK".to_string(),
+            streak_solo_heading: "SURVIVOR STREAK".into(),
             streak_character: "The Blight (Мор)".to_string(),
+            other_role_streak: None,
             streak_portrait_path: String::new(),
             streak_portrait_set: StreakPortraitSet::Classic,
             streak_current: 0,
@@ -655,6 +661,13 @@ impl Config {
     }
 
     pub fn switch_mode_profile(&mut self, target: ModeProfileId) {
+        // A manual portrait switch can override the active profile. Re-selecting
+        // a public profile should restore its role even when the layout is active.
+        match target {
+            ModeProfileId::PublicSurvivor => self.switch_streak_role(StreakRole::Survivor),
+            ModeProfileId::PublicKiller => self.switch_streak_role(StreakRole::Killer),
+            ModeProfileId::OneVOne | ModeProfileId::Stream => {}
+        }
         if let Some(current) = self.active_profile {
             self.mode_profiles.insert(current, ModeProfileSnapshot::from_config(self));
             if current == target {
@@ -755,12 +768,8 @@ impl Config {
         self.bw_priority_mode = self.bw_priority_mode.clamp(0, 2);
         self.bw_stop_after_levels = self.bw_stop_after_levels.max(0);
         self.bw_hold_ms = self.bw_hold_ms.clamp(180, 900);
-        self.streak_current = self.streak_current.max(0);
-        self.streak_best = self.streak_best.max(self.streak_current);
-        self.streak_world_record = self.streak_world_record.max(0);
-        self.session_wins = self.session_wins.max(0);
-        self.session_losses = self.session_losses.max(0);
-        self.streak_theme = self.streak_theme.clamp(0, 2);
+        self.normalize_streak();
+        self.streak_theme = self.streak_theme.clamp(0, 3);
         self.streak_right_margin = self.streak_right_margin.clamp(0, 400);
         self.cross_style = self.cross_style.clamp(0, 5);
         self.cross_size = self.cross_size.clamp(3, 60);
@@ -870,11 +879,12 @@ impl Config {
         }
     }
 
+    pub(crate) fn priority_ids(&self) -> &[String] {
+        self.bw_priorities_by_char.get(&self.char_key()).map_or(&[], Vec::as_slice)
+    }
+
     pub fn current_priorities(&self) -> Vec<String> {
-        self.bw_priorities_by_char
-            .get(&self.char_key())
-            .cloned()
-            .unwrap_or_default()
+        self.priority_ids().to_vec()
     }
 
     /// Removes stale/removed icon IDs (e.g. old hex-hash/event/perk IDs) from saved priority lists

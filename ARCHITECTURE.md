@@ -11,7 +11,7 @@ Quick reference for navigating, debugging, and extending the Rust Windows overla
   - Enforces single instance via Win32 named mutex `Local\DBDOverlaySuite_SingleInstance_v4`.
   - Sets `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`, installs panic logging to `%APPDATA%\DBDOverlaySuite\launch_debug.log` (256 KB ring truncation), resolves `assets/` root, and starts `eframe::run_native` with `ui::DbdSuiteApp`.
 - **Live user settings**: `%APPDATA%\DBDOverlaySuite\settings.json` (plus `data/app.ron` for `eframe` window persistence). Never overwrite user settings in tests; use `build.ps1 -Test` or isolate `APPDATA` to a temp directory.
-- **Build & packaging**: `build.ps1` (`cargo build --release --locked --offline` -> copies `DBDOverlaySuite.exe` -> builds `dist/DBDOverlaySuite-Portable.zip`; `-Optical` alias builds `DBDOverlaySuite-Portable-LiquidGlass.zip`; `-Test` runs `cargo test` with isolated `APPDATA`).
+- **Build & packaging** — `build.ps1` runs `cargo build --release --locked --offline`, copies `DBDOverlaySuite.exe` and creates `dist/DBDOverlaySuite-Portable.zip` with both Graphite and Liquid Glass built in. The auto-updater uses this archive and enforces a 128 MiB limit. `build.ps1 -Test` runs the tests with an isolated `DBD_OVERLAY_TEST_APPDATA` directory.
 
 ---
 
@@ -255,8 +255,7 @@ Quick reference for navigating, debugging, and extending the Rust Windows overla
    # or release-speed full suite with isolated APPDATA:
    cargo test --release --locked --offline
    ```
-4. **Release build & portable archives**:
+4. **Release build and Portable archive**
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\build.ps1
-   powershell -ExecutionPolicy Bypass -File .\build.ps1 -Optical
    ```

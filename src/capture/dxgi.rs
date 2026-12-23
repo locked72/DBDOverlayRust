@@ -145,8 +145,7 @@ pub struct ScreenCapturer {
     /// so Windows DWM tracks dirty rects instead of copying every intermediate game present
     /// into the duplication surface during our 65–105 ms polling gaps.
     pub(super) frame_acquired: bool,
-    /// Remaining 17ms grace acquires on a freshly initialized duplication session so post-Alt+Tab
-    /// recovery does not starve on 1ms/240ms polls before the first desktop present arrives.
+    /// Short startup probes after a fresh duplication session or Alt+Tab.
     pub(super) dupl_init_grace_probes: u8,
     /// VRAM-only shadow copy of the latest DXGI desktop present (~0.1ms GPU CopyResource, 0 PCIe).
     pub(super) gpu_shadow: Option<(u32, u32, DXGI_FORMAT, ID3D11Texture2D)>,
@@ -1263,7 +1262,19 @@ impl ScreenCapturer {
         }
     }
 
-    /// Unified non-blocking periodic capture phase 1 (65–105ms Pablo, 4 Hz HUD, Hex, Endgame, Map Intro):
+    pub(super) fn hud_acquire_timeout_ms(&self) -> u32 {
+        if self.dupl_init_grace_probes > 0 {
+            2
+        } else if self.frame_acquired
+            || self.last_live_present_at.is_some_and(|at| at.elapsed() < Duration::from_millis(250))
+        {
+            0
+        } else {
+            1
+        }
+    }
+
+    /// Unified periodic capture phase 1 (65–105ms Pablo, 4 Hz HUD, Hex, Endgame, Map Intro):
     /// releases the previously held DXGI frame just before acquiring ONE new desktop present (per
     /// Microsoft's `IDXGIOutputDuplication::ReleaseFrame` guidance so DWM only tracks dirty rects
     /// during idle polling gaps), enqueues tight `CopySubresourceRegion` copies for up to 4 requested
@@ -1313,18 +1324,12 @@ impl ScreenCapturer {
                 ));
             }
         }
-        // When releasing a deferred DXGI frame, polling active gameplay, or catching the first
-        // live present after a fresh init/Alt+Tab reset, allow up to 17 ms (covers both 120+ FPS
-        // and 60 FPS = 16.67 ms frames). Static screens (>250ms idle) drop to 1 ms!
-        let recent_present = self
-            .last_live_present_at
-            .is_some_and(|at| at.elapsed() < Duration::from_millis(250));
-        let timeout_ms = if self.frame_acquired || recent_present || self.dupl_init_grace_probes > 0 {
-            17
-        } else {
-            1
-        };
+        // Return control to the input loop if DWM has not presented yet. The
+        // engine retries on a subsequent tick without spinning on this thread.
+        let timeout_ms = self.hud_acquire_timeout_ms();
+        let acquire_start = crate::perf_diag::start();
         let acquired = unsafe { self.acquire_dxgi_texture_with_info(timeout_ms) };
+        crate::perf_diag::record(crate::perf_diag::PerfMetric::HudAcquire, acquire_start);
         match acquired {
             Ok(Ok((tex, _info))) => unsafe {
                 let missing = windows::Win32::Foundation::E_FAIL;
@@ -1408,6 +1413,11 @@ impl ScreenCapturer {
                 AsyncEnqueueResult::Enqueued
             },
             Ok(Err(_)) => {
+                // Keep the watchdog's previous eligibility (active or startup
+                // probes only). One-millisecond idle probes never count.
+                if timeout_ms != 1 {
+                    self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+                }
                 self.dupl_init_grace_probes = self.dupl_init_grace_probes.saturating_sub(1);
                 let _ = self.maybe_recover_wedged_dxgi();
                 crate::perf_diag::record(crate::perf_diag::PerfMetric::Capture, t0);

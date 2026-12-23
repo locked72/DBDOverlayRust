@@ -1,5 +1,9 @@
 use super::super::*;
 
+// Debug inference with the CPU OCR backend can take much longer than release.
+// Functional assertions below still require the recognized map and perks.
+const TAB_OCR_TIMEOUT: Duration = Duration::from_secs(if cfg!(debug_assertions) { 120 } else { 8 });
+
 #[test]
 fn tab_restores_an_automatically_hidden_map_and_clears_it_for_an_unavailable_one() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -184,12 +188,12 @@ fn tab_worker_recovers_after_loading_frame_with_key_still_held() {
     let elapsed = capture.poll_elapsed(start + Duration::from_millis(40), true).unwrap();
     worker.submit_test_frame(Frame::from_bgra(w, h, vec![0; (w * h * 4) as usize]),
         100, elapsed, capture.press_seq, true);
-    assert!(worker.wait_until_idle(Duration::from_secs(8)));
+    assert!(worker.wait_until_idle(TAB_OCR_TIMEOUT));
     assert!(!shared.read_or_recover().tp.has_match_perks());
     worker.sync_completed(&mut capture);
     let elapsed = capture.poll_elapsed(start + Duration::from_secs(9), true).unwrap();
     worker.submit_test_frame(ready.clone(), 100, elapsed, capture.press_seq, true);
-    assert!(worker.wait_until_idle(Duration::from_secs(8)));
+    assert!(worker.wait_until_idle(TAB_OCR_TIMEOUT));
 
     let mut s = shared.write_or_recover();
     assert!(!s.tp.any_assigned(), "the loading sequence did not supply HUD portraits");
@@ -1060,7 +1064,7 @@ fn tab_worker_does_not_defer_map_ocr_on_second_toggle_tab_press_or_killer_scoreb
         false,
     );
     go_tx.send(()).unwrap();
-    assert!(worker.wait_until_idle(Duration::from_secs(8)));
+    assert!(worker.wait_until_idle(TAB_OCR_TIMEOUT));
     let s_chk = shared.read_or_recover();
     assert!(
         s_chk.match_state.map_observed_at.is_some()

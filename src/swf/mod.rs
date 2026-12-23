@@ -259,7 +259,20 @@ impl SwfManagerState {
                 from_snapshot: true,
             });
         }
-        if let Some(hex) = snap.hex {
+        if !snap.hex_by_peer.is_empty() {
+            let sent_ms = snap.hex.as_ref().map_or(0, |h| h.sent_ms);
+            for (id, names) in snap.hex_by_peer.into_iter().take(8) {
+                if id == self.peer_id {
+                    continue;
+                }
+                self.inbound.push(SwfInboundEvent::Hex {
+                    from_nick: self.nick_for(&id),
+                    from_peer_id: id,
+                    data: SwfHexWire { active: true, names, sent_ms },
+                    from_snapshot: true,
+                });
+            }
+        } else if let Some(hex) = snap.hex {
             self.inbound.push(SwfInboundEvent::Hex {
                 from_peer_id: String::new(),
                 from_nick: "SWF".to_string(),

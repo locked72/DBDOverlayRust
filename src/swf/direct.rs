@@ -110,16 +110,12 @@ impl DirectHostHub {
     }
 
     fn broadcast_except(&mut self, exclude_peer: Option<&str>, msg: &SwfWireMsg) {
-        self.clients.retain(|c| {
-            if exclude_peer.is_some_and(|ex| ex == c.member.peer_id) {
-                return true;
+        // The connection's reader owns removal, including roster and Hex cleanup.
+        for c in &self.clients {
+            if exclude_peer != Some(c.member.peer_id.as_str()) {
+                let _ = c.tx.try_send(msg.clone());
             }
-            match c.tx.try_send(msg.clone()) {
-                Ok(()) => true,
-                Err(mpsc::TrySendError::Full(_)) => true,
-                Err(mpsc::TrySendError::Disconnected(_)) => false,
-            }
-        });
+        }
     }
 
     fn clear_snapshot(&mut self) {
@@ -408,7 +404,10 @@ fn handle_direct_host_client(
         let welcome = SwfWireMsg::Welcome {
             room: h.room_code.clone(),
             members: members.clone(),
-            snapshot: h.snapshot.clone(),
+            snapshot: SwfRoomSnapshotWire {
+                hex_by_peer: h.peer_hexes.clone(),
+                ..h.snapshot.clone()
+            },
         };
         h.broadcast_except(
             Some(&peer_id),
@@ -602,9 +601,12 @@ fn handle_direct_host_client(
         }
     }
 
+    // The hub owns another sender. Remove it before waiting on recv_timeout,
+    // and interrupt a possible socket write without holding the hub lock.
+    remove_direct_host_client(&hub, &state, conn_id);
+    let _ = reader.get_ref().shutdown(std::net::Shutdown::Both);
     drop(client_tx);
     let _ = writer_handle.join();
-    remove_direct_host_client(&hub, &state, conn_id);
 }
 
 fn remove_direct_host_client(

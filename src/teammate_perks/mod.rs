@@ -230,11 +230,31 @@ impl PortraitFeature {
         let Some(damage) = other.damage.as_deref() else {
             return self.similarity(other);
         };
+        self.masked_similarity(other, damage, false)
+    }
+
+    // Some status rings cover part of the usual portrait crop. Keep the full
+    // feature for normal comparisons and SWF, and retry only unresolved owners.
+    fn face_similarity(&self, hud: &Self) -> f32 {
+        hud.damage.as_deref().map_or(-1.0, |mask| self.masked_similarity(hud, mask, true))
+    }
+
+    fn masked_similarity(&self, other: &Self, damage: &[bool], face_only: bool) -> f32 {
+        let coords = portrait_inner_coords();
+        let usable = |i: usize| {
+            // The injury detector also flags warm skin and red light.
+            // Test the core independently from the wound-masked comparison.
+            if !face_only { return !damage[i]; }
+            let (_, x, y) = coords[i];
+            let dx = x as f32 - 15.5;
+            let dy = y as f32 - 15.5;
+            dx * dx + dy * dy <= 8.0 * 8.0
+        };
         let mut ma = [0.0f32; 3];
         let mut mb = [0.0f32; 3];
         let mut cnt = 0.0f32;
-        for ((a, b), &dmg) in self.zm_lab.iter().zip(other.zm_lab.iter()).zip(damage.iter()) {
-            if !dmg {
+        for (i, (a, b)) in self.zm_lab.iter().zip(&other.zm_lab).enumerate() {
+            if usable(i) {
                 ma[0] += a[0];
                 ma[1] += a[1];
                 ma[2] += a[2];
@@ -255,8 +275,8 @@ impl PortraitFeature {
         let mut dot = [0.0f32; 3];
         let mut na = [0.0f32; 3];
         let mut nb = [0.0f32; 3];
-        for ((a, b), &dmg) in self.zm_lab.iter().zip(other.zm_lab.iter()).zip(damage.iter()) {
-            if !dmg {
+        for (i, (a, b)) in self.zm_lab.iter().zip(&other.zm_lab).enumerate() {
+            if usable(i) {
                 for c in 0..3 {
                     let da = a[c] - ma[c];
                     let db = b[c] - mb[c];

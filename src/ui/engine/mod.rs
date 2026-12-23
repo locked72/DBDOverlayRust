@@ -176,6 +176,7 @@ pub(super) struct EngineState {
     pub(super) prev_bw_running: bool,
 
     // Periodic HUD / Pablo / DS / Teammate Perks state
+    pub(super) last_input_poll: Option<Instant>,
     pub(super) last_hud_scan: Instant,
     pub(super) last_full_hud_scan: Instant,
     pub(super) hud_async_inflight: Option<(GameViewport, Instant, AsyncHudMode)>,
@@ -324,6 +325,7 @@ impl EngineState {
             bw_preview_had_center: false,
             prev_bw_preview_had_center: false,
             prev_bw_running: false,
+            last_input_poll: None,
             last_hud_scan: past,
             last_full_hud_scan: past,
             hud_async_inflight: None,
@@ -377,8 +379,14 @@ impl EngineState {
         let tick_started = Instant::now();
         self.tick_edit_mode_and_map_refresh();
         self.tick_swf_sync();
+        use crate::perf_diag::{record, start, PerfMetric};
+        record(PerfMetric::PreInput, Some(tick_started));
+        let input_start = start();
         let tick = self.tick_focus_hotkeys_and_tab();
+        record(PerfMetric::InputWork, input_start);
+        let hud_start = start();
         let hud_overlays_dirty = self.tick_hud_ocr_and_hex(&tick);
+        record(PerfMetric::HudWork, hud_start);
         self.tick_push_overlays_and_sleep(&tick, hud_overlays_dirty, tick_started);
     }
 }

@@ -22,10 +22,17 @@ pub enum PerfMetric {
     Ocr = 4,
     Render = 5,
     GpuWait = 6,
+    HudAcquire = 7,
+    InputGap = 8,
+    PreInput = 9,
+    InputWork = 10,
+    HudWork = 11,
+    OverlayPush = 12,
+    Present = 13,
 }
 
 impl PerfMetric {
-    pub const COUNT: usize = 7;
+    pub const COUNT: usize = 14;
 
     pub const ALL: [Self; Self::COUNT] = [
         Self::MainLoop,
@@ -35,6 +42,13 @@ impl PerfMetric {
         Self::Ocr,
         Self::Render,
         Self::GpuWait,
+        Self::HudAcquire,
+        Self::InputGap,
+        Self::PreInput,
+        Self::InputWork,
+        Self::HudWork,
+        Self::OverlayPush,
+        Self::Present,
     ];
 
     pub const fn as_code(self) -> &'static str {
@@ -46,6 +60,13 @@ impl PerfMetric {
             Self::Ocr => "ocr",
             Self::Render => "render",
             Self::GpuWait => "gpu_wait",
+            Self::HudAcquire => "hud_acquire",
+            Self::InputGap => "input_gap",
+            Self::PreInput => "pre_input",
+            Self::InputWork => "input_work",
+            Self::HudWork => "hud_work",
+            Self::OverlayPush => "overlay_push",
+            Self::Present => "present",
         }
     }
 }
@@ -124,15 +145,8 @@ impl RingBucket {
 static PERF_ENABLED: AtomicBool = AtomicBool::new(false);
 static PERF_ENV_FORCED: AtomicBool = AtomicBool::new(false);
 static FLUSH_INTERVAL_SECS: OnceLock<u64> = OnceLock::new();
-static BUCKETS: [Mutex<RingBucket>; PerfMetric::COUNT] = [
-    Mutex::new(RingBucket::new()),
-    Mutex::new(RingBucket::new()),
-    Mutex::new(RingBucket::new()),
-    Mutex::new(RingBucket::new()),
-    Mutex::new(RingBucket::new()),
-    Mutex::new(RingBucket::new()),
-    Mutex::new(RingBucket::new()),
-];
+static BUCKETS: [Mutex<RingBucket>; PerfMetric::COUNT] =
+    [const { Mutex::new(RingBucket::new()) }; PerfMetric::COUNT];
 
 pub fn init_from_env() {
     let forced = std::env::var("DBD_PERF_DIAG")

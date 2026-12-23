@@ -411,6 +411,9 @@ pub struct SwfRoomSnapshotWire {
     pub map: Option<SwfMapWire>,
     #[serde(default)]
     pub hex: Option<SwfHexWire>,
+    /// Active owners and their names. Keep the aggregate above for older clients.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hex_by_peer: Vec<(String, Vec<String>)>,
     #[serde(default)]
     pub perks: Option<SwfPerksWire>,
 }

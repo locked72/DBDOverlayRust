@@ -14,6 +14,7 @@ impl DbdSuiteApp {
         );
         self.ui_updates(ui);
         let mut changed = false;
+        let mut reload_portrait = false;
         {
             let mut s = self.shared.write_or_recover();
             glass_section(ui, "appearance");
@@ -189,7 +190,7 @@ impl DbdSuiteApp {
                             crate::glass_scene::control(ui, resp.rect, f32::from(R_CONTROL));
                         }
                         if resp.clicked() {
-                            s.apply_mode_profile(id);
+                            reload_portrait |= s.apply_mode_profile(id);
                             changed = true;
                         }
                     }
@@ -579,6 +580,9 @@ impl DbdSuiteApp {
                 }
                 s.hotkey_editing = self.editing_hotkey.is_some();
             });
+        }
+        if reload_portrait {
+            reload_portrait_async(&self.shared, self.root.clone());
         }
         if changed {
             self.mark_dirty();

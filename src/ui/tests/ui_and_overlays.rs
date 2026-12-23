@@ -1354,6 +1354,13 @@ fn swf_early_lobby_exit_releases_hex_and_inbound_intro_map_does_not_echo() {
         let _ = a.write_or_recover().hex.observe_positioned(ts, HexSignal::AbsentWithHud, Some(&[]));
     }
     tr_a.tick(&a, &ctx);
+    // The Direct reader can spend the full 80 ms in a socket read before it
+    // drains the outbound queue. Keep ticking until the release is applied.
+    let release_deadline = Instant::now() + Duration::from_secs(3);
+    while a.read_or_recover().hex.is_active() && Instant::now() < release_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        tr_a.tick(&a, &ctx);
+    }
     assert!(!a.read_or_recover().hex.is_active(), "Alice must not keep a zombie Ruin from dead Bob");
 
     // 2. Inbound SWF Map that triggers `confirm_new_map_intro` on Bob must NOT echo back to Alice!
@@ -1591,6 +1598,8 @@ fn render_visual_redesign_previews() {
     cfg.ds.enabled = true;
     cfg.map.enabled = true;
     cfg.tp_enabled = true;
+    cfg.streak_theme = 3;
+    cfg.streak_character = "Surv: Dwight Fairfield (Дуайт)".into();
     configure_theme(&ctx, cfg.ui_theme);
 
     let shared = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
@@ -1614,6 +1623,7 @@ fn render_visual_redesign_previews() {
     let size = egui::vec2(w as f32, h as f32);
 
     for (file, theme, tab, bg_mode) in [
+        ("preview_streak.png", UiTheme::Graphite, Tab::StreakCrosshair, 0u8),
         ("preview_google_bloodweb.png", UiTheme::Graphite, Tab::Bloodweb, 0u8),
         ("preview_google_settings.png", UiTheme::Graphite, Tab::Settings, 0u8),
         ("preview_glass_settings.png", UiTheme::LiquidGlass, Tab::Settings, 1u8),

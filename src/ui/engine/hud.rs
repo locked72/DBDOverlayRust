@@ -395,13 +395,13 @@ impl EngineState {
                         return None;
                     }
                     AsyncEnqueueResult::NoNewFrame => {
-                        // Healthy DXGI had no new present yet: retry asynchronously in ~24ms once
+                        // Healthy DXGI had no new present yet: retry once on the next engine tick
                         // instead of blocking on sync `ctx.Map(0)` or spamming `ChaseDetector`!
                         let now = Instant::now();
                         if !self.fast_retry_used {
                             self.fast_retry_used = true;
                             self.last_hud_scan =
-                                now - Duration::from_millis(hud_interval.saturating_sub(24));
+                                now - Duration::from_millis(hud_interval.saturating_sub(8));
                         } else {
                             self.last_hud_scan = now;
                             // On a genuinely frozen/static screen (>300ms with no presents), notify

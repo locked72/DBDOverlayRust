@@ -326,9 +326,15 @@ impl TeammatePerksState {
         }
         let is_four = self.pending_rows.len() == 4;
         let mut updated = false;
+        let occupied: Vec<_> = self.pending_rows.iter().filter_map(|row| row.bound_slot).collect();
+        let candidates = &matched[..self.pending_rows.len()];
         for (row, slot) in self.pending_rows.iter_mut().zip(matched) {
             if let Some(s) = slot.filter(|&j| (is_four && j < 4) || (!is_four && (1..=3).contains(&j))) {
-                if row.bound_slot.is_none() && row.name_slot != Some(s) {
+                // Late nickname results must not displace a confirmed owner.
+                if row.bound_slot.is_none() && row.name_slot != Some(s)
+                    && !occupied.contains(&s)
+                    && candidates.iter().filter(|&&candidate| candidate == Some(s)).count() == 1
+                {
                     row.name_slot = Some(s);
                     updated = true;
                 }
@@ -561,7 +567,17 @@ impl TeammatePerksState {
             let summary = self.hud_summary();
             (summary.0, summary.1)
         };
-        let has_name_override = rows.iter().any(|r| r.name_slot.is_some());
+
+        // Only a complete, one-to-one name read can invalidate a previously
+        // assigned loadout. Check BEFORE filling gaps from the cached rows.
+        let confirmed_remap = rows.len() == 3
+            && (1..=3).all(|slot| rows.iter().any(|r| r.name_slot == Some(slot)))
+            && rows.iter().any(|row| self.pending_rows.iter().any(|old| {
+                old.bound_slot.is_some() && old.bound_slot != row.name_slot
+                    && !old.portrait_ambiguous && !row.portrait_ambiguous
+                    && old.portrait.as_ref().zip(row.portrait.as_ref())
+                        .is_some_and(|(a, b)| a.similarity(b) >= 0.85)
+            }));
 
         let retained: Vec<_> = rows.iter().map(|current| {
             previous_tab_player(current, &rows, &self.pending_rows)
@@ -589,12 +605,11 @@ impl TeammatePerksState {
             }
             row.name_region = Frame::empty();
         }
-        // Monotonic guard: if we ALREADY have assigned teammates in this match and a weak/fading
-        // follow-up Tab frame has fewer perks (and no explicit name OCR correction), never wipe perks!
+        // A nickname can correct an owner, but it does not prove that the rest
+        // of a fading Tab frame was readable. Check coverage even after OCR.
         let new_total_tiles: usize = rows.iter().flat_map(|r| r.tiles.iter().flatten()).count();
         if prev_assigned_teammates > 0
-            && !has_name_override
-            && (rows.len() != 3 || new_total_tiles < prev_assigned_perks)
+            && (rows.len() != 3 || (!confirmed_remap && new_total_tiles < prev_assigned_perks))
         {
             let (assigned_perks, assigned_teammates, hud_known_slots) = self.hud_summary();
             return TabApplySummary {
@@ -643,8 +658,7 @@ impl TeammatePerksState {
         let changed = self.assign_pending_rows();
         let (after_perks, after_teammates, _) = self.hud_summary();
         if prev_assigned_teammates > 0
-            && !has_name_override
-            && (after_teammates < prev_assigned_teammates || after_perks < prev_assigned_perks)
+            && (after_teammates < prev_assigned_teammates || (!confirmed_remap && after_perks < prev_assigned_perks))
         {
             // Restore previous richer assignment so fading/partial Tab frames NEVER erase displayed perks!
             self.pending_rows = backup_rows;
@@ -826,10 +840,14 @@ impl TeammatePerksState {
                 {
                     continue;
                 }
-                fallback[i][j] = looks
-                    .iter()
-                    .filter(|look| look.has_damage())
-                    .fold(-1.0f32, |best, look| best.max(tab.compare(look, true)));
+                for look in looks {
+                    if look.has_damage() {
+                        fallback[i][j] = fallback[i][j].max(tab.compare(look, true));
+                    }
+                    // Require stronger evidence from the smaller crop and keep
+                    // the usual runner-up margin between competing owners.
+                    fallback[i][j] = fallback[i][j].max(tab.face_similarity(look) - 0.06);
+                }
             }
         }
         for (i, (slot, alternative)) in slots

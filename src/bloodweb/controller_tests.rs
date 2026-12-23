@@ -364,7 +364,7 @@ fn weighted_dijkstra_prefers_cheap_equal_hop_path_unlinked_and_perk_rarity_order
 }
 
 #[test]
-fn center_autobuy_safe_match_ignores_filler_flicker_and_rejects_priority_change() {
+fn center_autobuy_rejects_unreadable_or_changing_priority_items() {
     let mut cfg = Config::default();
     cfg.bw_role = "survivor".into();
     cfg.bw_prefer_events = true;
@@ -381,10 +381,24 @@ fn center_autobuy_safe_match_ignores_filler_flicker_and_rejects_priority_change(
         chosen_id: None, route: vec![], reason: String::new(),
     };
 
-    // Irrelevant filler icon_id flickering across 0.72 must NOT block Center Auto-Buy
+    let mut first = first;
+    let mut center = first.nodes[0].clone();
+    center.id = 0;
+    center.x = 100;
+    center.y = 120;
+    center.state = BwNodeState::Center;
+    first.nodes.push(center);
+
+    // An unidentified item might be selected in the priority list.
     let mut flicker = first.clone();
     flicker.nodes[0].icon_id = Some("bandages".into());
-    assert!(center_autobuy_safe_match(&first, &flicker, &cfg));
+    assert!(!center_autobuy_safe_match(&first, &flicker, &cfg));
+    assert!(!center_autobuy_safe_match(&first, &first, &cfg));
+    let mut other = flicker.clone();
+    other.nodes[0].icon_id = Some("toolbox".into());
+    assert!(!center_autobuy_safe_match(&other, &flicker, &cfg));
+    let first = flicker;
+    assert!(center_autobuy_safe_match(&first, &first, &cfg));
 
     // Priority item appearing on second scan MUST block Center Auto-Buy
     let mut prio = first.clone();
@@ -676,6 +690,11 @@ fn catalog_glyph_extraction_covers_all_items_and_level45_chroma_suppressed_nodes
         bauble.icon_id,
         bauble.icon_name
     );
+    let mut cfg = Config { bw_role: "survivor".into(), ..Config::default() };
+    cfg.bw_priorities_by_char.insert(cfg.char_key(), vec!["not_on_this_web".into()]);
+    assert!(center_autobuy_safe_match(&scan45, &scan45, &cfg));
+    cfg.bw_priorities_by_char.insert(cfg.char_key(), vec![focus.icon_id.clone().unwrap()]);
+    assert!(!center_autobuy_safe_match(&scan45, &scan45, &cfg));
 }
 
 #[test]
@@ -1320,7 +1339,7 @@ fn purchase_confirmation_waits_through_mid_level_flash_and_accepts_shrunk_ring()
 }
 
 #[test]
-fn center_autobuy_safe_match_tolerates_single_outer_locked_filler_flicker_only() {
+fn center_autobuy_waits_for_outer_nodes_and_remembers_late_priorities() {
     let mut cfg = Config::default();
     cfg.bw_role = "survivor".into();
     cfg.bw_prefer_events = true;
@@ -1351,11 +1370,12 @@ fn center_autobuy_safe_match_tolerates_single_outer_locked_filler_flicker_only()
         reason: String::new(),
     };
 
-    // 1 flickering Ring-3 Locked non-priority filler appearing on scan #2 -> SAFE!
+    assert!(center_autobuy_safe_match(&base, &base, &cfg));
+    // A flickering Ring-3 node must settle even if it looks like a filler.
     let mut plus_one_filler = base.clone();
     plus_one_filler.nodes.push(mk(3, 460, 720, 3, BwNodeState::Locked, Some("filler_c"), false, false));
-    assert!(center_autobuy_safe_match(&base, &plus_one_filler, &cfg));
-    assert!(center_autobuy_safe_match(&plus_one_filler, &base, &cfg));
+    assert!(!center_autobuy_safe_match(&base, &plus_one_filler, &cfg));
+    assert!(!center_autobuy_safe_match(&plus_one_filler, &base, &cfg));
 
     // 2 flickering Ring-3 Locked fillers (web still fading in!) -> REJECT!
     let mut plus_two_fillers = plus_one_filler.clone();
@@ -1366,6 +1386,21 @@ fn center_autobuy_safe_match_tolerates_single_outer_locked_filler_flicker_only()
     let mut plus_prio = base.clone();
     plus_prio.nodes.push(mk(3, 460, 720, 3, BwNodeState::Locked, Some("marked"), false, false));
     assert!(!center_autobuy_safe_match(&base, &plus_prio, &cfg));
+    let mut session = ControllerSession::new(std::time::Instant::now());
+    let level = &mut session.level;
+    level.observe_priorities(&plus_prio, &cfg);
+    level.observe_priorities(&base, &cfg);
+    level.observe_priorities(&plus_one_filler, &cfg);
+    assert!(!level.priorities_resolved());
+    let mut purchased = plus_prio.clone();
+    purchased.nodes.last_mut().unwrap().state = BwNodeState::Purchased;
+    level.observe_priorities(&purchased, &cfg);
+    assert!(level.priorities_resolved());
+    level.preferred_retry_node = Some((10, 20));
+    assert!(!level.priorities_resolved());
+    level.observe_priorities(&plus_prio, &cfg);
+    level.reset_for_new_level(false);
+    assert!(level.priorities_resolved());
 
     let mut plus_perk = base.clone();
     plus_perk.nodes.push(mk(3, 460, 720, 3, BwNodeState::Locked, None, true, false));

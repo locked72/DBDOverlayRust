@@ -83,6 +83,24 @@ export class SwfRoom {
     return out;
   }
 
+  // Store Hex on socket attachments so ownership survives hibernation and
+  // a leave automatically removes exactly one contribution.
+  _welcomeSnapshot() {
+    const hex_by_peer = [];
+    const merged = new Set();
+    let sent_ms = 0;
+    for (const { att } of this._joinedSockets()) {
+      if (!att.hex?.active) continue;
+      hex_by_peer.push([att.peer_id, att.hex.names]);
+      for (const name of att.hex.names) {
+        if (merged.size < 8) merged.add(name);
+      }
+      sent_ms = Math.max(sent_ms, att.hex.sent_ms);
+    }
+    const hex = hex_by_peer.length ? { active: true, names: [...merged], sent_ms } : null;
+    return { ...this.snapshot, hex, hex_by_peer };
+  }
+
   _membersList() {
     const now = Date.now();
     return this._joinedSockets().map(({ att }) => {
@@ -159,8 +177,10 @@ export class SwfRoom {
 
       // Replace duplicate peer_id on quick reconnect (mark old socket unjoined first so
       // `this._joinedSockets()` immediately excludes it before checking `MAX_PEERS`!).
+      let previous = att.joined && att.peer_id === peerId ? att : null;
       for (const existing of this._joinedSockets()) {
         if (existing.ws !== ws && existing.att.peer_id === peerId) {
+          previous = existing.att;
           existing.att.joined = false;
           existing.ws.serializeAttachment(existing.att);
           try {
@@ -187,7 +207,8 @@ export class SwfRoom {
         joined: true,
         peer_id: peerId,
         nick,
-        is_host: current.length === 0,
+        is_host: !current.some((e) => e.att.is_host),
+        hex: current.length ? previous?.hex ?? null : null,
         in_chase: false,
         chase_elapsed_ms: 0,
         chase_updated_ms: Date.now(),
@@ -201,7 +222,7 @@ export class SwfRoom {
         type: "welcome",
         room: nextAtt.room,
         members,
-        snapshot: this.snapshot,
+        snapshot: this._welcomeSnapshot(),
       });
       this._broadcast({ type: "members", members }, ws);
       return;
@@ -213,8 +234,17 @@ export class SwfRoom {
       this.snapshot.map = msg.data;
       this._broadcast({ type: "map", peer_id: att.peer_id, data: msg.data }, ws);
     } else if (msg.type === "hex" && msg.data && typeof msg.data === "object") {
-      this.snapshot.hex = msg.data.active ? msg.data : null;
-      this._broadcast({ type: "hex", peer_id: att.peer_id, data: msg.data }, ws);
+      const names = Array.isArray(msg.data.names)
+        ? msg.data.names.filter((n) => typeof n === "string").slice(0, 8).map((n) => n.slice(0, 80))
+        : [];
+      const data = {
+        active: !!msg.data.active,
+        names,
+        sent_ms: Number.isSafeInteger(msg.data.sent_ms) && msg.data.sent_ms >= 0 ? msg.data.sent_ms : 0,
+      };
+      att.hex = data.active ? data : null;
+      ws.serializeAttachment(att);
+      this._broadcast({ type: "hex", peer_id: att.peer_id, data }, ws);
     } else if (msg.type === "perks" && msg.data && typeof msg.data === "object") {
       if (Array.isArray(msg.data.rows) && msg.data.rows.length > 4) {
         msg.data.rows = msg.data.rows.slice(0, 4);
@@ -223,6 +253,12 @@ export class SwfRoom {
       this._broadcast({ type: "perks", peer_id: att.peer_id, data: msg.data }, ws);
     } else if (msg.type === "clear_snapshot") {
       if (att.is_host) {
+        for (const entry of this._joinedSockets()) {
+          if (entry.att.hex) {
+            entry.att.hex = null;
+            entry.ws.serializeAttachment(entry.att);
+          }
+        }
         this.snapshot = { map: null, hex: null, perks: null };
       }
     } else if (msg.type === "caps") {
