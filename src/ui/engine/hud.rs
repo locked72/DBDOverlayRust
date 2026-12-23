@@ -200,9 +200,10 @@ impl EngineState {
                 || s.hex.is_active();
             let want_1v1_lobby_check = n1v1
                 && (s.timer.state != OneVOneState::Running || s.timer.auto_round_in_progress());
+            // `want_endgame_cleanup` already covers `should_hide_map_at_end(has_map_selection)` so
+            // having `map_auto_hide_endgame` enabled with no map loaded never forces 4.2 Hz DXGI capture!
             let end_watch = tick.dbd_fg
-                && ((s.cfg.map.enabled && s.cfg.map_auto_hide_endgame)
-                    || want_endgame_cleanup
+                && (want_endgame_cleanup
                     || (s.cfg.ds.enabled && s.cfg.ds_always_show_slots)
                     || n1v1);
             // Match `ocr_hex.rs::check_endgame` 1-to-1 so `endgame_due_soon` never stays latched
@@ -272,9 +273,15 @@ impl EngineState {
             || (auto_ocr && should_probe_title)
             || force_ocr;
         if !need_hud_strip && !need_bw_prev && !tick.bw_running && self.capturer.using_dxgi {
-            // Release IDXGIOutputDuplication whenever no continuous screen detector is active
-            // so Windows 11 DWM immediately drops back to pure zero-duplication baseline!
-            self.capturer.reset_dxgi();
+            // Debounce DXGI teardown by 2.5s so a transient 1-tick `!dbd_fg` focus dip or Tab
+            // pause never tears down & rebuilds the entire D3D11 + DXGI duplication stack!
+            let idle_since = *self.no_capture_needed_since.get_or_insert_with(Instant::now);
+            if idle_since.elapsed() >= Duration::from_millis(2500) {
+                self.capturer.reset_dxgi();
+                self.no_capture_needed_since = None;
+            }
+        } else {
+            self.no_capture_needed_since = None;
         }
 
         let bw_preview_interval = if self.bw_preview_had_center { 240 } else { 1100 };
@@ -283,13 +290,14 @@ impl EngineState {
             && self.last_bw_preview_scan.elapsed() >= Duration::from_millis(bw_preview_interval)
         {
             self.last_bw_preview_scan = Instant::now();
+            // Send raw frame to `bw_preview_worker` so full-screen Stretched bilinear un-stretch
+            // runs on the EcoQoS worker thread instead of stalling the 16ms engine loop!
             let raw = self.capturer.capture_rect(vp.phys.x, vp.phys.y, vp.phys.width, vp.phys.height);
-            let frame = vp.normalize_full_frame(raw);
-            if frame.is_valid() {
+            if raw.is_valid() {
                 let cfg = self.shared.read_or_recover().cfg.clone();
                 self.preview_pending = self
                     .preview_tx
-                    .try_send((self.preview_generation, frame, vp, cfg))
+                    .try_send((self.preview_generation, raw, vp, cfg))
                     .is_ok();
             }
         }
@@ -300,7 +308,7 @@ impl EngineState {
         let mut lobby_play_bar = false;
         let mut post_match_continue_bar = false;
         let mut menu_esc_bar = self.prev_menu_esc_bar;
-        if !need_hud_strip || tick.tab_covering_hud {
+        if !need_hud_strip || tick.tab_covering_hud || tick.alt_recent {
             self.last_hud_scan = Instant::now();
         } else {
             let capture_w = hud_capture_width(vp.logical_w, vp.logical_h);
@@ -374,6 +382,9 @@ impl EngineState {
                     .then(|| vp.logical_to_phys_rect(end_lx, end_ly, end_lw, end_lh));
                 let map_rect = (mode == AsyncHudMode::FullHud && do_ocr && !force_ocr)
                     .then(|| vp.logical_to_phys_rect(map_lx, map_ly, map_lw, map_lh));
+                if self.post_unfocus_dxgi_verify_at.is_some() {
+                    self.dxgi_polls_since_return = self.dxgi_polls_since_return.saturating_add(1);
+                }
                 match self
                     .capturer
                     .enqueue_hud_batch_async(batch_left_rect, right_rect, end_rect, map_rect)
@@ -480,6 +491,7 @@ impl EngineState {
             };
 
             self.last_hud_scan = scan_started_at;
+            let proc_t0 = crate::perf_diag::start();
             if run_mode == AsyncHudMode::PabloOnly {
                 // Intermediate 60ms Pablo chase tick on the SAME unified zero-stall async queue
                 // (~16ms latency, 0% ring desync, live single-slot glyph & strip HUD check <0.1ms!).
@@ -580,6 +592,7 @@ impl EngineState {
                         }
                     }
                 }
+                crate::perf_diag::record(crate::perf_diag::PerfMetric::Process, proc_t0);
                 return None;
             } else {
                 self.last_full_hud_scan = scan_started_at;
@@ -893,78 +906,108 @@ impl EngineState {
                         }
                     }
 
-                    if need_tp {
-                        // Never extract HUD portraits or cache HUD frames while `MatchPhase` is confirmed Lobby:
-                        // prevents Lobby/campfire pixels from polluting `hud_portraits`, triggering Lobby cleanup
-                        // epoch storms, and breaking first-Tab portrait matching!
-                        if hud_vis && !s.match_state.is_confirmed_lobby() {
-                            let tp_copy_interval = if s.tp.has_match_perks()
-                                && !s.tp.has_unresolved_ambiguous_rows()
-                            {
-                                Duration::from_millis(1500)
-                            } else {
-                                Duration::from_millis(350)
-                            };
-                            if !s.tp.all_teammates_assigned()
-                                && frame.captured_at.elapsed() <= Duration::from_millis(300)
-                                && (s.latest_tp_hud.is_none()
-                                    || self.last_tp_hud_copy.elapsed() >= tp_copy_interval)
-                            {
-                                let rev = s.tab_revision();
-                                let h_scale = vp.ui_ref_scale()
-                                    * (hud_scale as f32 / 100.0).clamp(0.65, 1.15);
-                                let name_band_x0 = (180.0 * h_scale).round() as i32;
-                                let name_band_x1 = (404.0 * h_scale).round() as i32;
-                                let new_occludes_names = own_occluders
-                                    .iter()
-                                    .any(|&(rx, _, rw, _)| rx < name_band_x1 && rx + rw > name_band_x0);
-                                let keep_existing_clean = new_occludes_names
-                                    && s.latest_tp_hud.as_ref().is_some_and(|(old_rev, _, old_scale, old_occ)| {
-                                        *old_rev == rev && *old_scale == hud_scale && old_occ.is_empty()
-                                    });
-                                if !keep_existing_clean {
-                                    self.last_tp_hud_copy = Instant::now();
-                                    let compact = frame.clone().into_compact();
-                                    s.latest_tp_hud = Some((rev, compact, hud_scale, own_occluders.clone()));
+                    if need_tp && hud_vis && !s.match_state.is_confirmed_lobby() {
+                        // Decide lightweight TP work under the existing write lock, then drop the
+                        // lock before running frame compaction or LAB/cbrt portrait extraction!
+                        let tp_copy_interval = if s.tp.has_match_perks()
+                            && !s.tp.has_unresolved_ambiguous_rows()
+                        {
+                            Duration::from_millis(1500)
+                        } else {
+                            Duration::from_millis(350)
+                        };
+                        let tp_copy_rev = if !s.tp.all_teammates_assigned()
+                            && frame.captured_at.elapsed() <= Duration::from_millis(300)
+                            && (s.latest_tp_hud.is_none()
+                                || self.last_tp_hud_copy.elapsed() >= tp_copy_interval)
+                        {
+                            let rev = s.tab_revision();
+                            let h_scale = vp.ui_ref_scale()
+                                * (hud_scale as f32 / 100.0).clamp(0.65, 1.15);
+                            let name_band_x0 = (180.0 * h_scale).round() as i32;
+                            let name_band_x1 = (404.0 * h_scale).round() as i32;
+                            let new_occludes_names = own_occluders
+                                .iter()
+                                .any(|&(rx, _, rw, _)| rx < name_band_x1 && rx + rw > name_band_x0);
+                            let keep_existing_clean = new_occludes_names
+                                && s.latest_tp_hud.as_ref().is_some_and(|(old_rev, _, old_scale, old_occ)| {
+                                    *old_rev == rev && *old_scale == hud_scale && old_occ.is_empty()
+                                });
+                            (!keep_existing_clean).then_some(rev)
+                        } else {
+                            None
+                        };
+                        let mut occluded = s.ds.occluded_slots();
+                        if !own_occluders.is_empty() {
+                            let res_k = vp.ui_ref_scale();
+                            let hud_s = (hud_scale as f32 / 100.0).clamp(0.65, 1.15);
+                            let h_scale = res_k * hud_s;
+                            let px = (128.0 * h_scale).round() as i32;
+                            let pr = (28.0 * h_scale).round() as i32;
+                            const REF_Y: [f32; 4] = [454.0, 543.0, 630.0, 719.0];
+                            for slot in 0..4 {
+                                let py = crate::cv_util::hud_y_px_for_size(
+                                    REF_Y[slot],
+                                    vp.logical_w as f32,
+                                    vp.logical_h as f32,
+                                    hud_scale,
+                                )
+                                .round() as i32;
+                                if own_occluders.iter().any(|&(rx, ry, rw, rh)| {
+                                    px - pr < rx + rw && px + pr > rx && py - pr < ry + rh && py + pr > ry
+                                }) {
+                                    occluded[slot] = true;
                                 }
                             }
-                            let mut occluded = s.ds.occluded_slots();
-                            if !own_occluders.is_empty() {
-                                let res_k = vp.ui_ref_scale();
-                                let hud_s = (hud_scale as f32 / 100.0).clamp(0.65, 1.15);
-                                let h_scale = res_k * hud_s;
-                                let px = (128.0 * h_scale).round() as i32;
-                                let pr = (28.0 * h_scale).round() as i32;
-                                const REF_Y: [f32; 4] = [454.0, 543.0, 630.0, 719.0];
-                                for slot in 0..4 {
-                                    let py = crate::cv_util::hud_y_px_for_size(
-                                        REF_Y[slot],
-                                        vp.logical_w as f32,
-                                        vp.logical_h as f32,
-                                        hud_scale,
-                                    )
-                                    .round() as i32;
-                                    if own_occluders.iter().any(|&(rx, ry, rw, rh)| {
-                                        px - pr < rx + rw && px + pr > rx && py - pr < ry + rh && py + pr > ry
-                                    }) {
-                                        occluded[slot] = true;
-                                    }
-                                }
+                        }
+                        let portrait_scan_due = (s.tp.has_match_perks()
+                            && !s.tp.all_teammates_assigned())
+                            || !s.tp.has_warm_hud_portraits()
+                            || self.last_tp_portrait_scan.elapsed()
+                                >= Duration::from_millis(if s.tp.all_teammates_assigned() {
+                                    500
+                                } else {
+                                    400
+                                });
+                        let need_portrait_extract = portrait_scan_due && !s.tp.all_teammates_assigned();
+                        let rev_before = s.tab_revision();
+                        // Peek read-only whether lazy HUD-name OCR might be needed after portrait/obsession
+                        // updates so we can compact `frame` outside the write lock without burning attempts early.
+                        let lazy_ocr_might_run = s.tp.pending_lazy_name_ocr_spec().is_some();
+
+                        let need_heavy_outside_lock =
+                            tp_copy_rev.is_some() || need_portrait_extract || lazy_ocr_might_run;
+                        let (compact_hud, extracted_portraits) = if need_heavy_outside_lock {
+                            drop(s);
+                            let compact = (tp_copy_rev.is_some() || lazy_ocr_might_run)
+                                .then(|| frame.clone().into_compact());
+                            let extracted = need_portrait_extract.then(|| {
+                                crate::teammate_perks::TeammatePerksState::extract_hud_portraits(
+                                    &frame, hud_scale, occluded,
+                                )
+                            });
+                            s = self.shared.write_or_recover();
+                            (compact, extracted)
+                        } else {
+                            (None, None)
+                        };
+
+                        // Re-verify match revision / lobby / feature toggle after dropping the lock so
+                        // Endgame/Lobby auto-clear or manual Clear Perks is NEVER poisoned by stale portraits!
+                        if s.cfg.tp_enabled
+                            && !s.match_state.is_confirmed_lobby()
+                            && s.tab_revision() == rev_before
+                        {
+                            if let (Some(rev), Some(compact)) = (tp_copy_rev, compact_hud.as_ref()) {
+                                self.last_tp_hud_copy = Instant::now();
+                                s.latest_tp_hud = Some((rev, compact.clone(), hud_scale, own_occluders.clone()));
                             }
-                            // Throttle portrait caching once portraits are warm: 500ms after all
-                            // teammates are already matched (or 400ms pre-Tab), instant while matching!
-                            let portrait_scan_due = (s.tp.has_match_perks()
-                                && !s.tp.all_teammates_assigned())
-                                || !s.tp.has_warm_hud_portraits()
-                                || self.last_tp_portrait_scan.elapsed()
-                                    >= Duration::from_millis(if s.tp.all_teammates_assigned() {
-                                        500
-                                    } else {
-                                        400
-                                    });
-                            let tp_portrait_changed = if portrait_scan_due {
+                            let tp_portrait_changed = if let Some(extracted) = extracted_portraits {
                                 self.last_tp_portrait_scan = Instant::now();
-                                s.tp.update_hud_portraits(&frame, hud_scale, occluded)
+                                s.tp.apply_extracted_hud_portraits(extracted, occluded)
+                            } else if portrait_scan_due {
+                                self.last_tp_portrait_scan = Instant::now();
+                                s.tp.apply_extracted_hud_portraits(Default::default(), occluded)
                             } else {
                                 false
                             };
@@ -994,9 +1037,6 @@ impl EngineState {
                                     },
                                 );
                             }
-                            // Lazy HUD nickname OCR retry with exponential backoff (1.2s -> 2s -> 4s -> 8s -> 15s,
-                            // max 8 attempts per Tab read) if duplicate-portrait rows remain unbound
-                            // (e.g. initial HUD snapshot was unreadable over blinding snow).
                             if let Some((tab_names, row_mask, taken_hud_slots)) =
                                 s.tp.pending_lazy_name_ocr_spec()
                             {
@@ -1018,18 +1058,20 @@ impl EngineState {
                                         _ => 15_000,
                                     };
                                     if self.last_lazy_tp_ocr.elapsed() >= Duration::from_millis(backoff_ms) {
-                                        self.last_lazy_tp_ocr = Instant::now();
-                                        self.lazy_tp_ocr_state = Some((cur_key.0, cur_key.1, attempts + 1));
-                                        let compact = frame.clone().into_compact();
-                                        self.tab_worker.submit_lazy_hud_names(LazyHudNameJob {
-                                            revision: cur_key.0,
-                                            hud: compact,
-                                            hud_scale,
-                                            tab_names,
-                                            row_mask,
-                                            taken_hud_slots,
-                                            excluded_rects: own_occluders.clone(),
-                                        });
+                                        if let Some(compact) = compact_hud {
+                                            self.last_lazy_tp_ocr = Instant::now();
+                                            self.lazy_tp_ocr_state =
+                                                Some((cur_key.0, cur_key.1, attempts + 1));
+                                            self.tab_worker.submit_lazy_hud_names(LazyHudNameJob {
+                                                revision: cur_key.0,
+                                                hud: compact,
+                                                hud_scale,
+                                                tab_names,
+                                                row_mask,
+                                                taken_hud_slots,
+                                                excluded_rects: own_occluders.clone(),
+                                            });
+                                        }
                                     }
                                 }
                             } else {
@@ -1131,6 +1173,8 @@ impl EngineState {
                         }
                     }
                 }
+                drop(s);
+                crate::perf_diag::record(crate::perf_diag::PerfMetric::Process, proc_t0);
             }
         }
 

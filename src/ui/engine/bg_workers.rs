@@ -176,6 +176,7 @@ pub(super) fn spawn_hex_worker(
                     // Keep Pass 2 (raw BGRA) active whenever `has_crimson_accent` is true so bright
                     // maps (Ormond/Eyrie/Dead Sands) never drop a crimson Hex toast if Pass 1 mask is empty!
                     let mask_only = !visible && !needs_name && !has_crimson_accent;
+                    let ocr_t0 = crate::perf_diag::start();
                     let lines = ocr_eng.recognize_positioned_until_opt(
                         roi,
                         false,
@@ -183,6 +184,7 @@ pub(super) fn spawn_hex_worker(
                         mask_only,
                         |page| crate::hex_tracker::HexTracker::page_resolves_hex_name(signal, page),
                     );
+                    crate::perf_diag::record(crate::perf_diag::PerfMetric::Ocr, ocr_t0);
                     let (mut applied, hex_has_names) = {
                         let mut s = shared.write_or_recover();
                         let app = if current(&s) && frame.captured_at.elapsed() <= Duration::from_millis(2400) {
@@ -207,9 +209,11 @@ pub(super) fn spawn_hex_worker(
                             if frame.captured_at.elapsed() > Duration::from_millis(2300) {
                                 break;
                             }
+                            let ocr_t1 = crate::perf_diag::start();
                             let crop_lines = ocr_eng.recognize_prepared_positioned_until(&crop, false, |page| {
                                 crate::hex_tracker::HexTracker::page_resolves_hex_name(signal, page)
                             });
+                            crate::perf_diag::record(crate::perf_diag::PerfMetric::Ocr, ocr_t1);
                             let mut s = shared.write_or_recover();
                             if current(&s) && s.hex.merge_fallback_ocr_lines(signal, &crop_lines) {
                                 applied = true;
@@ -249,11 +253,18 @@ pub(super) fn spawn_bw_preview_worker(
         let mut cached_gen = u64::MAX;
         let mut center_hint: Option<(i32, i32, i32)> = None;
         let mut center_layout: Option<crate::bloodweb::WebLayout> = None;
-        while let Ok((generation, frame, vp, cfg)) = jobs.recv() {
+        while let Ok((generation, raw_frame, vp, cfg)) = jobs.recv() {
             if generation != cached_gen {
                 cached_gen = generation;
                 center_hint = None;
                 center_layout = None;
+            }
+            let frame = vp.normalize_full_frame(raw_frame);
+            if !frame.is_valid() {
+                if results.send((generation, None)).is_err() {
+                    break;
+                }
+                continue;
             }
             let (mut scan, lay) = bw_detector.scan_with_layout_hint(
                 &frame,

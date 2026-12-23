@@ -479,6 +479,7 @@ impl DbdSuiteApp {
                 };
                 let sh = self.shared.clone();
                 std::thread::spawn(move || {
+                    crate::set_background_thread_priority(true);
                     let queue = Arc::new(Mutex::new(entries));
                     let mut handles = Vec::new();
                     for _ in 0..4 {
@@ -487,6 +488,7 @@ impl DbdSuiteApp {
                         let e = errors.clone();
                         let c = cancel.clone();
                         handles.push(std::thread::spawn(move || {
+                            crate::set_background_thread_priority(true);
                             loop {
                                 if c.load(Ordering::Relaxed) {
                                     break;

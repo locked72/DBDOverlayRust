@@ -274,32 +274,75 @@ fn frame_into_compact_is_zero_copy_for_tight_strip_and_compacts_strided_crop() {
 #[test]
 fn dxgi_failed_init_honors_backoff_and_bgra_pool_isolates_roi_from_fullscreen() {
     let mut cap = ScreenCapturer::new();
-    // `output` is None, so `init_dxgi` fails immediately — `ensure_dxgi` must escalate backoff instead of resetting it!
+    // `output` is None, so `init_dxgi` fails immediately — `ensure_dxgi` must honor the fast
+    // transient mode-switch ladder (`150ms -> 350ms -> 750ms -> 2s -> 5s -> 10s`) without 60Hz thrashing!
     cap.ensure_dxgi();
     assert_eq!(cap.dxgi_init_failures, 1);
     assert!(cap.last_dxgi_retry.elapsed() < Duration::from_secs(1));
-    assert!(cap.dxgi_retry_cooldown() >= Duration::from_secs(2));
+    assert_eq!(cap.dxgi_retry_cooldown(), Duration::from_millis(150));
+    assert!(cap.is_in_transient_dxgi_retry(), "1st failure must stay in transient DXGI retry");
     // Second call immediately after must be skipped by backoff (no failure increment)
     cap.ensure_dxgi();
     assert_eq!(cap.dxgi_init_failures, 1, "ensure_dxgi must not thrash init_dxgi during cooldown");
+    cap.dxgi_init_failures = 3;
+    assert_eq!(cap.dxgi_retry_cooldown(), Duration::from_millis(750));
+    assert!(cap.is_in_transient_dxgi_retry());
+    cap.dxgi_init_failures = 4;
+    assert_eq!(cap.dxgi_retry_cooldown(), Duration::from_secs(2));
+    assert!(!cap.is_in_transient_dxgi_retry(), "after 3 fast attempts GDI fallback must unlock");
 
-    // Bucketed pool: repeated full-screen checkouts must never promote or starve ROI buffers
-    let roi_len = 512 * 1024;
-    let full_len = 1920 * 1080 * 4;
-    for _ in 0..4 {
-        let b = cap.checkout_bgra_buf(roi_len);
+    // Deferred post-Alt+Tab init prevents t=0ms mode-switch races and reports transient retry.
+    cap.reset_dxgi();
+    cap.defer_dxgi_init(Duration::from_millis(200));
+    assert!(cap.is_in_transient_dxgi_retry());
+    cap.ensure_dxgi();
+    assert_eq!(cap.dxgi_init_failures, 0, "deferred init must not count as a failure");
+
+    // Bucketed pool: 4K HUD/Hex/Map strips (6-8 MiB <= 10 MiB) stay in `roi_bgra_pool` (cap 10),
+    // while 1440p/4K full-screen Tab captures (> 10 MiB) stay isolated in `full_bgra_pool` (cap 4).
+    let roi_4k_strip_len = 8 * 1024 * 1024;
+    let full_4k_len = 3840 * 2160 * 4;
+    let mut held_roi = Vec::new();
+    for _ in 0..8 {
+        held_roi.push(cap.checkout_bgra_buf(roi_4k_strip_len));
+    }
+    for b in held_roi {
         cap.checkin_bgra_buf(b);
     }
     let mut held_full = Vec::new();
-    for _ in 0..3 {
-        held_full.push(cap.checkout_bgra_buf(full_len));
+    for _ in 0..5 {
+        held_full.push(cap.checkout_bgra_buf(full_4k_len));
     }
     for b in held_full {
         cap.checkin_bgra_buf(b);
     }
-    assert!(cap.full_bgra_pool.len() <= 2);
-    assert!(!cap.roi_bgra_pool.is_empty(), "full-screen captures must not steal ROI pool slots");
+    assert!(cap.full_bgra_pool.len() <= ScreenCapturer::FULL_POOL_CAP);
+    assert_eq!(cap.roi_bgra_pool.len(), 8, "4K ROI strips must fit in 10-slot ROI pool without eviction");
     assert!(cap.roi_bgra_pool.iter().all(|b| b.capacity() <= ScreenCapturer::FULL_POOL_THRESHOLD));
+}
+
+#[test]
+fn async_tab_ring_and_qpc_monotonicity_and_watchdog_resets() {
+    let q0 = query_qpc();
+    let q1 = query_qpc();
+    assert!(q0 > 0 && q1 >= q0, "QueryPerformanceCounter must be positive & monotonic");
+
+    let mut cap = ScreenCapturer::new();
+    assert!(!cap.has_tab_async_pending());
+    assert!(matches!(cap.try_read_tab_async(), AsyncTabReadback::None));
+    assert_eq!(
+        cap.enqueue_tab_async(0, 0, 0, 100, Some(q0), 1),
+        AsyncEnqueueResult::FallbackGdi
+    );
+    assert_eq!(
+        cap.enqueue_tab_async(0, 0, 100, -1, Some(q0), 2),
+        AsyncEnqueueResult::FallbackGdi
+    );
+    cap.note_watchdog_reset();
+    cap.note_watchdog_reset();
+    assert_eq!(cap.watchdog_resets, 2);
+    cap.clear_tab_async_pending();
+    assert!(!cap.has_tab_async_pending());
 }
 
 #[test]

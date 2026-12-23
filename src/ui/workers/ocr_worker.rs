@@ -250,7 +250,9 @@ where
                     vision_revision,
                     force_ocr,
                 } => {
+                    let ocr_t0 = crate::perf_diag::start();
                     let lines = recognize.recognize(&frame, lang_mode);
+                    crate::perf_diag::record(crate::perf_diag::PerfMetric::Ocr, ocr_t0);
                     let (pref, allowed, primary) = {
                         let mut s = shared.write_or_recover();
                         let wants_map = s.cfg.map.enabled && s.cfg.map_auto_detect;
@@ -290,7 +292,10 @@ where
                             Frame::empty()
                         };
                         if intro.is_valid() && crate::map_overlay::boosted_frame_has_ink(&intro) {
-                            recognize.recognize(&intro, lang_mode)
+                            let ocr_t1 = crate::perf_diag::start();
+                            let out = recognize.recognize(&intro, lang_mode);
+                            crate::perf_diag::record(crate::perf_diag::PerfMetric::Ocr, ocr_t1);
+                            out
                         } else {
                             Vec::new()
                         }
@@ -388,7 +393,9 @@ where
                     match_epoch,
                     vision_revision: _,
                 } => {
+                    let ocr_t0 = crate::perf_diag::start();
                     let lines = recognize.recognize(&frame, lang_mode);
+                    crate::perf_diag::record(crate::perf_diag::PerfMetric::Ocr, ocr_t0);
                     if is_endgame_ocr(&lines) {
                         let mut s = shared.write_or_recover();
                         if !s.match_state.accepts_endgame_ocr(match_epoch, frame.captured_at) {

@@ -86,6 +86,49 @@ pub(in crate::ui) struct CrosshairRenderKey {
 }
 
 #[derive(PartialEq, Eq)]
+pub(in crate::ui) struct TimerRenderKey {
+    pub(in crate::ui) theme: UiTheme,
+    pub(in crate::ui) lang: UiLang,
+    pub(in crate::ui) optical: bool,
+    pub(in crate::ui) studio: bool,
+    pub(in crate::ui) edit_mode: bool,
+    pub(in crate::ui) enabled: bool,
+    pub(in crate::ui) style: i32,
+    pub(in crate::ui) accent_index: usize,
+    pub(in crate::ui) use_square_font: bool,
+    pub(in crate::ui) show_ms: bool,
+    pub(in crate::ui) state: OneVOneState,
+    pub(in crate::ui) survivor: usize,
+    pub(in crate::ui) warn: u8,
+    pub(in crate::ui) score: [i32; 2],
+    pub(in crate::ui) times_bucket: [u64; 2],
+    pub(in crate::ui) player1: String,
+    pub(in crate::ui) player2: String,
+    pub(in crate::ui) pos: (i32, i32, i32),
+    pub(in crate::ui) game: Option<WindowRect>,
+    pub(in crate::ui) desktop: (i32, i32, i32, i32),
+}
+
+#[derive(PartialEq, Eq)]
+pub(in crate::ui) struct DsRenderKey {
+    pub(in crate::ui) theme: UiTheme,
+    pub(in crate::ui) lang: UiLang,
+    pub(in crate::ui) optical: bool,
+    pub(in crate::ui) studio: bool,
+    pub(in crate::ui) enabled: bool,
+    pub(in crate::ui) edit_ds: bool,
+    pub(in crate::ui) use_square_font: bool,
+    pub(in crate::ui) always_show_ds: bool,
+    pub(in crate::ui) ds_style: i32,
+    pub(in crate::ui) ds_position_mode: i32,
+    pub(in crate::ui) pos: (i32, i32, i32),
+    pub(in crate::ui) game: Option<GameViewport>,
+    pub(in crate::ui) desktop: (i32, i32, i32, i32),
+    pub(in crate::ui) hud_scale: i32,
+    pub(in crate::ui) slots: [(bool, bool, bool, u8, u16, u16); 4],
+}
+
+#[derive(PartialEq, Eq)]
 pub(in crate::ui) struct HexRenderKey {
     pub(in crate::ui) theme: UiTheme,
     pub(in crate::ui) lang: UiLang,
@@ -216,6 +259,7 @@ impl ConfigSaver {
             let bg = Arc::clone(&state);
             let bg_io = Arc::clone(&io_lock);
             std::thread::spawn(move || {
+                crate::set_background_thread_priority(true);
                 let (lock, cvar) = &*bg;
                 loop {
                     let cfg = {
@@ -376,6 +420,7 @@ pub struct SharedRuntime {
     pub layout_studio_mode: bool,
     pub crosshair_bounds: (i32, i32, i32, i32),
     pub overlays_dirty: bool,
+    pub(in crate::ui) tp_dirty: bool,
 }
 
 impl SharedRuntime {
@@ -442,6 +487,7 @@ impl SharedRuntime {
             layout_studio_mode: false,
             crosshair_bounds: crosshair_target_bounds(None, 0),
             overlays_dirty: true,
+            tp_dirty: false,
         }
     }
 
@@ -916,6 +962,7 @@ pub(in crate::ui) fn refresh_map_index(shared: &Arc<RwLock<SharedRuntime>>, show
     };
     let shared = Arc::clone(shared);
     std::thread::spawn(move || {
+        crate::set_background_thread_priority(true);
         let result = MapCatalog::fetch_remote_sources();
         // Build the updated MapCatalog (JSON parse + Levenshtein matching + disk cache scan)
         // OUTSIDE `shared` write lock so the UI and engine loop never stall on network refresh!
@@ -982,6 +1029,7 @@ fn map_fetch_queue() -> &'static (Mutex<Vec<MapFetchJob>>, Condvar) {
         let pair = (Mutex::new(Vec::<MapFetchJob>::new()), Condvar::new());
         // Spawn one persistent coalescing worker thread instead of an unbounded OS thread per click.
         std::thread::spawn(|| {
+            crate::set_background_thread_priority(true);
             let (lock, cvar) = map_fetch_queue();
             loop {
                 let job = {
@@ -1069,6 +1117,7 @@ pub(in crate::ui) fn reload_portrait_async(shared: &Arc<RwLock<SharedRuntime>>, 
     let cfg = shared.read_or_recover().cfg.clone();
     let shared = Arc::clone(shared);
     std::thread::spawn(move || {
+        crate::set_background_thread_priority(true);
         let loaded = crate::portrait_assets::load(&root, &cfg);
         if PORTRAIT_REQ_SEQ.load(Ordering::Acquire) != seq {
             return;

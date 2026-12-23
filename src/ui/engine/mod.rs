@@ -81,10 +81,24 @@ pub(super) enum AsyncHudMode {
     FullHud,
 }
 
+pub(super) struct PendingTabJobMeta {
+    pub(super) token: u64,
+    pub(super) revision: TabRevision,
+    pub(super) map_generation: Option<u64>,
+    pub(super) map_ocr_lang_mode: i32,
+    pub(super) press_seq: u64,
+    pub(super) since_press_ms: u64,
+    pub(super) ui_scale_pct: i32,
+    pub(super) vp: GameViewport,
+    pub(super) fallback_bar_crop: bool,
+    pub(super) excluded_bars: Vec<(i32, i32, i32, i32)>,
+}
+
 pub(super) struct TickInput {
     pub(super) dbd_win: Option<WindowRect>,
     pub(super) dbd_fg: bool,
     pub(super) dbd_fg_for_overlays: bool,
+    pub(super) alt_recent: bool,
     pub(super) auto_start_on: bool,
     pub(super) perks_were_hidden: bool,
     pub(super) tab_covering_hud: bool,
@@ -132,6 +146,9 @@ pub(super) struct EngineState {
     pub(super) prev_cross_bounds: (i32, i32, i32, i32),
     pub(super) unfocused_since: Option<Instant>,
     pub(super) post_unfocus_dxgi_verify_at: Option<Instant>,
+    pub(super) dxgi_polls_since_return: u32,
+    pub(super) no_capture_needed_since: Option<Instant>,
+    pub(super) last_optical_status: String,
     pub(super) prev_lmb: bool,
     pub(super) prev_ctrl: bool,
     pub(super) ctrl_down_since: Option<Instant>,
@@ -142,6 +159,8 @@ pub(super) struct EngineState {
     pub(super) last_tab_held: Option<Instant>,
     pub(super) tab_hides_perks: bool,
     pub(super) tab_capture: TabCapture,
+    pub(super) tab_async_token_seq: u64,
+    pub(super) tab_async_meta: Vec<PendingTabJobMeta>,
     pub(super) seen_tab_revision: Option<TabRevision>,
     pub(super) next_view_probe: Instant,
     pub(super) view_probe_stable: u8,
@@ -204,6 +223,8 @@ pub(super) struct EngineState {
     pub(super) last_chase_timer_push: Instant,
     pub(super) last_ds_push: Instant,
     pub(super) last_swf_party_push: Instant,
+    pub(super) last_perf_flush: Instant,
+    wait_timer: push::HighResWaitTimer,
     swf_sync: swf_sync::SwfSyncTracker,
 }
 
@@ -219,13 +240,22 @@ impl EngineState {
     ) -> Self {
         let capturer = ScreenCapturer::new();
         let hud_det = HudGlyphDetector::load(&root.join("assets"));
-        // Pre-warm Bloodweb icon catalog features on startup so the first Bloodweb scan starts instantly!
+        // Pre-warm Bloodweb icon catalog features at startup ONLY when Bloodweb preview is
+        // already enabled in user settings (otherwise deferred until Bloodweb opens/starts).
         {
-            let (role, ch) = {
+            let (prewarm_bw, role, ch, diag_on) = {
                 let s = shared.read_or_recover();
-                (s.cfg.bw_role.clone(), s.cfg.bw_character.clone())
+                (
+                    s.cfg.bw_preview_enabled,
+                    s.cfg.bw_role.clone(),
+                    s.cfg.bw_character.clone(),
+                    s.cfg.diag_log_enabled,
+                )
             };
-            bw_catalog.prewarm_features(role, ch);
+            crate::perf_diag::sync_enabled(diag_on);
+            if prewarm_bw {
+                bw_catalog.prewarm_features(role, ch);
+            }
         }
         // Run WinRT OCR on a dedicated worker thread so OCR NEVER blocks the 16ms hotkey/timer/Tab loop!
         let ocr_tx = spawn_ocr_worker(shared.clone(), egui_ctx.clone());
@@ -268,6 +298,9 @@ impl EngineState {
             prev_cross_bounds: (0, 0, 0, 0),
             unfocused_since: None,
             post_unfocus_dxgi_verify_at: None,
+            dxgi_polls_since_return: 0,
+            no_capture_needed_since: None,
+            last_optical_status: String::new(),
             prev_lmb: false,
             prev_ctrl: false,
             ctrl_down_since: None,
@@ -278,6 +311,8 @@ impl EngineState {
             last_tab_held: None,
             tab_hides_perks: false,
             tab_capture: TabCapture::default(),
+            tab_async_token_seq: 0,
+            tab_async_meta: Vec::with_capacity(2),
             seen_tab_revision: None,
             next_view_probe: now,
             view_probe_stable: 0,
@@ -332,6 +367,8 @@ impl EngineState {
             last_chase_timer_push: past,
             last_ds_push: past,
             last_swf_party_push: past,
+            last_perf_flush: now,
+            wait_timer: push::HighResWaitTimer::new(),
             swf_sync: swf_sync::SwfSyncTracker::default(),
         }
     }

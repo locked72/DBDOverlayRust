@@ -29,6 +29,22 @@ use windows::Win32::Graphics::Gdi::{
 use super::primary_screen_size;
 use super::{Frame, WindowRect};
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn QueryPerformanceCounter(lpPerformanceCount: *mut i64) -> i32;
+}
+
+/// Current Windows high-resolution QPC tick (same clock domain as
+/// `DXGI_OUTDUPL_FRAME_INFO::LastPresentTime` for exact post-Tab freshness verification).
+#[inline]
+pub fn query_qpc() -> i64 {
+    let mut counter = 0i64;
+    unsafe {
+        let _ = QueryPerformanceCounter(&mut counter);
+    }
+    counter
+}
+
 fn contains_rect(outer: RECT, inner: RECT) -> bool {
     inner.left >= outer.left && inner.top >= outer.top
         && inner.right <= outer.right && inner.bottom <= outer.bottom
@@ -99,18 +115,39 @@ pub enum AsyncHudReadback {
     None,
 }
 
+#[derive(Clone, Copy)]
+struct PendingTabAsync {
+    roi: (u32, u32, u32, u32),
+    desktop: RECT,
+    fmt: DXGI_FORMAT,
+    captured_at: Instant,
+    seq: u64,
+    token: u64,
+}
+
+pub enum AsyncTabReadback {
+    Ready { frame: Frame, token: u64 },
+    Pending,
+    None,
+}
+
 /// DXGI Desktop Duplication capturer (works in DX12 Fullscreen & Borderless Fullscreen)
 /// with seamless GDI BitBlt fallback, self-healing timeout watchdog, unified zero-stall async
-/// staging batch for periodic HUD/Pablo/Hex/Endgame/Map polling, and zero-VirtualAlloc BGRA pooling.
+/// staging batch for periodic HUD/Pablo/Hex/Endgame/Map polling + async Tab ring buffer,
+/// and zero-VirtualAlloc BGRA pooling.
 pub struct ScreenCapturer {
     pub(super) device: Option<ID3D11Device>,
     pub(super) context: Option<ID3D11DeviceContext>,
+    pub(super) device_monitor: Option<HMONITOR>,
     pub(super) dupl: Option<IDXGIOutputDuplication>,
     /// True while we hold ownership of the latest DXGI duplication frame.
     /// Released immediately BEFORE the next `AcquireNextFrame` (Microsoft's recommended pattern)
     /// so Windows DWM tracks dirty rects instead of copying every intermediate game present
     /// into the duplication surface during our 65–105 ms polling gaps.
     pub(super) frame_acquired: bool,
+    /// Remaining 17ms grace acquires on a freshly initialized duplication session so post-Alt+Tab
+    /// recovery does not starve on 1ms/240ms polls before the first desktop present arrives.
+    pub(super) dupl_init_grace_probes: u8,
     /// VRAM-only shadow copy of the latest DXGI desktop present (~0.1ms GPU CopyResource, 0 PCIe).
     pub(super) gpu_shadow: Option<(u32, u32, DXGI_FORMAT, ID3D11Texture2D)>,
     /// Exact timestamp when `gpu_shadow` pixels were captured from a real GPU desktop present.
@@ -137,14 +174,19 @@ pub struct ScreenCapturer {
     /// `[0]=Left HUD/Pablo, [1]=Right Hex, [2]=Bottom-Right Endgame/Lobby, [3]=Bottom-Left Map Intro`.
     pub(super) hud_async_slots: [Option<(u32, u32, u32, ID3D11Texture2D)>; 4],
     hud_async_pending: Option<PendingHudAsync>,
-    /// Reusable BGRA pixel buffers split into full-screen (max 2) and ROI (max 4) buckets so
-    /// ROI slots can never be monotonically promoted into 33 MB 4K full-screen buffers.
+    /// 2-slot non-blocking (`D3D11_MAP_FLAG_DO_NOT_WAIT`) staging ring for Tab scoreboard captures.
+    pub(super) tab_async_slots: [Option<(u32, u32, u32, ID3D11Texture2D)>; 2],
+    tab_async_ring: [Option<PendingTabAsync>; 2],
+    tab_async_next_slot: usize,
+    /// Reusable BGRA pixel buffers split into full-screen (max 4) and ROI (max 10) buckets so
+    /// 4K multi-ROI batches + background workers never trigger `VirtualAlloc` / TLB shootdowns.
     pub(super) full_bgra_pool: Vec<Arc<Vec<u8>>>,
     pub(super) roi_bgra_pool: Vec<Arc<Vec<u8>>>,
     pub(super) last_frame: Option<Frame>,
     pub(super) output: Option<(HMONITOR, RECT)>,
     pub(super) client_needs_gdi: bool,
     pub(super) last_dxgi_retry: Instant,
+    pub(super) dxgi_defer_until: Option<Instant>,
     pub(super) dxgi_init_failures: u32,
     pub(super) dxgi_access_lost_streak: u32,
     pub using_dxgi: bool,
@@ -166,8 +208,10 @@ impl ScreenCapturer {
         Self {
             device: None,
             context: None,
+            device_monitor: None,
             dupl: None,
             frame_acquired: false,
+            dupl_init_grace_probes: 0,
             gpu_shadow: None,
             gpu_shadow_at: None,
             gpu_shadow_verified_at: None,
@@ -186,12 +230,16 @@ impl ScreenCapturer {
             hud_staging_b: None,
             hud_async_slots: Default::default(),
             hud_async_pending: None,
-            full_bgra_pool: Vec::with_capacity(2),
-            roi_bgra_pool: Vec::with_capacity(4),
+            tab_async_slots: Default::default(),
+            tab_async_ring: Default::default(),
+            tab_async_next_slot: 0,
+            full_bgra_pool: Vec::with_capacity(Self::FULL_POOL_CAP),
+            roi_bgra_pool: Vec::with_capacity(Self::ROI_POOL_CAP),
             last_frame: None,
             output: None,
             client_needs_gdi: false,
             last_dxgi_retry: Instant::now() - Duration::from_secs(10),
+            dxgi_defer_until: None,
             dxgi_init_failures: 0,
             dxgi_access_lost_streak: 0,
             using_dxgi: false,
@@ -213,8 +261,12 @@ impl ScreenCapturer {
         Ok(())
     }
 
-    fn clear_dxgi_objects(&mut self) {
+    /// Releases only `IDXGIOutputDuplication` and in-flight frame state while keeping the
+    /// `ID3D11Device`, `ID3D11DeviceContext`, and staging textures alive for fast (~1-3ms)
+    /// `ACCESS_LOST` recovery after Alt+Tab / fullscreen mode switches!
+    fn clear_duplication_only(&mut self) {
         let _ = self.release_acquired_frame();
+        self.dupl_init_grace_probes = 0;
         self.last_frame = None;
         self.gpu_shadow = None;
         self.gpu_shadow_at = None;
@@ -222,26 +274,55 @@ impl ScreenCapturer {
         self.gpu_shadow_seq = 0;
         self.consecutive_timeouts = 0;
         self.bounds_mismatch_streak = 0;
+        self.hud_async_pending = None;
+        self.tab_async_ring = Default::default();
+        self.dupl = None;
+        self.using_dxgi = false;
+    }
+
+    fn clear_dxgi_objects(&mut self) {
+        self.clear_duplication_only();
         self.staging = None;
         self.hud_staging = None;
         self.hud_staging_b = None;
         self.hud_async_slots = Default::default();
-        self.hud_async_pending = None;
-        self.dupl = None;
+        self.tab_async_slots = Default::default();
         self.context = None;
         self.device = None;
+        self.device_monitor = None;
         self.staging_w = 0;
         self.staging_h = 0;
         self.staging_fmt = 0;
-        self.using_dxgi = false;
     }
 
     pub fn reset_dxgi(&mut self) {
         self.clear_dxgi_objects();
         self.dxgi_init_failures = 0;
         self.dxgi_access_lost_streak = 0;
+        self.dxgi_defer_until = None;
         // Allow immediate re-init on the very next capture call (only `handle_dxgi_error` / failed `init_dxgi` sets a backoff).
         self.last_dxgi_retry = Instant::now() - Duration::from_secs(10);
+    }
+
+    pub fn defer_dxgi_init(&mut self, delay: Duration) {
+        self.dxgi_defer_until = Some(Instant::now() + delay);
+    }
+
+    pub fn note_watchdog_reset(&mut self) {
+        self.watchdog_resets = self.watchdog_resets.saturating_add(1);
+    }
+
+    /// True during brief post-Alt+Tab / mode-switch transient DXGI recovery so callers skip
+    /// falling back to all-black GDI `BitBlt` while DXGI is still re-attaching (< ~1.25s).
+    pub fn is_in_transient_dxgi_retry(&self) -> bool {
+        if self.client_needs_gdi || self.dupl.is_some() {
+            return false;
+        }
+        if self.dxgi_defer_until.is_some_and(|until| Instant::now() < until) {
+            return true;
+        }
+        (self.dxgi_init_failures > 0 && self.dxgi_init_failures <= 3)
+            || (self.dxgi_access_lost_streak > 0 && self.dxgi_access_lost_streak <= 2)
     }
 
     pub fn clear_pool(&mut self) {
@@ -289,18 +370,21 @@ impl ScreenCapturer {
         self.dupl.is_some()
     }
 
-    /// Threshold separating ROI strips (<= 4 MiB) from full-screen captures (> 4 MiB).
-    pub(super) const FULL_POOL_THRESHOLD: usize = 4 * 1024 * 1024;
+    /// Threshold separating ROI strips (<= 10 MiB, incl. 4K HUD/Hex/Map strips & 1080p full)
+    /// from large 1440p/4K full-screen captures (> 10 MiB).
+    pub(super) const FULL_POOL_THRESHOLD: usize = 10 * 1024 * 1024;
+    pub(super) const FULL_POOL_CAP: usize = 4;
+    pub(super) const ROI_POOL_CAP: usize = 10;
 
     /// Checkout a recycled BGRA buffer from bucketed pools (0 `VirtualAlloc`/`VirtualFree` syscalls
     /// and 0 cross-core TLB shootdowns during steady-state polling!).
-    /// Full-screen captures (max 2) and ROI strips (max 4) never cross-contaminate each other.
+    /// Full-screen captures (max 4) and ROI strips (max 10) never cross-contaminate each other.
     pub(super) fn checkout_bgra_buf(&mut self, len: usize) -> Arc<Vec<u8>> {
         let is_full = len > Self::FULL_POOL_THRESHOLD;
         let (pool, cap_limit) = if is_full {
-            (&mut self.full_bgra_pool, 2usize)
+            (&mut self.full_bgra_pool, Self::FULL_POOL_CAP)
         } else {
-            (&mut self.roi_bgra_pool, 4usize)
+            (&mut self.roi_bgra_pool, Self::ROI_POOL_CAP)
         };
         let max_cap = len.saturating_mul(2).max(len + 65_536);
         if let Some(idx) = pool.iter().position(|buf| {
@@ -321,9 +405,9 @@ impl ScreenCapturer {
     pub(super) fn checkin_bgra_buf(&mut self, buf: Arc<Vec<u8>>) {
         let is_full = buf.capacity() > Self::FULL_POOL_THRESHOLD;
         let (pool, cap_limit) = if is_full {
-            (&mut self.full_bgra_pool, 2usize)
+            (&mut self.full_bgra_pool, Self::FULL_POOL_CAP)
         } else {
-            (&mut self.roi_bgra_pool, 4usize)
+            (&mut self.roi_bgra_pool, Self::ROI_POOL_CAP)
         };
         if pool.len() < cap_limit {
             pool.push(buf);
@@ -345,12 +429,18 @@ impl ScreenCapturer {
 
     pub(super) fn dxgi_retry_cooldown(&self) -> Duration {
         if self.dxgi_init_failures > 0 {
-            let secs = (2u64 << (self.dxgi_init_failures.saturating_sub(1)).min(3)).min(10);
-            Duration::from_secs(secs)
+            match self.dxgi_init_failures {
+                1 => Duration::from_millis(150),
+                2 => Duration::from_millis(350),
+                3 => Duration::from_millis(750),
+                4 => Duration::from_secs(2),
+                5 => Duration::from_secs(5),
+                _ => Duration::from_secs(10),
+            }
         } else if self.dxgi_access_lost_streak > 0 {
             match self.dxgi_access_lost_streak {
                 1 => Duration::from_millis(150),
-                2 => Duration::from_millis(500),
+                2 => Duration::from_millis(450),
                 _ => Duration::from_secs(2),
             }
         } else {
@@ -359,7 +449,14 @@ impl ScreenCapturer {
     }
 
     pub(super) fn ensure_dxgi(&mut self) {
-        if self.dupl.is_none() && self.last_dxgi_retry.elapsed() >= self.dxgi_retry_cooldown() {
+        if self.dupl.is_some() {
+            return;
+        }
+        if self.dxgi_defer_until.is_some_and(|until| Instant::now() < until) {
+            return;
+        }
+        self.dxgi_defer_until = None;
+        if self.last_dxgi_retry.elapsed() >= self.dxgi_retry_cooldown() {
             self.last_dxgi_retry = Instant::now();
             if self.init_dxgi().is_err() {
                 self.dxgi_init_failures = self.dxgi_init_failures.saturating_add(1);
@@ -369,21 +466,55 @@ impl ScreenCapturer {
     }
 
     fn handle_dxgi_error(&mut self, code: windows::core::HRESULT) {
-        self.clear_dxgi_objects();
         if code == DXGI_ERROR_ACCESS_LOST {
+            // Keep `ID3D11Device` + staging textures alive on `ACCESS_LOST` so Alt+Tab /
+            // fullscreen transitions re-attach duplication in ~1-3ms without full device rebuild!
+            self.clear_duplication_only();
             self.output = None;
             self.dxgi_init_failures = 0;
             self.dxgi_access_lost_streak = self.dxgi_access_lost_streak.saturating_add(1);
         } else {
+            self.clear_dxgi_objects();
             self.dxgi_init_failures = self.dxgi_init_failures.saturating_add(1);
         }
         self.last_dxgi_retry = Instant::now();
     }
 
+    unsafe fn create_duplication_for_output(
+        &self,
+        device: &ID3D11Device,
+        output: &windows::Win32::Graphics::Dxgi::IDXGIOutput,
+    ) -> Result<IDXGIOutputDuplication, windows::core::Error> {
+        // Prefer IDXGIOutput5::DuplicateOutput1 requesting BGRA8 explicitly so Windows HDR /
+        // 10-bit pipelines deliver clean 8-bit SDR BGRA. On odd repeated watchdog recovery attempts
+        // (`watchdog_resets >= 2 && odd`), alternate to legacy `IDXGIOutput1::DuplicateOutput`
+        // to escape GPU-driver bugs where `DuplicateOutput1` silently wedges after DX12 Alt-Tab!
+        let prefer_legacy = self.watchdog_resets >= 2 && (self.watchdog_resets % 2 == 1);
+        if !prefer_legacy {
+            if let Ok(output5) = output.cast::<IDXGIOutput5>() {
+                let formats = [
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                    DXGI_FORMAT_R10G10B10A2_UNORM,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT,
+                ];
+                match output5.DuplicateOutput1(device, 0, &formats) {
+                    Ok(d) => return Ok(d),
+                    Err(_) => {
+                        let output1: IDXGIOutput1 = output.cast()?;
+                        return output1.DuplicateOutput(device);
+                    }
+                }
+            }
+        }
+        let output1: IDXGIOutput1 = output.cast()?;
+        output1.DuplicateOutput(device)
+    }
+
     fn init_dxgi(&mut self) -> Result<(), windows::core::Error> {
         // Never wipe `last_dxgi_retry` or failure streaks here: if init fails (e.g. rotated monitor,
         // hybrid GPU, UAC/RDP), `ensure_dxgi` must honor escalating cooldowns instead of thrashing at 60 Hz!
-        self.clear_dxgi_objects();
+        self.clear_duplication_only();
         unsafe {
             let (monitor, _) = self.output.ok_or(windows::Win32::Foundation::E_FAIL)?;
             let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
@@ -407,6 +538,30 @@ impl ScreenCapturer {
                 }
             }
             let (adapter, output) = selected.ok_or(windows::Win32::Foundation::E_FAIL)?;
+
+            // Fast path: reuse healthy `ID3D11Device` + staging textures on same-monitor `ACCESS_LOST`
+            // (cuts Alt+Tab DXGI reattach from ~20-40ms to ~1-3ms!).
+            let can_reuse_device = self.device_monitor == Some(monitor)
+                && self.context.is_some()
+                && self
+                    .device
+                    .as_ref()
+                    .is_some_and(|d| d.GetDeviceRemovedReason().is_ok());
+            if can_reuse_device {
+                if let Some(existing_dev) = self.device.as_ref() {
+                    if let Ok(dupl) = self.create_duplication_for_output(existing_dev, &output) {
+                        self.dupl = Some(dupl);
+                        self.dupl_init_grace_probes = 3;
+                        self.dxgi_init_failures = 0;
+                        self.dxgi_access_lost_streak = 0;
+                        self.using_dxgi = true;
+                        return Ok(());
+                    }
+                }
+            }
+
+            // Full device rebuild fallback (first startup, monitor switch, or TDR device removal).
+            self.clear_dxgi_objects();
             let adapter: IDXGIAdapter = adapter.cast()?;
             let mut device = None;
             let mut context = None;
@@ -432,38 +587,12 @@ impl ScreenCapturer {
                 }
             }
 
-            // Prefer IDXGIOutput5::DuplicateOutput1 requesting BGRA8 explicitly so Windows HDR /
-            // 10-bit pipelines deliver clean 8-bit SDR BGRA. On odd repeated watchdog recovery attempts
-            // (`watchdog_resets >= 2 && odd`), alternate to legacy `IDXGIOutput1::DuplicateOutput`
-            // to escape GPU-driver bugs where `DuplicateOutput1` silently wedges after DX12 Alt-Tab!
-            let prefer_legacy = self.watchdog_resets >= 2 && (self.watchdog_resets % 2 == 1);
-            let dupl = if !prefer_legacy {
-                if let Ok(output5) = output.cast::<IDXGIOutput5>() {
-                    let formats = [
-                        DXGI_FORMAT_B8G8R8A8_UNORM,
-                        DXGI_FORMAT_R8G8B8A8_UNORM,
-                        DXGI_FORMAT_R10G10B10A2_UNORM,
-                        DXGI_FORMAT_R16G16B16A16_FLOAT,
-                    ];
-                    match output5.DuplicateOutput1(&device, 0, &formats) {
-                        Ok(d) => d,
-                        Err(_) => {
-                            let output1: IDXGIOutput1 = output.cast()?;
-                            output1.DuplicateOutput(&device)?
-                        }
-                    }
-                } else {
-                    let output1: IDXGIOutput1 = output.cast()?;
-                    output1.DuplicateOutput(&device)?
-                }
-            } else {
-                let output1: IDXGIOutput1 = output.cast()?;
-                output1.DuplicateOutput(&device)?
-            };
-
+            let dupl = self.create_duplication_for_output(&device, &output)?;
             self.device = Some(device);
             self.context = Some(context);
+            self.device_monitor = Some(monitor);
             self.dupl = Some(dupl);
+            self.dupl_init_grace_probes = 3;
             self.dxgi_init_failures = 0;
             self.dxgi_access_lost_streak = 0;
             self.using_dxgi = true;
@@ -486,9 +615,14 @@ impl ScreenCapturer {
         let region = RECT { left: x, top: y, right: x.saturating_add(w), bottom: y.saturating_add(h) };
         let output = monitor_for_rect(region)?;
         if self.output != Some(output) {
-            self.reset_dxgi();
+            // Only reset DXGI when switching between two concrete monitors/bounds.
+            // When `self.output` is `None` (after `ACCESS_LOST` or `reset_dxgi_and_output` +
+            // `defer_dxgi_init`), preserve the kept `ID3D11Device`, retry cooldown, and deferral!
+            if self.output.is_some() {
+                self.reset_dxgi();
+                self.last_dxgi_retry = Instant::now() - Duration::from_secs(3);
+            }
             self.output = Some(output);
-            self.last_dxgi_retry = Instant::now() - Duration::from_secs(3);
         }
         Some(output.1)
     }
@@ -792,6 +926,58 @@ impl ScreenCapturer {
         }
         if self.dupl.is_some() {
             let roi = ((x - bounds.left) as u32, (y - bounds.top) as u32, w as u32, h as u32);
+            // Non-blocking tight-ROI fast path (`timeout_ms == 0`, e.g. Bloodweb reactive hold):
+            // copy the tight ROI directly from `&tex` into `hud_staging` without a full-desktop
+            // `CopyResource` into `gpu_shadow`!
+            if timeout_ms == 0 {
+                match unsafe { self.acquire_dxgi_texture_with_info(0) } {
+                    Ok(Ok((tex, _info))) => unsafe {
+                        let now = Instant::now();
+                        self.last_live_present_at = Some(now);
+                        self.consecutive_timeouts = 0;
+                        self.watchdog_resets = 0;
+                        self.dupl_init_grace_probes = 0;
+                        self.present_seq = self.present_seq.wrapping_add(1).max(1);
+                        self.last_frame = None;
+                        self.gpu_shadow_verified_at = None;
+                        let mut desc = D3D11_TEXTURE2D_DESC::default();
+                        tex.GetDesc(&mut desc);
+                        let res = self.readback_texture_region(
+                            &tex,
+                            desc,
+                            Some(roi),
+                            bounds,
+                            now,
+                            self.present_seq,
+                        );
+                        drop(tex);
+                        match res {
+                            Ok(f) => return f,
+                            Err(code) => {
+                                self.handle_dxgi_error(code);
+                                return Frame::empty();
+                            }
+                        }
+                    },
+                    Ok(Err(AcquireOutcome::NoChangeTimeout)) => {
+                        let shadow_ok = self.shadow_matches_latest_present()
+                            && min_fresh_after
+                                .is_some_and(|after| self.gpu_shadow_at.is_some_and(|at| at >= after));
+                        if shadow_ok {
+                            match self.readback_shadow_region(Some(roi), true) {
+                                Ok(f) => return f,
+                                Err(code) => self.handle_dxgi_error(code),
+                            }
+                        }
+                        return Frame::empty();
+                    }
+                    Ok(Err(AcquireOutcome::Exhausted | AcquireOutcome::NewFrame)) => return Frame::empty(),
+                    Err(code) => {
+                        self.handle_dxgi_error(code);
+                        return Frame::empty();
+                    }
+                }
+            }
             match self.acquire_into_gpu_shadow(timeout_ms) {
                 Ok(AcquireOutcome::NewFrame) => match self.readback_shadow_region(Some(roi), true) {
                     Ok(f) => return f,
@@ -841,6 +1027,242 @@ impl ScreenCapturer {
         self.hud_async_pending = None;
     }
 
+    pub fn has_tab_async_pending(&self) -> bool {
+        self.tab_async_ring.iter().any(Option::is_some)
+    }
+
+    pub fn clear_tab_async_pending(&mut self) {
+        self.tab_async_ring = Default::default();
+    }
+
+    /// Non-blocking (`0 ms` acquire + direct `&tex` `CopySubresourceRegion` + `DO_NOT_WAIT` 2-slot
+    /// staging ring) Tab scoreboard capture phase 1:
+    /// eliminates two 16ms `AcquireNextFrame` waits, eliminates the full-desktop `gpu_shadow`
+    /// copy, rejects pre-Tab frames via exact `DXGI_OUTDUPL_FRAME_INFO::LastPresentTime` QPC,
+    /// and never stalls the engine/hotkey thread!
+    pub fn enqueue_tab_async(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        min_present_qpc: Option<i64>,
+        token: u64,
+    ) -> AsyncEnqueueResult {
+        let t0 = crate::perf_diag::start();
+        if w <= 0 || h <= 0 || self.client_needs_gdi {
+            return AsyncEnqueueResult::FallbackGdi;
+        }
+        let Some(bounds) = self.output_for(x, y, w, h) else {
+            return AsyncEnqueueResult::FallbackGdi;
+        };
+        self.ensure_dxgi();
+        if self.dupl.is_none() {
+            return if self.is_in_transient_dxgi_retry() {
+                AsyncEnqueueResult::NoNewFrame
+            } else {
+                AsyncEnqueueResult::FallbackGdi
+            };
+        }
+        let free_slot = (0..2)
+            .map(|offset| (self.tab_async_next_slot + offset) % 2)
+            .find(|&idx| self.tab_async_ring[idx].is_none());
+        let Some(slot) = free_slot else {
+            return AsyncEnqueueResult::NoNewFrame;
+        };
+        let roi = (
+            (x - bounds.left) as u32,
+            (y - bounds.top) as u32,
+            w as u32,
+            h as u32,
+        );
+        // Zero-timeout acquire so Tab polling NEVER blocks the engine/hotkey thread!
+        let acquired = unsafe { self.acquire_dxgi_texture_with_info(0) };
+        match acquired {
+            Ok(Ok((tex, info))) => unsafe {
+                let missing = windows::Win32::Foundation::E_FAIL;
+                let now = Instant::now();
+                self.last_live_present_at = Some(now);
+                self.consecutive_timeouts = 0;
+                self.watchdog_resets = 0;
+                self.dupl_init_grace_probes = 0;
+
+                // Reject a pre-Tab GPU present whose QPC timestamp strictly predates `VK_TAB` press!
+                if let Some(min_qpc) = min_present_qpc {
+                    if info.LastPresentTime > 0 && info.LastPresentTime < min_qpc {
+                        drop(tex);
+                        crate::perf_diag::record(crate::perf_diag::PerfMetric::TabCapture, t0);
+                        return AsyncEnqueueResult::NoNewFrame;
+                    }
+                }
+
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                tex.GetDesc(&mut desc);
+                if roi.2 == 0
+                    || roi.3 == 0
+                    || roi.0.saturating_add(roi.2) > desc.Width
+                    || roi.1.saturating_add(roi.3) > desc.Height
+                {
+                    drop(tex);
+                    self.bounds_mismatch_streak = self.bounds_mismatch_streak.saturating_add(1);
+                    if self.bounds_mismatch_streak >= 3 {
+                        self.handle_dxgi_error(DXGI_ERROR_ACCESS_LOST);
+                    }
+                    return AsyncEnqueueResult::NoNewFrame;
+                }
+                self.bounds_mismatch_streak = 0;
+
+                let res = (|| -> Result<(), windows::core::HRESULT> {
+                    let dev = self.device.as_ref().ok_or(missing)?.clone();
+                    let stg = Self::ensure_staging_slot(
+                        &dev,
+                        &mut self.tab_async_slots[slot],
+                        desc,
+                        roi.2,
+                        roi.3,
+                        desc.Width,
+                        desc.Height,
+                    )?;
+                    let ctx = self.context.as_ref().ok_or(missing)?;
+                    if roi.0 == 0 && roi.1 == 0 && roi.2 == desc.Width && roi.3 == desc.Height
+                        && self.tab_async_slots[slot]
+                            .as_ref()
+                            .is_some_and(|(sw, sh, _, _)| *sw == desc.Width && *sh == desc.Height)
+                    {
+                        ctx.CopyResource(&stg, &tex);
+                    } else {
+                        let b = D3D11_BOX {
+                            left: roi.0,
+                            top: roi.1,
+                            front: 0,
+                            right: roi.0 + roi.2,
+                            bottom: roi.1 + roi.3,
+                            back: 1,
+                        };
+                        ctx.CopySubresourceRegion(&stg, 0, 0, 0, 0, &tex, 0, Some(&b));
+                    }
+                    ctx.Flush();
+                    Ok(())
+                })();
+                drop(tex);
+                if let Err(code) = res {
+                    self.handle_dxgi_error(code);
+                    return AsyncEnqueueResult::NoNewFrame;
+                }
+
+                self.present_seq = self.present_seq.wrapping_add(1).max(1);
+                self.last_frame = None;
+                self.gpu_shadow_verified_at = None;
+                self.tab_async_ring[slot] = Some(PendingTabAsync {
+                    roi,
+                    desktop: bounds,
+                    fmt: desc.Format,
+                    captured_at: now,
+                    seq: self.present_seq,
+                    token,
+                });
+                self.tab_async_next_slot = (slot + 1) % 2;
+                crate::perf_diag::record(crate::perf_diag::PerfMetric::TabCapture, t0);
+                AsyncEnqueueResult::Enqueued
+            },
+            Ok(Err(_)) => {
+                crate::perf_diag::record(crate::perf_diag::PerfMetric::TabCapture, t0);
+                AsyncEnqueueResult::NoNewFrame
+            }
+            Err(code) => {
+                self.handle_dxgi_error(code);
+                crate::perf_diag::record(crate::perf_diag::PerfMetric::TabCapture, t0);
+                AsyncEnqueueResult::NoNewFrame
+            }
+        }
+    }
+
+    /// Non-blocking Tab capture phase 2: maps the oldest pending Tab staging slot with
+    /// `D3D11_MAP_FLAG_DO_NOT_WAIT` (0 ms GPU stall on the hotkey/engine thread!).
+    pub fn try_read_tab_async(&mut self) -> AsyncTabReadback {
+        // Expire stale ring entries (>320ms) and pick the oldest pending slot first.
+        let mut order: Vec<(usize, Instant)> = Vec::with_capacity(2);
+        for slot in 0..2 {
+            if let Some(p) = self.tab_async_ring[slot] {
+                if p.captured_at.elapsed() > Duration::from_millis(320) {
+                    self.tab_async_ring[slot] = None;
+                } else {
+                    order.push((slot, p.captured_at));
+                }
+            }
+        }
+        if order.is_empty() {
+            return AsyncTabReadback::None;
+        }
+        order.sort_by_key(|&(_, at)| at);
+        let Some(ctx) = self.context.clone() else {
+            self.tab_async_ring = Default::default();
+            return AsyncTabReadback::None;
+        };
+        let mut any_pending = false;
+        for (slot, _) in order {
+            let Some(pending) = self.tab_async_ring[slot] else {
+                continue;
+            };
+            let Some(stg) = self.tab_async_slots[slot].as_ref().map(|t| t.3.clone()) else {
+                self.tab_async_ring[slot] = None;
+                continue;
+            };
+            let t0 = crate::perf_diag::start();
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                match ctx.Map(
+                    &stg,
+                    0,
+                    D3D11_MAP_READ,
+                    D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                    Some(&mut mapped),
+                ) {
+                    Ok(()) => {
+                        let res = self.unpack_mapped_surface(
+                            &mapped,
+                            pending.fmt,
+                            pending.roi.2,
+                            pending.roi.3,
+                            pending.desktop.left + pending.roi.0 as i32,
+                            pending.desktop.top + pending.roi.1 as i32,
+                            pending.captured_at,
+                            pending.seq,
+                        );
+                        ctx.Unmap(&stg, 0);
+                        self.tab_async_ring[slot] = None;
+                        crate::perf_diag::record(crate::perf_diag::PerfMetric::TabCapture, t0);
+                        match res {
+                            Ok(frame) => {
+                                return AsyncTabReadback::Ready {
+                                    frame,
+                                    token: pending.token,
+                                };
+                            }
+                            Err(code) => {
+                                self.handle_dxgi_error(code);
+                                return AsyncTabReadback::None;
+                            }
+                        }
+                    }
+                    Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => {
+                        any_pending = true;
+                    }
+                    Err(e) => {
+                        self.tab_async_ring[slot] = None;
+                        self.handle_dxgi_error(e.code());
+                        return AsyncTabReadback::None;
+                    }
+                }
+            }
+        }
+        if any_pending {
+            AsyncTabReadback::Pending
+        } else {
+            AsyncTabReadback::None
+        }
+    }
+
     /// Unified non-blocking periodic capture phase 1 (65–105ms Pablo, 4 Hz HUD, Hex, Endgame, Map Intro):
     /// releases the previously held DXGI frame just before acquiring ONE new desktop present (per
     /// Microsoft's `IDXGIOutputDuplication::ReleaseFrame` guidance so DWM only tracks dirty rects
@@ -854,6 +1276,7 @@ impl ScreenCapturer {
         end_roi: Option<(i32, i32, i32, i32)>,
         map_roi: Option<(i32, i32, i32, i32)>,
     ) -> AsyncEnqueueResult {
+        let t0 = crate::perf_diag::start();
         let reqs = [Some(left), right, end_roi, map_roi];
         if self.client_needs_gdi || reqs.iter().flatten().any(|r| r.2 <= 0 || r.3 <= 0) {
             return AsyncEnqueueResult::FallbackGdi;
@@ -873,7 +1296,11 @@ impl ScreenCapturer {
         };
         self.ensure_dxgi();
         if self.dupl.is_none() {
-            return AsyncEnqueueResult::FallbackGdi;
+            return if self.is_in_transient_dxgi_retry() {
+                AsyncEnqueueResult::NoNewFrame
+            } else {
+                AsyncEnqueueResult::FallbackGdi
+            };
         }
         let mut rois: [Option<(u32, u32, u32, u32)>; 4] = [None; 4];
         for (i, req) in reqs.into_iter().enumerate() {
@@ -886,26 +1313,26 @@ impl ScreenCapturer {
                 ));
             }
         }
-        // When releasing a deferred DXGI frame or polling active gameplay, allow up to 17 ms
-        // (covers both 120+ FPS and 60 FPS = 16.67 ms frames) so DWM delivers the accumulated
-        // surface and we immediately re-acquire `frame_acquired = true` instead of timing out into
-        // an unowned retry gap. Static screens (`>250ms` since last present) drop immediately to 1 ms!
+        // When releasing a deferred DXGI frame, polling active gameplay, or catching the first
+        // live present after a fresh init/Alt+Tab reset, allow up to 17 ms (covers both 120+ FPS
+        // and 60 FPS = 16.67 ms frames). Static screens (>250ms idle) drop to 1 ms!
         let recent_present = self
             .last_live_present_at
             .is_some_and(|at| at.elapsed() < Duration::from_millis(250));
-        let timeout_ms = if self.frame_acquired || recent_present {
+        let timeout_ms = if self.frame_acquired || recent_present || self.dupl_init_grace_probes > 0 {
             17
         } else {
             1
         };
-        let acquired = unsafe { self.acquire_dxgi_texture(timeout_ms) };
+        let acquired = unsafe { self.acquire_dxgi_texture_with_info(timeout_ms) };
         match acquired {
-            Ok(Ok(tex)) => unsafe {
+            Ok(Ok((tex, _info))) => unsafe {
                 let missing = windows::Win32::Foundation::E_FAIL;
                 let now = Instant::now();
                 self.last_live_present_at = Some(now);
                 self.consecutive_timeouts = 0;
                 self.watchdog_resets = 0;
+                self.dupl_init_grace_probes = 0;
 
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 tex.GetDesc(&mut desc);
@@ -977,14 +1404,18 @@ impl ScreenCapturer {
                     captured_at: now,
                     seq: self.present_seq,
                 });
+                crate::perf_diag::record(crate::perf_diag::PerfMetric::Capture, t0);
                 AsyncEnqueueResult::Enqueued
             },
             Ok(Err(_)) => {
+                self.dupl_init_grace_probes = self.dupl_init_grace_probes.saturating_sub(1);
                 let _ = self.maybe_recover_wedged_dxgi();
+                crate::perf_diag::record(crate::perf_diag::PerfMetric::Capture, t0);
                 AsyncEnqueueResult::NoNewFrame
             }
             Err(code) => {
                 self.handle_dxgi_error(code);
+                crate::perf_diag::record(crate::perf_diag::PerfMetric::Capture, t0);
                 AsyncEnqueueResult::NoNewFrame
             }
         }
@@ -996,6 +1427,7 @@ impl ScreenCapturer {
         let Some(pending) = self.hud_async_pending else {
             return AsyncHudReadback::None;
         };
+        let t0 = crate::perf_diag::start();
         if pending.captured_at.elapsed() > Duration::from_millis(260) {
             self.hud_async_pending = None;
             return AsyncHudReadback::None;
@@ -1072,6 +1504,7 @@ impl ScreenCapturer {
         let Some(left) = frames[0].take() else {
             return AsyncHudReadback::None;
         };
+        crate::perf_diag::record(crate::perf_diag::PerfMetric::Capture, t0);
         AsyncHudReadback::Ready(Box::new(AsyncHudBatch {
             left,
             right: frames[1].take(),
@@ -1242,11 +1675,11 @@ impl ScreenCapturer {
 
     /// Releases any previously held DXGI frame just before acquiring the next desktop present,
     /// draining pointer-only gaming-mouse updates (`LastPresentTime == 0 && AccumulatedFrames == 0`)
-    /// up to the time budget without dropping frames. Returns with `self.frame_acquired = true` on `Ok(Ok(tex))`.
-    unsafe fn acquire_dxgi_texture(
+    /// up to the time budget without dropping frames. Returns `(tex, info)` with `self.frame_acquired = true`.
+    unsafe fn acquire_dxgi_texture_with_info(
         &mut self,
         timeout_ms: u32,
-    ) -> Result<Result<ID3D11Texture2D, AcquireOutcome>, windows::core::HRESULT> {
+    ) -> Result<Result<(ID3D11Texture2D, DXGI_OUTDUPL_FRAME_INFO), AcquireOutcome>, windows::core::HRESULT> {
         let missing = windows::Win32::Foundation::E_FAIL;
         if self.dupl.is_none() {
             return Err(missing);
@@ -1258,6 +1691,7 @@ impl ScreenCapturer {
         // cleanly without premature exhaustion even on 0ms non-blocking polls!
         let max_tries = if timeout_ms == 0 { 64 } else { 256 };
         let mut resource = None;
+        let mut last_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut got_frame = false;
         for attempt in 0..max_tries {
             let rem_ms = if timeout_ms == 0 {
@@ -1280,11 +1714,13 @@ impl ScreenCapturer {
                 }
                 Err(e) => {
                     if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
-                        if timeout_ms > 0 {
+                        // Only count full-frame timeouts (`>= 8ms`) toward wedged-session watchdog
+                        // so 1ms static-screen idle probes never trigger false 4s watchdog resets!
+                        if timeout_ms >= 8 {
                             self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
-                            if self.shadow_matches_latest_present() {
-                                self.gpu_shadow_verified_at = Some(Instant::now());
-                            }
+                        }
+                        if timeout_ms > 0 && self.shadow_matches_latest_present() {
+                            self.gpu_shadow_verified_at = Some(Instant::now());
                         }
                         return Ok(Err(AcquireOutcome::NoChangeTimeout));
                     }
@@ -1300,7 +1736,7 @@ impl ScreenCapturer {
                 if hit_budget {
                     // Retain `self.frame_acquired = true` instead of releasing right before a
                     // retry sleep so Windows DWM stays in dirty-rect-only mode until the next poll!
-                    if timeout_ms > 0 {
+                    if timeout_ms >= 8 {
                         self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
                     }
                     return Ok(Err(AcquireOutcome::Exhausted));
@@ -1309,11 +1745,12 @@ impl ScreenCapturer {
                 self.frame_acquired = false;
                 continue;
             }
+            last_info = info;
             got_frame = true;
             break;
         }
         if !got_frame {
-            if timeout_ms > 0 {
+            if timeout_ms >= 8 {
                 self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
             }
             return Ok(Err(AcquireOutcome::Exhausted));
@@ -1330,7 +1767,17 @@ impl ScreenCapturer {
                 return Err(code);
             }
         };
-        Ok(Ok(tex))
+        Ok(Ok((tex, last_info)))
+    }
+
+    unsafe fn acquire_dxgi_texture(
+        &mut self,
+        timeout_ms: u32,
+    ) -> Result<Result<ID3D11Texture2D, AcquireOutcome>, windows::core::HRESULT> {
+        match self.acquire_dxgi_texture_with_info(timeout_ms)? {
+            Ok((tex, _)) => Ok(Ok(tex)),
+            Err(outcome) => Ok(Err(outcome)),
+        }
     }
 
     /// Acquires the next DXGI desktop present and copies it VRAM-to-VRAM into `self.gpu_shadow`,
@@ -1371,6 +1818,7 @@ impl ScreenCapturer {
                 self.last_live_present_at = Some(now);
                 self.consecutive_timeouts = 0;
                 self.watchdog_resets = 0;
+                self.dupl_init_grace_probes = 0;
                 self.present_seq = self.present_seq.wrapping_add(1).max(1);
                 self.gpu_shadow_seq = self.present_seq;
                 self.last_frame = None;
@@ -1641,18 +2089,21 @@ impl ScreenCapturer {
                     Err(windows::Win32::Foundation::E_FAIL)
                 } else {
                     if out_vec.capacity() < needed {
-                        out_vec.reserve(needed - out_vec.len());
+                        out_vec.reserve(needed);
                     }
+                    let dst_base = out_vec.as_mut_ptr();
                     if pitch == row_bytes {
-                        out_vec.extend_from_slice(std::slice::from_raw_parts(src_base, needed));
+                        std::ptr::copy_nonoverlapping(src_base, dst_base, needed);
                     } else {
                         for row in 0..h {
-                            out_vec.extend_from_slice(std::slice::from_raw_parts(
+                            std::ptr::copy_nonoverlapping(
                                 src_base.add(row * pitch),
+                                dst_base.add(row * row_bytes),
                                 row_bytes,
-                            ));
+                            );
                         }
                     }
+                    out_vec.set_len(needed);
                     Ok(())
                 }
             }
@@ -1661,17 +2112,21 @@ impl ScreenCapturer {
                 if pitch < row_bytes {
                     Err(windows::Win32::Foundation::E_FAIL)
                 } else {
-                    out_vec.resize(needed, 0);
+                    if out_vec.capacity() < needed {
+                        out_vec.reserve(needed);
+                    }
+                    let spare = &mut out_vec.spare_capacity_mut()[..needed];
                     for row in 0..h {
                         let srow = std::slice::from_raw_parts(src_base.add(row * pitch), row_bytes);
-                        let drow = &mut out_vec[row * row_bytes..(row + 1) * row_bytes];
+                        let drow = &mut spare[row * row_bytes..(row + 1) * row_bytes];
                         for (s, d) in srow.chunks_exact(4).zip(drow.chunks_exact_mut(4)) {
-                            d[0] = s[2];
-                            d[1] = s[1];
-                            d[2] = s[0];
-                            d[3] = 255;
+                            d[0].write(s[2]);
+                            d[1].write(s[1]);
+                            d[2].write(s[0]);
+                            d[3].write(255);
                         }
                     }
+                    out_vec.set_len(needed);
                     Ok(())
                 }
             }
@@ -1680,21 +2135,25 @@ impl ScreenCapturer {
                 if pitch < row_bytes {
                     Err(windows::Win32::Foundation::E_FAIL)
                 } else {
-                    out_vec.resize(needed, 0);
+                    if out_vec.capacity() < needed {
+                        out_vec.reserve(needed);
+                    }
+                    let spare = &mut out_vec.spare_capacity_mut()[..needed];
                     for row in 0..h {
                         let srow = std::slice::from_raw_parts(src_base.add(row * pitch), row_bytes);
-                        let drow = &mut out_vec[row * row_bytes..(row + 1) * row_bytes];
+                        let drow = &mut spare[row * row_bytes..(row + 1) * row_bytes];
                         for (s, d) in srow.chunks_exact(4).zip(drow.chunks_exact_mut(4)) {
                             let v = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
                             let r10 = v & 0x3FF;
                             let g10 = (v >> 10) & 0x3FF;
                             let b10 = (v >> 20) & 0x3FF;
-                            d[0] = ((b10 * 255 + 511) / 1023) as u8;
-                            d[1] = ((g10 * 255 + 511) / 1023) as u8;
-                            d[2] = ((r10 * 255 + 511) / 1023) as u8;
-                            d[3] = 255;
+                            d[0].write(((b10 * 255 + 511) / 1023) as u8);
+                            d[1].write(((g10 * 255 + 511) / 1023) as u8);
+                            d[2].write(((r10 * 255 + 511) / 1023) as u8);
+                            d[3].write(255);
                         }
                     }
+                    out_vec.set_len(needed);
                     Ok(())
                 }
             }
@@ -1704,17 +2163,22 @@ impl ScreenCapturer {
                     Err(windows::Win32::Foundation::E_FAIL)
                 } else {
                     let lut = f16_to_srgb_lut();
-                    out_vec.resize(needed, 0);
+                    if out_vec.capacity() < needed {
+                        out_vec.reserve(needed);
+                    }
+                    let dst_row_bytes = w * 4;
+                    let spare = &mut out_vec.spare_capacity_mut()[..needed];
                     for row in 0..h {
                         let srow = std::slice::from_raw_parts(src_base.add(row * pitch), src_row_bytes);
-                        let drow = &mut out_vec[row * w * 4..(row + 1) * w * 4];
+                        let drow = &mut spare[row * dst_row_bytes..(row + 1) * dst_row_bytes];
                         for (s, d) in srow.chunks_exact(8).zip(drow.chunks_exact_mut(4)) {
-                            d[0] = lut[u16::from_le_bytes([s[4], s[5]]) as usize];
-                            d[1] = lut[u16::from_le_bytes([s[2], s[3]]) as usize];
-                            d[2] = lut[u16::from_le_bytes([s[0], s[1]]) as usize];
-                            d[3] = 255;
+                            d[0].write(lut[u16::from_le_bytes([s[4], s[5]]) as usize]);
+                            d[1].write(lut[u16::from_le_bytes([s[2], s[3]]) as usize]);
+                            d[2].write(lut[u16::from_le_bytes([s[0], s[1]]) as usize]);
+                            d[3].write(255);
                         }
                     }
+                    out_vec.set_len(needed);
                     Ok(())
                 }
             }

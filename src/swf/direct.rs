@@ -283,7 +283,7 @@ impl DirectHostHub {
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
+                    thread::sleep(Duration::from_millis(50));
                 }
                 Err(_) => {
                     thread::sleep(Duration::from_millis(80));

@@ -488,10 +488,16 @@ impl SwfManager {
     }
 
     pub fn is_connected(&self) -> bool {
+        if self.out_tx.is_none() {
+            return false;
+        }
         self.state.lock_or_recover().state == SwfConnState::Connected
     }
 
     pub fn is_connecting_or_reconnecting(&self) -> bool {
+        if self.out_tx.is_none() {
+            return false;
+        }
         matches!(
             self.state.lock_or_recover().state,
             SwfConnState::Connecting | SwfConnState::Reconnecting
@@ -499,6 +505,9 @@ impl SwfManager {
     }
 
     pub fn has_remote_map_scanner(&self) -> bool {
+        if self.out_tx.is_none() {
+            return false;
+        }
         let st = self.state.lock_or_recover();
         st.state == SwfConnState::Connected
             && st
@@ -508,6 +517,9 @@ impl SwfManager {
     }
 
     pub fn has_remote_hex_scanner(&self) -> bool {
+        if self.out_tx.is_none() {
+            return false;
+        }
         let st = self.state.lock_or_recover();
         st.state == SwfConnState::Connected
             && st
@@ -517,11 +529,17 @@ impl SwfManager {
     }
 
     pub fn any_in_chase(&self) -> bool {
+        if self.out_tx.is_none() {
+            return false;
+        }
         let st = self.state.lock_or_recover();
         st.state == SwfConnState::Connected && st.members.iter().any(|m| m.in_chase)
     }
 
     pub fn any_visible_chase_for_overlay(&self, only_in_chase: bool, pablo_enabled: bool) -> bool {
+        if self.out_tx.is_none() {
+            return false;
+        }
         let st = self.state.lock_or_recover();
         if st.state != SwfConnState::Connected {
             return false;
@@ -530,6 +548,10 @@ impl SwfManager {
         st.members
             .iter()
             .any(|m| m.in_chase && (!suppress_local || !m.is_local))
+    }
+
+    pub fn local_capabilities(&self) -> (bool, bool) {
+        self.local_caps
     }
 
     pub fn set_local_capabilities(&mut self, can_scan_map: bool, can_scan_hex: bool) {
@@ -902,6 +924,9 @@ impl SwfManager {
     }
 
     pub fn poll_inbound(&self) -> Vec<SwfInboundEvent> {
+        if self.out_tx.is_none() {
+            return Vec::new();
+        }
         let mut st = self.state.lock_or_recover();
         if st.inbound.is_empty() {
             return Vec::new();

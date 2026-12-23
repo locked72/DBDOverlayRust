@@ -1,6 +1,62 @@
 use super::super::*;
 use super::{EngineState, TickInput};
 
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::System::Threading::{
+    CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
+};
+
+/// Per-thread high-resolution Windows waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`,
+/// Windows 10 1803+) with automatic fallback to `std::thread::sleep`.
+/// Eliminates the 15.625ms Windows timer-tick quantization WITHOUT calling global `timeBeginPeriod(1)`!
+pub(super) struct HighResWaitTimer {
+    handle: Option<HANDLE>,
+}
+
+impl HighResWaitTimer {
+    pub(super) fn new() -> Self {
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                None,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+            .ok()
+            .filter(|h| !h.is_invalid())
+        };
+        Self { handle }
+    }
+
+    pub(super) fn sleep(&self, dur: Duration) {
+        if dur.is_zero() {
+            return;
+        }
+        if let Some(h) = self.handle {
+            // Relative due time in negative 100-nanosecond intervals.
+            let ticks = -((dur.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64);
+            unsafe {
+                if SetWaitableTimer(h, &ticks, 0, None, None, false).is_ok() {
+                    let _ = WaitForSingleObject(h, INFINITE);
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(dur);
+    }
+}
+
+impl Drop for HighResWaitTimer {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
 impl EngineState {
     pub(super) fn tick_push_overlays_and_sleep(
         &mut self,
@@ -10,7 +66,17 @@ impl EngineState {
     ) {
         // 6. HUD changes refresh only the overlays positioned or populated by that HUD.
         let perks_visibility_changed = tick.perks_were_hidden != self.tab_hides_perks;
-        let (full_dirty, tick_timer, cur_1v1_sec, tick_chase_timer, cur_pablo_sec, tick_ds, tick_map, tick_swf_party) = {
+        let (
+            full_dirty,
+            tp_dirty,
+            tick_timer,
+            cur_1v1_sec,
+            tick_chase_timer,
+            cur_pablo_sec,
+            tick_ds,
+            tick_map,
+            tick_swf_party,
+        ) = {
             let s = self.shared.read_or_recover();
             let now_tick = Instant::now();
             let timer_running = s.cfg.timer.enabled && s.timer.state == OneVOneState::Running;
@@ -51,6 +117,7 @@ impl EngineState {
             }
             (
                 s.overlays_dirty,
+                s.tp_dirty,
                 need_timer_tick,
                 cur_1v1,
                 need_pablo_tick,
@@ -105,7 +172,13 @@ impl EngineState {
             if tick_timer {
                 self.last_timer_push = Instant::now();
                 self.last_1v1_sec = cur_1v1_sec;
-                push_timer_only(&self.shared, &self.host, tick.dbd_fg_for_overlays, tick.dbd_win);
+                push_timer_only(
+                    &self.shared,
+                    &mut self.overlay_caches,
+                    &self.host,
+                    tick.dbd_fg_for_overlays,
+                    tick.dbd_win,
+                );
             }
             if tick_chase_timer {
                 self.last_chase_timer_push = Instant::now();
@@ -128,34 +201,52 @@ impl EngineState {
                     tick.dbd_win,
                 );
             }
-            if hud_overlays_dirty || tick_ds || perks_visibility_changed {
+            if hud_overlays_dirty || tp_dirty || tick_ds || perks_visibility_changed {
                 self.last_ds_push = Instant::now();
+                // Clear `tp_dirty` BEFORE taking the read snapshot so concurrent `TabWorker` updates
+                // arriving while we render/push are NEVER overwritten!
+                if tp_dirty {
+                    self.shared.write_or_recover().tp_dirty = false;
+                }
+                let mut batch = Vec::with_capacity(2);
                 let (ds_rects_upd, ds_expired_mask, tp_rects_upd) = {
                     let s = self.shared.read_or_recover();
                     let allow_vis = !s.cfg.only_when_dbd_active || tick.dbd_fg_for_overlays || s.any_edit_mode();
                     let perks_vis = !self.tab_hides_perks || s.layout_studio_mode;
                     let (ds_upd, ds_exp) = if hud_overlays_dirty
+                        || tp_dirty
                         || perks_visibility_changed
                         || (allow_vis && (s.cfg.ds.enabled || s.layout_studio_mode))
                     {
-                        push_ds(
+                        let (upd, res) = build_ds_overlay(
                             &s,
                             &mut self.overlay_caches,
-                            &self.host,
                             allow_vis && perks_vis,
                             tick.dbd_win,
                             perks_vis,
-                        )
+                        );
+                        batch.push(upd);
+                        res
                     } else {
                         (None, 0)
                     };
-                    let tp_upd = if hud_overlays_dirty || perks_visibility_changed {
-                        push_teammate_perks(&s, &mut self.overlay_caches, &self.host, allow_vis && perks_vis, tick.dbd_win)
+                    let tp_upd = if hud_overlays_dirty || tp_dirty || perks_visibility_changed {
+                        let (upd, rects) = build_teammate_perks_overlay(
+                            &s,
+                            &mut self.overlay_caches,
+                            allow_vis && perks_vis,
+                            tick.dbd_win,
+                        );
+                        batch.push(upd);
+                        rects
                     } else {
                         None
                     };
                     (ds_upd, ds_exp, tp_upd)
                 };
+                if !batch.is_empty() {
+                    self.host.push_batch(batch);
+                }
                 if ds_rects_upd.is_some() || ds_expired_mask != 0 || tp_rects_upd.is_some() {
                     let mut s = self.shared.write_or_recover();
                     if let Some(rects) = ds_rects_upd {
@@ -168,34 +259,68 @@ impl EngineState {
                         s.tp_overlay_rects = rects;
                     }
                 }
-                if hud_overlays_dirty || perks_visibility_changed {
+                // Never wake egui on Monitor 2 just because Tab toggled perk visibility during live gameplay!
+                if hud_overlays_dirty || tp_dirty || (perks_visibility_changed && !tick.dbd_fg) {
                     request_ui_repaint_if_visible(&self.egui_ctx);
                 }
             }
         }
 
-        let (enabled, excluded, material, idle_sleep) = {
+        let (enabled, excluded, material, active_tick, diag_enabled) = {
             let s = self.shared.read_or_recover();
             let active_tick = (s.cfg.timer.enabled && s.timer.state == OneVOneState::Running)
                 || (s.cfg.chase_timer.enabled && s.chase_timer.running)
                 || (s.cfg.ds.enabled && s.ds.any_active_for(s.cfg.ds_duration_sec))
                 || s.any_edit_mode()
-                || s.overlays_dirty;
+                || s.overlays_dirty
+                || s.tp_dirty;
             (
                 s.optical_active(),
                 s.cfg.exclude_from_capture,
                 s.cfg.optical_material(),
-                tick.dbd_win.is_none() && !tick.bw_running && !active_tick && !full_dirty,
+                active_tick,
+                s.cfg.diag_log_enabled,
             )
         };
+        crate::perf_diag::sync_enabled(diag_enabled);
         crate::glass_scene::sync_menu_capture_affinity(excluded);
         self.host
             .optical
             .update(enabled, excluded, tick.dbd_win.filter(|_| tick.dbd_fg), material);
-        let target_sleep = Duration::from_millis(if idle_sleep { 50 } else { 16 });
+
+        if crate::perf_diag::is_enabled()
+            && self.last_perf_flush.elapsed() >= crate::perf_diag::flush_interval()
+        {
+            self.last_perf_flush = Instant::now();
+            let summaries = crate::perf_diag::drain_summaries();
+            if !summaries.is_empty() {
+                let mut s = self.shared.write_or_recover();
+                let log_on = s.cfg.diag_log_enabled || crate::perf_diag::is_enabled();
+                s.diag_log.record_perf_summaries(log_on, &summaries);
+            }
+        }
+
+        // Record pure engine-tick active work BEFORE sleeping (excluding idle wait time).
+        crate::perf_diag::record(crate::perf_diag::PerfMetric::MainLoop, Some(tick_started));
+
+        let async_in_flight =
+            self.hud_async_inflight.is_some() || self.capturer.has_tab_async_pending();
+        let target_ms = if async_in_flight {
+            // Harvest non-blocking DXGI staging readbacks in <= 8ms with 0ms GPU stall!
+            8
+        } else if tick.dbd_fg || tick.bw_running || active_tick || full_dirty {
+            16
+        } else if tick.dbd_win.is_some() {
+            // DBD is open in background (Alt+Tab): relax polling to 20 Hz to save CPU.
+            50
+        } else {
+            // DBD is closed & idle: relax polling to 10 Hz.
+            100
+        };
+        let target_sleep = Duration::from_millis(target_ms);
         if let Some(rem) = target_sleep.checked_sub(tick_started.elapsed()) {
             if !rem.is_zero() {
-                std::thread::sleep(rem);
+                self.wait_timer.sleep(rem);
             }
         }
     }

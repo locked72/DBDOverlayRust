@@ -1,7 +1,7 @@
 use super::*;
 use crate::ui::runtime::{
-    CrosshairRenderKey, HexRenderKey, PabloBackdropKey, PabloRenderKey, StreakRenderKey,
-    SwfPartyRenderKey, TpRenderKey,
+    CrosshairRenderKey, DsRenderKey, HexRenderKey, PabloBackdropKey, PabloRenderKey,
+    StreakRenderKey, SwfPartyRenderKey, TimerRenderKey, TpRenderKey,
 };
 
 type ScreenRect = (i32, i32, i32, i32);
@@ -9,6 +9,8 @@ type MapFrameCacheEntry = (Arc<tiny_skia::Pixmap>, i32, i32, Vec<crate::glass_sc
 type MapCacheEntry = (MapRenderKey, usize, Vec<Option<MapFrameCacheEntry>>);
 type PabloBackdropCacheEntry = (PabloBackdropKey, tiny_skia::Pixmap, Vec<crate::glass_scene::Surface>);
 type PabloRenderCacheEntry = (PabloRenderKey, Arc<tiny_skia::Pixmap>, i32, i32, Vec<crate::glass_scene::Surface>);
+type TimerCacheEntry = (TimerRenderKey, Arc<tiny_skia::Pixmap>, i32, i32, Vec<crate::glass_scene::Surface>);
+type DsCacheEntry = (DsRenderKey, Option<(Arc<tiny_skia::Pixmap>, i32, i32, Vec<crate::glass_scene::Surface>)>);
 type StreakCacheEntry = (StreakRenderKey, Arc<tiny_skia::Pixmap>, i32, i32, Vec<crate::glass_scene::Surface>);
 type CrosshairCacheEntry = (CrosshairRenderKey, Arc<tiny_skia::Pixmap>, i32, i32);
 type HexCacheEntry = (HexRenderKey, Option<Arc<tiny_skia::Pixmap>>, i32, i32, Vec<crate::glass_scene::Surface>);
@@ -26,6 +28,8 @@ pub(in crate::ui) struct OverlayRenderCaches {
     pub(in crate::ui) map_render_cache: Option<MapCacheEntry>,
     pub(in crate::ui) pablo_backdrop_cache: Option<PabloBackdropCacheEntry>,
     pub(in crate::ui) pablo_render_cache: Option<PabloRenderCacheEntry>,
+    pub(in crate::ui) timer_render_cache: Option<TimerCacheEntry>,
+    pub(in crate::ui) ds_render_cache: Option<DsCacheEntry>,
     pub(in crate::ui) streak_render_cache: Option<StreakCacheEntry>,
     pub(in crate::ui) crosshair_render_cache: Option<CrosshairCacheEntry>,
     pub(in crate::ui) hex_render_cache: Option<HexCacheEntry>,
@@ -33,13 +37,12 @@ pub(in crate::ui) struct OverlayRenderCaches {
     pub(in crate::ui) tp_render_cache: Option<TpCacheEntry>,
 }
 
-pub(in crate::ui) fn push_swf_party_overlay(
+pub(in crate::ui) fn build_swf_party_overlay(
     s: &SharedRuntime,
     caches: &mut OverlayRenderCaches,
-    host: &OverlayHost,
     allow_vis: bool,
     game: Option<WindowRect>,
-) -> Option<ScreenRect> {
+) -> (OverlayUpdate, Option<ScreenRect>) {
     let optical = s.optical_active();
     let studio = s.layout_studio_mode;
     let edit = s.any_edit_mode();
@@ -50,18 +53,20 @@ pub(in crate::ui) fn push_swf_party_overlay(
     let active_visible = allow_vis && (studio || (enabled && (snap.is_connected() || edit)));
     if !active_visible {
         caches.swf_party_render_cache = None;
-        host.push(OverlayUpdate {
-            id: OverlayId::SwfParty,
-            visible: false,
-            x: 0,
-            y: 0,
-            opacity: 255,
-            edit_mode: edit,
-            exclude_from_capture: excl,
-            surfaces: Vec::new(),
-            pixmap: None,
-        });
-        return None;
+        return (
+            OverlayUpdate {
+                id: OverlayId::SwfParty,
+                visible: false,
+                x: 0,
+                y: 0,
+                opacity: 255,
+                edit_mode: edit,
+                exclude_from_capture: excl,
+                surfaces: Vec::new(),
+                pixmap: None,
+            },
+            None,
+        );
     }
 
     let now = Instant::now();
@@ -92,6 +97,7 @@ pub(in crate::ui) fn push_swf_party_overlay(
         .as_ref()
         .is_none_or(|(cached, ..)| *cached != key)
     {
+        let rt0 = crate::perf_diag::start();
         let (rendered, surfaces) = crate::glass_scene::collect_optical(optical, || {
             crate::swf::render_swf_party_overlay(&s.cfg, &snap, now, preview)
         });
@@ -124,23 +130,38 @@ pub(in crate::ui) fn push_swf_party_overlay(
                 )
             }
         });
+        crate::perf_diag::record(crate::perf_diag::PerfMetric::Render, rt0);
         caches.swf_party_render_cache = Some((key, rendered.map(Arc::new), sx, sy, surfaces));
     }
     let (_, pm, sx, sy, surfaces) = caches.swf_party_render_cache.as_ref().unwrap();
     let rect = (!excl)
         .then(|| pm.as_ref().map(|p| (*sx, *sy, p.width() as i32, p.height() as i32)))
         .flatten();
-    host.push(OverlayUpdate {
-        id: OverlayId::SwfParty,
-        visible: pm.is_some(),
-        x: *sx,
-        y: *sy,
-        opacity: (s.cfg.swf_party.opacity.clamp(35, 100) * 255 / 100) as u8,
-        edit_mode: edit,
-        exclude_from_capture: excl,
-        surfaces: surfaces.clone(),
-        pixmap: pm.as_ref().map(Arc::clone),
-    });
+    (
+        OverlayUpdate {
+            id: OverlayId::SwfParty,
+            visible: pm.is_some(),
+            x: *sx,
+            y: *sy,
+            opacity: (s.cfg.swf_party.opacity.clamp(35, 100) * 255 / 100) as u8,
+            edit_mode: edit,
+            exclude_from_capture: excl,
+            surfaces: surfaces.clone(),
+            pixmap: pm.as_ref().map(Arc::clone),
+        },
+        rect,
+    )
+}
+
+pub(in crate::ui) fn push_swf_party_overlay(
+    s: &SharedRuntime,
+    caches: &mut OverlayRenderCaches,
+    host: &OverlayHost,
+    allow_vis: bool,
+    game: Option<WindowRect>,
+) -> Option<ScreenRect> {
+    let (upd, rect) = build_swf_party_overlay(s, caches, allow_vis, game);
+    host.push(upd);
     rect
 }
 
@@ -275,49 +296,105 @@ pub(in crate::ui) fn pablo_overlay_update(
     }
 }
 
-pub(in crate::ui) fn timer_overlay_update(s: &SharedRuntime, game: Option<WindowRect>) -> OverlayUpdate {
-    let optical = s.optical_active();
-    let studio = s.layout_studio_mode;
-    let (mut pm, surfaces) = crate::glass_scene::collect_optical(optical, || {
-        render_timer_overlay(&s.cfg, &s.timer)
-    });
-    if studio {
-        pm = crate::overlay::decorate_layout_studio(
-            pm,
-            s.cfg.ui_lang.t("1v1 Таймер", "1v1 Timer"),
-            s.cfg.timer.enabled,
-            s.cfg.ui_theme.is_glass(),
-            s.cfg.ui_lang,
-        );
-    }
-    let pos = &s.cfg.timer;
-    let (x, y) = timer_position((pos.x, pos.y), (pm.width() as i32, pm.height() as i32),
-                                game_bounds(s.hud_window(game)), virtual_screen_bounds(), 14);
-    OverlayUpdate {
-        id: OverlayId::Timer,
-        visible: true, x, y,
-        opacity: (pos.opacity.clamp(25, 100) * 255 / 100) as u8,
-        edit_mode: s.any_edit_mode(),
-        exclude_from_capture: s.cfg.exclude_from_capture,
-        surfaces, pixmap: Some(Arc::new(pm)),
-    }
-}
-
-pub(in crate::ui) fn push_timer_only(shared: &Arc<RwLock<SharedRuntime>>, host: &OverlayHost, dbd_fg: bool, game: Option<WindowRect>) {
-    let s = shared.read_or_recover();
-    if (s.cfg.timer.enabled || s.layout_studio_mode) && (!s.cfg.only_when_dbd_active || dbd_fg || s.any_edit_mode()) {
-        host.push(timer_overlay_update(&s, game));
-    }
-}
-
-pub(in crate::ui) fn push_ds(
+pub(in crate::ui) fn timer_overlay_update(
     s: &SharedRuntime,
     caches: &mut OverlayRenderCaches,
+    game: Option<WindowRect>,
+) -> OverlayUpdate {
+    let optical = s.optical_active();
+    let studio = s.layout_studio_mode;
+    let active_game = s.hud_window(game);
+    let desktop = virtual_screen_bounds();
+    let (times, warn) = s.timer.shown();
+    let mult = if s.cfg.timer_show_ms { 100.0 } else { 1.0 };
+    let key = TimerRenderKey {
+        theme: s.cfg.ui_theme,
+        lang: s.cfg.ui_lang,
+        optical,
+        studio,
+        edit_mode: s.cfg.edit_mode,
+        enabled: s.cfg.timer.enabled,
+        style: s.cfg.timer_style,
+        accent_index: s.cfg.accent_index,
+        use_square_font: s.cfg.use_square_font,
+        show_ms: s.cfg.timer_show_ms,
+        state: s.timer.state,
+        survivor: s.timer.survivor,
+        warn,
+        score: s.timer.score,
+        times_bucket: [
+            (times[0].max(0.0) * mult).floor() as u64,
+            (times[1].max(0.0) * mult).floor() as u64,
+        ],
+        player1: s.cfg.player1.clone(),
+        player2: s.cfg.player2.clone(),
+        pos: (s.cfg.timer.x, s.cfg.timer.y, s.cfg.timer.scale),
+        game: active_game,
+        desktop,
+    };
+    if caches
+        .timer_render_cache
+        .as_ref()
+        .is_none_or(|(cached, ..)| *cached != key)
+    {
+        let rt0 = crate::perf_diag::start();
+        let (mut pm, surfaces) = crate::glass_scene::collect_optical(optical, || {
+            render_timer_overlay(&s.cfg, &s.timer)
+        });
+        if studio {
+            pm = crate::overlay::decorate_layout_studio(
+                pm,
+                s.cfg.ui_lang.t("1v1 Таймер", "1v1 Timer"),
+                s.cfg.timer.enabled,
+                s.cfg.ui_theme.is_glass(),
+                s.cfg.ui_lang,
+            );
+        }
+        let pos = &s.cfg.timer;
+        let (x, y) = timer_position(
+            (pos.x, pos.y),
+            (pm.width() as i32, pm.height() as i32),
+            game_bounds(active_game),
+            desktop,
+            14,
+        );
+        crate::perf_diag::record(crate::perf_diag::PerfMetric::Render, rt0);
+        caches.timer_render_cache = Some((key, Arc::new(pm), x, y, surfaces));
+    }
+    let (_, pm, x, y, surfaces) = caches.timer_render_cache.as_ref().expect("timer render cached");
+    OverlayUpdate {
+        id: OverlayId::Timer,
+        visible: true,
+        x: *x,
+        y: *y,
+        opacity: (s.cfg.timer.opacity.clamp(25, 100) * 255 / 100) as u8,
+        edit_mode: s.any_edit_mode(),
+        exclude_from_capture: s.cfg.exclude_from_capture,
+        surfaces: surfaces.clone(),
+        pixmap: Some(Arc::clone(pm)),
+    }
+}
+
+pub(in crate::ui) fn push_timer_only(
+    shared: &Arc<RwLock<SharedRuntime>>,
+    caches: &mut OverlayRenderCaches,
     host: &OverlayHost,
+    dbd_fg: bool,
+    game: Option<WindowRect>,
+) {
+    let s = shared.read_or_recover();
+    if (s.cfg.timer.enabled || s.layout_studio_mode) && (!s.cfg.only_when_dbd_active || dbd_fg || s.any_edit_mode()) {
+        host.push(timer_overlay_update(&s, caches, game));
+    }
+}
+
+pub(in crate::ui) fn build_ds_overlay(
+    s: &SharedRuntime,
+    caches: &mut OverlayRenderCaches,
     allow_vis: bool,
     game: Option<WindowRect>,
     perks_visible: bool,
-) -> DsPushResult {
+) -> (OverlayUpdate, DsPushResult) {
     let dur = s.cfg.ds_duration_sec;
     let (ds_disp, ds_expired_mask) = s.ds.display_snapshot(dur);
     let optical = s.optical_active();
@@ -332,42 +409,110 @@ pub(in crate::ui) fn push_ds(
     } else {
         s.cfg.ds_always_show_slots
     };
-    let (rendered, surfaces) = crate::glass_scene::collect_optical(optical, || {
-        if !allow_vis || !(s.cfg.ds.enabled || studio) {
-            return None;
+    let active_grace = !s.match_state.is_confirmed_lobby()
+        && !s.match_state.hud_absent_for(MatchState::ESC_HUD_GRACE, now)
+        && !s.ds.hud_hidden_for(MatchState::ESC_HUD_GRACE)
+        && s.ds.has_visible_state();
+    let manual_or_demo = s.ds.is_manual_or_demo_active();
+    let want_render = allow_vis
+        && (s.cfg.ds.enabled || studio)
+        && (edit || studio || hud_live || active_grace || manual_or_demo);
+
+    if !want_render {
+        if !(s.cfg.ds.enabled || studio) || s.match_state.is_confirmed_lobby() {
+            caches.ds_render_cache = None;
         }
-        // Hide DS cleanly outside a match (including `ds_always_show_slots`!) while keeping
-        // a 1.5s grace window for active/hooked slots during brief mid-match Esc menus.
-        let active_grace = !s.match_state.is_confirmed_lobby()
-            && !s.match_state.hud_absent_for(MatchState::ESC_HUD_GRACE, now)
-            && !s.ds.hud_hidden_for(MatchState::ESC_HUD_GRACE)
-            && s.ds.has_visible_state();
-        let manual_or_demo = s.ds.is_manual_or_demo_active();
-        if !edit && !studio && !hud_live && !active_grace && !manual_or_demo {
-            return None;
-        }
-        let active_vp = s.resolve_viewport(game);
-        crate::ds_tracker::render_ds_overlay_vp(
-            &s.cfg,
-            &ds_disp,
-            active_vp,
-            eff_hud_scale,
-            edit_ds,
-            always_show_ds,
-        )
-    });
-    if let Some((mut pm, mut x, y)) = rendered {
-        if studio {
-            pm = crate::overlay::decorate_layout_studio(
-                pm,
-                s.cfg.ui_lang.t("DS (60с)", "DS (60s)"),
-                s.cfg.ds.enabled,
-                s.cfg.ui_theme.is_glass(),
-                s.cfg.ui_lang,
-            );
-        }
+        caches.ds_rects_cache_key = None;
+        let ds_rects_update = (!s.ds_overlay_rects.is_empty()).then(Vec::new);
+        return (
+            OverlayUpdate {
+                id: OverlayId::Ds,
+                visible: false,
+                x: 0,
+                y: 0,
+                opacity: 255,
+                edit_mode: edit,
+                exclude_from_capture: s.cfg.exclude_from_capture,
+                surfaces: Vec::new(),
+                pixmap: None,
+            },
+            (ds_rects_update, ds_expired_mask),
+        );
+    }
+
+    let active_vp = s.resolve_viewport(game);
+    let desktop = virtual_screen_bounds();
+    let mut slot_keys = [(false, false, false, 0u8, 0u16, 0u16); 4];
+    for (i, slot) in ds_disp.iter().enumerate() {
+        let status_code = match slot.last_status {
+            SurvivorHudStatus::Other => 0,
+            SurvivorHudStatus::Hooked => 1,
+            SurvivorHudStatus::Carried => 2,
+            SurvivorHudStatus::Dying => 3,
+            SurvivorHudStatus::Dead => 4,
+        };
+        slot_keys[i] = (
+            slot.active,
+            slot.expired,
+            slot.ds_used,
+            status_code,
+            (slot.progress_fraction.clamp(0.0, 1.0) * 500.0).round() as u16,
+            slot.remaining_sec.max(0.0).ceil() as u16,
+        );
+    }
+    let key = DsRenderKey {
+        theme: s.cfg.ui_theme,
+        lang: s.cfg.ui_lang,
+        optical,
+        studio,
+        enabled: s.cfg.ds.enabled,
+        edit_ds,
+        use_square_font: s.cfg.use_square_font,
+        always_show_ds,
+        ds_style: s.cfg.ds_style,
+        ds_position_mode: s.cfg.ds_position_mode,
+        pos: (s.cfg.ds.x, s.cfg.ds.y, s.cfg.ds.scale),
+        game: active_vp,
+        desktop,
+        hud_scale: eff_hud_scale,
+        slots: slot_keys,
+    };
+    if caches
+        .ds_render_cache
+        .as_ref()
+        .is_none_or(|(cached, _)| *cached != key)
+    {
+        let rt0 = crate::perf_diag::start();
+        let (rendered, surfaces) = crate::glass_scene::collect_optical(optical, || {
+            crate::ds_tracker::render_ds_overlay_vp(
+                &s.cfg,
+                &ds_disp,
+                active_vp,
+                eff_hud_scale,
+                edit_ds,
+                always_show_ds,
+            )
+        });
+        let cached_entry = rendered.map(|(mut pm, x, y)| {
+            if studio {
+                pm = crate::overlay::decorate_layout_studio(
+                    pm,
+                    s.cfg.ui_lang.t("DS (60с)", "DS (60s)"),
+                    s.cfg.ds.enabled,
+                    s.cfg.ui_theme.is_glass(),
+                    s.cfg.ui_lang,
+                );
+            }
+            (Arc::new(pm), x, y, surfaces)
+        });
+        crate::perf_diag::record(crate::perf_diag::PerfMetric::Render, rt0);
+        caches.ds_render_cache = Some((key, cached_entry));
+    }
+
+    if let Some((_, Some((pm, base_x, y, surfaces)))) = caches.ds_render_cache.as_ref() {
+        let mut x = *base_x;
+        let y = *y;
         if perks_visible && (s.cfg.tp_enabled || studio) && s.cfg.ds_position_mode != 2 {
-            let active_vp = s.resolve_viewport(game);
             let tp_enabled_eff = s.cfg.tp_enabled || s.cfg.teammate_perks.enabled || studio;
             let tp_edit_eff = s.cfg.edit_mode || studio;
             let tp_bounds = crate::teammate_perks::teammate_perks_bounds_vp(
@@ -424,39 +569,59 @@ pub(in crate::ui) fn push_ds(
             }
             let cache_key = (vis_mask, x, y, pm.width(), pm.height(), s.cfg.ds_style, studio);
             if caches.ds_rects_cache_key != Some(cache_key) {
-                let rects = extract_opaque_band_rects(&pm, x, y);
+                let rects = extract_opaque_band_rects(pm, x, y);
                 caches.ds_rects_cache_key = Some(cache_key);
                 if rects != s.ds_overlay_rects {
                     ds_rects_update = Some(rects);
                 }
             }
         }
-        host.push(OverlayUpdate {
-            id: OverlayId::Ds,
-            visible: true,
-            x,
-            y,
-            opacity: (s.cfg.ds.opacity.clamp(25, 100) * 255 / 100) as u8,
-            edit_mode: edit,
-            exclude_from_capture: s.cfg.exclude_from_capture,
-            surfaces, pixmap: Some(Arc::new(pm)),
-        });
-        (ds_rects_update, ds_expired_mask)
+        (
+            OverlayUpdate {
+                id: OverlayId::Ds,
+                visible: true,
+                x,
+                y,
+                opacity: (s.cfg.ds.opacity.clamp(25, 100) * 255 / 100) as u8,
+                edit_mode: edit,
+                exclude_from_capture: s.cfg.exclude_from_capture,
+                surfaces: surfaces.clone(),
+                pixmap: Some(Arc::clone(pm)),
+            },
+            (ds_rects_update, ds_expired_mask),
+        )
     } else {
         caches.ds_rects_cache_key = None;
         let ds_rects_update = (!s.ds_overlay_rects.is_empty()).then(Vec::new);
-        host.push(OverlayUpdate {
-            id: OverlayId::Ds,
-            visible: false,
-            x: 0,
-            y: 0,
-            opacity: 255,
-            edit_mode: edit,
-            exclude_from_capture: s.cfg.exclude_from_capture,
-            surfaces: Vec::new(), pixmap: None,
-        });
-        (ds_rects_update, ds_expired_mask)
+        (
+            OverlayUpdate {
+                id: OverlayId::Ds,
+                visible: false,
+                x: 0,
+                y: 0,
+                opacity: 255,
+                edit_mode: edit,
+                exclude_from_capture: s.cfg.exclude_from_capture,
+                surfaces: Vec::new(),
+                pixmap: None,
+            },
+            (ds_rects_update, ds_expired_mask),
+        )
     }
+}
+
+#[allow(dead_code)]
+pub(in crate::ui) fn push_ds(
+    s: &SharedRuntime,
+    caches: &mut OverlayRenderCaches,
+    host: &OverlayHost,
+    allow_vis: bool,
+    game: Option<WindowRect>,
+    perks_visible: bool,
+) -> DsPushResult {
+    let (upd, res) = build_ds_overlay(s, caches, allow_vis, game, perks_visible);
+    host.push(upd);
+    res
 }
 
 /// Extracts tight screen-space bounding boxes of contiguous opaque vertical bands in an overlay pixmap
@@ -508,13 +673,12 @@ pub(in crate::ui) fn extract_opaque_band_rects(pm: &tiny_skia::Pixmap, ox: i32, 
     out
 }
 
-pub(in crate::ui) fn push_teammate_perks(
+pub(in crate::ui) fn build_teammate_perks_overlay(
     s: &SharedRuntime,
     caches: &mut OverlayRenderCaches,
-    host: &OverlayHost,
     allow_vis: bool,
     game: Option<WindowRect>,
-) -> Option<Vec<(i32, i32, i32, i32)>> {
+) -> (OverlayUpdate, Option<Vec<(i32, i32, i32, i32)>>) {
     let optical = s.optical_active();
     let studio = s.layout_studio_mode;
     let edit = s.any_edit_mode();
@@ -526,20 +690,26 @@ pub(in crate::ui) fn push_teammate_perks(
         && (s.match_state.is_confirmed_lobby()
             || s.match_state.hud_absent_for(MatchState::ESC_HUD_GRACE, now));
     if !allow_vis || hud_gone || !(s.cfg.tp_enabled || studio) {
-        caches.tp_render_cache = None;
+        // Keep `tp_render_cache` warm across temporary Tab hides (`!allow_vis`) so releasing Tab
+        // reuses the exact cached `Arc<Pixmap>` in 0 ms CPU with zero re-rasterization!
+        if hud_gone || !(s.cfg.tp_enabled || studio) {
+            caches.tp_render_cache = None;
+        }
         let tp_rects_update = (!s.tp_overlay_rects.is_empty()).then(Vec::new);
-        host.push(OverlayUpdate {
-            id: OverlayId::TeammatePerks,
-            visible: false,
-            x: 0,
-            y: 0,
-            opacity: 255,
-            edit_mode: edit,
-            exclude_from_capture: s.cfg.exclude_from_capture,
-            surfaces: Vec::new(),
-            pixmap: None,
-        });
-        return tp_rects_update;
+        return (
+            OverlayUpdate {
+                id: OverlayId::TeammatePerks,
+                visible: false,
+                x: 0,
+                y: 0,
+                opacity: 255,
+                edit_mode: edit,
+                exclude_from_capture: s.cfg.exclude_from_capture,
+                surfaces: Vec::new(),
+                pixmap: None,
+            },
+            tp_rects_update,
+        );
     }
 
     let active_vp = s.resolve_viewport(game);
@@ -563,6 +733,7 @@ pub(in crate::ui) fn push_teammate_perks(
         tp_sig: s.tp.render_signature(),
     };
     if caches.tp_render_cache.as_ref().is_none_or(|(cached, _)| *cached != key) {
+        let rt0 = crate::perf_diag::start();
         let (rendered, surfaces) = crate::glass_scene::collect_optical(optical, || {
             crate::teammate_perks::render_teammate_perks_overlay_vp(
                 &s.cfg,
@@ -590,46 +761,63 @@ pub(in crate::ui) fn push_teammate_perks(
             };
             (Arc::new(pm), x, y, surfaces, rects)
         });
+        crate::perf_diag::record(crate::perf_diag::PerfMetric::Render, rt0);
         caches.tp_render_cache = Some((key, cached_entry));
     }
     if let Some((_, Some((pm, x, y, surfaces, rects)))) = caches.tp_render_cache.as_ref() {
         let tp_rects_update = (s.tp_overlay_rects != *rects).then(|| rects.clone());
-        host.push(OverlayUpdate {
-            id: OverlayId::TeammatePerks,
-            visible: true,
-            x: *x,
-            y: *y,
-            opacity: (s.cfg.teammate_perks.opacity.clamp(25, 100) * 255 / 100) as u8,
-            edit_mode: edit,
-            exclude_from_capture: s.cfg.exclude_from_capture,
-            surfaces: surfaces.clone(),
-            pixmap: Some(Arc::clone(pm)),
-        });
-        tp_rects_update
+        (
+            OverlayUpdate {
+                id: OverlayId::TeammatePerks,
+                visible: true,
+                x: *x,
+                y: *y,
+                opacity: (s.cfg.teammate_perks.opacity.clamp(25, 100) * 255 / 100) as u8,
+                edit_mode: edit,
+                exclude_from_capture: s.cfg.exclude_from_capture,
+                surfaces: surfaces.clone(),
+                pixmap: Some(Arc::clone(pm)),
+            },
+            tp_rects_update,
+        )
     } else {
         let tp_rects_update = (!s.tp_overlay_rects.is_empty()).then(Vec::new);
-        host.push(OverlayUpdate {
-            id: OverlayId::TeammatePerks,
-            visible: false,
-            x: 0,
-            y: 0,
-            opacity: 255,
-            edit_mode: edit,
-            exclude_from_capture: s.cfg.exclude_from_capture,
-            surfaces: Vec::new(),
-            pixmap: None,
-        });
-        tp_rects_update
+        (
+            OverlayUpdate {
+                id: OverlayId::TeammatePerks,
+                visible: false,
+                x: 0,
+                y: 0,
+                opacity: 255,
+                edit_mode: edit,
+                exclude_from_capture: s.cfg.exclude_from_capture,
+                surfaces: Vec::new(),
+                pixmap: None,
+            },
+            tp_rects_update,
+        )
     }
 }
 
-pub(in crate::ui) fn push_map_overlay(
+#[allow(dead_code)]
+pub(in crate::ui) fn push_teammate_perks(
     s: &SharedRuntime,
     caches: &mut OverlayRenderCaches,
     host: &OverlayHost,
     allow_vis: bool,
+    game: Option<WindowRect>,
+) -> Option<Vec<(i32, i32, i32, i32)>> {
+    let (upd, rects) = build_teammate_perks_overlay(s, caches, allow_vis, game);
+    host.push(upd);
+    rects
+}
+
+pub(in crate::ui) fn build_map_overlay(
+    s: &SharedRuntime,
+    caches: &mut OverlayRenderCaches,
+    allow_vis: bool,
     active_game: Option<WindowRect>,
-) -> Option<ScreenRect> {
+) -> (OverlayUpdate, Option<ScreenRect>) {
     let studio = s.layout_studio_mode;
     let edit = s.any_edit_mode();
     let optical = s.optical_active();
@@ -660,6 +848,7 @@ pub(in crate::ui) fn push_map_overlay(
         let (_, last_frame, slots) = caches.map_render_cache.as_mut().expect("map cache initialized");
         *last_frame = frame;
         let render_frame = || {
+            let rt0 = crate::perf_diag::start();
             let ((mut pixmap, x, y), surfaces) = crate::glass_scene::collect_optical(optical, || {
                 render_map_overlay(&s.cfg, s.loaded_map.as_ref(), active_game, frame)
             });
@@ -672,6 +861,7 @@ pub(in crate::ui) fn push_map_overlay(
                     s.cfg.ui_lang,
                 );
             }
+            crate::perf_diag::record(crate::perf_diag::PerfMetric::Render, rt0);
             (Arc::new(pixmap), x, y, surfaces)
         };
         let owned_uncached;
@@ -688,22 +878,49 @@ pub(in crate::ui) fn push_map_overlay(
             &owned_uncached
         };
         let rect = (!excl).then_some((*x, *y, pm.width() as i32, pm.height() as i32));
-        host.push(OverlayUpdate {
-            id: OverlayId::Map,
-            visible: true,
-            x: *x,
-            y: *y,
-            opacity: (s.cfg.map.opacity.clamp(25, 100) * 255 / 100) as u8,
-            edit_mode: edit,
-            exclude_from_capture: excl,
-            surfaces: surfaces.clone(), pixmap: Some(Arc::clone(pm)),
-        });
-        rect
+        (
+            OverlayUpdate {
+                id: OverlayId::Map,
+                visible: true,
+                x: *x,
+                y: *y,
+                opacity: (s.cfg.map.opacity.clamp(25, 100) * 255 / 100) as u8,
+                edit_mode: edit,
+                exclude_from_capture: excl,
+                surfaces: surfaces.clone(),
+                pixmap: Some(Arc::clone(pm)),
+            },
+            rect,
+        )
     } else {
         caches.map_render_cache = None;
-        host.push(OverlayUpdate { id: OverlayId::Map, visible: false, x: 0, y: 0, opacity: 255, edit_mode: edit, exclude_from_capture: excl, surfaces: Vec::new(), pixmap: None });
-        None
+        (
+            OverlayUpdate {
+                id: OverlayId::Map,
+                visible: false,
+                x: 0,
+                y: 0,
+                opacity: 255,
+                edit_mode: edit,
+                exclude_from_capture: excl,
+                surfaces: Vec::new(),
+                pixmap: None,
+            },
+            None,
+        )
     }
+}
+
+pub(in crate::ui) fn push_map_overlay(
+    s: &SharedRuntime,
+    caches: &mut OverlayRenderCaches,
+    host: &OverlayHost,
+    allow_vis: bool,
+    active_game: Option<WindowRect>,
+) -> Option<ScreenRect> {
+    let (upd, rect) = build_map_overlay(s, caches, allow_vis, active_game);
+    host.push(upd);
+    rect
 }
 
 pub(in crate::ui) fn push_all_overlays(
@@ -714,11 +931,14 @@ pub(in crate::ui) fn push_all_overlays(
     game: Option<WindowRect>,
     tab_hides_perks: bool,
 ) {
-    // Clear `overlays_dirty` BEFORE taking the shared read lock so any concurrent writer
+    // Clear `overlays_dirty` & `tp_dirty` BEFORE taking the shared read lock so any concurrent writer
     // either finishes before our read (visible to us) or runs after our read (re-sets dirty).
     {
-        shared.write_or_recover().overlays_dirty = false;
+        let mut s = shared.write_or_recover();
+        s.overlays_dirty = false;
+        s.tp_dirty = false;
     }
+    let mut batch: Vec<OverlayUpdate> = Vec::with_capacity(10);
     let (ds_rects_upd, ds_expired_mask, tp_rects_upd, hex_rect_upd, swf_rect_upd, bar_rects_upd, cross_bounds_upd) = {
         let s = shared.read_or_recover();
         let studio = s.layout_studio_mode;
@@ -748,6 +968,7 @@ pub(in crate::ui) fn push_all_overlays(
                 hex_sig: s.hex.render_signature(),
             };
             if caches.hex_render_cache.as_ref().is_none_or(|(cached, ..)| *cached != hex_key) {
+                let rt0 = crate::perf_diag::start();
                 let (mut hex, surfaces) = crate::glass_scene::collect_optical(optical, || {
                     if hex_preview {
                         s.hex.render_preview_in_lang_styled(
@@ -788,13 +1009,14 @@ pub(in crate::ui) fn push_all_overlays(
                         hex_overlay_position(bounds, (pm.width(), pm.height()), s.effective_hud_scale())
                     }
                 });
+                crate::perf_diag::record(crate::perf_diag::PerfMetric::Render, rt0);
                 caches.hex_render_cache = Some((hex_key, hex.map(Arc::new), hx, hy, surfaces));
             }
             let (_, hex_pm, hx, hy, surfaces) = caches.hex_render_cache.as_ref().unwrap();
             let rect = (!excl)
                 .then(|| hex_pm.as_ref().map(|pm| (*hx, *hy, pm.width() as i32, pm.height() as i32)))
                 .flatten();
-            host.push(OverlayUpdate {
+            batch.push(OverlayUpdate {
                 id: OverlayId::HexTracker,
                 visible: hex_pm.is_some(),
                 x: *hx,
@@ -808,7 +1030,7 @@ pub(in crate::ui) fn push_all_overlays(
             rect
         } else {
             caches.hex_render_cache = None;
-            host.push(OverlayUpdate {
+            batch.push(OverlayUpdate {
                 id: OverlayId::HexTracker,
                 visible: false,
                 x: 0,
@@ -825,15 +1047,18 @@ pub(in crate::ui) fn push_all_overlays(
 
         let mut bar_rects: Vec<ScreenRect> = Vec::with_capacity(4);
         if allow_vis && (s.cfg.timer.enabled || studio) {
-            let upd = timer_overlay_update(&s, game);
+            let upd = timer_overlay_update(&s, caches, game);
             if !excl {
                 if let Some(pm) = upd.pixmap.as_ref() {
                     bar_rects.push((upd.x, upd.y, pm.width() as i32, pm.height() as i32));
                 }
             }
-            host.push(upd);
+            batch.push(upd);
         } else {
-            host.push(OverlayUpdate { id: OverlayId::Timer, visible: false, x: 0, y: 0, opacity: 255, edit_mode: edit, exclude_from_capture: excl, surfaces: Vec::new(), pixmap: None });
+            if !(s.cfg.timer.enabled || studio) {
+                caches.timer_render_cache = None;
+            }
+            batch.push(OverlayUpdate { id: OverlayId::Timer, visible: false, x: 0, y: 0, opacity: 255, edit_mode: edit, exclude_from_capture: excl, surfaces: Vec::new(), pixmap: None });
         }
 
         if allow_vis && (s.cfg.chase_timer.enabled || studio) {
@@ -843,19 +1068,23 @@ pub(in crate::ui) fn push_all_overlays(
                     bar_rects.push((upd.x, upd.y, pm.width() as i32, pm.height() as i32));
                 }
             }
-            host.push(upd);
+            batch.push(upd);
         } else {
             caches.pablo_render_cache = None;
             caches.pablo_backdrop_cache = None;
-            host.push(OverlayUpdate { id: OverlayId::ChaseTimer, visible: false, x: 0, y: 0, opacity: 255, edit_mode: edit, exclude_from_capture: excl, surfaces: Vec::new(), pixmap: None });
+            batch.push(OverlayUpdate { id: OverlayId::ChaseTimer, visible: false, x: 0, y: 0, opacity: 255, edit_mode: edit, exclude_from_capture: excl, surfaces: Vec::new(), pixmap: None });
         }
 
         let perks_vis = !tab_hides_perks || studio;
-        if let Some(mrect) = push_map_overlay(&s, caches, host, allow_vis, active_game) {
+        let (map_upd, map_rect) = build_map_overlay(&s, caches, allow_vis, active_game);
+        if let Some(mrect) = map_rect {
             bar_rects.push(mrect);
         }
-        let (ds_rects_upd, ds_expired_mask) = push_ds(&s, caches, host, allow_vis && perks_vis, game, perks_vis);
-        let tp_rects_upd = push_teammate_perks(&s, caches, host, allow_vis && perks_vis, game);
+        batch.push(map_upd);
+        let (ds_upd, (ds_rects_upd, ds_expired_mask)) = build_ds_overlay(&s, caches, allow_vis && perks_vis, game, perks_vis);
+        batch.push(ds_upd);
+        let (tp_upd, tp_rects_upd) = build_teammate_perks_overlay(&s, caches, allow_vis && perks_vis, game);
+        batch.push(tp_upd);
 
         // 5. Winstreak (cached `Arc<Pixmap>` avoids Bicubic portrait scaling on unrelated UI slider ticks)
         if allow_vis && (s.cfg.streak.enabled || studio) {
@@ -888,6 +1117,7 @@ pub(in crate::ui) fn push_all_overlays(
                 portrait_gen: s.portrait_gen,
             };
             if caches.streak_render_cache.as_ref().is_none_or(|(cached, ..)| *cached != skey) {
+                let rt0 = crate::perf_diag::start();
                 let ((mut image, x, y), surfaces) = crate::glass_scene::collect_optical(optical, || {
                     render_streak_overlay(&s.cfg, s.loaded_portrait.as_ref(), active_game)
                 });
@@ -900,13 +1130,14 @@ pub(in crate::ui) fn push_all_overlays(
                         s.cfg.ui_lang,
                     );
                 }
+                crate::perf_diag::record(crate::perf_diag::PerfMetric::Render, rt0);
                 caches.streak_render_cache = Some((skey, Arc::new(image), x, y, surfaces));
             }
             let (_, pm, sx, sy, surfaces) = caches.streak_render_cache.as_ref().unwrap();
             if !excl {
                 bar_rects.push((*sx, *sy, pm.width() as i32, pm.height() as i32));
             }
-            host.push(OverlayUpdate {
+            batch.push(OverlayUpdate {
                 id: OverlayId::Streak,
                 visible: true,
                 x: *sx,
@@ -919,7 +1150,7 @@ pub(in crate::ui) fn push_all_overlays(
             });
         } else {
             caches.streak_render_cache = None;
-            host.push(OverlayUpdate { id: OverlayId::Streak, visible: false, x: 0, y: 0, opacity: 255, edit_mode: edit, exclude_from_capture: excl, surfaces: Vec::new(), pixmap: None });
+            batch.push(OverlayUpdate { id: OverlayId::Streak, visible: false, x: 0, y: 0, opacity: 255, edit_mode: edit, exclude_from_capture: excl, surfaces: Vec::new(), pixmap: None });
         }
 
         // 6. Crosshair (pixel-exact centering on active DBD viewport or current monitor, cached by params)
@@ -941,11 +1172,13 @@ pub(in crate::ui) fn push_all_overlays(
                 bounds: cross_bounds,
             };
             if caches.crosshair_render_cache.as_ref().is_none_or(|(cached, ..)| *cached != ckey) {
+                let rt0 = crate::perf_diag::start();
                 let (pm, cx, cy) = render_crosshair_in_bounds(&s.cfg, cross_bounds);
+                crate::perf_diag::record(crate::perf_diag::PerfMetric::Render, rt0);
                 caches.crosshair_render_cache = Some((ckey, Arc::new(pm), cx, cy));
             }
             let (_, pm, cx, cy) = caches.crosshair_render_cache.as_ref().unwrap();
-            host.push(OverlayUpdate {
+            batch.push(OverlayUpdate {
                 id: OverlayId::Crosshair,
                 visible: true,
                 x: *cx,
@@ -958,18 +1191,19 @@ pub(in crate::ui) fn push_all_overlays(
             });
         } else {
             caches.crosshair_render_cache = None;
-            host.push(OverlayUpdate { id: OverlayId::Crosshair, visible: false, x: 0, y: 0, opacity: 255, edit_mode: false, exclude_from_capture: excl, surfaces: Vec::new(), pixmap: None });
+            batch.push(OverlayUpdate { id: OverlayId::Crosshair, visible: false, x: 0, y: 0, opacity: 255, edit_mode: false, exclude_from_capture: excl, surfaces: Vec::new(), pixmap: None });
         }
 
         // 7. SWF Party mini-overlay (teammate live chase indicator & room roster)
-        let swf_rect = push_swf_party_overlay(&s, caches, host, allow_vis, game);
+        let (swf_upd, swf_rect) = build_swf_party_overlay(&s, caches, allow_vis, game);
+        batch.push(swf_upd);
         let swf_rect_upd = (swf_rect != s.swf_overlay_rect).then_some(swf_rect);
 
         // 8. Bloodweb Scanner Debug Preview (always click-through, excluded from screen capture!)
         if dbd_fg && s.cfg.bw_preview_enabled {
             if let Some((wx, wy, ww, wh, scan)) = s.bw_preview.as_deref() {
                 if let Some((pm, x, y)) = render_bloodweb_preview_lang(scan, *wx, *wy, *ww, *wh, s.cfg.ui_lang) {
-                    host.push(OverlayUpdate {
+                    batch.push(OverlayUpdate {
                         id: OverlayId::BloodwebPreview,
                         visible: true,
                         x,
@@ -980,17 +1214,20 @@ pub(in crate::ui) fn push_all_overlays(
                         surfaces: Vec::new(), pixmap: Some(Arc::new(pm)),
                     });
                 } else {
-                    host.push(OverlayUpdate { id: OverlayId::BloodwebPreview, visible: false, x: 0, y: 0, opacity: 255, edit_mode: false, exclude_from_capture: true, surfaces: Vec::new(), pixmap: None });
+                    batch.push(OverlayUpdate { id: OverlayId::BloodwebPreview, visible: false, x: 0, y: 0, opacity: 255, edit_mode: false, exclude_from_capture: true, surfaces: Vec::new(), pixmap: None });
                 }
             } else {
-                host.push(OverlayUpdate { id: OverlayId::BloodwebPreview, visible: false, x: 0, y: 0, opacity: 255, edit_mode: false, exclude_from_capture: true, surfaces: Vec::new(), pixmap: None });
+                batch.push(OverlayUpdate { id: OverlayId::BloodwebPreview, visible: false, x: 0, y: 0, opacity: 255, edit_mode: false, exclude_from_capture: true, surfaces: Vec::new(), pixmap: None });
             }
         } else {
-            host.push(OverlayUpdate { id: OverlayId::BloodwebPreview, visible: false, x: 0, y: 0, opacity: 255, edit_mode: false, exclude_from_capture: true, surfaces: Vec::new(), pixmap: None });
+            batch.push(OverlayUpdate { id: OverlayId::BloodwebPreview, visible: false, x: 0, y: 0, opacity: 255, edit_mode: false, exclude_from_capture: true, surfaces: Vec::new(), pixmap: None });
         }
         let bar_rects_upd = (bar_rects != s.bar_overlay_rects).then_some(bar_rects);
         (ds_rects_upd, ds_expired_mask, tp_rects_upd, hex_rect_upd, swf_rect_upd, bar_rects_upd, cross_bounds_upd)
     };
+    // Deliver all 10 overlay updates atomically in ONE mutex lock + ONE SetEvent so DirectComposition
+    // composites everything into a single Present1 instead of splitting across 2-3 mid-batch presents!
+    host.push_batch(batch);
     if ds_rects_upd.is_some()
         || ds_expired_mask != 0
         || tp_rects_upd.is_some()

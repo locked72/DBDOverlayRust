@@ -136,16 +136,17 @@ impl EngineState {
         let tab_tapped = tab_tapped_raw && !alt_recent;
         let tab_down = tab_held || tab_tapped;
 
-        // 2. Poll global hotkeys OUTSIDE `shared` lock so 20+ Win32 `GetAsyncKeyState` syscalls
-        //    never stall the UI thread or background workers.
+        // 2. Poll global hotkeys OUTSIDE `shared` lock with deduplicated `GetAsyncKeyState` calls
+        //    so hotkey polling never stalls the UI thread or background workers.
         let (hk_editing, only_when_dbd, any_edit_mode) = {
             let s = self.shared.read_or_recover();
             if self.cached_hotkeys != s.cfg.hotkeys {
                 self.cached_hotkeys.clone_from(&s.cfg.hotkeys);
+                self.hotkeys.sync_bindings(&self.cached_hotkeys);
             }
             (s.hotkey_editing, s.cfg.only_when_dbd_active, s.any_edit_mode())
         };
-        let fired = self.hotkeys.poll(&self.cached_hotkeys);
+        let fired = self.hotkeys.poll_synced();
         let emergency_stop = fired.iter().any(|key| key == "bw_stop");
         let mut any_hotkey_fired = emergency_stop;
         for hk in fired.iter().filter(|key| key.as_str() != "bw_stop") {
@@ -201,93 +202,45 @@ impl EngineState {
             }
         }
 
-        {
-            let mut s = self.shared.write_or_recover();
-            if s.ocr_reload_gen != self.seen_ocr_reload_gen {
-                if self.ocr_tx.try_send(crate::ui::workers::OcrJob::Reload).is_ok() {
-                    self.seen_ocr_reload_gen = s.ocr_reload_gen;
-                }
-            }
-            let dbd_running_now = dbd_win.is_some();
-            if s.dbd_running != dbd_running_now
-                || s.dbd_foreground != dbd_fg
-                || s.using_dxgi != self.capturer.using_dxgi
-                || s.last_dbd_window != dbd_win
-            {
-                s.dbd_running = dbd_running_now;
-                s.dbd_foreground = dbd_fg;
-                s.using_dxgi = self.capturer.using_dxgi;
-                s.last_dbd_window = dbd_win;
-                request_ui_repaint_if_visible(&self.egui_ctx);
-            }
-            // O(1) memoized check: only queries Win32 monitor bounds when DBD window or menu HWND changes,
-            // keeping the Crosshair preview dimensions live even before Crosshair is enabled.
-            let menu_raw = crate::glass_scene::menu_hwnd().map_or(0, |h| h.0 as isize);
-            let hud_w = s.hud_window(dbd_win);
-            let menu_epoch = hud_w.is_none().then(crate::glass_scene::menu_rect_epoch).unwrap_or(0);
-            if self.last_cross_inputs != Some((hud_w, menu_raw, menu_epoch)) {
-                self.last_cross_inputs = Some((hud_w, menu_raw, menu_epoch));
-                let cross_bounds = crosshair_target_bounds(hud_w, menu_raw);
-                if cross_bounds != self.prev_cross_bounds {
-                    self.prev_cross_bounds = cross_bounds;
-                    s.crosshair_bounds = cross_bounds;
-                    if s.cfg.crosshair.enabled {
-                        s.overlays_dirty = true;
-                    }
-                    request_ui_repaint_if_visible(&self.egui_ctx);
-                }
-            }
-            {
-                let status = self.host.optical.status.lock_or_recover();
-                if *status != s.optical_status {
-                    s.optical_status.clone_from(&status);
-                    request_ui_repaint_if_visible(&self.egui_ctx);
-                }
-            }
-            if let Some(error) = self.host.take_error().or_else(|| self.host.optical.error.lock_or_recover().take()) {
-                if s.overlay_error.as_ref() != Some(&error) {
-                    s.overlay_error = Some(error);
-                    request_ui_repaint_if_visible(&self.egui_ctx);
-                }
-            }
-            if let Some(old) = self.previous_game {
-                let game_closed = match dbd_win {
-                    Some(w) => w.pid != old.pid,
-                    None => !crate::capture::window_still_owned(old.hwnd, old.pid),
-                };
-                if game_closed {
-                    let closed_at = Instant::now();
-                    s.enter_lobby_and_cleanup(closed_at, LobbyReason::GameClosed, "");
-                    s.overlays_dirty = true;
-                    // Immediately release DXGI duplication, D3D11 staging textures, and BGRA buffer pools!
-                    self.capturer.reset_dxgi_and_output();
-                    self.capturer.clear_pool();
-                    self.idle_capture_released = true;
-                    self.previous_game = None;
-                    self.unfocused_since = None;
-                    self.post_unfocus_dxgi_verify_at = None;
-                    self.prev_hud_visible = false;
-                    self.prev_1v1_match_hud = false;
-                    self.lobby_bar_streak = 0;
-                    self.continue_bar_streak = 0;
-                    self.last_endgame_sig = None;
-                    self.last_menu_esc_sig = None;
-                    self.last_intro_sig = None;
-                }
-            }
-            if dbd_win.is_some() {
-                self.previous_game = dbd_win;
-                self.no_dbd_since = None;
-                self.idle_capture_released = false;
+        // Read-first / write-only-on-change engine sync: eliminates unconditional 62.5 Hz write
+        // locks and keeps Win32 monitor queries, optical mutex locks, DXGI resets, and `log_step`
+        // disk I/O completely outside `SharedRuntime::write_or_recover()`!
+        let opt_status_changed = {
+            let status = self.host.optical.status.lock_or_recover();
+            if *status != self.last_optical_status {
+                self.last_optical_status.clone_from(&status);
+                true
             } else {
-                let since = *self.no_dbd_since.get_or_insert_with(Instant::now);
-                if !self.idle_capture_released && since.elapsed() >= Duration::from_secs(5) {
-                    self.capturer.reset_dxgi_and_output();
-                    self.capturer.clear_pool();
-                    self.idle_capture_released = true;
-                }
+                false
             }
-            let game_rect = dbd_win.map(|w| super::GameGeomKey {
+        };
+        let new_overlay_error = self
+            .host
+            .take_error()
+            .or_else(|| self.host.optical.error.lock_or_recover().take());
+        let game_closed = self.previous_game.is_some_and(|old| match dbd_win {
+            Some(w) => w.pid != old.pid,
+            None => !crate::capture::window_still_owned(old.hwnd, old.pid),
+        });
+        let now_sync = Instant::now();
+        let dbd_running_now = dbd_win.is_some();
+        let menu_raw = crate::glass_scene::menu_hwnd().map_or(0, |h| h.0 as isize);
+
+        let (
+            ocr_reload_gen,
+            core_status_changed,
+            hud_w_for_cross,
+            game_rect,
+            bw_prev_needs_clear,
+            pablo_unfocus_stop_eligible,
+            expire_ocr_due,
+            pablo_clear_due,
+            in_lobby_idle_now,
+            overlay_err_differs,
+        ) = {
+            let s = self.shared.read_or_recover();
+            let hud_w = s.hud_window(dbd_win);
+            let geom = dbd_win.map(|w| super::GameGeomKey {
                 client: w,
                 dpi: w.dpi(),
                 hud_scale_pct: s.cfg.hud_scale_pct,
@@ -302,93 +255,242 @@ impl EngineState {
                 crop_h: s.cfg.game_crop_h,
                 custom_stretch: s.cfg.game_custom_stretch,
             });
-            if game_rect != self.prev_game_rect {
-                s.hud_view = None;
-                self.next_view_probe = Instant::now();
-                self.view_probe_stable = 0;
-                self.view_probe_clear_streak = 0;
-                self.hud_miss_since = None;
-                self.weak_hud_since = None;
-                self.auto_start_gate = AutoStartGate::default();
-                if let Some(geom) = game_rect {
-                    s.log_capture_geometry(geom.client, geom.dpi);
-                }
+            (
+                s.ocr_reload_gen,
+                s.dbd_running != dbd_running_now
+                    || s.dbd_foreground != dbd_fg
+                    || s.using_dxgi != self.capturer.using_dxgi
+                    || s.last_dbd_window != dbd_win,
+                hud_w,
+                geom,
+                dbd_win.is_none() && s.bw_preview.is_some(),
+                s.chase_detector.needs_reset() || s.chase_timer.running,
+                s.force_ocr_now
+                    && s.manual_ocr_at
+                        .is_some_and(|at| now_sync.saturating_duration_since(at) >= Duration::from_secs(15)),
+                s.match_state.pablo_clear_due_at.is_some_and(|due| now_sync >= due),
+                s.match_state.is_confirmed_lobby() && !s.chase_detector.in_chase,
+                new_overlay_error
+                    .as_ref()
+                    .is_some_and(|e| s.overlay_error.as_ref() != Some(e)),
+            )
+        };
+
+        if ocr_reload_gen != self.seen_ocr_reload_gen {
+            if self.ocr_tx.try_send(crate::ui::workers::OcrJob::Reload).is_ok() {
+                self.seen_ocr_reload_gen = ocr_reload_gen;
             }
-            if dbd_win.is_none() {
-                // Keep `unfocused_since` intact while exclusive-fullscreen DBD is minimized so
-                // 1.5s Pablo stop and >=3s returning DXGI reset still fire on Alt-Tab back!
-                self.prev_hud_visible = false;
-                self.prev_1v1_match_hud = false;
-                self.lobby_bar_streak = 0;
-                self.continue_bar_streak = 0;
-                self.last_endgame_sig = None;
-                self.last_menu_esc_sig = None;
-                self.last_intro_sig = None;
+        }
+
+        // O(1) memoized check OUTSIDE `shared` lock: only queries Win32 monitor bounds when DBD
+        // window or menu HWND changes, keeping Crosshair preview dimensions live even before enabled.
+        let menu_epoch = hud_w_for_cross
+            .is_none()
+            .then(crate::glass_scene::menu_rect_epoch)
+            .unwrap_or(0);
+        let mut cross_bounds_update: Option<(i32, i32, i32, i32)> = None;
+        if self.last_cross_inputs != Some((hud_w_for_cross, menu_raw, menu_epoch)) {
+            self.last_cross_inputs = Some((hud_w_for_cross, menu_raw, menu_epoch));
+            let cross_bounds = crosshair_target_bounds(hud_w_for_cross, menu_raw);
+            if cross_bounds != self.prev_cross_bounds {
+                self.prev_cross_bounds = cross_bounds;
+                cross_bounds_update = Some(cross_bounds);
             }
-            if dbd_fg_for_overlays != self.prev_dbd_fg_for_overlays {
-                self.prev_dbd_fg_for_overlays = dbd_fg_for_overlays;
-                s.overlays_dirty = true;
-            }
-            // Debounce transient <250ms focus dips via `dbd_fg_for_overlays` so a 1-frame toast
-            // never invalidates in-flight Tab perk or Map OCR scans; on returning from a >=3s Alt-Tab,
-            // proactively reset DXGI duplication in case DX12 rebuilt its fullscreen swapchain!
-            let returning_after_long_unfocus = dbd_fg_for_overlays
-                && !self.prev_dbd_fg
-                && self.unfocused_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(3));
-            if game_rect != self.prev_game_rect || dbd_fg_for_overlays != self.prev_dbd_fg {
-                self.last_pablo_frame_at = None;
-                self.last_status_frame_at = None;
-                self.last_verified_hex_hud = None;
-                self.lobby_bar_streak = 0;
-                self.continue_bar_streak = 0;
-                self.last_endgame_sig = None;
-                self.last_menu_esc_sig = None;
-                self.last_intro_sig = None;
-                s.match_state.on_focus_change(dbd_fg_for_overlays, Instant::now());
-                if !dbd_fg_for_overlays {
-                    self.prev_1v1_match_hud = false;
-                }
-                s.hex.interrupt_observation();
-                self.prev_game_rect = game_rect;
-                s.invalidate_vision();
-                self.prev_dbd_fg = dbd_fg_for_overlays;
-            }
-            if returning_after_long_unfocus {
+        }
+
+        // Release DXGI / buffer pools OUTSIDE `shared` lock when game closes or stays closed >= 5s.
+        if game_closed {
+            self.capturer.reset_dxgi_and_output();
+            self.capturer.clear_pool();
+            self.idle_capture_released = true;
+            self.previous_game = None;
+            self.unfocused_since = None;
+            self.post_unfocus_dxgi_verify_at = None;
+            self.dxgi_polls_since_return = 0;
+            self.prev_hud_visible = false;
+            self.prev_1v1_match_hud = false;
+            self.lobby_bar_streak = 0;
+            self.continue_bar_streak = 0;
+            self.last_endgame_sig = None;
+            self.last_menu_esc_sig = None;
+            self.last_intro_sig = None;
+        }
+        if dbd_win.is_some() {
+            self.previous_game = dbd_win;
+            self.no_dbd_since = None;
+            self.idle_capture_released = false;
+        } else {
+            let since = *self.no_dbd_since.get_or_insert_with(Instant::now);
+            if !self.idle_capture_released && since.elapsed() >= Duration::from_secs(5) {
                 self.capturer.reset_dxgi_and_output();
-                // Arm a 1.2s follow-up verification: if DX12 exclusive/borderless fullscreen was still
-                // mid-modeswitch when DXGI reinitialized at t=0ms and produced zero live frames, reset once more!
-                self.post_unfocus_dxgi_verify_at = Some(Instant::now());
-            } else if !dbd_fg_for_overlays {
+                self.capturer.clear_pool();
+                self.idle_capture_released = true;
+            }
+            // Keep `unfocused_since` intact while exclusive-fullscreen DBD is minimized so
+            // 1.5s Pablo stop and >=3s returning DXGI reset still fire on Alt-Tab back!
+            self.prev_hud_visible = false;
+            self.prev_1v1_match_hud = false;
+            self.lobby_bar_streak = 0;
+            self.continue_bar_streak = 0;
+            self.last_endgame_sig = None;
+            self.last_menu_esc_sig = None;
+            self.last_intro_sig = None;
+        }
+
+        let geom_changed = game_rect != self.prev_game_rect;
+        let fg_overlays_changed = dbd_fg_for_overlays != self.prev_dbd_fg_for_overlays;
+        let returning_after_long_unfocus = dbd_fg_for_overlays
+            && !self.prev_dbd_fg
+            && self.unfocused_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(3));
+        let vision_ctx_changed = geom_changed || dbd_fg_for_overlays != self.prev_dbd_fg;
+
+        if geom_changed {
+            self.next_view_probe = Instant::now();
+            self.view_probe_stable = 0;
+            self.view_probe_clear_streak = 0;
+            self.hud_miss_since = None;
+            self.weak_hud_since = None;
+            self.auto_start_gate = AutoStartGate::default();
+        }
+        if fg_overlays_changed {
+            self.prev_dbd_fg_for_overlays = dbd_fg_for_overlays;
+        }
+        if vision_ctx_changed {
+            self.last_pablo_frame_at = None;
+            self.last_status_frame_at = None;
+            self.last_verified_hex_hud = None;
+            self.lobby_bar_streak = 0;
+            self.continue_bar_streak = 0;
+            self.last_endgame_sig = None;
+            self.last_menu_esc_sig = None;
+            self.last_intro_sig = None;
+            if !dbd_fg_for_overlays {
+                self.prev_1v1_match_hud = false;
+            }
+            self.prev_game_rect = game_rect;
+            self.prev_dbd_fg = dbd_fg_for_overlays;
+        }
+
+        // Post-Alt+Tab DXGI lifecycle OUTSIDE `shared` lock:
+        // 1. On return from >=3s Alt+Tab, reset DXGI and defer re-init by 150ms so we don't race
+        //    DX12 fullscreen swapchain re-creation at t=0ms!
+        // 2. Only trigger the 1.2s follow-up reset if DXGI actually polled >= 3 times outside idle
+        //    lobby without receiving a live present (prevents false resets when capture is paused),
+        //    and bump `watchdog_resets` so `init_dxgi` can alternate `DuplicateOutput1` <-> legacy!
+        if returning_after_long_unfocus {
+            self.capturer.reset_dxgi_and_output();
+            self.capturer.defer_dxgi_init(Duration::from_millis(150));
+            self.post_unfocus_dxgi_verify_at = Some(Instant::now());
+            self.dxgi_polls_since_return = 0;
+        } else if !dbd_fg_for_overlays {
+            self.post_unfocus_dxgi_verify_at = None;
+            self.dxgi_polls_since_return = 0;
+        } else if let Some(returned_at) = self.post_unfocus_dxgi_verify_at {
+            if self.capturer.has_live_present_since(returned_at) {
                 self.post_unfocus_dxgi_verify_at = None;
-            } else if let Some(returned_at) = self.post_unfocus_dxgi_verify_at {
-                if self.capturer.has_live_present_since(returned_at) {
-                    self.post_unfocus_dxgi_verify_at = None;
-                } else if returned_at.elapsed() >= Duration::from_millis(1200) {
-                    crate::log_step("DXGI post-Alt-Tab verify: zero live frames in 1.2s after return, resetting DXGI");
+                self.dxgi_polls_since_return = 0;
+            } else if returned_at.elapsed() >= Duration::from_millis(1200) {
+                if self.dxgi_polls_since_return >= 3 && !in_lobby_idle_now {
+                    crate::log_step(
+                        "DXGI post-Alt-Tab verify: zero live frames in 1.2s after return, resetting DXGI",
+                    );
+                    self.capturer.note_watchdog_reset();
                     self.capturer.reset_dxgi_and_output();
-                    self.post_unfocus_dxgi_verify_at = None;
+                    self.capturer.defer_dxgi_init(Duration::from_millis(150));
                 }
+                self.post_unfocus_dxgi_verify_at = None;
+                self.dxgi_polls_since_return = 0;
             }
-            if dbd_win.is_none() && s.bw_preview.is_some() {
-                s.bw_preview = None;
-                s.overlays_dirty = true;
+        }
+
+        // Only clear `unfocused_since` once BOTH `dbd_fg` AND `dbd_win.is_some()` so a 1-tick
+        // minimized-restore race can never wipe `unfocused_since` before `returning_after_long_unfocus` runs!
+        let mut stop_pablo_now = false;
+        if dbd_fg && dbd_win.is_some() {
+            self.unfocused_since = None;
+        } else if self.previous_game.is_some() {
+            let since = *self.unfocused_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_millis(1500) && pablo_unfocus_stop_eligible {
+                stop_pablo_now = true;
             }
-            // Only clear `unfocused_since` once BOTH `dbd_fg` AND `dbd_win.is_some()` so a 1-tick
-            // minimized-restore race can never wipe `unfocused_since` before `returning_after_long_unfocus` runs!
-            if dbd_fg && dbd_win.is_some() {
-                self.unfocused_since = None;
-            } else if self.previous_game.is_some() {
-                let since = *self.unfocused_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= Duration::from_millis(1500)
-                    && (s.chase_detector.needs_reset() || s.chase_timer.running)
-                    && s.stop_pablo_detection()
-                {
+        }
+
+        let need_shared_write = core_status_changed
+            || cross_bounds_update.is_some()
+            || opt_status_changed
+            || overlay_err_differs
+            || game_closed
+            || geom_changed
+            || fg_overlays_changed
+            || vision_ctx_changed
+            || bw_prev_needs_clear
+            || stop_pablo_now
+            || expire_ocr_due
+            || pablo_clear_due;
+        if need_shared_write {
+            let mut repaint_after = false;
+            {
+                let mut s = self.shared.write_or_recover();
+                if core_status_changed {
+                    s.dbd_running = dbd_running_now;
+                    s.dbd_foreground = dbd_fg;
+                    s.using_dxgi = self.capturer.using_dxgi;
+                    s.last_dbd_window = dbd_win;
+                    repaint_after = true;
+                }
+                if let Some(cross_bounds) = cross_bounds_update {
+                    s.crosshair_bounds = cross_bounds;
+                    if s.cfg.crosshair.enabled {
+                        s.overlays_dirty = true;
+                    }
+                    repaint_after = true;
+                }
+                if opt_status_changed && s.optical_status != self.last_optical_status {
+                    s.optical_status.clone_from(&self.last_optical_status);
+                    repaint_after = true;
+                }
+                if let Some(error) = new_overlay_error {
+                    if s.overlay_error.as_ref() != Some(&error) {
+                        s.overlay_error = Some(error);
+                        repaint_after = true;
+                    }
+                }
+                if game_closed {
+                    s.enter_lobby_and_cleanup(Instant::now(), LobbyReason::GameClosed, "");
                     s.overlays_dirty = true;
                 }
+                if geom_changed {
+                    s.hud_view = None;
+                    if let Some(geom) = game_rect {
+                        s.log_capture_geometry(geom.client, geom.dpi);
+                    }
+                }
+                if fg_overlays_changed {
+                    s.overlays_dirty = true;
+                }
+                if vision_ctx_changed {
+                    s.match_state.on_focus_change(dbd_fg_for_overlays, Instant::now());
+                    s.hex.interrupt_observation();
+                    s.invalidate_vision();
+                }
+                if bw_prev_needs_clear && s.bw_preview.is_some() {
+                    s.bw_preview = None;
+                    s.overlays_dirty = true;
+                }
+                if stop_pablo_now && s.stop_pablo_detection() {
+                    s.overlays_dirty = true;
+                }
+                let now = Instant::now();
+                if expire_ocr_due {
+                    s.expire_manual_ocr(now);
+                }
+                if pablo_clear_due {
+                    s.poll_pablo_post_match_clear(now);
+                }
             }
-            let now = Instant::now();
-            s.expire_manual_ocr(now);
-            s.poll_pablo_post_match_clear(now);
+            if repaint_after {
+                request_ui_repaint_if_visible(&self.egui_ctx);
+            }
         }
 
         // Track physical edges even while unfocused, so a held click/key cannot start 1v1 on return.
@@ -448,27 +550,40 @@ impl EngineState {
         } else if tab_down {
             if !perks_were_hidden {
                 self.last_verified_hex_hud = None;
-                let mut s = self.shared.write_or_recover();
-                s.hex.interrupt_observation();
-                // Hide Teammate Perks & DS IMMEDIATELY on Tab press (BEFORE TabCapture runs!)
-                // so right-of-avatar horizontal perks (`x = 330..644`) never overlap the Tab scoreboard!
-                if !s.layout_studio_mode {
-                    if let Some(rects) = push_teammate_perks(&s, &mut self.overlay_caches, &self.host, false, dbd_win) {
-                        s.tp_overlay_rects = rects;
+                let mut hide_batch = Vec::with_capacity(2);
+                {
+                    let mut s = self.shared.write_or_recover();
+                    s.hex.interrupt_observation();
+                    // Hide Teammate Perks & DS IMMEDIATELY on Tab press in a SINGLE batched DComp
+                    // Present1 (BEFORE TabCapture runs!) so right-of-avatar horizontal perks never
+                    // overlap the Tab scoreboard and Tab causes 1 dirty-rect Present1 instead of 2!
+                    if !s.layout_studio_mode {
+                        let (tp_upd, tp_rects) =
+                            build_teammate_perks_overlay(&s, &mut self.overlay_caches, false, dbd_win);
+                        hide_batch.push(tp_upd);
+                        if let Some(rects) = tp_rects {
+                            s.tp_overlay_rects = rects;
+                        }
+                        let (ds_upd, (ds_rects, ds_expired)) =
+                            build_ds_overlay(&s, &mut self.overlay_caches, false, dbd_win, false);
+                        hide_batch.push(ds_upd);
+                        if let Some(rects) = ds_rects {
+                            s.ds_overlay_rects = rects;
+                        }
+                        if ds_expired != 0 {
+                            s.ds.clear_expired_slots(ds_expired);
+                        }
                     }
-                    let (ds_rects, ds_expired) = push_ds(&s, &mut self.overlay_caches, &self.host, false, dbd_win, false);
-                    if let Some(rects) = ds_rects {
-                        s.ds_overlay_rects = rects;
-                    }
-                    if ds_expired != 0 {
-                        s.ds.clear_expired_slots(ds_expired);
-                    }
+                }
+                if !hide_batch.is_empty() {
+                    self.host.push_batch(hide_batch);
                 }
             }
             self.last_tab_held = Some(Instant::now());
             self.tab_hides_perks = true;
         } else if self.tab_hides_perks
             && self.tab_capture.pending_since.is_none()
+            && !self.capturer.has_tab_async_pending()
             && self.last_tab_held.is_some_and(|at| at.elapsed() >= Duration::from_millis(150))
         {
             // Safety fallback: prevent teammate perks from staying hidden if HUD scan misses after
@@ -479,10 +594,34 @@ impl EngineState {
         // Keep a 200ms post-release grace so closing-Tab frames / Tab `gpu_shadow` snapshots
         // never leak into HUD absence tracking, Pablo Chase detection, or Endgame/Map Intro OCR.
         let tab_covering_hud = self.last_tab_held.is_some_and(|held| held.elapsed() < Duration::from_millis(200));
-        let auto_bar_mode = self.shared.read_or_recover().cfg.game_viewport_mode == GameViewportMode::Auto;
+        let allow_view_probe = {
+            let s = self.shared.read_or_recover();
+            let auto_bar_mode = s.cfg.game_viewport_mode == GameViewportMode::Auto;
+            let any_continuous_detector = (s.cfg.ds.enabled && s.cfg.ds_auto_detect)
+                || (s.cfg.timer.enabled && s.cfg.timer_auto_mode)
+                || s.cfg.tp_enabled
+                || (s.cfg.chase_timer.enabled && s.cfg.pablo_auto_timer)
+                || s.cfg.pablo_hex_tracker
+                || (s.cfg.map.enabled && s.cfg.map_auto_detect)
+                || s.cfg.bw_preview_enabled;
+            let any_overlay = s.cfg.timer.enabled
+                || s.cfg.chase_timer.enabled
+                || s.cfg.map.enabled
+                || s.cfg.ds.enabled
+                || s.cfg.tp_enabled
+                || s.cfg.streak.enabled
+                || s.cfg.pablo_hex_tracker
+                || s.cfg.crosshair.enabled
+                || s.cfg.swf_party.enabled;
+            // When all continuous vision detectors are OFF, probe up to 3 times on game start/resize
+            // to lock 16:9 black bars for static overlays (Crosshair/Timer/Map) and then STOP so DXGI
+            // is never repeatedly created and destroyed every 4s on non-16:9 monitors!
+            auto_bar_mode && (any_continuous_detector || (any_overlay && self.view_probe_stable < 3))
+        };
         if let Some(wr) = dbd_win.filter(|w| {
-            auto_bar_mode
+            allow_view_probe
                 && dbd_fg
+                && !alt_recent
                 && !tab_covering_hud
                 && !bw_running
                 && Instant::now() >= self.next_view_probe
@@ -563,12 +702,58 @@ impl EngineState {
                 self.seen_tab_revision = Some(revision);
                 self.tab_capture.cancel(tab_held);
                 self.tab_worker.clear_pending();
+                self.capturer.clear_tab_async_pending();
+                self.tab_async_meta.clear();
             } else {
                 if self.seen_tab_revision != Some(revision) {
                     self.tab_capture.change_context(self.seen_tab_revision, revision, tab_held);
                     self.seen_tab_revision = Some(revision);
                     self.tab_worker.clear_pending();
+                    self.capturer.clear_tab_async_pending();
+                    self.tab_async_meta.clear();
                 }
+                // Phase 2 of non-blocking Tab capture: harvest any completed `DO_NOT_WAIT` staging
+                // ring frames BEFORE scheduling a new probe (0 ms GPU wait on engine/hotkey thread!).
+                while let crate::capture::AsyncTabReadback::Ready { frame: raw_tab, token } =
+                    self.capturer.try_read_tab_async()
+                {
+                    let Some(pos) = self.tab_async_meta.iter().position(|m| m.token == token) else {
+                        continue;
+                    };
+                    let meta = self.tab_async_meta.remove(pos);
+                    if meta.revision != revision {
+                        continue;
+                    }
+                    let (frame, stretch_vp) = if meta.fallback_bar_crop {
+                        (raw_tab.into_game_view_masked(&meta.excluded_bars), None)
+                    } else if meta.vp.is_stretched() {
+                        (raw_tab, Some(meta.vp))
+                    } else {
+                        (meta.vp.normalize_full_frame(raw_tab), None)
+                    };
+                    let valid = frame.is_valid();
+                    self.tab_capture.note_probe_result(Instant::now(), valid, tab_held);
+                    if valid || meta.since_press_ms >= 200 {
+                        self.tab_worker.submit_stretched(
+                            TabJob {
+                                revision: meta.revision,
+                                map_generation: meta.map_generation,
+                                map_ocr_lang_mode: meta.map_ocr_lang_mode,
+                                press_seq: meta.press_seq,
+                                since_press_ms: meta.since_press_ms,
+                                ui_scale_pct: meta.ui_scale_pct,
+                                frame,
+                            },
+                            stretch_vp,
+                            tab_held,
+                        );
+                        self.tab_worker.sync_completed(&mut self.tab_capture);
+                    }
+                }
+                if !self.capturer.has_tab_async_pending() && !self.tab_async_meta.is_empty() {
+                    self.tab_async_meta.clear();
+                }
+
                 self.tab_worker.sync_completed(&mut self.tab_capture);
                 // Once all 12 perks and the current match's map are already read, stop post-release
                 // probing immediately on release (even for quick <35ms Toggle-Tab closes so closing
@@ -585,8 +770,9 @@ impl EngineState {
                     self.tab_capture.poll_elapsed(now_tab, tab_held)
                 };
                 if let Some(since_press_ms) = probed_ms {
-                    // Bypass DXGI's 25ms frame cache AND reject pre-Tab `gpu_shadow` frames
-                    // captured before `VK_TAB` was pressed so Tab #1 NEVER scans a stale gameplay frame!
+                    // Phase 1 of non-blocking Tab capture: enqueue a `0 ms` DXGI acquire + direct
+                    // `&tex` staging copy into the 2-slot ring (rejecting pre-Tab frames via exact
+                    // `LastPresentTime` QPC). Zero 16ms waits and zero blocking `ctx.Map(0)`!
                     let (vp, fallback_bar_crop, excluded_bars) = {
                         let s = self.shared.read_or_recover();
                         let vp = s
@@ -602,45 +788,81 @@ impl EngineState {
                         };
                         (vp, need_fallback, excl)
                     };
-                    let raw_tab = self.capturer.capture_rect_fresh_after(
+                    if self.post_unfocus_dxgi_verify_at.is_some() {
+                        self.dxgi_polls_since_return = self.dxgi_polls_since_return.saturating_add(1);
+                    }
+                    self.tab_async_token_seq = self.tab_async_token_seq.wrapping_add(1).max(1);
+                    let token = self.tab_async_token_seq;
+                    match self.capturer.enqueue_tab_async(
                         vp.phys.x,
                         vp.phys.y,
                         vp.phys.width,
                         vp.phys.height,
-                        self.tab_capture.pending_since,
-                    );
-                    let (frame, stretch_vp) = if fallback_bar_crop {
-                        (raw_tab.into_game_view_masked(&excluded_bars), None)
-                    } else if vp.is_stretched() {
-                        // Offload full-screen CPU bilinear un-stretch for Stretched viewports onto TabWorker
-                        // so the 16ms hotkey/timer engine loop never stalls during Tab presses!
-                        (raw_tab, Some(vp))
-                    } else {
-                        (vp.normalize_full_frame(raw_tab), None)
-                    };
-                    let valid = frame.is_valid();
-                    self.tab_capture.note_probe_result(now_tab, valid, tab_held);
-                    if valid || since_press_ms >= 200 {
-                        self.tab_worker.submit_stretched(
-                            TabJob {
+                        self.tab_capture.press_qpc,
+                        token,
+                    ) {
+                        crate::capture::AsyncEnqueueResult::Enqueued => {
+                            if self.tab_async_meta.len() >= 2 {
+                                self.tab_async_meta.remove(0);
+                            }
+                            self.tab_async_meta.push(super::PendingTabJobMeta {
+                                token,
                                 revision,
                                 map_generation,
                                 map_ocr_lang_mode,
                                 press_seq: self.tab_capture.press_seq,
                                 since_press_ms,
                                 ui_scale_pct,
-                                frame,
-                            },
-                            stretch_vp,
-                            tab_held,
-                        );
-                        self.tab_worker.sync_completed(&mut self.tab_capture);
+                                vp,
+                                fallback_bar_crop,
+                                excluded_bars,
+                            });
+                        }
+                        crate::capture::AsyncEnqueueResult::NoNewFrame => {
+                            self.tab_capture.note_async_no_frame(now_tab);
+                        }
+                        crate::capture::AsyncEnqueueResult::FallbackGdi => {
+                            let raw_tab = self.capturer.capture_rect_fresh_after(
+                                vp.phys.x,
+                                vp.phys.y,
+                                vp.phys.width,
+                                vp.phys.height,
+                                self.tab_capture.pending_since,
+                            );
+                            let (frame, stretch_vp) = if fallback_bar_crop {
+                                (raw_tab.into_game_view_masked(&excluded_bars), None)
+                            } else if vp.is_stretched() {
+                                (raw_tab, Some(vp))
+                            } else {
+                                (vp.normalize_full_frame(raw_tab), None)
+                            };
+                            let valid = frame.is_valid();
+                            self.tab_capture.note_probe_result(now_tab, valid, tab_held);
+                            if valid || since_press_ms >= 200 {
+                                self.tab_worker.submit_stretched(
+                                    TabJob {
+                                        revision,
+                                        map_generation,
+                                        map_ocr_lang_mode,
+                                        press_seq: self.tab_capture.press_seq,
+                                        since_press_ms,
+                                        ui_scale_pct,
+                                        frame,
+                                    },
+                                    stretch_vp,
+                                    tab_held,
+                                );
+                                self.tab_worker.sync_completed(&mut self.tab_capture);
+                            }
+                        }
                     }
                 }
             }
         } else {
             self.tab_capture.cancel(tab_held);
             self.tab_worker.clear_pending();
+            self.capturer.clear_tab_async_pending();
+            self.tab_async_meta.clear();
         }
 
         let (bw_preview_on, fast_chase_scan, chase_hot, in_lobby_idle) = {
@@ -699,6 +921,7 @@ impl EngineState {
             dbd_win,
             dbd_fg,
             dbd_fg_for_overlays,
+            alt_recent,
             auto_start_on,
             perks_were_hidden,
             tab_covering_hud,

@@ -442,12 +442,18 @@ pub fn poll_tab_state() -> (bool, bool) {
 
 /// Edge-triggered global hotkey poller (works reliably in fullscreen games without RegisterHotKey conflicts).
 /// Fixes modifier-release false triggers (e.g. releasing Ctrl before F8 in `Ctrl+F8` will NEVER fire `F8`),
-/// and lets unmodified Emergency Stop (`bw_stop`) trigger even if Shift/Ctrl/Alt happens to be held!
+/// deduplicates `GetAsyncKeyState` syscalls per unique VK, reads bit 0 (`0x0001`) so quick <16ms taps
+/// between engine ticks are never dropped, and lets unmodified Emergency Stop (`bw_stop`) trigger even
+/// if Shift/Ctrl/Alt happens to be held!
 pub struct HotkeyPoller {
     prev_down: HashMap<String, bool>,
+    prev_phys_down: HashSet<i32>,
     suppressed_vks: HashSet<i32>,
+    drained_vks: HashSet<i32>,
     cached_specs: HashMap<String, String>,
     parsed: Vec<(String, KeyCombo)>,
+    unique_vks: Vec<i32>,
+    vk_cache: Vec<(i32, bool, bool)>,
     timer_base_vk: Option<i32>,
     timer_base_was_down: bool,
 }
@@ -456,12 +462,20 @@ impl HotkeyPoller {
     pub fn new() -> Self {
         Self {
             prev_down: HashMap::new(),
+            prev_phys_down: HashSet::new(),
             suppressed_vks: HashSet::new(),
+            drained_vks: HashSet::new(),
             cached_specs: HashMap::new(),
             parsed: Vec::new(),
+            unique_vks: Vec::new(),
+            vk_cache: Vec::new(),
             timer_base_vk: None,
             timer_base_was_down: false,
         }
+    }
+
+    pub fn sync_bindings(&mut self, bindings: &HashMap<String, String>) {
+        self.ensure_parsed(bindings);
     }
 
     fn ensure_parsed(&mut self, bindings: &HashMap<String, String>) {
@@ -488,31 +502,89 @@ impl HotkeyPoller {
             let mb = (b.1.ctrl as u8) + (b.1.alt as u8) + (b.1.shift as u8);
             mb.cmp(&ma).then_with(|| a.0.cmp(&b.0))
         });
+        // Precompute deduplicated VK list so `poll` issues at most ONE `GetAsyncKeyState` per unique key.
+        self.unique_vks.clear();
+        for vk in [VK_CONTROL.0 as i32, VK_MENU.0 as i32, VK_SHIFT.0 as i32] {
+            if !self.unique_vks.contains(&vk) {
+                self.unique_vks.push(vk);
+            }
+        }
+        for (_, combo) in &self.parsed {
+            if !self.unique_vks.contains(&combo.vk) {
+                self.unique_vks.push(combo.vk);
+            }
+        }
+        // Drop drained/physical tracking for removed VKs so newly rebound hotkeys always
+        // drain stale Windows bit-0 (`0x0001`) from the Settings editor on their first poll.
+        self.drained_vks.retain(|vk| self.unique_vks.contains(vk));
+        self.prev_phys_down.retain(|vk| self.unique_vks.contains(vk));
     }
 
+    #[allow(dead_code)]
     pub fn poll(&mut self, bindings: &HashMap<String, String>) -> Vec<String> {
         self.ensure_parsed(bindings);
-        self.poll_with(is_vk_down)
+        self.poll_synced()
     }
 
+    /// Polls already-synced bindings with deduplicated `GetAsyncKeyState` calls (bit 15 + bit 0).
+    pub fn poll_synced(&mut self) -> Vec<String> {
+        self.poll_with_state(|vk| {
+            let raw = unsafe { GetAsyncKeyState(vk) as u16 };
+            ((raw & 0x8000) != 0, (raw & 0x0001) != 0)
+        })
+    }
+
+    #[cfg(test)]
     fn poll_with<F>(&mut self, mut vk_down: F) -> Vec<String>
     where
         F: FnMut(i32) -> bool,
     {
-        // Release suppression for any base key that has been physically lifted
-        self.suppressed_vks.retain(|&vk| vk_down(vk));
+        self.poll_with_state(|vk| (vk_down(vk), false))
+    }
 
-        let c_down = vk_down(VK_CONTROL.0 as i32);
-        let a_down = vk_down(VK_MENU.0 as i32);
-        let s_down = vk_down(VK_SHIFT.0 as i32);
-        let timer_base_down = self.timer_base_vk.is_some_and(&mut vk_down);
-        let timer_pressed = timer_base_down && !self.timer_base_was_down;
+    fn poll_with_state<F>(&mut self, mut vk_state: F) -> Vec<String>
+    where
+        F: FnMut(i32) -> (bool, bool),
+    {
+        // Query each unique VK at most once per tick (and any currently suppressed VKs if bindings changed).
+        self.vk_cache.clear();
+        for &vk in &self.unique_vks {
+            let (down, tapped) = vk_state(vk);
+            let allow_tap_bit = !self.drained_vks.insert(vk);
+            self.vk_cache.push((vk, down, allow_tap_bit && tapped));
+        }
+        for &vk in &self.suppressed_vks {
+            if !self.vk_cache.iter().any(|&(k, _, _)| k == vk) {
+                let (down, tapped) = vk_state(vk);
+                let allow_tap_bit = !self.drained_vks.insert(vk);
+                self.vk_cache.push((vk, down, allow_tap_bit && tapped));
+            }
+        }
+        let lookup = |cache: &[(i32, bool, bool)], vk: i32| -> (bool, bool) {
+            cache
+                .iter()
+                .find(|&&(k, _, _)| k == vk)
+                .map_or((false, false), |&(_, d, t)| (d, t))
+        };
+
+        // Release suppression for any base key that has been physically lifted.
+        self.suppressed_vks.retain(|&vk| lookup(&self.vk_cache, vk).0);
+
+        let c_down = lookup(&self.vk_cache, VK_CONTROL.0 as i32).0;
+        let a_down = lookup(&self.vk_cache, VK_MENU.0 as i32).0;
+        let s_down = lookup(&self.vk_cache, VK_SHIFT.0 as i32).0;
+        let (timer_base_down, timer_base_tapped) = self
+            .timer_base_vk
+            .map_or((false, false), |vk| lookup(&self.vk_cache, vk));
+        let timer_pressed =
+            (timer_base_down && !self.timer_base_was_down) || (!self.timer_base_was_down && timer_base_tapped);
         self.timer_base_was_down = timer_base_down;
 
         let mut fired = Vec::new();
         let mut timer_key_used = false;
+        let mut consumed_tap_vks: Vec<i32> = Vec::new();
         for (id, combo) in &self.parsed {
-            let key_down = vk_down(combo.vk);
+            let (key_down, key_tapped) = lookup(&self.vk_cache, combo.vk);
             let has_mod = combo.ctrl || combo.alt || combo.shift;
             if self.timer_base_vk == Some(combo.vk) && (id == "t_main" || has_mod) {
                 // On this physical key, explicit chords take priority over the
@@ -526,11 +598,11 @@ impl HotkeyPoller {
                 }
                 continue;
             }
-            let down = if !key_down {
-                false
-            } else if !has_mod && self.suppressed_vks.contains(&combo.vk) {
+            let mod_matches = if !has_mod
+                && (self.suppressed_vks.contains(&combo.vk) || consumed_tap_vks.contains(&combo.vk))
+            {
                 // Base key was already used in an explicitly bound modified chord (e.g. Ctrl+F8 / Ctrl+F9)
-                // and hasn't been released yet — suppress bare trigger including bare `bw_stop` (`F9`).
+                // either still held or fast-tapped on this tick — suppress bare trigger including `bw_stop`.
                 false
             } else if id == "bw_stop" && !has_mod {
                 // Emergency STOP (e.g. bare F9) still triggers with unbound modifiers (e.g. Shift+F9 / Alt+F9)!
@@ -538,13 +610,28 @@ impl HotkeyPoller {
             } else {
                 c_down == combo.ctrl && a_down == combo.alt && s_down == combo.shift
             };
+            let phys_was_down = self.prev_phys_down.contains(&combo.vk);
+            let down = key_down && mod_matches;
+            // Only honor bit-0 fast-tap when the physical key was NOT already held on the prior tick
+            // (prevents Windows typematic auto-repeat bit-0 from false-firing bare keys on chord release).
+            let fast_tap = !key_down && key_tapped && !phys_was_down && mod_matches;
             let was = self.prev_down.get(id).copied().unwrap_or(false);
             if was != down { self.prev_down.insert(id.clone(), down); }
-            if down && !was {
+            if (down && !was) || (fast_tap && !was) {
                 if has_mod {
-                    self.suppressed_vks.insert(combo.vk);
+                    if down {
+                        self.suppressed_vks.insert(combo.vk);
+                    } else if fast_tap {
+                        consumed_tap_vks.push(combo.vk);
+                    }
                 }
                 fired.push(id.clone());
+            }
+        }
+        self.prev_phys_down.clear();
+        for &(vk, down, _) in &self.vk_cache {
+            if down {
+                self.prev_phys_down.insert(vk);
             }
         }
         fired
@@ -656,5 +743,70 @@ mod tests {
         assert_eq!(poller.poll_with(|vk| vk == f9), vec!["bw_stop".to_string()]);
         assert!(poller.poll_with(|_| false).is_empty());
         assert_eq!(poller.poll_with(|vk| vk == shift || vk == f9), vec!["bw_stop".to_string()]);
+    }
+
+    #[test]
+    fn hotkey_poller_deduplicates_vks_and_catches_sub_tick_taps() {
+        let mut poller = HotkeyPoller::new();
+        let bindings = HashMap::from([
+            ("bw_start_pause".into(), "F8".into()),
+            ("map_detect_now".into(), "Ctrl+F8".into()),
+            ("bw_stop".into(), "F9".into()),
+            ("tp_toggle".into(), "Ctrl+F9".into()),
+            ("t_main".into(), "F5".into()),
+            ("t_pause".into(), "Ctrl+F5".into()),
+        ]);
+        poller.sync_bindings(&bindings);
+
+        let f8 = 0x77;
+        let f5 = name_to_vk("F5").unwrap();
+        let mut queries: HashMap<i32, usize> = HashMap::new();
+
+        // 1. First warmup tick MUST ignore stale pre-launch bit-0 (`tapped=true`) and query each VK at most once!
+        let f0 = poller.poll_with_state(|vk| {
+            *queries.entry(vk).or_insert(0) += 1;
+            (false, vk == f8 || vk == f5)
+        });
+        assert!(f0.is_empty(), "warmup tick must ignore pre-launch bit-0 tap: {f0:?}");
+        assert!(
+            queries.values().all(|&count| count == 1),
+            "every unique VK must be queried exactly once per tick: {queries:?}"
+        );
+
+        // 2. Subsequent sub-16ms fast tap (key already lifted -> down=false, bit-0 tapped=true) MUST fire!
+        let f1 = poller.poll_with_state(|vk| (false, vk == f8));
+        assert_eq!(f1, vec!["bw_start_pause".to_string()]);
+
+        // 3. Sub-16ms timer base tap (F5) MUST also fire!
+        let f2 = poller.poll_with_state(|vk| (false, vk == f5));
+        assert_eq!(f2, vec!["t_main".to_string()]);
+
+        // 4. Fast-tapping Ctrl+F9 must ONLY fire `tp_toggle` and NEVER double-fire bare `bw_stop` (F9)!
+        let ctrl = VK_CONTROL.0 as i32;
+        let f9 = 0x78;
+        let f3 = poller.poll_with_state(|vk| (vk == ctrl, vk == f9));
+        assert_eq!(f3, vec!["tp_toggle".to_string()]);
+
+        // 5. Releasing a held Ctrl+F8 chord after typematic auto-repeat set bit-0 on F8 must NOT false-fire bare F8!
+        let f4 = poller.poll_with_state(|vk| (vk == ctrl || vk == f8, false));
+        assert_eq!(f4, vec!["map_detect_now".to_string()]);
+        let f5_rel = poller.poll_with_state(|vk| (false, vk == f8));
+        assert!(
+            f5_rel.is_empty(),
+            "typematic bit-0 on chord release must not false-fire bare F8: {f5_rel:?}"
+        );
+
+        // 6. Rebinding to a new key (F10) must drain stale bit-0 from Settings editor on its first poll!
+        let mut rebound = bindings.clone();
+        rebound.insert("bw_start_pause".into(), "F10".into());
+        poller.sync_bindings(&rebound);
+        let f10 = 0x79;
+        let f6_rebind = poller.poll_with_state(|vk| (false, vk == f10));
+        assert!(
+            f6_rebind.is_empty(),
+            "newly rebound key must drain stale bit-0 on first tick: {f6_rebind:?}"
+        );
+        let f7_tap = poller.poll_with_state(|vk| (false, vk == f10));
+        assert_eq!(f7_tap, vec!["bw_start_pause".to_string()]);
     }
 }

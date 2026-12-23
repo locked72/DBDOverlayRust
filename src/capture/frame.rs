@@ -36,10 +36,11 @@ pub struct Frame {
 
 impl Frame {
     pub fn empty() -> Self {
+        static EMPTY_BGRA: std::sync::OnceLock<Arc<Vec<u8>>> = std::sync::OnceLock::new();
         Self {
             width: 0,
             height: 0,
-            bgra: Arc::new(Vec::new()),
+            bgra: Arc::clone(EMPTY_BGRA.get_or_init(|| Arc::new(Vec::new()))),
             stride_bytes: 0,
             offset_bytes: 0,
             origin_x: 0,

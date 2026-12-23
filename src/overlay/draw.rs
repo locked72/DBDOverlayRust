@@ -1,4 +1,4 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use tiny_skia::{
@@ -57,11 +57,11 @@ pub fn fonts() -> &'static FontBank {
             None
         };
 
-        // Share loaded Google Sans bytes with `ui_kit` via `Arc<Vec<u8>>` so the ~6 MB TTF files
-        // are read from disk once and never duplicated across egui and tiny-skia font banks.
-        let load_shared_or_any = |shared_opt: Option<Arc<Vec<u8>>>, candidates: &[std::path::PathBuf]| -> Option<FontArc> {
-            if let Some(arc) = shared_opt {
-                if let Ok(f) = FontArc::try_from_vec((*arc).clone()) {
+        // Share loaded Google Sans bytes with `ui_kit` via `&'static [u8]` so the ~6 MB TTF files
+        // are read from disk once and kept in ONE backing buffer across egui and tiny-skia (~12 MB saved!).
+        let load_shared_or_any = |shared_opt: Option<&'static [u8]>, candidates: &[std::path::PathBuf]| -> Option<FontArc> {
+            if let Some(bytes) = shared_opt {
+                if let Ok(f) = FontArc::try_from_slice(bytes) {
                     return Some(f);
                 }
             }

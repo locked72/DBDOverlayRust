@@ -129,6 +129,21 @@ impl OverlayHost {
         }
     }
 
+    pub fn push_batch(&self, updates: impl IntoIterator<Item = OverlayUpdate>) {
+        let mut any = false;
+        if let Ok(mut map) = self.pending.lock() {
+            for update in updates {
+                map.insert(update.id, update);
+                any = true;
+            }
+        }
+        if any {
+            if let Some(ref wake) = self.wake {
+                wake.signal();
+            }
+        }
+    }
+
     pub fn take_moved(&self) -> Vec<(OverlayId, i32, i32)> {
         if let Ok(mut map) = self.moved.lock() {
             map.drain().map(|(k, (x, y))| (k, x, y)).collect()
@@ -532,6 +547,10 @@ fn run_overlay_thread(
         let mut prev_dcomp_monitor: isize = 0;
         let mut prev_dcomp_ids: Vec<OverlayId> = Vec::new();
         let mut prev_overflow_ids: Vec<OverlayId> = Vec::new();
+        let mut cached_plan: Option<super::dcomp::MonitorCanvasPlan> = None;
+        let mut plan_dirty = true;
+        let mut dcomp_retry_after: Option<Instant> = None;
+        let mut dcomp_retry_backoff_ms: u64 = 1000;
 
         let mut last_z_pulse = Instant::now();
         let mut steady_z_clean = false;
@@ -619,6 +638,7 @@ fn run_overlay_thread(
                         entry.w = 0;
                         entry.h = 0;
                         entry.pixmap = None;
+                        plan_dirty = true;
                     }
                     entry.surfaces.clear();
                 } else {
@@ -635,12 +655,13 @@ fn run_overlay_thread(
                     };
                     let nw = next_pm.as_ref().map_or(0, |p| p.width() as i32);
                     let nh = next_pm.as_ref().map_or(0, |p| p.height() as i32);
-                    let visual_changed = !entry.visible
-                        || !pixels_same
+                    let geom_changed = !entry.visible
                         || entry.x != eff_x
                         || entry.y != eff_y
                         || entry.w != nw
-                        || entry.h != nh
+                        || entry.h != nh;
+                    let visual_changed = geom_changed
+                        || !pixels_same
                         || entry.opacity != upd.opacity;
                     if visual_changed {
                         if let Some(r) = old_rect {
@@ -656,6 +677,9 @@ fn run_overlay_thread(
                         if let Some(r) = entry.screen_rect() {
                             dcomp_changed_rects.push(r);
                         }
+                        if geom_changed {
+                            plan_dirty = true;
+                        }
                     }
                     entry.surfaces = upd.surfaces;
                 }
@@ -666,8 +690,31 @@ fn run_overlay_thread(
                 .any(|id| layers.get(id).is_some_and(|l| l.edit_mode));
             let display_changed = take_display_changed();
             if display_changed {
+                plan_dirty = true;
                 if let Some(ref mut u) = unified_dcomp {
                     u.invalidate_monitor_cache();
+                }
+            }
+            // Recover unified DirectComposition after a GPU TDR / driver reset instead of staying
+            // permanently downgraded to 9 separate legacy layered HWNDs for the rest of the session.
+            if unified_dcomp.is_none()
+                && !any_gameplay_edit
+                && dcomp_retry_after.is_some_and(|at| Instant::now() >= at)
+            {
+                let target_mon = plan_monitor_canvas(&layers, prev_dcomp_monitor).map(|p| p.monitor);
+                match UnifiedDCompHost::create_for_monitor(target_mon) {
+                    Ok(u) => {
+                        optical.register_unified_hwnd(u.hwnd().0 as isize);
+                        crate::log_step("Overlay host: DirectComposition recovered after TDR");
+                        unified_dcomp = Some(u);
+                        dcomp_retry_after = None;
+                        dcomp_retry_backoff_ms = 1000;
+                        plan_dirty = true;
+                    }
+                    Err(_) => {
+                        dcomp_retry_backoff_ms = (dcomp_retry_backoff_ms * 2).min(5000);
+                        dcomp_retry_after = Some(Instant::now() + Duration::from_millis(dcomp_retry_backoff_ms));
+                    }
                 }
             }
             let mut use_unified_now = !any_gameplay_edit && unified_dcomp.is_some();
@@ -678,12 +725,24 @@ fn run_overlay_thread(
                 let any_gameplay_visible = GAMEPLAY_Z_ORDER
                     .iter()
                     .any(|id| layers.get(id).is_some_and(|l| l.screen_rect().is_some()));
-                let plan_opt = plan_monitor_canvas(&layers, prev_dcomp_monitor);
+                if plan_dirty || !prev_using_unified || cached_plan.is_none() {
+                    cached_plan = plan_monitor_canvas(&layers, prev_dcomp_monitor);
+                    plan_dirty = false;
+                }
+                let plan_opt = cached_plan.clone();
                 if let Some(plan) = plan_opt {
                     let membership_changed =
                         plan.dcomp_ids != prev_dcomp_ids || plan.overflow_ids != prev_overflow_ids;
-                    let mut force_full =
-                        !prev_using_unified || display_changed || plan.dcomp_ids != prev_dcomp_ids;
+                    let monitor_changed = (plan.monitor.0 as isize) != prev_dcomp_monitor;
+                    let overflow_migrated = plan.overflow_ids != prev_overflow_ids;
+                    // Routine overlay show/hide on the SAME monitor (e.g. Tab toggling Teammate
+                    // Perks & DS, Hex appearing/clearing) updates strictly via dirty-rect Present1
+                    // using `dcomp_changed_rects` + `prev_frame_dirty` — NEVER force a full-screen
+                    // clear + re-upload of every unaffected overlay!
+                    let mut force_full = !prev_using_unified
+                        || display_changed
+                        || monitor_changed
+                        || overflow_migrated;
                     // On Optimus / AMD Hybrid laptops & multi-GPU desktops, ensure the DComp device
                     // lives on the exact GPU scanning out the target gaming monitor!
                     if let Some(ref mut u) = unified_dcomp {
@@ -694,7 +753,11 @@ fn run_overlay_thread(
                             if let Ok(migrated) = UnifiedDCompHost::create_for_monitor(Some(plan.monitor)) {
                                 optical.register_unified_hwnd(migrated.hwnd().0 as isize);
                                 unified_dcomp = Some(migrated);
+                                dcomp_retry_after = None;
+                                dcomp_retry_backoff_ms = 1000;
                                 force_full = true;
+                            } else {
+                                dcomp_retry_after = Some(Instant::now() + Duration::from_millis(dcomp_retry_backoff_ms));
                             }
                         }
                     }
@@ -770,11 +833,15 @@ fn run_overlay_thread(
                                         }
                                         Err(_) => {
                                             optical.register_unified_hwnd(0);
+                                            dcomp_retry_after = Some(Instant::now() + Duration::from_millis(dcomp_retry_backoff_ms));
                                             false
                                         }
                                     }
                                 }
-                                Err(_) => false,
+                                Err(_) => {
+                                    dcomp_retry_after = Some(Instant::now() + Duration::from_millis(dcomp_retry_backoff_ms));
+                                    false
+                                }
                             }
                         }
                     };
@@ -962,6 +1029,7 @@ fn run_overlay_thread(
                 let plane_hwnd = HWND(plane_raw as *mut _);
                 let cur_fg_is_ours = cur_fg.0.is_null()
                     || cur_fg == plane_hwnd
+                    || crate::glass_scene::menu_hwnd().is_some_and(|m| m == cur_fg)
                     || unified_dcomp.as_ref().is_some_and(|u| u.hwnd() == cur_fg)
                     || windows_map.values().any(|s| s.hwnd == cur_fg);
                 let plane_visible = plane_raw != 0 && IsWindowVisible(plane_hwnd).as_bool();

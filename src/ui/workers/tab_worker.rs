@@ -6,6 +6,7 @@ pub(in crate::ui) struct TabCapture {
     pub(in crate::ui) down: bool,
     pub(in crate::ui) press_seq: u64,
     pub(in crate::ui) pending_since: Option<Instant>,
+    pub(in crate::ui) press_qpc: Option<i64>,
     pub(in crate::ui) next_probe: Option<Instant>,
     pub(in crate::ui) released_at: Option<Instant>,
     pub(in crate::ui) probed_while_held: bool,
@@ -40,6 +41,7 @@ impl TabCapture {
         if pressed {
             self.press_seq = self.press_seq.wrapping_add(1).max(1);
             self.pending_since = Some(now);
+            self.press_qpc = Some(crate::capture::query_qpc());
             self.next_probe = Some(now + Duration::from_millis(35));
             self.released_at = None;
             self.probed_while_held = false;
@@ -94,6 +96,17 @@ impl TabCapture {
         }
     }
 
+    /// Fast retry (16ms = 1 frame @ 60Hz) when non-blocking async Tab capture saw no post-Tab
+    /// present yet (`DXGI_ERROR_WAIT_TIMEOUT` or `LastPresentTime < press_qpc`).
+    pub(in crate::ui) fn note_async_no_frame(&mut self, now: Instant) {
+        if self.pending_since.is_some() {
+            if self.valid_probes_while_held == 0 {
+                self.probed_while_held = false;
+            }
+            self.next_probe = Some(now + Duration::from_millis(16));
+        }
+    }
+
     pub(in crate::ui) fn cancel(&mut self, key_down: bool) {
         self.down = key_down;
         self.accepted();
@@ -101,6 +114,7 @@ impl TabCapture {
 
     pub(in crate::ui) fn accepted(&mut self) {
         self.pending_since = None;
+        self.press_qpc = None;
         self.next_probe = None;
         self.released_at = None;
         self.probed_while_held = false;
@@ -356,10 +370,18 @@ impl TabWorker {
                             }
                             prewarm_pending = false;
                             drop(q);
-                            // Warm up perk artwork descriptors & WinRT OCR while idle so the first Tab
-                            // press never stalls 1-1.3s on PNG decode + COM/WinRT initialization!
-                            crate::perk_artwork::prewarm();
-                            let _ = ocr.get_or_insert_with(WinOcr::new);
+                            // Warm up ONLY the subsystems actually enabled in user config so disabled
+                            // Teammate Perks / Tab Map never allocate 12-15 MB RAM or init COM/WinRT at boot!
+                            let (want_tp, want_tab_map) = {
+                                let s = shared_bg.read_or_recover();
+                                (s.cfg.tp_enabled, s.cfg.map.enabled && s.cfg.map_detect_on_tab)
+                            };
+                            if want_tp {
+                                crate::perk_artwork::prewarm();
+                            }
+                            if want_tp || want_tab_map {
+                                let _ = ocr.get_or_insert_with(WinOcr::new);
+                            }
                             q = lock.lock_or_recover();
                             continue;
                         }
@@ -405,6 +427,7 @@ impl TabWorker {
                             ocr = None;
                         }
                         if lazy.hud.captured_at.elapsed() <= Duration::from_millis(1200) {
+                            let ocr_t0 = crate::perf_diag::start();
                             let matched = crate::teammate_perks::resolve_cached_tab_names_against_hud(
                                 &lazy.tab_names,
                                 &lazy.hud,
@@ -414,13 +437,14 @@ impl TabWorker {
                                 lazy.taken_hud_slots,
                                 &lazy.excluded_rects,
                             );
+                            crate::perf_diag::record(crate::perf_diag::PerfMetric::Ocr, ocr_t0);
                             if matched.iter().any(Option::is_some) {
                                 let mut repaint_lazy = false;
                                 {
                                     let mut s = shared_bg.write_or_recover();
                                     if s.cfg.tp_enabled && s.accepts_tab_revision(lazy.revision, lazy.hud.captured_at) {
                                         if s.tp.apply_lazy_name_slots(matched) {
-                                            s.overlays_dirty = true;
+                                            s.tp_dirty = true;
                                             repaint_lazy = true;
                                         }
                                     }
@@ -537,7 +561,11 @@ impl TabWorker {
                                     false
                                 };
                                 if preview_summary.changed || (exited_hidden && s.tp.has_match_perks()) {
-                                    s.overlays_dirty = true;
+                                    if exited_hidden {
+                                        s.overlays_dirty = true;
+                                    } else {
+                                        s.tp_dirty = true;
+                                    }
                                     preview_changed = true;
                                 }
                                 if defer_slow_ocr {
@@ -640,7 +668,11 @@ impl TabWorker {
                                 false
                             };
                             if summary.changed || (exited_hidden && s.tp.has_match_perks()) {
-                                s.overlays_dirty = true;
+                                if exited_hidden {
+                                    s.overlays_dirty = true;
+                                } else {
+                                    s.tp_dirty = true;
+                                }
                                 repaint = true;
                             }
                             if summary.outcome == TabOutcome::KillerBandRejected
@@ -711,7 +743,9 @@ impl TabWorker {
                         }
                         let footer = crate::map_overlay::tab_map_footer_frame(&target_job.frame);
                         let ocr_eng = ocr_slot.get_or_insert_with(WinOcr::new);
+                        let ocr_t0 = crate::perf_diag::start();
                         let lines = ocr_eng.recognize_frame_with_mode(&footer, target_job.map_ocr_lang_mode);
+                        crate::perf_diag::record(crate::perf_diag::PerfMetric::Ocr, ocr_t0);
                         match apply_tab_map_outcome(&shared_bg, target_job, &lines) {
                             TabMapOutcome::Applied => return TabMapOutcome::Applied,
                             TabMapOutcome::Stale => return TabMapOutcome::Stale,
@@ -726,7 +760,9 @@ impl TabWorker {
                         if !crate::map_overlay::boosted_frame_has_ink(&enhanced) {
                             return TabMapOutcome::NoMatch;
                         }
+                        let ocr_t1 = crate::perf_diag::start();
                         let lines = ocr_eng.recognize_frame_with_mode(&enhanced, target_job.map_ocr_lang_mode);
+                        crate::perf_diag::record(crate::perf_diag::PerfMetric::Ocr, ocr_t1);
                         apply_tab_map_outcome(&shared_bg, target_job, &lines)
                     };
                     let mut map_outcome = if let Some(prev_frame) = rescue_map_frame {
@@ -805,6 +841,7 @@ impl TabWorker {
                         }
                     };
                     if let Some((hud, scale, mask, taken, occ)) = hud_and_mask {
+                        let ocr_t0 = crate::perf_diag::start();
                         analysis.resolve_names_for_rows_masked(
                             &hud,
                             scale,
@@ -813,17 +850,22 @@ impl TabWorker {
                             taken,
                             &occ,
                         );
+                        crate::perf_diag::record(crate::perf_diag::PerfMetric::Ocr, ocr_t0);
                     } else if mask_for_names.iter().any(|&b| b) {
                         // No HUD snapshot yet (e.g. Tab pressed during match intro): still cache Tab
                         // nicknames so lazy HUD OCR resolves duplicate portraits automatically later!
+                        let ocr_t0 = crate::perf_diag::start();
                         analysis.extract_unresolved_tab_names(
                             ocr.get_or_insert_with(WinOcr::new),
                             mask_for_names,
                         );
+                        crate::perf_diag::record(crate::perf_diag::PerfMetric::Ocr, ocr_t0);
                     } else if swf_own_dup_only {
                         // All 3 local teammates resolved visually, but own character duplicates a
                         // teammate's character: cache Tab names for those two rows for SWF friends!
+                        let ocr_t0 = crate::perf_diag::start();
                         analysis.extract_own_duplicate_tab_name(ocr.get_or_insert_with(WinOcr::new));
+                        crate::perf_diag::record(crate::perf_diag::PerfMetric::Ocr, ocr_t0);
                     }
 
                     {
@@ -859,7 +901,11 @@ impl TabWorker {
                                 false
                             };
                             if summary.changed || (exited_hidden && s.tp.has_match_perks()) {
-                                s.overlays_dirty = true;
+                                if exited_hidden {
+                                    s.overlays_dirty = true;
+                                } else {
+                                    s.tp_dirty = true;
+                                }
                                 repaint = true;
                             }
                             if summary.outcome == TabOutcome::KillerBandRejected

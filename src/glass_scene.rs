@@ -1012,10 +1012,6 @@ fn order_menu_surfaces(list: &mut [Surface]) {
     list.sort_by_key(|s| std::cmp::Reverse(i64::from(s.w) * i64::from(s.h)));
 }
 
-pub fn publish_menu() {
-    let _ = finish();
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceKind {

@@ -17,6 +17,8 @@ pub(in crate::ui) struct SwfSyncTracker {
     last_pub_hex: Option<(bool, Vec<String>)>,
     last_pub_hex_was_local: bool,
     last_pub_perks_sig: Option<u64>,
+    last_checked_tp_rev: Option<(u64, u64)>,
+    last_checked_map_path: Option<String>,
     last_pub_chase: Option<(bool, Option<u64>)>,
     last_chase_heartbeat: Option<Instant>,
 }
@@ -35,6 +37,8 @@ impl SwfSyncTracker {
         self.last_pub_hex = None;
         self.last_pub_hex_was_local = false;
         self.last_pub_perks_sig = None;
+        self.last_checked_tp_rev = None;
+        self.last_checked_map_path = None;
         self.last_pub_chase = None;
         self.last_chase_heartbeat = None;
     }
@@ -44,6 +48,8 @@ impl SwfSyncTracker {
         self.last_pub_hex = None;
         self.last_pub_hex_was_local = false;
         self.last_pub_perks_sig = None;
+        self.last_checked_tp_rev = None;
+        self.last_checked_map_path = None;
         self.last_recv_map_id = None;
     }
 }
@@ -60,10 +66,10 @@ impl SwfSyncTracker {
         shared: &Arc<RwLock<SharedRuntime>>,
         egui_ctx: &egui::Context,
     ) {
-        // Keep local scanner capability flags synced even before/during connection so Economy Mode
-        // peers always know accurately whether at least one teammate is scanning Map & Hex!
-        let (is_connected, session_id, inbound) = {
-            let mut s = shared.write_or_recover();
+        // Read-first check: 0 write locks and 0 heap allocations in steady-state disconnected OR
+        // connected gameplay! Only acquires `write_or_recover()` when capability flags actually changed.
+        let (caps_need_update, can_scan_map, can_scan_hex, is_connected, session_id, inbound) = {
+            let s = shared.read_or_recover();
             let ocr_ready = !s.ocr_initialized
                 || !s.ocr_languages.is_empty()
                 || (s.ocr_using_builtin
@@ -77,9 +83,22 @@ impl SwfSyncTracker {
                 && s.cfg.swf_sync_hex
                 && !s.cfg.swf_economy_mode
                 && ocr_ready;
-            s.swf.set_local_capabilities(can_scan_map, can_scan_hex);
-            (s.swf.is_connected(), s.swf.session_id(), s.swf.poll_inbound())
+            let caps_changed = s.swf.local_capabilities() != (can_scan_map, can_scan_hex);
+            let connected = s.swf.is_connected();
+            let sid = s.swf.session_id();
+            let inbound = if connected || self.was_connected {
+                s.swf.poll_inbound()
+            } else {
+                Vec::new()
+            };
+            (caps_changed, can_scan_map, can_scan_hex, connected, sid, inbound)
         };
+        if caps_need_update {
+            shared
+                .write_or_recover()
+                .swf
+                .set_local_capabilities(can_scan_map, can_scan_hex);
+        }
 
         if !is_connected {
             if self.was_connected {
@@ -313,6 +332,7 @@ impl SwfSyncTracker {
                             if let Some((sig, _)) = s.tp.export_swf_perks() {
                                 self.last_pub_perks_sig = Some(sig);
                             }
+                            self.last_checked_tp_rev = Some((s.tp.generation(), s.tp.swf_revision()));
                             s.swf.last_event_note = format!("{from_nick} → Perks");
                             s.overlays_dirty = true;
                             needs_ui_repaint = true;
@@ -326,70 +346,10 @@ impl SwfSyncTracker {
         }
 
         // 2. Publish local state transitions (Map, Hex, Teammate Perks, Chase) without echo loops.
-        let (
-            epoch,
-            confirmed_lobby,
-            sync_map,
-            sync_hex,
-            sync_perks,
-            sync_chase,
-            map_candidate,
-            hex_candidate,
-            perks_candidate,
-            chase_state,
-        ) = {
+        //    First check lightweight epoch/lobby/revisions under a read lock (0 heap allocs per tick!)
+        //    and only construct wire payloads / base64 perk portraits when state actually changed!
+        let (epoch, confirmed_lobby, sync_map, sync_hex, sync_perks, sync_chase) = {
             let s = shared.read_or_recover();
-            let map_cand = if s.cfg.swf_sync_map
-                && s.cfg.map.enabled
-                && !s.cfg.map_hidden
-                && !s.map_from_startup
-            {
-                s.loaded_map.as_ref().map(|m| {
-                    let entry = s.map_catalog.by_file_path(&m.file_path);
-                    let name_en = entry.map_or_else(|| m.title.clone(), |e| e.name_en.clone());
-                    let realm = entry.map_or_default(|e| e.realm.clone());
-                    let id = map_identity(&realm, &name_en);
-                    (
-                        id,
-                        SwfMapWire {
-                            name_en,
-                            name_ru: entry.map_or_default(|e| e.name_ru.clone()),
-                            realm,
-                            file_path: m.file_path.clone(),
-                            unavailable_name: None,
-                            sent_ms: 0,
-                        },
-                    )
-                })
-            } else {
-                None
-            };
-            let hex_cand = if s.cfg.swf_sync_hex && s.cfg.pablo_hex_tracker {
-                Some((
-                    s.hex.is_locally_active(),
-                    s.hex.local_names_snapshot(),
-                    s.match_state.has_strong_match_hud(),
-                ))
-            } else {
-                None
-            };
-            let perks_cand = if s.cfg.swf_sync_perks && s.cfg.tp_enabled {
-                s.tp.export_swf_perks()
-            } else {
-                None
-            };
-            let chase = if s.cfg.swf_sync_chase && s.cfg.chase_timer.enabled {
-                let running = s.chase_timer.running;
-                let elapsed_ms = if running {
-                    (s.chase_timer.current_sec().max(0.0) * 1000.0).round() as u64
-                } else {
-                    0
-                };
-                let last_sec = s.chase_timer.history.first().map(|r| r.total_sec);
-                Some((running, elapsed_ms, last_sec))
-            } else {
-                None
-            };
             (
                 s.match_state.epoch,
                 s.match_state.is_confirmed_lobby(),
@@ -397,10 +357,6 @@ impl SwfSyncTracker {
                 s.cfg.swf_sync_hex,
                 s.cfg.swf_sync_perks,
                 s.cfg.swf_sync_chase,
-                map_cand,
-                hex_cand,
-                perks_cand,
-                chase,
             )
         };
 
@@ -417,6 +373,7 @@ impl SwfSyncTracker {
         } else if entered_lobby {
             self.last_pub_map_id = None;
             self.last_recv_map_id = None;
+            self.last_checked_map_path = None;
         }
 
         let s = shared.read_or_recover();
@@ -426,68 +383,120 @@ impl SwfSyncTracker {
             s.swf.clear_local_snapshot();
         }
 
-        if sync_map {
-            if let Some((map_id, wire)) = map_candidate {
-                let already_sent = self.last_pub_map_id.as_ref() == Some(&map_id);
-                let came_from_peer = self.last_recv_map_id.as_ref() == Some(&map_id);
-                if !already_sent && !came_from_peer {
-                    self.last_pub_map_id = Some(map_id);
-                    s.swf.publish_map(wire);
+        if sync_map
+            && s.cfg.map.enabled
+            && !s.cfg.map_hidden
+            && !s.map_from_startup
+        {
+            if let Some(m) = s.loaded_map.as_ref() {
+                if self.last_checked_map_path.as_deref() != Some(m.file_path.as_str()) {
+                    self.last_checked_map_path = Some(m.file_path.clone());
+                    let entry = s.map_catalog.by_file_path(&m.file_path);
+                    let name_en = entry.map_or_else(|| m.title.clone(), |e| e.name_en.clone());
+                    let realm = entry.map_or_default(|e| e.realm.clone());
+                    let map_id = map_identity(&realm, &name_en);
+                    let already_sent = self.last_pub_map_id.as_ref() == Some(&map_id);
+                    let came_from_peer = self.last_recv_map_id.as_ref() == Some(&map_id);
+                    if !already_sent && !came_from_peer {
+                        self.last_pub_map_id = Some(map_id);
+                        s.swf.publish_map(SwfMapWire {
+                            name_en,
+                            name_ru: entry.map_or_default(|e| e.name_ru.clone()),
+                            realm,
+                            file_path: m.file_path.clone(),
+                            unavailable_name: None,
+                            sent_ms: 0,
+                        });
+                    }
                 }
+            } else {
+                self.last_checked_map_path = None;
+            }
+        } else {
+            self.last_checked_map_path = None;
+        }
+
+        if sync_hex && s.cfg.pablo_hex_tracker {
+            // Publish ONLY locally confirmed Hex state (never echo or re-broadcast a
+            // remote-only Hex from another teammate or a previous room!).
+            // Compare borrowed `&[&'static str]` directly -> 0 heap allocations in steady state!
+            let locally_active = s.hex.is_locally_active();
+            let local_slice = s.hex.local_names_slice();
+            let strong_hud = s.match_state.has_strong_match_hud();
+            let changed = match self.last_pub_hex.as_ref() {
+                Some((prev_act, prev_names)) => {
+                    *prev_act != locally_active
+                        || prev_names.len() != local_slice.len()
+                        || prev_names
+                            .iter()
+                            .zip(local_slice.iter())
+                            .any(|(a, &b)| a.as_str() != b)
+                }
+                None => true,
+            };
+            // Broadcast a Hex cleanse when our local Hex expired in-match, OR when we exit to
+            // Lobby while another remote Hex scanner is active (releasing our own per-peer
+            // slot without wiping surviving teammates' local Hexes — while preserving Economy
+            // Mode teammates' Hex if we were the sole Hex scanner!).
+            let local_cleanse = self.last_pub_hex_was_local
+                && !locally_active
+                && !confirmed_lobby
+                && strong_hud;
+            let lobby_release = prev_pub_hex_was_local
+                && !locally_active
+                && confirmed_lobby
+                && s.swf.has_remote_hex_scanner();
+            if locally_active && changed {
+                let local_names: Vec<String> = local_slice.iter().map(|&n| n.to_string()).collect();
+                self.last_pub_hex = Some((true, local_names.clone()));
+                self.last_pub_hex_was_local = true;
+                s.swf.publish_hex(SwfHexWire {
+                    active: true,
+                    names: local_names,
+                    sent_ms: 0,
+                });
+            } else if local_cleanse || lobby_release {
+                self.last_pub_hex = None;
+                self.last_pub_hex_was_local = false;
+                s.swf.publish_hex(SwfHexWire {
+                    active: false,
+                    names: Vec::new(),
+                    sent_ms: 0,
+                });
+            } else if !locally_active && confirmed_lobby {
+                self.last_pub_hex = None;
+                self.last_pub_hex_was_local = false;
             }
         }
 
-        if sync_hex {
-            if let Some((locally_active, local_names, strong_hud)) = hex_candidate {
-                // Publish ONLY locally confirmed Hex state (never echo or re-broadcast a
-                // remote-only Hex from another teammate or a previous room!).
-                let cur = (locally_active, local_names.clone());
-                let changed = self.last_pub_hex.as_ref() != Some(&cur);
-                // Broadcast a Hex cleanse when our local Hex expired in-match, OR when we exit to
-                // Lobby while another remote Hex scanner is active (releasing our own per-peer
-                // slot without wiping surviving teammates' local Hexes — while preserving Economy
-                // Mode teammates' Hex if we were the sole Hex scanner!).
-                let local_cleanse = self.last_pub_hex_was_local
-                    && !locally_active
-                    && !confirmed_lobby
-                    && strong_hud;
-                let lobby_release = prev_pub_hex_was_local
-                    && !locally_active
-                    && confirmed_lobby
-                    && s.swf.has_remote_hex_scanner();
-                if locally_active && changed {
-                    self.last_pub_hex = Some(cur);
-                    self.last_pub_hex_was_local = true;
-                    s.swf.publish_hex(SwfHexWire {
-                        active: true,
-                        names: local_names,
-                        sent_ms: 0,
-                    });
-                } else if local_cleanse || lobby_release {
-                    self.last_pub_hex = None;
-                    self.last_pub_hex_was_local = false;
-                    s.swf.publish_hex(SwfHexWire {
-                        active: false,
-                        names: Vec::new(),
-                        sent_ms: 0,
-                    });
-                } else if !locally_active && confirmed_lobby {
-                    self.last_pub_hex = None;
-                    self.last_pub_hex_was_local = false;
+        if sync_perks && s.cfg.tp_enabled {
+            let cur_tp_rev = (s.tp.generation(), s.tp.swf_revision());
+            if self.last_checked_tp_rev != Some(cur_tp_rev) {
+                self.last_checked_tp_rev = Some(cur_tp_rev);
+                if let Some((sig, wire)) = s.tp.export_swf_perks() {
+                    if self.last_pub_perks_sig != Some(sig) {
+                        self.last_pub_perks_sig = Some(sig);
+                        s.swf.publish_perks(wire);
+                    }
                 }
             }
-        }
-
-        if sync_perks {
-            if let Some((sig, wire)) = perks_candidate {
-                if self.last_pub_perks_sig != Some(sig) {
-                    self.last_pub_perks_sig = Some(sig);
-                    s.swf.publish_perks(wire);
-                }
-            }
+        } else {
+            self.last_checked_tp_rev = None;
         }
 
         if sync_chase {
+            let chase_state = if s.cfg.chase_timer.enabled {
+                let running = s.chase_timer.running;
+                let elapsed_ms = if running {
+                    (s.chase_timer.current_sec().max(0.0) * 1000.0).round() as u64
+                } else {
+                    0
+                };
+                let last_sec = s.chase_timer.history.first().map(|r| r.total_sec);
+                Some((running, elapsed_ms, last_sec))
+            } else {
+                None
+            };
             if let Some((running, elapsed_ms, last_sec)) = chase_state {
                 let last_bits = last_sec.map(|v| (v * 10.0).round() as u64);
                 let state_changed = self.last_pub_chase != Some((running, last_bits));

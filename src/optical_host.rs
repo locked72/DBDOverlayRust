@@ -64,6 +64,7 @@ pub struct OpticalHost {
     handle: AtomicIsize,
     excluded_unsupported: AtomicBool,
     overlays_excluded_confirmed: AtomicBool,
+    active_flag: AtomicBool,
     pub error: Mutex<Option<String>>,
     pub status: Mutex<String>,
 }
@@ -167,6 +168,7 @@ impl OpticalHost {
     /// Initializes the native D3D11 + DirectComposition render thread immediately at app boot
     /// in parallel with catalog loading (~20 ms startup, zero external processes).
     pub fn prewarm(self: &Arc<Self>) {
+        self.active_flag.store(true, Ordering::Release);
         let mut r = self.request.lock_or_recover();
         if !r.started {
             r.enabled = true;
@@ -191,6 +193,13 @@ impl OpticalHost {
     }
 
     pub fn record(&self, id: OverlayId, shapes: &[Surface], x: i32, y: i32, visible: bool) -> bool {
+        // Lock-free fast path when optical glass is disabled and no residual shapes exist.
+        if !self.active_flag.load(Ordering::Relaxed)
+            && (shapes.is_empty() || !visible)
+            && self.shapes_count.load(Ordering::Relaxed) == 0
+        {
+            return false;
+        }
         let mut map = self.shapes.lock_or_recover();
         let changed = if visible && !shapes.is_empty() {
             let next = (shapes.to_vec(), x, y);
@@ -547,10 +556,14 @@ impl OpticalHost {
         game: Option<crate::capture::WindowRect>,
         material: OpticalMaterial,
     ) {
-        // Fast path when optical glass is disabled (e.g. Graphite theme): zero Win32 calls at 60 Hz!
+        // Fast path when optical glass is disabled (e.g. Graphite theme): zero locks & zero Win32 calls at 60 Hz!
         if !enabled {
+            if !self.active_flag.load(Ordering::Relaxed) {
+                return;
+            }
             let mut r = self.request.lock_or_recover();
             if !r.enabled && r.scene.is_none() {
+                self.active_flag.store(false, Ordering::Release);
                 return;
             }
             r.enabled = false;
@@ -561,9 +574,11 @@ impl OpticalHost {
             r.params_epoch = r.params_epoch.wrapping_add(1);
             r.changed = true;
             drop(r);
+            self.active_flag.store(false, Ordering::Release);
             self.wake.signal();
             return;
         }
+        self.active_flag.store(true, Ordering::Release);
 
         let cur_gen = self.shapes_gen.load(Ordering::Acquire);
         let has_shapes = self.shapes_count.load(Ordering::Acquire) > 0;
@@ -626,6 +641,7 @@ impl OpticalHost {
     }
 
     fn run(self: Arc<Self>) {
+        crate::set_background_thread_priority(false);
         // RAII guard ensures `r.started` is cleared ONLY AFTER `run_native_loop` completes full
         // teardown (`handle.store(0)`, `drop(renderer)`, `wake.set_event(None)`), eliminating
         // dual-thread races when Liquid Glass is toggled off and back on rapidly.

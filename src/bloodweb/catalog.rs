@@ -125,6 +125,7 @@ impl IconCatalog {
                     .chunks(chunk_size)
                     .map(|chunk| {
                         scope.spawn(move || {
+                            crate::set_background_thread_priority(true);
                             let mut local = Vec::with_capacity(chunk.len());
                             for item in chunk {
                                 if let Some(feat) = extract_one(item) {
@@ -179,6 +180,7 @@ impl IconCatalog {
         }
         let cat = Arc::clone(self);
         std::thread::spawn(move || {
+            crate::set_background_thread_priority(true);
             loop {
                 let next = PREWARM_PENDING.lock().ok().and_then(|mut s| s.take());
                 let Some((r, c)) = next else {

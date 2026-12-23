@@ -53,11 +53,21 @@ impl HexTracker {
         self.names.iter().map(|&n| n.to_string()).collect()
     }
 
+    #[allow(dead_code)]
     pub fn local_names_snapshot(&self) -> Vec<String> {
         if self.local_active {
             self.local_names.iter().map(|&n| n.to_string()).collect()
         } else {
             Vec::new()
+        }
+    }
+
+    /// Allocation-free borrow of locally confirmed Hex names for O(1) 62.5 Hz SWF change checks.
+    pub fn local_names_slice(&self) -> &[&'static str] {
+        if self.local_active {
+            &self.local_names
+        } else {
+            &[]
         }
     }
 

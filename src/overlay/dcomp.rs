@@ -966,6 +966,7 @@ impl UnifiedDCompHost {
             || bounds_changed
             || force_full;
 
+        let gpu_t0 = crate::perf_diag::start();
         if do_full_frame {
             // Strictly ONE full-frame Present(0, 0) per update (never double-presents in the same
             // vblank, eliminating VBlank blocking under MaxFrameLatency(1) and VRR cadence spikes!):
@@ -1072,6 +1073,7 @@ impl UnifiedDCompHost {
                 }
             }
         }
+        crate::perf_diag::record(crate::perf_diag::PerfMetric::GpuWait, gpu_t0);
         Ok(became_visible)
     }
 
@@ -1126,6 +1128,7 @@ impl UnifiedDCompHost {
         let Some(back) = self.back_tex.clone() else {
             return Err(self.is_device_lost());
         };
+        let mut max_needed_px = 0usize;
         for &dr in dirty_rects {
             if !dr.is_valid() {
                 continue;
@@ -1171,6 +1174,7 @@ impl UnifiedDCompHost {
                         }
                     }
                     let needed = (dr.w as usize) * (dr.h as usize);
+            max_needed_px = max_needed_px.max(needed);
                     if self.scratch_bgra.len() < needed {
                         self.scratch_bgra.resize(needed, 0);
                     }
@@ -1198,6 +1202,7 @@ impl UnifiedDCompHost {
             }
 
             let needed = (dr.w as usize) * (dr.h as usize);
+            max_needed_px = max_needed_px.max(needed);
             // Fast path: 1 single layer completely covers `dr` (e.g. Pablo ticking, Perks appearing!)
             // -> direct SIMD RGBA->BGRA swizzle with ZERO clearing or alpha-blend loop!
             let single_exact = hit_count == 1
@@ -1252,6 +1257,14 @@ impl UnifiedDCompHost {
                     0,
                 );
             }
+        }
+        // Reclaim oversized temporary full-frame scratch buffer (> 2 MiB) once back to small dirty rects.
+        if max_needed_px > 0
+            && self.scratch_bgra.capacity() > 512 * 1024
+            && self.scratch_bgra.capacity() > max_needed_px.saturating_mul(4)
+        {
+            self.scratch_bgra.truncate(max_needed_px);
+            self.scratch_bgra.shrink_to_fit();
         }
         Ok(())
     }
@@ -1683,5 +1696,74 @@ mod tests {
         host.hide();
         assert!(!host.is_visible());
         assert_eq!((host.swap_w, host.swap_h), (2, 2));
+    }
+
+    #[test]
+    fn same_monitor_tab_show_hide_uses_dirty_present_without_force_full() {
+        let mut host = match UnifiedDCompHost::create() {
+            Ok(h) => h,
+            Err(_) => return,
+        };
+        let mut layers: HashMap<OverlayId, LayerState> = HashMap::new();
+        let (ox, oy) = (160, 120);
+        layers.insert(
+            OverlayId::Map,
+            LayerState {
+                visible: true,
+                x: ox + 20,
+                y: oy + 20,
+                w: 120,
+                h: 120,
+                opacity: 255,
+                pixmap: Some(solid_premul_pixmap(120, 120, 40, 120, 220, 255)),
+                ..Default::default()
+            },
+        );
+        layers.insert(
+            OverlayId::TeammatePerks,
+            LayerState {
+                visible: true,
+                x: ox + 20,
+                y: oy + 220,
+                w: 240,
+                h: 200,
+                opacity: 255,
+                pixmap: Some(solid_premul_pixmap(240, 200, 180, 70, 210, 255)),
+                ..Default::default()
+            },
+        );
+        let plan_with = plan_monitor_canvas(&layers, 0).expect("plan_with");
+        host.sync_and_present(&layers, plan_with.rect, &plan_with.dcomp_ids, &[], true)
+            .expect("initial full frame");
+        assert!(host.is_visible());
+        // Seed second flip buffer so `full_clear_frames == 0` (steady state).
+        host.sync_and_present(
+            &layers,
+            plan_with.rect,
+            &plan_with.dcomp_ids,
+            &[DirtyRect { x: ox + 20, y: oy + 20, w: 120, h: 120 }],
+            false,
+        )
+        .expect("second flip buffer");
+
+        // Tab press hides TeammatePerks with `force_full = false` (only Perks rect dirty, Map untouched!).
+        let prev_rect = layers.get(&OverlayId::TeammatePerks).unwrap().screen_rect().unwrap();
+        layers.get_mut(&OverlayId::TeammatePerks).unwrap().visible = false;
+        layers.get_mut(&OverlayId::TeammatePerks).unwrap().pixmap = None;
+        let plan_without = plan_monitor_canvas(&layers, 0).expect("plan_without");
+        assert_eq!(plan_without.rect, plan_with.rect);
+        host.sync_and_present(&layers, plan_without.rect, &plan_without.dcomp_ids, &[prev_rect], false)
+            .expect("tab hide dirty present");
+        assert_eq!(host.full_present_remaining, 0, "Tab hide on same monitor must NOT trigger full_present_remaining!");
+
+        // Tab release re-shows TeammatePerks with `force_full = false`!
+        layers.get_mut(&OverlayId::TeammatePerks).unwrap().visible = true;
+        layers.get_mut(&OverlayId::TeammatePerks).unwrap().pixmap =
+            Some(solid_premul_pixmap(240, 200, 180, 70, 210, 255));
+        let plan_back = plan_monitor_canvas(&layers, 0).expect("plan_back");
+        host.sync_and_present(&layers, plan_back.rect, &plan_back.dcomp_ids, &[prev_rect], false)
+            .expect("tab show dirty present");
+        assert_eq!(host.full_present_remaining, 0, "Tab show on same monitor must NOT trigger full_present_remaining!");
+        host.hide();
     }
 }

@@ -18,6 +18,7 @@ mod onevone;
 mod optical_host;
 mod optical_native;
 mod overlay;
+mod perf_diag;
 mod perk_artwork;
 mod portrait_assets;
 mod portrait_framing;
@@ -36,11 +37,16 @@ use std::io::Write;
 use std::path::PathBuf;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentThread, SetThreadInformation, SetThreadPriority,
-    ThreadPowerThrottling, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+    CreateMutexW, GetCurrentProcessId, GetCurrentThread, OpenThread, SetThreadInformation,
+    SetThreadPriority, ThreadPowerThrottling, THREAD_POWER_THROTTLING_CURRENT_VERSION,
     THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
-    THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST,
+    THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST, THREAD_QUERY_LIMITED_INFORMATION,
+    THREAD_SET_INFORMATION,
 };
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -49,33 +55,98 @@ use windows::Win32::UI::HiDpi::{
 const MAX_LAUNCH_LOG_BYTES: usize = 256 * 1024;
 static LAUNCH_LOG_STATE: std::sync::Mutex<Option<(PathBuf, usize)>> = std::sync::Mutex::new(None);
 
+unsafe fn apply_thread_background_priority(thread: windows::Win32::Foundation::HANDLE, eco_qos: bool) {
+    let prio = if eco_qos {
+        THREAD_PRIORITY_LOWEST
+    } else {
+        THREAD_PRIORITY_BELOW_NORMAL
+    };
+    let _ = SetThreadPriority(thread, prio);
+    if eco_qos {
+        let state = THREAD_POWER_THROTTLING_STATE {
+            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        };
+        let _ = SetThreadInformation(
+            thread,
+            ThreadPowerThrottling,
+            std::ptr::from_ref(&state).cast(),
+            std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}
+
 /// Lowers the current background thread's scheduling priority so overlay CV/OCR/logging
 /// never preempts Dead by Daylight's render or input threads on P-cores.
 /// When `eco_qos == true`, also opts into Windows 11 EcoQoS (`THREAD_POWER_THROTTLING_EXECUTION_SPEED`)
 /// so Intel Thread Director steers heavy OCR/vision bursts onto E-cores automatically.
 pub fn set_background_thread_priority(eco_qos: bool) {
     unsafe {
-        let thread = GetCurrentThread();
-        let prio = if eco_qos {
-            THREAD_PRIORITY_LOWEST
-        } else {
-            THREAD_PRIORITY_BELOW_NORMAL
-        };
-        let _ = SetThreadPriority(thread, prio);
-        if eco_qos {
-            let state = THREAD_POWER_THROTTLING_STATE {
-                Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
-                ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-                StateMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-            };
-            let _ = SetThreadInformation(
-                thread,
-                ThreadPowerThrottling,
-                std::ptr::from_ref(&state).cast(),
-                std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
-            );
-        }
+        apply_thread_background_priority(GetCurrentThread(), eco_qos);
     }
+}
+
+/// Applies `THREAD_PRIORITY_LOWEST` + Windows 11 EcoQoS to every thread in the current process
+/// whose OS thread description starts with `name_prefix` (e.g. `"rten-"` for all threads of a
+/// multi-threaded RTen OCR Rayon pool, since `ThreadPool::run` only executes on 1 pool thread).
+pub fn set_named_threads_eco_qos(name_prefix: &str) -> usize {
+    type GetThreadDescriptionFn = unsafe extern "system" fn(
+        windows::Win32::Foundation::HANDLE,
+        *mut windows::core::PWSTR,
+    ) -> windows::core::HRESULT;
+
+    let mut updated = 0usize;
+    unsafe {
+        let k32_name: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+        let Ok(k32) = GetModuleHandleW(windows::core::PCWSTR(k32_name.as_ptr())) else {
+            return 0;
+        };
+        let Some(proc_addr) = GetProcAddress(k32, windows::core::s!("GetThreadDescription")) else {
+            return 0;
+        };
+        let get_desc: GetThreadDescriptionFn = std::mem::transmute(proc_addr);
+
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else {
+            return 0;
+        };
+        let pid = GetCurrentProcessId();
+        let mut te = THREADENTRY32 {
+            dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        if Thread32First(snap, &mut te).is_ok() {
+            loop {
+                if te.th32OwnerProcessID == pid {
+                    if let Ok(h) = OpenThread(
+                        THREAD_SET_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION,
+                        false,
+                        te.th32ThreadID,
+                    ) {
+                        let mut pwstr = windows::core::PWSTR::null();
+                        if get_desc(h, &mut pwstr).is_ok() && !pwstr.is_null() {
+                            if let Ok(name) = pwstr.to_string() {
+                                if name.starts_with(name_prefix) {
+                                    apply_thread_background_priority(h, true);
+                                    updated += 1;
+                                }
+                            }
+                            let _ = windows::Win32::Foundation::LocalFree(
+                                windows::Win32::Foundation::HLOCAL(pwstr.0.cast()),
+                            );
+                        }
+                        let _ = windows::Win32::Foundation::CloseHandle(h);
+                    }
+                }
+                te.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+                if Thread32Next(snap, &mut te).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(snap);
+    }
+    updated
 }
 
 fn launch_log_path() -> PathBuf {
@@ -178,6 +249,7 @@ fn main() -> eframe::Result<()> {
         }
     };
     init_launch_log();
+    perf_diag::init_from_env();
     std::panic::set_hook(Box::new(|info| {
         log_step(&format!("PANIC: {}", info));
     }));

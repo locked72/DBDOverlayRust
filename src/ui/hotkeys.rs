@@ -60,6 +60,9 @@ pub(in crate::ui) fn handle_hotkey(
                 }
                 "bw_preview" => {
                     s.cfg.bw_preview_enabled = !s.cfg.bw_preview_enabled;
+                    if s.cfg.bw_preview_enabled {
+                        bw_catalog.prewarm_features(s.cfg.bw_role.clone(), s.cfg.bw_character.clone());
+                    }
                     cfg_mutated = true;
                 }
                 "map_toggle" => {

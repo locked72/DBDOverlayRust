@@ -136,8 +136,12 @@ impl EngineState {
                         .then(|| hud.crop(dx, dy, lw, lh))
                 });
                 let esc_roi = cropped_from_left.unwrap_or_else(|| {
-                    let (px, py, pw, ph) = vp.logical_to_phys_rect(lx, ly, lw, lh);
-                    vp.normalize_roi_frame(self.capturer.read_last_shadow_roi(px, py, pw, ph), lx, ly, lw, lh)
+                    if !self.capturer.using_dxgi {
+                        let (px, py, pw, ph) = vp.logical_to_phys_rect(lx, ly, lw, lh);
+                        vp.normalize_roi_frame(self.capturer.read_last_shadow_roi(px, py, pw, ph), lx, ly, lw, lh)
+                    } else {
+                        Frame::empty()
+                    }
                 });
                 if esc_roi.is_valid()
                     && !roi_from_tab(&esc_roi)

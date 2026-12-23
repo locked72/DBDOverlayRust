@@ -47,7 +47,7 @@ impl eframe::App for DbdSuiteApp {
         }
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if let Some(startup) = self.update_startup.take() {
             startup.ready();
         }
@@ -119,6 +119,9 @@ impl eframe::App for DbdSuiteApp {
         if configured_theme(ctx) != Some(theme) {
             configure_theme(ctx, theme);
             crate::glass_scene::caption(theme);
+            if !theme.is_glass() {
+                crate::ui_lens_gl::release_backdrop(frame.gl().map(|g| g.as_ref()));
+            }
         }
         sync_frame_font_weights(ctx);
         if current_lang(ctx) != lang {
@@ -181,13 +184,6 @@ impl eframe::App for DbdSuiteApp {
             return;
         }
         record_viewport_geometry(ctx);
-
-        if palette.glass {
-            crate::glass_scene::begin();
-            let bounds = ctx.screen_rect();
-            let p = ctx.pixels_per_point();
-            crate::glass_scene::plate(bounds.left() * p, bounds.top() * p, bounds.width() * p, bounds.height() * p, 10.0 * p);
-        }
 
         // Unified Top Command Bar (Brand + 1-click Mode Profiles + Quick Utility Pills)
         let mut topbar_changed = false;
@@ -508,10 +504,6 @@ impl eframe::App for DbdSuiteApp {
                 [egui::Pos2::new(tr.left(), tr.bottom() - 0.5), egui::Pos2::new(tr.right(), tr.bottom() - 0.5)],
                 Stroke::new(1.0_f32, palette.divider),
             );
-            if palette.glass {
-                let p = ctx.pixels_per_point();
-                crate::glass_scene::plate(tr.left() * p, tr.top() * p, tr.width() * p, tr.height() * p, 10.0 * p);
-            }
         }
 
         // Contextual Layout Studio bar (only shown while Layout Studio is active)
@@ -560,7 +552,7 @@ impl eframe::App for DbdSuiteApp {
         }
 
         // Clean Breathable Left Navigation Rail (grouped module tabs + compact bottom DBD status card)
-        let sidebar_resp = egui::SidePanel::left("sidebar")
+        egui::SidePanel::left("sidebar")
             .resizable(false)
             .exact_width(214.0)
             .show_separator_line(false)
@@ -683,11 +675,6 @@ impl eframe::App for DbdSuiteApp {
                         }
                     });
             });
-        if palette.glass {
-            let r = sidebar_resp.response.rect;
-            let p = ctx.pixels_per_point();
-            crate::glass_scene::plate(r.left() * p, r.top() * p, r.width() * p, r.height() * p, 10.0 * p);
-        }
 
         // Main Content Canvas
         egui::CentralPanel::default()
@@ -728,7 +715,6 @@ impl eframe::App for DbdSuiteApp {
                 }
             });
         self.ui_update_prompt_modal(ctx, palette, lang);
-        crate::glass_scene::publish_menu();
         // Re-check post-interaction state (clicks on switches, sliders, or profile reset buttons
         // set `dirty_cfg` / `confirm_profile_reset` during this frame AFTER the top-of-frame check).
         if self.dirty_cfg {
@@ -749,6 +735,13 @@ impl DbdSuiteApp {
             self.shared.write_or_recover().hotkey_editing = false;
         }
         self.tab = tab;
+        if tab == Tab::Bloodweb {
+            let (role, ch) = {
+                let s = self.shared.read_or_recover();
+                (s.cfg.bw_role.clone(), s.cfg.bw_character.clone())
+            };
+            self.bw_catalog.prewarm_features(role, ch);
+        }
         if glass {
             ctx.data_mut(|data| {
                 data.insert_temp(egui::Id::new("glass-page-transition"), Instant::now());

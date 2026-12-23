@@ -1661,3 +1661,48 @@ fn viewport_geometry_recording_never_deadlocks_inside_update_frame() {
         crate::ui::app_shell::record_viewport_geometry(ctx);
     });
 }
+
+#[test]
+fn tab_hide_show_preserves_tp_render_cache_and_ds_cache_hits_zero_copy() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = Config::default();
+    cfg.tp_enabled = true;
+    cfg.teammate_perks.enabled = true;
+    cfg.ds.enabled = true;
+    cfg.ds_always_show_slots = true;
+    let mut s = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+    s.tp.toggle_demo();
+    s.ds.hud_visible = true;
+    let mut caches = OverlayRenderCaches::default();
+    let game = Some(WindowRect { hwnd: 1, pid: 1, x: 0, y: 0, width: 1920, height: 1080 });
+
+    // 1. Render Teammate Perks & DS while visible -> populates both caches.
+    let (tp_vis_1, _) = build_teammate_perks_overlay(&s, &mut caches, true, game);
+    let pm_tp_1 = tp_vis_1.pixmap.as_ref().expect("demo perks rendered").clone();
+    let (ds_vis_1, _) = build_ds_overlay(&s, &mut caches, true, game, true);
+    let pm_ds_1 = ds_vis_1.pixmap.as_ref().expect("static ds rendered").clone();
+
+    // 2. Temporary Tab hide (`allow_vis = false`) MUST keep `tp_render_cache` warm!
+    let (tp_hid, _) = build_teammate_perks_overlay(&s, &mut caches, false, game);
+    assert!(!tp_hid.visible && tp_hid.pixmap.is_none());
+    assert!(
+        caches.tp_render_cache.is_some(),
+        "temporary Tab hide must NOT discard tp_render_cache!"
+    );
+
+    // 3. Tab release (`allow_vis = true`) MUST reuse the exact cached `Arc<Pixmap>` (0 ms raster)!
+    let (tp_vis_2, _) = build_teammate_perks_overlay(&s, &mut caches, true, game);
+    let pm_tp_2 = tp_vis_2.pixmap.as_ref().expect("cached perks reused");
+    assert!(
+        Arc::ptr_eq(&pm_tp_1, pm_tp_2),
+        "Tab release must reuse cached TeammatePerks Arc<Pixmap> via ptr_eq"
+    );
+
+    // 4. Unchanged DS tick MUST reuse cached `Arc<Pixmap>` via ptr_eq!
+    let (ds_vis_2, _) = build_ds_overlay(&s, &mut caches, true, game, true);
+    let pm_ds_2 = ds_vis_2.pixmap.as_ref().expect("cached ds reused");
+    assert!(
+        Arc::ptr_eq(&pm_ds_1, pm_ds_2),
+        "unchanged DS render must hit DsRenderKey cache via ptr_eq"
+    );
+}

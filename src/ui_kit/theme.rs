@@ -140,25 +140,29 @@ impl UiPalette {
     }
 }
 
-static SHARED_GS_MEDIUM: std::sync::OnceLock<Option<Arc<Vec<u8>>>> = std::sync::OnceLock::new();
-static SHARED_GS_BOLD: std::sync::OnceLock<Option<Arc<Vec<u8>>>> = std::sync::OnceLock::new();
+static SHARED_GS_MEDIUM: std::sync::OnceLock<Option<Box<[u8]>>> = std::sync::OnceLock::new();
+static SHARED_GS_BOLD: std::sync::OnceLock<Option<Box<[u8]>>> = std::sync::OnceLock::new();
 
-pub(crate) fn shared_google_sans_medium() -> Option<Arc<Vec<u8>>> {
+pub(crate) fn shared_google_sans_medium() -> Option<&'static [u8]> {
     SHARED_GS_MEDIUM
         .get_or_init(|| {
             let gs_dir = crate::resolve_project_root().join("assets/fonts/google-sans");
-            std::fs::read(gs_dir.join("GoogleSans-Medium.ttf")).ok().map(Arc::new)
+            std::fs::read(gs_dir.join("GoogleSans-Medium.ttf"))
+                .ok()
+                .map(Vec::into_boxed_slice)
         })
-        .clone()
+        .as_deref()
 }
 
-pub(crate) fn shared_google_sans_bold() -> Option<Arc<Vec<u8>>> {
+pub(crate) fn shared_google_sans_bold() -> Option<&'static [u8]> {
     SHARED_GS_BOLD
         .get_or_init(|| {
             let gs_dir = crate::resolve_project_root().join("assets/fonts/google-sans");
-            std::fs::read(gs_dir.join("GoogleSans-Bold.ttf")).ok().map(Arc::new)
+            std::fs::read(gs_dir.join("GoogleSans-Bold.ttf"))
+                .ok()
+                .map(Vec::into_boxed_slice)
         })
-        .clone()
+        .as_deref()
 }
 
 fn cached_ui_fonts() -> &'static FontDefinitions {
@@ -196,8 +200,8 @@ fn cached_ui_fonts() -> &'static FontDefinitions {
         let gs_code = std::fs::read(gs_dir.join("GoogleSansCode-Regular.ttf")).ok();
 
         let mut prop_list: Vec<String> = Vec::new();
-        if let Some(arc) = gs_med {
-            fonts.font_data.insert("gs_medium_body".into(), Arc::new(FontData::from_owned((*arc).clone())));
+        if let Some(bytes) = gs_med {
+            fonts.font_data.insert("gs_medium_body".into(), Arc::new(FontData::from_static(bytes)));
             prop_list.push("gs_medium_body".into());
         } else if let Ok(bytes) = std::fs::read(gs_dir.join("GoogleSans-Regular.ttf")) {
             fonts.font_data.insert("gs_regular".into(), Arc::new(FontData::from_owned(bytes)));
@@ -218,8 +222,8 @@ fn cached_ui_fonts() -> &'static FontDefinitions {
         fonts.families.insert(FontFamily::Name("gs_medium".into()), med_list.clone());
 
         let mut semi_list: Vec<String> = Vec::new();
-        if let Some(arc) = gs_bold {
-            fonts.font_data.insert("gs_bold_data".into(), Arc::new(FontData::from_owned((*arc).clone())));
+        if let Some(bytes) = gs_bold {
+            fonts.font_data.insert("gs_bold_data".into(), Arc::new(FontData::from_static(bytes)));
             semi_list.push("gs_bold_data".into());
         }
         semi_list.extend(med_list.iter().cloned());

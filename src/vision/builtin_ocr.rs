@@ -425,9 +425,11 @@ impl BuiltinOcrEngine {
             return Err("Некорректный словарь OCR (eslav_dict.txt)".into());
         }
         // Pin RTen inference to 2 lightweight background EcoQoS threads so OCR finishes quickly
-        // (~70-120 ms) without waking all CPU cores or disturbing Dead by Daylight frame pacing.
+        // (~70-120 ms) while EVERY `rten-*` worker thread (`rten-0` AND `rten-1`) runs strictly
+        // at THREAD_PRIORITY_LOWEST + EcoQoS without ever disturbing DBD's P-cores!
         let pool = Arc::new(ThreadPool::with_num_threads(2));
         pool.run(|| crate::set_background_thread_priority(true));
+        let _ = crate::set_named_threads_eco_qos("rten-");
         let opts = RunOptions::default().with_thread_pool(Some(pool));
         Ok(Self { det, rec, dict, opts })
     }

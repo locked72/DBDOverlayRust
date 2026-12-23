@@ -183,6 +183,18 @@ impl DiagLog {
         self.append_bounded(&line);
     }
 
+    pub fn record_perf_summaries(&mut self, enabled: bool, summaries: &[crate::perf_diag::PerfSummary]) {
+        if !enabled || summaries.is_empty() {
+            return;
+        }
+        let elapsed_ms = self.started_at.elapsed().as_millis() as u64;
+        let mut chunk = String::with_capacity(summaries.len() * 88);
+        for s in summaries {
+            chunk.push_str(&crate::perf_diag::format_summary_line(elapsed_ms, s));
+        }
+        self.append_bounded(&chunk);
+    }
+
     pub fn record_geometry(&mut self, geometry: CaptureGeometry) {
         let CaptureGeometry { client, viewport, dpi, hud_pct, ui_pct, left_hud_width,
             right_hud_width, map_region: (mx, my, mw, mh) } = geometry;

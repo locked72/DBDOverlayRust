@@ -500,6 +500,7 @@ impl GlLensResources {
             return;
         }
 
+        let was_srgb = gl.is_enabled(glow::FRAMEBUFFER_SRGB);
         gl.disable(glow::FRAMEBUFFER_SRGB);
         gl.disable(glow::DEPTH_TEST);
         gl.disable(glow::CULL_FACE);
@@ -551,6 +552,30 @@ impl GlLensResources {
         gl.use_program(None);
         gl.bind_texture(glow::TEXTURE_2D, None);
         gl.enable(glow::BLEND);
+        if was_srgb {
+            gl.enable(glow::FRAMEBUFFER_SRGB);
+        }
+    }
+
+    unsafe fn shrink_backdrop(&mut self, gl: &glow::Context) {
+        if self.tex_w == 0 && self.tex_h == 0 {
+            return;
+        }
+        gl.bind_texture(glow::TEXTURE_2D, Some(self.tex));
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            1,
+            1,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(None),
+        );
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        self.tex_w = 0;
+        self.tex_h = 0;
     }
 
     unsafe fn destroy(&mut self, gl: &glow::Context) {
@@ -586,6 +611,18 @@ pub fn init(gl: Option<&Arc<glow::Context>>) {
         Err(err) => {
             GL_LENS_AVAILABLE.store(false, Ordering::Release);
             crate::log_step(&format!("UI Liquid Glass GLSL lens fallback: {err}"));
+        }
+    }
+}
+
+/// Releases the OpenGL backdrop capture texture VRAM when switching from Liquid Glass -> Graphite.
+pub fn release_backdrop(gl: Option<&glow::Context>) {
+    let Some(gl) = gl else {
+        return;
+    };
+    if let Ok(mut guard) = store().lock() {
+        if let Some(res) = guard.as_mut() {
+            unsafe { res.shrink_backdrop(gl) };
         }
     }
 }

@@ -77,8 +77,8 @@ use crate::vision::WinOcr;
 pub(in crate::ui) use engine::run_engine_loop;
 pub(in crate::ui) use hotkeys::handle_hotkey;
 pub(in crate::ui) use overlays::{
-    push_all_overlays, push_chase_timer_only, push_ds, push_map_overlay, push_swf_party_only,
-    push_teammate_perks, push_timer_only, OverlayRenderCaches,
+    build_ds_overlay, build_teammate_perks_overlay, push_all_overlays, push_chase_timer_only,
+    push_map_overlay, push_swf_party_only, push_timer_only, OverlayRenderCaches,
 };
 #[cfg(test)]
 pub(in crate::ui) use overlays::timer_position;

@@ -105,6 +105,7 @@ impl Updater {
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
         std::thread::spawn(move || {
+            crate::set_background_thread_priority(true);
             let _ = tx.send(Event::Checked(check_release()));
             context.request_repaint();
         });
@@ -121,6 +122,7 @@ impl Updater {
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
         std::thread::spawn(move || {
+            crate::set_background_thread_priority(true);
             let _ = tx.send(Event::Checked(check_release()));
             context.request_repaint();
         });
@@ -136,6 +138,7 @@ impl Updater {
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
         std::thread::spawn(move || {
+            crate::set_background_thread_priority(true);
             let _ = tx.send(Event::Prepared(prepare(&release, &bytes_read)));
             context.request_repaint();
         });
@@ -448,6 +451,7 @@ fn unpack(archive: &Path, incoming: &Path) -> Result<(), String> {
         .map_err(|err| format!("Не удалось запустить распаковку обновления ({err})."))?;
     let stderr_handle = child.stderr.take().map(|pipe| {
         std::thread::spawn(move || {
+            crate::set_background_thread_priority(true);
             let mut buf = Vec::new();
             let _ = pipe.take(16 * 1024).read_to_end(&mut buf);
             buf
@@ -903,6 +907,7 @@ impl Startup {
             let _ = fs::write(stage.join("ready"), "");
         }
         std::thread::spawn(move || {
+            crate::set_background_thread_priority(true);
             // Windows may still hold the helper's executable open for a short time.
             let until = Instant::now() + Duration::from_secs(15);
             while Instant::now() < until {

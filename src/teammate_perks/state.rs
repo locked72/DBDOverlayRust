@@ -54,6 +54,7 @@ pub struct TeammatePerksState {
     pub(super) unresolved_rows: bool,
     pub(super) is_demo: bool,
     pub(super) generation: u64,
+    pub(super) swf_rev: u64,
 }
 
 impl TeammatePerksState {
@@ -70,11 +71,16 @@ impl TeammatePerksState {
             unresolved_rows: false,
             is_demo: false,
             generation: 0,
+            swf_rev: 0,
         }
     }
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub fn swf_revision(&self) -> u64 {
+        self.swf_rev
     }
 
     pub fn bump_generation(&mut self) {
@@ -117,6 +123,7 @@ impl TeammatePerksState {
 
     pub fn clear(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.swf_rev = self.swf_rev.wrapping_add(1);
         self.hud_portraits = Default::default();
         self.hud_occluded = [false; 4];
         self.hud_obsession = None;
@@ -168,6 +175,7 @@ impl TeammatePerksState {
         self.own_row = None;
         self.unresolved_rows = false;
         self.last_tab_read_complete = false;
+        self.swf_rev = self.swf_rev.wrapping_add(1);
         self.status = "Нажмите Tab в матче за выжившего для считывания перков".into();
         true
     }
@@ -239,6 +247,7 @@ impl TeammatePerksState {
             });
         }
         self.is_demo = true;
+        self.swf_rev = self.swf_rev.wrapping_add(1);
         self.status = "Демо-режим: показаны 3 тестовых слота тиммейтов".into();
     }
 
@@ -279,6 +288,7 @@ impl TeammatePerksState {
             for row in &mut self.pending_rows {
                 row.is_obsession = false;
             }
+            self.swf_rev = self.swf_rev.wrapping_add(1);
         }
         self.hud_obsession = Some(slot);
         self.pending_rows.iter().any(|row| row.bound_slot.is_none()) && self.assign_pending_rows()
@@ -325,6 +335,7 @@ impl TeammatePerksState {
             }
         }
         if updated {
+            self.swf_rev = self.swf_rev.wrapping_add(1);
             self.assign_pending_rows()
         } else {
             false
@@ -352,55 +363,87 @@ impl TeammatePerksState {
         (0..4).all(|slot| self.hud_occluded[slot] || self.hud_portraits[slot].len() >= 2)
     }
 
-    /// Refresh cached HUD portraits while Tab is NOT open (anchored cleanly to bottom-left y=1075!).
-    /// Skips any slot currently occluded by a white status glyph (Hooked/Dying/Carried/Dead) so clean portraits are preserved,
-    /// and returns immediately once all 3 teammates are already bound (saves ~189k cbrt()/s at 65ms cadence!).
-    pub fn update_hud_portraits(&mut self, frame: &Frame, hud_scale_pct: i32, occluded: [bool; 4]) -> bool {
+    /// Pure CPU extraction of survivor HUD portraits (`slots 0..4`) from `frame`, safe to run
+    /// completely outside `SharedRuntime::write_or_recover()` so UI and workers are never blocked.
+    pub fn extract_hud_portraits(
+        frame: &Frame,
+        hud_scale_pct: i32,
+        occluded: [bool; 4],
+    ) -> [Option<PortraitFeature>; 4] {
         if !frame.is_valid() {
-            return false;
+            return Default::default();
         }
+        let k = frame.ui_ref_scale() * (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15);
+        let px = (HUD_PORTRAIT_X * k).round() as i32;
+        let pr = (HUD_PORTRAIT_R * k).round().max(12.0) as i32;
+        std::array::from_fn(|slot| {
+            if occluded[slot] {
+                None
+            } else {
+                let py = frame.hud_y_px(HUD_PORTRAIT_Y[slot], hud_scale_pct).round() as i32;
+                PortraitFeature::extract_portrait(frame, px, py, pr, true)
+            }
+        })
+    }
+
+    /// Commits pre-extracted HUD portraits under the write lock (fast O(1) dot-products only).
+    pub fn apply_extracted_hud_portraits(
+        &mut self,
+        extracted: [Option<PortraitFeature>; 4],
+        occluded: [bool; 4],
+    ) -> bool {
         let mut changed = self.hud_occluded != occluded;
         self.hud_occluded = occluded;
         if self.all_teammates_assigned() {
             return false;
         }
-        let k = frame.ui_ref_scale() * (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15);
-        let px = (HUD_PORTRAIT_X * k).round() as i32;
-        let pr = (HUD_PORTRAIT_R * k).round().max(12.0) as i32;
-        for slot in 0..4 {
-            if occluded[slot] {
+        for (slot, feat_opt) in extracted.into_iter().enumerate() {
+            let Some(feat) = feat_opt else {
                 continue;
-            }
-            let py = frame.hud_y_px(HUD_PORTRAIT_Y[slot], hud_scale_pct).round() as i32;
-            if let Some(feat) = PortraitFeature::extract_portrait(frame, px, py, pr, true) {
-                let looks = &mut self.hud_portraits[slot];
-                if let Some(existing) = looks.iter().position(|p| p.similarity(&feat) >= 0.95) {
-                    // Keep the less occluded sample when both show the same face.
-                    if feat.clean_pixel_count() > looks[existing].clean_pixel_count() {
-                        looks[existing] = feat;
-                        changed = true;
-                    }
-                } else {
-                    // Keep the cleanest earliest look pinned at `looks[0]` (breaking ties toward
-                    // earlier index via `Reverse(i)`) so animated killer status rings (e.g. Wesker
-                    // Uroboros) cannot evict a clean pre-infection portrait!
-                    if looks.len() == 4 {
-                        let best_idx = (0..looks.len())
-                            .max_by_key(|&i| (looks[i].clean_pixel_count(), std::cmp::Reverse(i)))
-                            .unwrap_or(0);
-                        if best_idx != 0 {
-                            looks.swap(0, best_idx);
-                        }
-                        looks.remove(1);
-                    }
-                    looks.push(feat);
+            };
+            let looks = &mut self.hud_portraits[slot];
+            if let Some(existing) = looks.iter().position(|p| p.similarity(&feat) >= 0.95) {
+                // Keep the less occluded sample when both show the same face.
+                if feat.clean_pixel_count() > looks[existing].clean_pixel_count() {
+                    looks[existing] = feat;
                     changed = true;
                 }
+            } else {
+                // Keep the cleanest earliest look pinned at `looks[0]` (breaking ties toward
+                // earlier index via `Reverse(i)`) so animated killer status rings (e.g. Wesker
+                // Uroboros) cannot evict a clean pre-infection portrait!
+                if looks.len() == 4 {
+                    let best_idx = (0..looks.len())
+                        .max_by_key(|&i| (looks[i].clean_pixel_count(), std::cmp::Reverse(i)))
+                        .unwrap_or(0);
+                    if best_idx != 0 {
+                        looks.swap(0, best_idx);
+                    }
+                    looks.remove(1);
+                }
+                looks.push(feat);
+                changed = true;
             }
         }
         changed
             && self.pending_rows.iter().any(|row| row.bound_slot.is_none())
             && self.assign_pending_rows()
+    }
+
+    /// Refresh cached HUD portraits while Tab is NOT open (anchored cleanly to bottom-left y=1075!).
+    /// Skips any slot currently occluded by a white status glyph (Hooked/Dying/Carried/Dead) so clean portraits are preserved,
+    /// and returns immediately once all 3 teammates are already bound (saves ~189k cbrt()/s at 65ms cadence!).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn update_hud_portraits(&mut self, frame: &Frame, hud_scale_pct: i32, occluded: [bool; 4]) -> bool {
+        if !frame.is_valid() {
+            return false;
+        }
+        if self.all_teammates_assigned() {
+            self.hud_occluded = occluded;
+            return false;
+        }
+        let extracted = Self::extract_hud_portraits(frame, hud_scale_pct, occluded);
+        self.apply_extracted_hud_portraits(extracted, occluded)
     }
 
     pub fn has_full_scoreboard_read(&self) -> bool {
@@ -630,6 +673,7 @@ impl TeammatePerksState {
             || (!self.unresolved_rows
                 && self.pending_rows.len() == 3
                 && self.pending_rows.iter().all(|row| row.tiles.iter().any(Option::is_some)));
+        self.swf_rev = self.swf_rev.wrapping_add(1);
         let outcome = if self.unresolved_rows {
             TabOutcome::PendingPortraits
         } else if changed {
@@ -1153,6 +1197,9 @@ impl TeammatePerksState {
             return false;
         }
         let pending_changed = backup_is_demo || pending_snapshot(&self.pending_rows) != prev_pending_meta;
+        if changed || pending_changed {
+            self.swf_rev = self.swf_rev.wrapping_add(1);
+        }
         if changed {
             self.status = format!(
                 "SWF ({from_nick}): синхронизировано {after_perks} перков для {after_teammates} тиммейтов"
@@ -1182,7 +1229,10 @@ impl TeammatePerksState {
         }) {
             return false;
         }
-        self.is_demo = false;
+        if self.is_demo {
+            self.is_demo = false;
+            self.swf_rev = self.swf_rev.wrapping_add(1);
+        }
         let mut next = [None, None, None, None];
         for (row, owner) in self.pending_rows.iter_mut().zip(slots) {
             row.bound_slot = owner;
