@@ -393,7 +393,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "dbd-overlay-rs"
-version = "4.9.3"
+version = "4.9.4"
 dependencies = [
  "ab_glyph",
  "eframe",
