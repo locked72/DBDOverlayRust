@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use crate::sync_util::MutexExt;
 
 use super::codec::{
-    connect_tcp_any, now_epoch_ms, sanitize_nick, SwfMemberWire, SwfRoomSnapshotWire, SwfWireMsg,
-    MAX_SWF_PEERS, MAX_WIRE_FRAME_BYTES, SWF_PROTOCOL_VERSION,
+    connect_tcp_any, now_epoch_ms, sanitize_nick, SwfHexWire, SwfMemberWire, SwfRoomSnapshotWire,
+    SwfWireMsg, MAX_SWF_PEERS, MAX_WIRE_FRAME_BYTES, SWF_PROTOCOL_VERSION,
 };
 use super::{SwfConnState, SwfInboundEvent, SwfManagerState, SwfOutboundCmd};
 
@@ -356,7 +356,7 @@ fn handle_direct_host_client(
     }
 
     let (client_tx, client_rx) = mpsc::sync_channel::<SwfWireMsg>(64);
-    let (conn_id, welcome, updated_members) = {
+    let (conn_id, welcome, updated_members, cleared_stale_hex) = {
         let mut h = hub.lock_or_recover();
         if !h.room_code.eq_ignore_ascii_case(req_room.trim()) {
             drop(h);
@@ -370,7 +370,28 @@ fn handle_direct_host_client(
             return;
         }
         // Replace stale connection with same peer_id (reconnect) or enforce 4-player cap.
+        // If that reconnecting peer held a Hex before dropping, clear its stale slot so a Hex
+        // cleansed while offline never stays stuck (if still active, client re-publishes immediately).
+        let had_stale = h.clients.iter().any(|c| c.member.peer_id == peer_id);
         h.clients.retain(|c| c.member.peer_id != peer_id);
+        let cleared_stale_hex = if had_stale && h.peer_hexes.iter().any(|(id, _)| id == &peer_id) {
+            let sent_ms = now_epoch_ms();
+            h.snapshot.hex = super::remove_peer_hex_snapshot(&mut h.peer_hexes, &peer_id, sent_ms);
+            h.broadcast_except(
+                Some(&peer_id),
+                &SwfWireMsg::Hex {
+                    peer_id: peer_id.clone(),
+                    data: SwfHexWire {
+                        active: false,
+                        names: Vec::new(),
+                        sent_ms,
+                    },
+                },
+            );
+            true
+        } else {
+            false
+        };
         if 1 + h.clients.len() >= MAX_SWF_PEERS {
             drop(h);
             let _ = write_ndjson_line(
@@ -415,7 +436,7 @@ fn handle_direct_host_client(
                 members: members.clone(),
             },
         );
-        (conn_id, welcome, members)
+        (conn_id, welcome, members, cleared_stale_hex)
     };
 
     if write_ndjson_line(&mut writer_stream, &welcome).is_err() {
@@ -425,6 +446,18 @@ fn handle_direct_host_client(
     {
         let mut st = state.lock_or_recover();
         st.set_members_from_wire(updated_members);
+        if cleared_stale_hex {
+            st.inbound.push(SwfInboundEvent::Hex {
+                from_peer_id: peer_id.clone(),
+                from_nick: nick.clone(),
+                data: SwfHexWire {
+                    active: false,
+                    names: Vec::new(),
+                    sent_ms: now_epoch_ms(),
+                },
+                from_snapshot: false,
+            });
+        }
         st.inbound.push(SwfInboundEvent::MembersChanged);
     }
     crate::ui::notify_ui_repaint_if_visible();

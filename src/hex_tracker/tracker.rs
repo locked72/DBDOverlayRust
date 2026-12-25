@@ -40,12 +40,22 @@ impl HexTracker {
         self.local_active
     }
 
+    #[cfg(test)]
     pub fn needs_name(&self) -> bool {
         self.active && self.names.is_empty()
     }
 
+    pub fn local_needs_name(&self) -> bool {
+        self.local_active && self.local_names.is_empty()
+    }
+
+    #[cfg(test)]
     pub fn has_names(&self) -> bool {
         !self.names.is_empty()
+    }
+
+    pub fn has_local_names(&self) -> bool {
+        !self.local_names.is_empty()
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -101,6 +111,21 @@ impl HexTracker {
         self.active != prev_active || self.names != prev_names
     }
 
+    /// Clears locally detected Hex state (e.g. when SWF Economy Mode hands scanning to a remote
+    /// teammate) while keeping remote teammates' Hexes intact so local state never freezes forever.
+    pub fn clear_local_hex(&mut self) -> bool {
+        if !self.local_active && self.local_names.is_empty() && self.present_streak.is_none() {
+            return false;
+        }
+        self.local_active = false;
+        self.local_names.clear();
+        self.last_notice.clear();
+        self.seen_icon = false;
+        self.present_streak = None;
+        self.missing = None;
+        self.recompute_active_and_names()
+    }
+
     /// Clears all remote teammate Hex entries (e.g. when leaving/switching SWF rooms) while
     /// keeping any locally detected Hex intact.
     pub fn clear_remote_hexes(&mut self) -> bool {
@@ -146,7 +171,6 @@ impl HexTracker {
         names: &[String],
     ) -> bool {
         if active {
-            self.missing = None;
             let mut canon_names = Vec::new();
             for raw in names {
                 if let Some(canon) = canonical_hex_name(raw) {
@@ -285,10 +309,21 @@ impl HexTracker {
 
     /// Stateless early-exit predicate for `WinOcr::recognize_positioned_until`: returns `true`
     /// as soon as a single OCR language page resolves at least one concrete Hex perk name!
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn page_resolves_hex_name(signal: HexSignal, page: &[crate::vision::OcrLine]) -> bool {
+        Self::page_resolves_new_hex_name(signal, page, &[])
+    }
+
+    /// Early-exit predicate that stops once a page resolves a concrete Hex name not already in
+    /// `known` (so a 2nd stacked Hex toast below an already-known Hex is not aborted on Pass 1).
+    pub fn page_resolves_new_hex_name(
+        signal: HexSignal,
+        page: &[crate::vision::OcrLine],
+        known: &[&'static str],
+    ) -> bool {
         let mut names = Vec::new();
         Self::extract_positioned_page(signal, page, &mut names);
-        names.iter().any(|name| !name.is_empty())
+        names.iter().any(|name| !name.is_empty() && !known.contains(name))
     }
 
     pub fn observe_positioned(
@@ -346,11 +381,12 @@ impl HexTracker {
         }
 
         // Track consecutive icon-only confirmation (>= 3 frames spanning >= 500ms) so a 1-frame
-        // red world/UI flicker NEVER pops up a false Hex overlay!
+        // red world/UI flicker NEVER pops up a false Hex overlay, while 1500ms gap tolerance
+        // matches `missing` so slow cold-start WinRT/RTen OCR bursts don't reset the streak!
         let confirmed_icon = if signal == HexSignal::Present {
             let (start, count) = self
                 .present_streak
-                .filter(|&(_, last, _)| now.saturating_duration_since(last) <= Duration::from_millis(850))
+                .filter(|&(_, last, _)| now.saturating_duration_since(last) <= Duration::from_millis(1500))
                 .map_or((now, 1), |(start, _, count)| (start, count.saturating_add(1)));
             self.present_streak = Some((start, now, count));
             self.local_active || (count >= 3 && now.saturating_duration_since(start) >= Duration::from_millis(500))
@@ -389,7 +425,7 @@ impl HexTracker {
                 self.seen_icon = false;
                 self.missing = None;
             }
-        } else {
+        } else if signal != HexSignal::Unavailable {
             self.interrupt_observation();
         }
         self.recompute_active_and_names()

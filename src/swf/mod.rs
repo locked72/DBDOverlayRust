@@ -946,4 +946,9 @@ impl SwfManager {
         }
         std::mem::take(&mut st.inbound)
     }
+
+    #[cfg(test)]
+    pub fn push_test_inbound(&self, ev: SwfInboundEvent) {
+        self.state.lock_or_recover().inbound.push(ev);
+    }
 }

@@ -12,7 +12,7 @@ use crate::sync_util::MutexExt;
 
 use super::codec::{
     connect_tcp_any, now_epoch_ms, open_room_payload_with_nonce, room_cipher_key, room_topic_id,
-    sanitize_nick, seal_room_payload, SwfMemberWire, SwfRoomSnapshotWire, SwfWireMsg,
+    sanitize_nick, seal_room_payload, SwfHexWire, SwfMemberWire, SwfRoomSnapshotWire, SwfWireMsg,
     MAX_SWF_PEERS, MAX_WIRE_FRAME_BYTES,
 };
 use super::direct::sleep_stoppable;
@@ -796,6 +796,32 @@ pub(super) fn spawn_cloud_room(
                                 }
                                 let now = Instant::now();
                                 let peer_for_snap = member.peer_id.clone();
+                                let peer_nick = member.nick.clone();
+                                // If an existing peer reconnects (`want_reply: true`) with the same
+                                // `peer_id` after a silent drop (< MEMBER_STALE_SECS) without `Leave`,
+                                // clear its stale Hex slot BEFORE sending any welcome snapshot so a
+                                // Hex cleansed while offline never stays stuck (live Hexes re-publish).
+                                let cleared_stale_hex = want_reply
+                                    && peer_hexes.iter().any(|(id, _)| id == &peer_for_snap);
+                                if cleared_stale_hex {
+                                    let sent_ms = now_epoch_ms();
+                                    local_snapshot.hex = super::remove_peer_hex_snapshot(
+                                        &mut peer_hexes,
+                                        &peer_for_snap,
+                                        sent_ms,
+                                    );
+                                    let mut st = state.lock_or_recover();
+                                    st.inbound.push(SwfInboundEvent::Hex {
+                                        from_peer_id: peer_for_snap.clone(),
+                                        from_nick: peer_nick,
+                                        data: SwfHexWire {
+                                            active: false,
+                                            names: Vec::new(),
+                                            sent_ms,
+                                        },
+                                        from_snapshot: false,
+                                    });
+                                }
                                 let prev_chase_at = roster
                                     .get(&member.peer_id)
                                     .filter(|(old, _, _)| {

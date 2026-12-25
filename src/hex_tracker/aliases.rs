@@ -479,51 +479,54 @@ pub(super) fn is_hex_status_header(text: &str) -> bool {
         return true;
     }
     let k = hex_fold(text);
-    matches!(
-        k.as_str(),
-        "exposed"
-            | "уязвимость"
-            | "oblivious"
-            | "забывчивость"
-            | "blindness"
-            | "blinded"
-            | "слепота"
-            | "undetectable"
-            | "незаметность"
-            | "gefahrdung"
-            | "verletzlich"
-            | "ahnungslos"
-            | "blindheit"
-            | "expose"
-            | "inconscient"
-            | "aveuglement"
-            | "expuesto"
-            | "inconsciente"
-            | "ceguera"
-            | "esposto"
-            | "impreparato"
-            | "cecita"
-            | "exposto"
-            | "alheio"
-            | "cegueira"
-            | "narazony"
-            | "nieswiadomy"
-            | "slepota"
-            | "savunmasiz"
-            | "habersiz"
-            | "korluk"
-            | "無防備"
-            | "忘却"
-            | "目眩まし"
-            | "약점 노출"
-            | "인지 불가능"
-            | "실명"
-            | "危险"
-            | "浑然不觉"
-            | "障目"
-            | "危險"
-            | "渾然不覺"
-    )
+    let lat = cyrillic_to_latin_homoglyphs(&k);
+    let cyr = latin_to_cyrillic_homoglyphs(&k);
+    let is_hdr = |s: &str| {
+        matches!(
+            s,
+            "exposed"
+                | "уязвимость"
+                | "oblivious"
+                | "забывчивость"
+                | "blindness"
+                | "blinded"
+                | "слепота"
+                | "gefahrdung"
+                | "verletzlich"
+                | "ahnungslos"
+                | "blindheit"
+                | "expose"
+                | "inconscient"
+                | "aveuglement"
+                | "expuesto"
+                | "inconsciente"
+                | "ceguera"
+                | "esposto"
+                | "impreparato"
+                | "cecita"
+                | "exposto"
+                | "alheio"
+                | "cegueira"
+                | "narazony"
+                | "nieswiadomy"
+                | "slepota"
+                | "savunmasiz"
+                | "habersiz"
+                | "korluk"
+                | "無防備"
+                | "忘却"
+                | "目眩まし"
+                | "약점 노출"
+                | "인지 불가능"
+                | "실명"
+                | "危险"
+                | "浑然不觉"
+                | "障目"
+                | "危險"
+                | "渾然不覺"
+        )
+    };
+    is_hdr(&k) || is_hdr(&lat) || is_hdr(&cyr)
 }
 
 /// Strips a leading localized Hex prefix (`"HEX: Ruin"`, `"ПОРЧА: Погибель"`, `"呪術：破滅"`, `"厄咒：毁灭"`, etc.).
@@ -647,6 +650,15 @@ fn known_title_raw(cleaned: &str) -> Option<&'static str> {
     let key_compact = key.replace(' ', "");
     let lat_compact = key_lat.replace(' ', "");
     let cyr_compact = key_cyr.replace(' ', "");
+    let key_alnum = key.chars().filter(|c| c.is_alphanumeric()).count();
+    // Reject Bloodpoint score events (`+10`, `+50`, `+300`, `+1000`) — no Hex perk in any
+    // DBD language contains a standalone multi-digit number!
+    if key
+        .split_whitespace()
+        .any(|w| w.len() >= 2 && w.chars().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
     let mut best: Option<(usize, usize, &'static str)> = None; // (dist, neg_len, canonical)
 
     for entry in table {
@@ -655,8 +667,12 @@ fn known_title_raw(cleaned: &str) -> Option<&'static str> {
             && (key_compact.contains(&entry.compact)
                 || lat_compact.contains(&entry.compact)
                 || cyr_compact.contains(&entry.compact));
+        // Short 4-5 char aliases (e.g. RU "кара" / "ruin") only match with <= 2 extra noise chars,
+        // rejecting multi-word score events like Pyramid Head's "КАРА ПРОКЛЯТЫХ +300" under Oblivious!
+        let short_ok = entry.char_len > 5 || key_alnum.saturating_sub(entry.char_len) <= 2;
         if (entry.is_cjk && entry.char_len >= 2 && key.contains(&entry.folded))
             || (entry.char_len >= 4
+                && short_ok
                 && (key_padded.contains(&entry.padded)
                     || lat_padded.contains(&entry.padded)
                     || cyr_padded.contains(&entry.padded)))
@@ -668,7 +684,7 @@ fn known_title_raw(cleaned: &str) -> Option<&'static str> {
             }
             continue;
         }
-        if entry.char_len >= 5 {
+        if entry.char_len >= 6 {
             let max_d = if entry.char_len >= 10 { 2 } else { 1 };
             let d = levenshtein_small(&key, &entry.folded)
                 .min(levenshtein_small(&key_lat, &entry.folded))
@@ -734,19 +750,30 @@ fn unique_hex_prefix_match(cleaned: &str) -> Option<&'static str> {
 }
 
 pub(super) fn parse_reveal(line: &str, next: Option<&str>) -> Option<&'static str> {
-    let separator = |c: char| matches!(c, ':' | '：' | '-' | '–' | '—' | '·' | '|') || c.is_whitespace();
-    let split = |text: &str| text.find(separator).unwrap_or(text.len());
+    let punct_sep = |c: char| matches!(c, ':' | '：' | '-' | '–' | '—' | '·' | '|');
+    let separator = |c: char| punct_sep(c) || c.is_whitespace();
     let line = line.trim();
     if line.is_empty() {
         return None;
     }
 
-    let (status, rest) = line.split_at(split(line));
-    let has_status = is_hex_status_header(status);
-    let title = if has_status {
-        rest.trim_start_matches(separator)
+    // Check full-line / punctuation-delimited status headers before whitespace split so
+    // multi-word headers (Korean "약점 노출", "인지 불가능") remain reachable!
+    let (has_status, title) = if is_hex_status_header(line) {
+        (true, "")
+    } else if let Some(idx) = line.find(punct_sep) {
+        let (st, rest) = line.split_at(idx);
+        if is_hex_status_header(st) {
+            (true, rest.trim_start_matches(separator))
+        } else {
+            let (status, rest) = line.split_at(line.find(separator).unwrap_or(line.len()));
+            let hs = is_hex_status_header(status);
+            (hs, if hs { rest.trim_start_matches(separator) } else { line })
+        }
     } else {
-        line
+        let (status, rest) = line.split_at(line.find(separator).unwrap_or(line.len()));
+        let hs = is_hex_status_header(status);
+        (hs, if hs { rest.trim_start_matches(separator) } else { line })
     };
 
     let stripped = strip_hex_prefix(title);

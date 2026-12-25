@@ -597,7 +597,6 @@ impl EngineState {
             } else {
                 self.last_full_hud_scan = scan_started_at;
                 if let Some(right) = batch.right {
-                    let right = vp.normalize_roi_frame(right, vp.logical_w - hex_w, 0, hex_w, vp.logical_h);
                     if right.is_valid() {
                         *paired_hex_right = Some(right.into_compact());
                     }
@@ -784,9 +783,6 @@ impl EngineState {
                     }
                 }
                 if new_hud_sample {
-                    self.last_verified_hex_hud = (!menu_or_lobby
-                        && (strong_hud || one_surv_hud_for_1v1 || killer_hud_for_1v1))
-                        .then_some(frame.captured_at);
                     // Always scan HUD glyph slots whenever any HUD-dependent overlay is active
                     // so `hud_vis` & `occluded_slots()` stay accurate for DS, 1v1, teammate perks and chase detection.
                     // A short key press can leave the game menu open. Wait for the HUD itself.
@@ -852,6 +848,17 @@ impl EngineState {
                             }
                         }
                     }
+                    // Accept portrait-backed generic 4v1 HUD once MatchState confirmed InMatch
+                    // so Hex cleanse detection works on Wesker / Nemesis / Plague / Borgo!
+                    let generic_4v1_verified =
+                        hud_vis && portrait_slots >= 2 && s.match_state.in_match_hud_visible();
+                    self.last_verified_hex_hud = (!menu_or_lobby
+                        && !s.match_state.is_confirmed_lobby()
+                        && (strong_hud
+                            || one_surv_hud_for_1v1
+                            || killer_hud_for_1v1
+                            || generic_4v1_verified))
+                        .then_some(frame.captured_at);
                     let strict_match_hud = s.match_state.has_strong_match_hud();
                     let prev_ds_sig = s.ds.state_signature();
                     let ds_dur = s.cfg.ds_duration_sec;

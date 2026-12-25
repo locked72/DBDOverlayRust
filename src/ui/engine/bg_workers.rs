@@ -1,16 +1,417 @@
 use super::super::*;
 
-pub(super) type HexJob = (
-    (u64, u64, u64),
-    Frame,
-    i32,
-    bool,
-    bool,
-    bool,
-    Option<(i32, i32, i32, i32)>,
-);
+pub(in crate::ui) struct HexJob {
+    pub(in crate::ui) revision: (u64, u64, u64),
+    pub(in crate::ui) frame: Frame,
+    pub(in crate::ui) vp: GameViewport,
+    pub(in crate::ui) scale: i32,
+    pub(in crate::ui) match_hud_recent: bool,
+    pub(in crate::ui) verified_hud: bool,
+    pub(in crate::ui) masked_rects: Vec<(i32, i32, i32, i32)>,
+}
 pub(super) type BwPreviewJob = (u64, Frame, GameViewport, Config);
 pub(super) type BwPreviewResult = (u64, Option<BloodwebPreview>);
+
+#[inline]
+fn rects_intersect(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+    a.0 < b.0 + b.2 && a.0 + a.2 > b.0 && a.1 < b.1 + b.3 && a.1 + a.3 > b.1
+}
+
+pub(in crate::ui) trait HexOcrBackend {
+    fn reset(&mut self);
+    /// Lazily initializes OCR; returns `true` when cold-starting from uninitialized state.
+    fn ensure_ready(&mut self) -> bool;
+    fn is_using_builtin(&self) -> bool;
+    fn recognize_stage1(
+        &mut self,
+        roi: &Frame,
+        mask_only: bool,
+        on_page: &mut dyn FnMut(&[crate::vision::OcrLine]) -> bool,
+    ) -> Vec<Vec<crate::vision::OcrLine>>;
+    fn recognize_stage2(
+        &mut self,
+        crop: &Frame,
+        on_page: &mut dyn FnMut(&[crate::vision::OcrLine]) -> bool,
+    ) -> Vec<Vec<crate::vision::OcrLine>>;
+}
+
+#[derive(Default)]
+struct LiveHexOcrBackend {
+    ocr: Option<WinOcr>,
+}
+
+impl HexOcrBackend for LiveHexOcrBackend {
+    fn reset(&mut self) {
+        self.ocr = None;
+    }
+
+    fn ensure_ready(&mut self) -> bool {
+        let cold = self.ocr.is_none();
+        if cold {
+            self.ocr = Some(WinOcr::new());
+        }
+        cold
+    }
+
+    fn is_using_builtin(&self) -> bool {
+        self.ocr.as_ref().is_some_and(WinOcr::is_using_builtin)
+    }
+
+    fn recognize_stage1(
+        &mut self,
+        roi: &Frame,
+        mask_only: bool,
+        on_page: &mut dyn FnMut(&[crate::vision::OcrLine]) -> bool,
+    ) -> Vec<Vec<crate::vision::OcrLine>> {
+        let ocr_eng = self.ocr.get_or_insert_with(WinOcr::new);
+        let ocr_t0 = crate::perf_diag::start();
+        let lines = ocr_eng.recognize_positioned_until_opt(roi, false, false, mask_only, on_page);
+        crate::perf_diag::record(crate::perf_diag::PerfMetric::Ocr, ocr_t0);
+        lines
+    }
+
+    fn recognize_stage2(
+        &mut self,
+        crop: &Frame,
+        on_page: &mut dyn FnMut(&[crate::vision::OcrLine]) -> bool,
+    ) -> Vec<Vec<crate::vision::OcrLine>> {
+        let ocr_eng = self.ocr.get_or_insert_with(WinOcr::new);
+        let ocr_t1 = crate::perf_diag::start();
+        let lines = ocr_eng.recognize_prepared_positioned_until(crop, false, on_page);
+        crate::perf_diag::record(crate::perf_diag::PerfMetric::Ocr, ocr_t1);
+        lines
+    }
+}
+
+#[derive(Default)]
+pub(in crate::ui) struct HexWorkerState {
+    seen_ocr_reload_gen: u64,
+    last_frame: Option<((u64, u64, u64), Instant)>,
+    last_notice_read: Option<((u64, u64, u64), Instant)>,
+    last_notice_sig: Option<u64>,
+    prev_has_crimson: bool,
+    crimson_pending: bool,
+    empty_white_ocr_streak: u8,
+    stale_ocr_retries: u8,
+    last_revision: Option<(u64, u64, u64)>,
+    prev_visible: bool,
+    last_icon_rect: Option<(i32, i32, i32, i32)>,
+    needs_name_since: Option<Instant>,
+}
+
+impl HexWorkerState {
+    pub(in crate::ui) fn process_job(
+        &mut self,
+        job: HexJob,
+        detector: &HexDetector,
+        backend: &mut impl HexOcrBackend,
+        shared: &Arc<RwLock<SharedRuntime>>,
+        egui_ctx: &egui::Context,
+    ) {
+        self.process_job_with_clock(job, detector, backend, shared, egui_ctx, Instant::now);
+    }
+
+    pub(in crate::ui) fn process_job_with_clock(
+        &mut self,
+        job: HexJob,
+        detector: &HexDetector,
+        backend: &mut impl HexOcrBackend,
+        shared: &Arc<RwLock<SharedRuntime>>,
+        egui_ctx: &egui::Context,
+        mut now_fn: impl FnMut() -> Instant,
+    ) {
+        let HexJob {
+            revision,
+            frame,
+            vp,
+            scale,
+            match_hud_recent,
+            verified_hud,
+            masked_rects,
+        } = job;
+        if self.last_frame == Some((revision, frame.captured_at))
+            || now_fn().saturating_duration_since(frame.captured_at) > Duration::from_millis(500)
+        {
+            return;
+        }
+        if self.last_revision != Some(revision) {
+            self.last_revision = Some(revision);
+            self.prev_visible = false;
+            self.prev_has_crimson = false;
+            self.crimson_pending = false;
+            self.empty_white_ocr_streak = 0;
+            self.stale_ocr_retries = 0;
+            self.last_notice_sig = None;
+            self.last_icon_rect = None;
+            self.needs_name_since = None;
+        }
+        let cur_reload = shared.read_or_recover().ocr_reload_gen;
+        if cur_reload != self.seen_ocr_reload_gen {
+            self.seen_ocr_reload_gen = cur_reload;
+            backend.reset();
+            self.last_notice_sig = None;
+            self.last_notice_read = None;
+            self.empty_white_ocr_streak = 0;
+            self.stale_ocr_retries = 0;
+        }
+        self.last_frame = Some((revision, frame.captured_at));
+
+        // Normalize stretched right-strip ROI on the EcoQoS worker thread (zero-copy when unstretched)
+        // so 4K Stretched bilinear resize never stalls the 16ms engine/hotkey thread!
+        let strip_w = hex_strip_width(vp.logical_w, vp.logical_h);
+        let strip_lx = vp.logical_w - strip_w;
+        let mut frame = vp.normalize_roi_frame(frame, strip_lx, 0, strip_w, vp.logical_h);
+        if !frame.is_valid() {
+            return;
+        }
+
+        // Mask ALL capture-included overlays intersecting the right strip (HexTracker, SwfParty,
+        // Winstreak, Map, etc.) so our own UI never triggers false crimson/OCR storms or self-reads!
+        for &rect in &masked_rects {
+            crate::hex_tracker::mask_screen_rect_in_frame(&mut frame, rect);
+        }
+        let located = (verified_hud || match_hud_recent)
+            .then(|| detector.locate(&frame, scale))
+            .flatten();
+        let visible = located.is_some();
+        let icon_occluded = !visible
+            && self
+                .last_icon_rect
+                .is_some_and(|ir| masked_rects.iter().any(|&mr| rects_intersect(ir, mr)));
+        let current = |s: &SharedRuntime| {
+            (s.match_state.epoch, s.vision_revision, s.hex_revision) == revision
+                && s.cfg.pablo_hex_tracker
+                && s.dbd_foreground
+        };
+        let signal = if visible {
+            HexSignal::Present
+        } else if verified_hud && !icon_occluded {
+            HexSignal::AbsentWithHud
+        } else {
+            HexSignal::Unavailable
+        };
+        let notice_roi = if visible || match_hud_recent {
+            Some(hex_notice_region(&frame))
+        } else {
+            None
+        };
+        let (has_toast_text, has_crimson_accent) = notice_roi
+            .as_ref()
+            .map_or((false, false), crate::hex_tracker::hex_notice_toast_profile);
+
+        // 1. Commit fast icon presence IMMEDIATELY before running slow multi-language WinRT OCR
+        //    and read fresh local `needs_name` / `local_names` right after `observe_positioned`!
+        let empty_pages: [Vec<crate::vision::OcrLine>; 0] = [];
+        let cleared_toast = (notice_roi.is_some() && !has_toast_text).then_some(&empty_pages[..]);
+        let job_state = {
+            let mut s = shared.write_or_recover();
+            if current(&s)
+                && now_fn().saturating_duration_since(frame.captured_at) <= Duration::from_millis(1200)
+            {
+                if s.hex.observe_positioned(frame.captured_at, signal, cleared_toast) {
+                    s.overlays_dirty = true;
+                    request_ui_repaint_if_visible(egui_ctx);
+                }
+                if !visible && !s.hex.is_locally_active() {
+                    self.last_icon_rect = None;
+                }
+                Some((s.hex.local_needs_name(), s.hex.local_names_slice().to_vec()))
+            } else {
+                None
+            }
+        };
+        // If focus dropped, match epoch bumped, or Hex Tracker was turned off in flight, stop
+        // here without mutating `needs_name_since` / `prev_visible` or running wasted OCR!
+        let Some((needs_name, mut known_local_names)) = job_state else {
+            return;
+        };
+        if let Some(icon_rect) = located {
+            self.last_icon_rect = Some(icon_rect);
+        }
+        let rising_edge = visible && !self.prev_visible;
+        if !visible {
+            self.prev_visible = false;
+        }
+
+        // Bound aggressive unnamed-Hex polling to an 8s burst window from activation so a missed
+        // 3s reveal toast never spins into a 5-15 minute 1-4 Hz Stage 1 + Stage 2 OCR storm!
+        let needs_name_burst = if needs_name {
+            let since = *self.needs_name_since.get_or_insert(frame.captured_at);
+            frame.captured_at.saturating_duration_since(since) <= Duration::from_secs(8)
+        } else {
+            self.needs_name_since = None;
+            false
+        };
+        if has_crimson_accent && !self.prev_has_crimson {
+            // Keep rising-edge priority latched until OCR actually runs (never lose it on a
+            // <250ms throttled frame right after a `+1250` gen / `+1000` totem white toast!).
+            self.crimson_pending = true;
+        } else if !has_crimson_accent {
+            self.crimson_pending = false;
+        }
+        self.prev_has_crimson = has_crimson_accent;
+        if !has_toast_text || needs_name_burst || has_crimson_accent {
+            self.empty_white_ocr_streak = 0;
+        }
+        // Fast 240-250ms OCR during initial 8s unnamed burst or rising crimson status accents;
+        // steady crimson accents re-check at 1500ms; pure-white score/Tome popups (even while a
+        // named Hex like Ruin is active!) back off cleanly (1600 -> 2600 -> 3500ms) with mask_only!
+        let throttle_ms = if needs_name_burst {
+            240
+        } else if self.crimson_pending {
+            250
+        } else if has_crimson_accent {
+            1500
+        } else {
+            match self.empty_white_ocr_streak {
+                0 => 1600,
+                1 => 2600,
+                _ => 3500,
+            }
+        };
+        let notice_sig = if has_toast_text {
+            notice_roi.as_ref().map(crate::hex_tracker::hex_notice_signature)
+        } else {
+            self.last_notice_sig = None;
+            self.stale_ocr_retries = 0;
+            None
+        };
+        let toast_changed = notice_sig.is_none_or(|sig| self.last_notice_sig != Some(sig));
+        let throttle_ok = self.last_notice_read.is_none_or(|(previous_revision, at)| {
+            revision != previous_revision
+                || frame.captured_at.saturating_duration_since(at)
+                    >= Duration::from_millis(throttle_ms)
+        });
+        let slow_name_fallback_ok = visible
+            && needs_name_burst
+            && self.last_notice_read.is_none_or(|(previous_revision, at)| {
+                revision != previous_revision
+                    || frame.captured_at.saturating_duration_since(at) >= Duration::from_millis(1200)
+            });
+        // Gate steady-state OCR on `has_toast_text` AND frame-diff signature (preventing
+        // continuous OCR storms on unchanged map geometry or static `(M1)` prompts!).
+        let should_ocr = rising_edge
+            || (has_toast_text
+                && (visible || match_hud_recent)
+                && throttle_ok
+                && (needs_name_burst || self.crimson_pending || toast_changed))
+            || slow_name_fallback_ok;
+        if !should_ocr {
+            return;
+        }
+        let Some(ref roi) = notice_roi else {
+            return;
+        };
+        // Lazy `WinOcr::new()`: if cold-start initialization itself took >1800ms, skip OCR on this
+        // already-stale frame and leave `crimson_pending`/`last_notice_sig` intact so the very next
+        // fresh frame runs warm OCR immediately without dropping the 1st Hex toast!
+        let cold_start = backend.ensure_ready();
+        if cold_start
+            && (now_fn().saturating_duration_since(frame.captured_at) > Duration::from_millis(1800)
+                || !current(&shared.read_or_recover()))
+        {
+            return;
+        }
+        // Keep Pass 2 (raw BGRA) active on crimson status accents, icon rising edge, and the 8s
+        // initial unnamed burst; skip Pass 2 on pure-white score/Tome popups once named or past 8s.
+        let mask_only = !needs_name_burst && !rising_edge && !has_crimson_accent;
+        let lines = backend.recognize_stage1(roi, mask_only, &mut |page| {
+            crate::hex_tracker::HexTracker::page_resolves_new_hex_name(
+                signal,
+                page,
+                &known_local_names,
+            )
+        });
+        let (in_scope, mut applied, committed, hex_has_local_names) = {
+            let mut s = shared.write_or_recover();
+            if !current(&s) {
+                (false, false, false, false)
+            } else if now_fn().saturating_duration_since(frame.captured_at)
+                <= Duration::from_millis(2400)
+            {
+                let app = s.hex.apply_ocr_lines(signal, &lines);
+                if app {
+                    s.overlays_dirty = true;
+                }
+                known_local_names = s.hex.local_names_slice().to_vec();
+                (true, app, true, s.hex.has_local_names())
+            } else {
+                (true, false, false, s.hex.has_local_names())
+            }
+        };
+        if !in_scope {
+            return;
+        }
+        // Stage 2 bright-background fallback (Rotten Fields hay, sunlit grass, Ormond snow):
+        // Checks unresolved status-header bands EVEN when Stage 1 resolved another stacked toast
+        // (`hex_toast_fallback_crops_for_engine` returns 0 crops when all headers resolved!).
+        if committed
+            && now_fn().saturating_duration_since(frame.captured_at) <= Duration::from_millis(2000)
+        {
+            let still_needs = !applied
+                && (needs_name_burst
+                    || (needs_name && has_crimson_accent && (self.crimson_pending || toast_changed))
+                    || (rising_edge && visible && !hex_has_local_names));
+            let crops = crate::hex_tracker::hex_toast_fallback_crops_for_engine(
+                roi,
+                &lines,
+                still_needs,
+                backend.is_using_builtin(),
+            );
+            for crop in crops {
+                if now_fn().saturating_duration_since(frame.captured_at)
+                    > Duration::from_millis(2300)
+                {
+                    break;
+                }
+                let crop_lines = backend.recognize_stage2(&crop, &mut |page| {
+                    crate::hex_tracker::HexTracker::page_resolves_new_hex_name(
+                        signal,
+                        page,
+                        &known_local_names,
+                    )
+                });
+                let in_scope = {
+                    let mut s = shared.write_or_recover();
+                    if current(&s) {
+                        if s.hex.merge_fallback_ocr_lines(signal, &crop_lines) {
+                            s.overlays_dirty = true;
+                            known_local_names = s.hex.local_names_slice().to_vec();
+                            applied = true;
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !in_scope {
+                    if applied {
+                        self.empty_white_ocr_streak = 0;
+                        request_ui_repaint_if_visible(egui_ctx);
+                    }
+                    return;
+                }
+            }
+        }
+        // Always stamp `last_notice_read` after warm OCR so slow CPUs respect throttle instead of
+        // spinning at 0ms, while allowing 1 fresh retry if a brief spike pushed OCR past 2400ms.
+        self.prev_visible = visible;
+        self.last_notice_read = Some((revision, frame.captured_at));
+        if committed || self.stale_ocr_retries >= 1 {
+            self.crimson_pending = false;
+            self.last_notice_sig = notice_sig;
+            self.stale_ocr_retries = 0;
+        } else {
+            self.stale_ocr_retries = self.stale_ocr_retries.saturating_add(1);
+        }
+        if applied {
+            self.empty_white_ocr_streak = 0;
+            request_ui_repaint_if_visible(egui_ctx);
+        } else if committed && mask_only {
+            self.empty_white_ocr_streak = self.empty_white_ocr_streak.saturating_add(1);
+        }
+    }
+}
 
 pub(super) fn spawn_hex_worker(
     shared: Arc<RwLock<SharedRuntime>>,
@@ -28,211 +429,12 @@ pub(super) fn spawn_hex_worker(
             }
         }
         let detector = HexDetector::new();
-        // Initialize WinRT OCR lazily on the first Hex toast notice so users without Hex Tracker
-        // (or before any Hex appears) pay 0 MB RAM and 0 ms startup cost.
-        let mut ocr: Option<WinOcr> = None;
-        let mut seen_ocr_reload_gen: u64 = 0;
-        let mut last_frame = None;
-        let mut last_notice_read: Option<((u64, u64, u64), Instant)> = None;
-        let mut last_notice_sig: Option<u64> = None;
-        let mut prev_has_crimson = false;
-        let mut crimson_pending = false;
-        let mut empty_white_ocr_streak: u8 = 0;
-        let mut last_revision = None;
-        let mut prev_visible = false;
-        for (revision, mut frame, scale, match_hud_recent, verified_hud, needs_name, own_hex_rect) in hex_rx {
+        let mut backend = LiveHexOcrBackend::default();
+        let mut state = HexWorkerState::default();
+        for job in hex_rx {
             hex_busy_bg.store(true, Ordering::Release);
             let _guard = BusyGuard(&hex_busy_bg);
-            if last_frame == Some((revision, frame.captured_at))
-                || frame.captured_at.elapsed() > Duration::from_millis(500)
-            {
-                continue;
-            }
-            if last_revision != Some(revision) {
-                last_revision = Some(revision);
-                prev_visible = false;
-                prev_has_crimson = false;
-                crimson_pending = false;
-                empty_white_ocr_streak = 0;
-                last_notice_sig = None;
-            }
-            let cur_reload = shared.read_or_recover().ocr_reload_gen;
-            if cur_reload != seen_ocr_reload_gen {
-                seen_ocr_reload_gen = cur_reload;
-                ocr = None;
-                last_notice_sig = None;
-                last_notice_read = None;
-                empty_white_ocr_streak = 0;
-            }
-            last_frame = Some((revision, frame.captured_at));
-            // Mask out our own visible `HexTracker` overlay (OBS-visible mode) so we never self-read
-            // our own rendered Hex list or trigger false toast signatures on our own UI!
-            if let Some(rect) = own_hex_rect {
-                crate::hex_tracker::mask_screen_rect_in_frame(&mut frame, rect);
-            }
-            let visible = (verified_hud || match_hud_recent) && detector.visible(&frame, scale);
-            let rising_edge = visible && !prev_visible;
-            prev_visible = visible;
-            let current = |s: &SharedRuntime| {
-                (s.match_state.epoch, s.vision_revision, s.hex_revision) == revision
-                    && s.cfg.pablo_hex_tracker
-                    && s.dbd_foreground
-            };
-            let signal = if visible {
-                HexSignal::Present
-            } else if verified_hud {
-                HexSignal::AbsentWithHud
-            } else {
-                HexSignal::Unavailable
-            };
-            let notice_roi = if rising_edge || visible || match_hud_recent {
-                Some(hex_notice_region(&frame))
-            } else {
-                None
-            };
-            let (has_toast_text, has_crimson_accent) = notice_roi
-                .as_ref()
-                .map_or((false, false), crate::hex_tracker::hex_notice_toast_profile);
-            // 1. Commit fast icon presence IMMEDIATELY before running slow multi-language WinRT OCR
-            //    so >850ms OCR latency on `rising_edge` can NEVER break `present_streak`!
-            //    When `notice_roi` has no toast text (`!has_toast_text`), pass `Some(&[])` so a
-            //    previously toast-revealed Hex clears `last_notice` and starts its 8s cleanse grace!
-            let empty_pages: [Vec<crate::vision::OcrLine>; 0] = [];
-            let cleared_toast = (notice_roi.is_some() && !has_toast_text).then_some(&empty_pages[..]);
-            {
-                let mut s = shared.write_or_recover();
-                if current(&s)
-                    && frame.captured_at.elapsed() <= Duration::from_millis(1200)
-                    && s.hex.observe_positioned(frame.captured_at, signal, cleared_toast)
-                {
-                    s.overlays_dirty = true;
-                    drop(s);
-                    request_ui_repaint_if_visible(&egui_ctx);
-                }
-            }
-            if has_crimson_accent && !prev_has_crimson {
-                // Keep rising-edge priority latched until OCR actually runs (never lose it on a
-                // <250ms throttled frame right after a `+1250` gen / `+1000` totem white toast!).
-                crimson_pending = true;
-            } else if !has_crimson_accent {
-                crimson_pending = false;
-            }
-            prev_has_crimson = has_crimson_accent;
-            if !has_toast_text || visible || needs_name || has_crimson_accent {
-                empty_white_ocr_streak = 0;
-            }
-            // When Cursed icon is active/unnamed or a crimson toast accent just appeared, run fast 240-420ms OCR.
-            // Steady crimson accents re-check every 1500ms; persistent pure-white prompts (such as
-            // `(M1) KILLER'S POWER` in the top-right corner with moving 3D foliage behind them)
-            // back off smoothly (1600 -> 2600 -> 3500ms) while crimson Hex toasts immediately fire at 250ms!
-            let throttle_ms = if needs_name {
-                240
-            } else if crimson_pending {
-                250
-            } else if visible {
-                420
-            } else if has_crimson_accent {
-                1500
-            } else {
-                match empty_white_ocr_streak {
-                    0 => 1600,
-                    1 => 2600,
-                    _ => 3500,
-                }
-            };
-            let notice_sig = if has_toast_text {
-                notice_roi.as_ref().map(crate::hex_tracker::hex_notice_signature)
-            } else {
-                last_notice_sig = None;
-                None
-            };
-            let toast_changed = notice_sig.is_none_or(|sig| last_notice_sig != Some(sig));
-            let throttle_ok = last_notice_read.is_none_or(|(previous_revision, at)| {
-                revision != previous_revision
-                    || frame.captured_at.saturating_duration_since(at) >= Duration::from_millis(throttle_ms)
-            });
-            let slow_name_fallback_ok = visible
-                && needs_name
-                && last_notice_read.is_none_or(|(previous_revision, at)| {
-                    revision != previous_revision
-                        || frame.captured_at.saturating_duration_since(at) >= Duration::from_millis(1200)
-                });
-            // Gate steady-state OCR on `has_toast_text` AND frame-diff signature once name is known
-            // (eliminating continuous all-language WinRT OCR spam on unchanged map geometry!).
-            let should_ocr = rising_edge
-                || (has_toast_text
-                    && (visible || match_hud_recent)
-                    && throttle_ok
-                    && (needs_name || crimson_pending || toast_changed))
-                || slow_name_fallback_ok;
-            if should_ocr {
-                if let Some(ref roi) = notice_roi {
-                    crimson_pending = false;
-                    last_notice_read = Some((revision, frame.captured_at));
-                    last_notice_sig = notice_sig;
-                    // `ru_en = false` enables ALL installed Windows OCR languages (RU & EN checked first
-                    // with immediate early-exit once a Hex name resolves, falling back to DE/FR/ES/JA/KO/ZH/TH!).
-                    let ocr_eng = ocr.get_or_insert_with(WinOcr::new);
-                    // Keep Pass 2 (raw BGRA) active whenever `has_crimson_accent` is true so bright
-                    // maps (Ormond/Eyrie/Dead Sands) never drop a crimson Hex toast if Pass 1 mask is empty!
-                    let mask_only = !visible && !needs_name && !has_crimson_accent;
-                    let ocr_t0 = crate::perf_diag::start();
-                    let lines = ocr_eng.recognize_positioned_until_opt(
-                        roi,
-                        false,
-                        false,
-                        mask_only,
-                        |page| crate::hex_tracker::HexTracker::page_resolves_hex_name(signal, page),
-                    );
-                    crate::perf_diag::record(crate::perf_diag::PerfMetric::Ocr, ocr_t0);
-                    let (mut applied, hex_has_names) = {
-                        let mut s = shared.write_or_recover();
-                        let app = if current(&s) && frame.captured_at.elapsed() <= Duration::from_millis(2400) {
-                            s.hex.apply_ocr_lines(signal, &lines)
-                        } else {
-                            false
-                        };
-                        (app, s.hex.has_names())
-                    };
-                    // Stage 2 bright-background fallback (Rotten Fields hay, sunlit grass, Ormond snow):
-                    // ONLY runs if Stage 1 did not add a Hex name AND either an unresolved status header
-                    // was seen or the Cursed icon is visible while still unnamed!
-                    if !applied && frame.captured_at.elapsed() <= Duration::from_millis(2000) {
-                        let still_needs = needs_name || (visible && !hex_has_names);
-                        let crops = crate::hex_tracker::hex_toast_fallback_crops_for_engine(
-                            roi,
-                            &lines,
-                            still_needs,
-                            ocr_eng.is_using_builtin(),
-                        );
-                        for crop in crops {
-                            if frame.captured_at.elapsed() > Duration::from_millis(2300) {
-                                break;
-                            }
-                            let ocr_t1 = crate::perf_diag::start();
-                            let crop_lines = ocr_eng.recognize_prepared_positioned_until(&crop, false, |page| {
-                                crate::hex_tracker::HexTracker::page_resolves_hex_name(signal, page)
-                            });
-                            crate::perf_diag::record(crate::perf_diag::PerfMetric::Ocr, ocr_t1);
-                            let mut s = shared.write_or_recover();
-                            if current(&s) && s.hex.merge_fallback_ocr_lines(signal, &crop_lines) {
-                                applied = true;
-                                break;
-                            }
-                        }
-                    }
-                    if applied {
-                        empty_white_ocr_streak = 0;
-                        {
-                            let mut s = shared.write_or_recover();
-                            s.overlays_dirty = true;
-                        }
-                        request_ui_repaint_if_visible(&egui_ctx);
-                    } else if mask_only {
-                        empty_white_ocr_streak = empty_white_ocr_streak.saturating_add(1);
-                    }
-                }
-            }
+            state.process_job(job, &detector, &mut backend, &shared, &egui_ctx);
         }
     });
     (hex_tx, hex_busy)

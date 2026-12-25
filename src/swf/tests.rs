@@ -1288,3 +1288,93 @@ fn cloud_welcome_preserves_each_hex_owner() {
         assert_eq!(owners[&bob.peer_id], ["Plaything"]);
     });
 }
+
+#[test]
+fn cloud_reconnect_with_same_peer_id_clears_stale_hex_and_snapshot() {
+    with_loopback_broker(|port| {
+        let mut alice = SwfManager::new();
+        alice.join_cloud_endpoint("127.0.0.1", port, false, "K7M9P2".into(), "Alice".into(), true);
+        let mut bob = SwfManager::new();
+        bob.join_cloud_endpoint("127.0.0.1", port, false, "K7M9P2".into(), "Bob".into(), false);
+        assert!(wait_until(Duration::from_secs(4), || {
+            alice.is_connected() && bob.is_connected() && alice.snapshot().members.len() == 2
+        }));
+        let bob_id = bob.peer_id.clone();
+
+        bob.publish_hex(SwfHexWire {
+            active: true,
+            names: vec!["Ruin".into()],
+            sent_ms: 100,
+        });
+        assert!(wait_until(Duration::from_secs(3), || {
+            alice.poll_inbound().iter().any(|e| {
+                matches!(
+                    e,
+                    SwfInboundEvent::Hex { from_peer_id, data, .. }
+                        if from_peer_id == &bob_id && data.active
+                )
+            })
+        }));
+
+        // Simulate silent WiFi drop (no Leave packet!) followed by Bob reconnecting with the SAME
+        // peer_id sending `Hello { want_reply: true }` over Cloud MQTT!
+        let key = room_cipher_key("K7M9P2");
+        let topic = format!("dbd-swf/v1/{}", room_topic_id("K7M9P2"));
+        let mut raw = super::cloud::MqttClient::connect(
+            "127.0.0.1",
+            port,
+            false,
+            "bob-reconn",
+            &topic,
+            b"",
+        )
+        .unwrap();
+        let hello = SwfWireMsg::Hello {
+            member: SwfMemberWire {
+                peer_id: bob_id.clone(),
+                nick: "Bob".into(),
+                is_host: false,
+                in_chase: false,
+                chase_elapsed_ms: 0,
+                last_chase_sec: None,
+                can_scan_map: true,
+                can_scan_hex: true,
+            },
+            want_reply: true,
+        };
+        let plain = serde_json::to_vec(&hello).unwrap();
+        let sealed = seal_room_payload(&key, &plain);
+        raw.publish(&topic, &sealed).unwrap();
+
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                alice.poll_inbound().iter().any(|e| {
+                    matches!(
+                        e,
+                        SwfInboundEvent::Hex { from_peer_id, data, from_snapshot: false, .. }
+                            if from_peer_id == &bob_id && !data.active
+                    )
+                })
+            }),
+            "Bug #5 (Cloud B6.3): Cloud reconnect Hello(want_reply=true) with same peer_id must clear stale Hex"
+        );
+
+        // Late joiner Carol must NOT receive Bob's cleared stale Ruin in Alice's welcome snapshot!
+        let mut carol = SwfManager::new();
+        carol.join_cloud_endpoint("127.0.0.1", port, false, "K7M9P2".into(), "Carol".into(), false);
+        assert!(wait_until(Duration::from_secs(4), || {
+            carol.is_connected() && carol.snapshot().members.len() == 3
+        }));
+        thread::sleep(Duration::from_millis(120));
+        assert!(
+            !carol
+                .poll_inbound()
+                .iter()
+                .any(|e| matches!(e, SwfInboundEvent::Hex { data, .. } if data.active)),
+            "Bug #5 (Cloud B6.3): welcome snapshot must not contain reconnected peer's cleared stale Hex"
+        );
+        carol.leave();
+        bob.leave();
+        alice.leave();
+    });
+}

@@ -919,3 +919,462 @@ fn snapshot_hex_bucket_superseded_by_named_peer_clears_cleanly_and_departed_peer
     assert!(tracker.remove_remote_peer("carol"));
     assert!(!tracker.is_active());
 }
+
+#[test]
+fn regression_patch103_translucent_cursed_and_toast_on_bright_snow_and_4x3() {
+    let to_bgra = |img: &image::RgbaImage| -> Frame {
+        let (w, h) = img.dimensions();
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for p in img.pixels() {
+            bgra.extend_from_slice(&[p[2], p[1], p[0], 255]);
+        }
+        Frame::from_bgra(w, h, bgra)
+    };
+    let det = HexDetector::new();
+
+    // B3: Simulate Patch 10.3+ translucent Cursed disc (alpha ~0.55) composited over bright
+    // Ormond snow RGB(215, 222, 230) by alpha-blending the real Patch 10.3 dark-grass icon delta.
+    let patch103 = image::load_from_memory(include_bytes!(
+        "../../tests/fixtures/pablo/patch103-cursed-and-broken.jpg"
+    ))
+    .unwrap()
+    .into_rgba8();
+    let snow = [215.0f32, 222.0, 230.0];
+    let grass = [37.0f32, 42.0, 36.0];
+    let alpha = 0.55f32;
+    let composite_over_snow = |y0: u32, y1: u32, x0: u32, x1: u32| -> image::RgbaImage {
+        let mut img = image::RgbaImage::from_pixel(
+            patch103.width(),
+            patch103.height(),
+            image::Rgba([215, 222, 230, 255]),
+        );
+        let cx = (x0 + x1) as f32 * 0.5;
+        let cy = (y0 + y1) as f32 * 0.5;
+        let r_max = ((x1 - x0).max(y1 - y0) as f32) * 0.5;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                if dx * dx + dy * dy > r_max * r_max {
+                    continue;
+                }
+                let p = *patch103.get_pixel(x, y);
+                // Invert `p = alpha * fg + (1 - alpha) * grass` and re-composite over bright snow!
+                let mut out = [0u8; 4];
+                for c in 0..3 {
+                    let fg = ((p[c] as f32 - (1.0 - alpha) * grass[c]) / alpha).clamp(0.0, 255.0);
+                    out[c] = (alpha * fg + (1.0 - alpha) * snow[c]).round().clamp(0.0, 255.0) as u8;
+                }
+                out[3] = 255;
+                img.put_pixel(x, y, image::Rgba(out));
+            }
+        }
+        img
+    };
+    let snow_cursed = to_bgra(&composite_over_snow(488, 536, 478, 526));
+    let snow_broken = to_bgra(&composite_over_snow(546, 594, 478, 526));
+    assert!(
+        det.visible(&snow_cursed, 100),
+        "B3: Patch 10.3 translucent Cursed icon over bright Ormond snow must be detected"
+    );
+    assert!(
+        !det.visible(&snow_broken, 100),
+        "B3: Patch 10.3 translucent Broken icon over bright Ormond snow must NOT trigger Cursed"
+    );
+
+    // B4: Hex toast with translucent crimson/maroon icon over bright Ormond snow (where snow floods
+    // `is_bright` and washes out white-text gradient) must still return (true, true) AND change signature!
+    let (w, h) = (580u32, 496u32);
+    let pure_snow = Frame::from_bgra(w, h, [228u8, 222, 215, 255].repeat((w * h) as usize));
+    assert_eq!(hex_notice_toast_profile(&pure_snow), (false, false));
+    let mut snow_toast_buf = [228u8, 222, 215, 255].repeat((w * h) as usize);
+    // Right-side translucent maroon Cursed ring RGB(157, 105, 118) -> BGRA(118, 105, 157, 255)
+    for y in 168..212u32 {
+        for x in 460..504u32 {
+            let dx = x as i32 - 482;
+            let dy = y as i32 - 190;
+            let d2 = dx * dx + dy * dy;
+            if (13 * 13..=20 * 20).contains(&d2) {
+                let off = ((y * w + x) * 4) as usize;
+                snow_toast_buf[off] = 118;
+                snow_toast_buf[off + 1] = 105;
+                snow_toast_buf[off + 2] = 157;
+                snow_toast_buf[off + 3] = 255;
+            }
+        }
+    }
+    let snow_toast = Frame::from_bgra(w, h, snow_toast_buf);
+    assert_eq!(
+        hex_notice_toast_profile(&snow_toast),
+        (true, true),
+        "B4: translucent maroon status icon over bright snow must trigger Stage 1/2 OCR"
+    );
+    assert_ne!(
+        hex_notice_signature(&snow_toast),
+        hex_notice_signature(&pure_snow),
+        "B4: translucent maroon status icon over bright snow must flip hex_notice_signature"
+    );
+
+    // M9.3: 4:3 (1440x1080, ui_ref_scale=0.75) compact 70%-HUD toast in a 496px-tall ROI must pass!
+    let (w43, h43) = (437u32, 496u32);
+    let mut buf43 = vec![24u8; (w43 * h43 * 4) as usize];
+    for ch in 0..4u32 {
+        let lx0 = 265 + ch * 10;
+        for y in 182..192u32 {
+            for x in lx0..(lx0 + 6) {
+                let stroke = y < 185 || y >= 190 || x < lx0 + 2;
+                if stroke {
+                    let off = ((y * w43 + x) * 4) as usize;
+                    buf43[off] = 210;
+                    buf43[off + 1] = 212;
+                    buf43[off + 2] = 216;
+                    buf43[off + 3] = 255;
+                }
+            }
+        }
+    }
+    for y in 176..198u32 {
+        for x in 348..370u32 {
+            let dx = x as i32 - 359;
+            let dy = y as i32 - 187;
+            let d2 = dx * dx + dy * dy;
+            if (6 * 6..=10 * 10).contains(&d2) {
+                let off = ((y * w43 + x) * 4) as usize;
+                buf43[off] = 24;
+                buf43[off + 1] = 28;
+                buf43[off + 2] = 205;
+                buf43[off + 3] = 255;
+            }
+        }
+    }
+    let mut frame43 = Frame::from_bgra(w43, h43, buf43);
+    frame43.viewport_size = Some((1440, 1080));
+    assert_eq!(
+        hex_notice_toast_profile(&frame43),
+        (true, true),
+        "M9.3: compact 4:3 (1440x1080) Hex toast must use ui_ref_scale instead of roi.height/496"
+    );
+}
+
+#[test]
+fn regression_aliases_korean_pyramid_head_homoglyphs_and_ru_en_stage2_dedup() {
+    use crate::vision::OcrLine;
+
+    // M6.1: Multi-word Korean status headers must work in `parse_reveal`!
+    assert_eq!(parse_reveal("약점 노출", Some("주술: 불멸")), Some("Undying"));
+    assert_eq!(parse_reveal("인지 불가능", Some("장난감")), Some("Plaything"));
+
+    // M6.2: Russian Executioner (Pyramid Head) score event `"КАРА ПРОКЛЯТЫХ +300"` under Oblivious/Exposed
+    // must NEVER falsely trigger `Hex: Retribution`!
+    assert_eq!(parse_reveal("ЗАБЫВЧИВОСТЬ", Some("КАРА ПРОКЛЯТЫХ +300")), None);
+    assert_eq!(parse_reveal("УЯЗВИМОСТЬ", Some("КАРА +300")), None);
+    assert_eq!(parse_reveal("ПРОКЛЯТИЕ", Some("ПОРЧА: КАРА")), Some("Retribution"));
+    assert_eq!(parse_reveal("ПРОКЛЯТИЕ", Some("КАРА i")), Some("Retribution"));
+
+    // M6.3b: RU WinRT reading English EXPOSED/OBLIVIOUS/BLINDNESS with Cyrillic homoglyphs.
+    assert_eq!(
+        parse_reveal("ЕХРОSЕD", Some("No One Escapes Death")),
+        Some("No One Escapes Death")
+    );
+    assert_eq!(parse_reveal("ОВLIVIOUS", Some("Plaything")), Some("Plaything"));
+
+    // M3.2: RU page sees unresolved `"CURSED"` + garbled text while EN page resolves `"HEX: RUIN"`
+    // at the same vertical band -> Stage 2 MUST skip that already-resolved header (0 crops)!
+    let ru_page = vec![
+        OcrLine { text: "CURSED".into(), bounds: (20.0, 20.0, 140.0, 42.0) },
+        OcrLine { text: "ГДЖ: ЙЦУК".into(), bounds: (20.0, 46.0, 180.0, 68.0) },
+    ];
+    let en_page = vec![
+        OcrLine { text: "CURSED".into(), bounds: (20.0, 21.0, 140.0, 43.0) },
+        OcrLine { text: "HEX: RUIN".into(), bounds: (20.0, 47.0, 180.0, 69.0) },
+    ];
+    let dummy_roi = Frame::from_bgra(320, 240, vec![30; 320 * 240 * 4]);
+    let crops = hex_toast_fallback_crops_for_engine(&dummy_roi, &[ru_page, en_page], false, false);
+    assert!(
+        crops.is_empty(),
+        "M3.2: header resolved by EN page must cancel unresolved duplicate from RU page"
+    );
+
+    // M1: Present streak survives 1100ms OCR burst latency gap without resetting to 1!
+    let mut tracker = HexTracker::default();
+    let t0 = Instant::now();
+    assert!(!tracker.observe_positioned(t0, HexSignal::Present, None));
+    assert!(!tracker.observe_positioned(t0 + Duration::from_millis(1100), HexSignal::Present, None));
+    assert!(
+        tracker.observe_positioned(t0 + Duration::from_millis(1400), HexSignal::Present, None),
+        "M1: 3 consecutive Present frames with 1100ms OCR gap must confirm without resetting streak"
+    );
+
+    // M9.2: Pass 5 red-map fallback must still detect Cursed under a warm ReShade LUT (dim blue channel)!
+    let pentimento = image::load_from_memory(include_bytes!(
+        "../../tests/fixtures/pablo/patch2026-pentimento-redmap.jpg"
+    ))
+    .unwrap()
+    .into_rgba8();
+    let (pw, ph) = pentimento.dimensions();
+    let mut warm_bgra = Vec::with_capacity((pw * ph * 4) as usize);
+    for p in pentimento.pixels() {
+        let b = (p[2] as f32 * 0.52).round().clamp(0.0, 255.0) as u8;
+        let g = (p[1] as f32 * 0.92).round().clamp(0.0, 255.0) as u8;
+        let r = p[0];
+        warm_bgra.extend_from_slice(&[b, g, r, 255]);
+    }
+    let det = HexDetector::new();
+    assert!(
+        det.visible(&Frame::from_bgra(pw, ph, warm_bgra), 100),
+        "M9.2: Pass 5 red-map Cursed detection must survive warm ReShade LUTs via gray_luma"
+    );
+
+    // M5 + B5.2 + M3.1: Remote teammate Hex must not mask local_needs_name / has_local_names,
+    // clear_local_hex keeps remote Hex intact, and page_resolves_new_hex_name skips already-known Hexes!
+    let mut tr = HexTracker::default();
+    assert!(tr.apply_remote_hex_state_from("alice", true, &["Plaything".into()]));
+    assert!(!tr.needs_name());
+    assert!(!tr.local_needs_name());
+    let t1 = Instant::now();
+    assert!(!tr.observe_positioned(t1, HexSignal::Present, None));
+    assert!(!tr.observe_positioned(t1 + Duration::from_millis(300), HexSignal::Present, None));
+    assert!(!tr.observe_positioned(t1 + Duration::from_millis(600), HexSignal::Present, None));
+    assert!(tr.is_locally_active());
+    assert!(
+        tr.local_needs_name(),
+        "M5: remote Plaything must not suppress local_needs_name when local Cursed icon activates"
+    );
+    assert!(!tr.has_local_names());
+    let ruin_only = vec![
+        OcrLine { text: "CURSED".into(), bounds: (20.0, 20.0, 140.0, 42.0) },
+        OcrLine { text: "HEX: RUIN".into(), bounds: (20.0, 46.0, 180.0, 68.0) },
+    ];
+    let ruin_plus_undying = vec![
+        OcrLine { text: "CURSED".into(), bounds: (20.0, 20.0, 140.0, 42.0) },
+        OcrLine { text: "HEX: RUIN".into(), bounds: (20.0, 46.0, 180.0, 68.0) },
+        OcrLine { text: "CURSED".into(), bounds: (20.0, 90.0, 140.0, 112.0) },
+        OcrLine { text: "HEX: UNDYING".into(), bounds: (20.0, 116.0, 210.0, 138.0) },
+    ];
+    assert!(
+        !HexTracker::page_resolves_new_hex_name(HexSignal::Present, &ruin_only, &["Погибель (Ruin)"]),
+        "M3.1: already-known Ruin alone must not early-exit OCR"
+    );
+    assert!(
+        HexTracker::page_resolves_new_hex_name(
+            HexSignal::Present,
+            &ruin_plus_undying,
+            &["Погибель (Ruin)"],
+        ),
+        "M3.1: newly stacked Undying alongside known Ruin must trigger early-exit"
+    );
+    assert!(tr.clear_local_hex() || !tr.is_locally_active());
+    assert!(!tr.is_locally_active(), "B5.2: clear_local_hex must release frozen local state");
+    assert!(tr.is_active(), "B5.2: clear_local_hex must preserve Alice's remote Plaything");
+    assert_eq!(tr.names_snapshot(), vec!["Plaything".to_string()]);
+
+    // B2: locate() returns accurate screen-space rect matching the Cursed icon inside the strip,
+    // and B4 regression guard: solid red aura in right 26% on a DARK map still rejects (false, false)!
+    let patch103 = image::load_from_memory(include_bytes!(
+        "../../tests/fixtures/pablo/patch103-cursed-and-broken.jpg"
+    ))
+    .unwrap()
+    .into_rgba8();
+    let (w103, h103) = patch103.dimensions();
+    let mut bgra103 = Vec::with_capacity((w103 * h103 * 4) as usize);
+    for p in patch103.pixels() {
+        bgra103.extend_from_slice(&[p[2], p[1], p[0], 255]);
+    }
+    let mut f103 = Frame::from_bgra(w103, h103, bgra103);
+    f103.origin_x = 1340;
+    f103.origin_y = 0;
+    let loc = det.locate(&f103, 100).expect("B2: locate must return icon screen rect");
+    assert!(
+        loc.0 >= 1340 + 470 && loc.0 <= 1340 + 510 && loc.1 >= 480 && loc.1 <= 520,
+        "B2: located Cursed icon rect {loc:?} should align with real icon coords"
+    );
+    let mut dark_right_red = vec![24u8; (580 * 496 * 4) as usize];
+    for y in 168..212u32 {
+        for x in 460..504u32 {
+            let off = ((y * 580 + x) * 4) as usize;
+            dark_right_red[off] = 20;
+            dark_right_red[off + 1] = 22;
+            dark_right_red[off + 2] = 205;
+            dark_right_red[off + 3] = 255;
+        }
+    }
+    assert_eq!(
+        hex_notice_toast_profile(&Frame::from_bgra(580, 496, dark_right_red)),
+        (false, false),
+        "B4 guard: red aura in right 26% on a dark map without white text must still be rejected"
+    );
+}
+
+#[test]
+fn review_regressions_warm_reshade_ormond_icon_storm_eyrie_adjacent_and_cleanse() {
+    use super::aliases::{is_hex_status_header, known_title};
+
+    let to_bgra = |img: &image::RgbaImage| -> Frame {
+        let (w, h) = img.dimensions();
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for p in img.pixels() {
+            bgra.extend_from_slice(&[p[2], p[1], p[0], 255]);
+        }
+        Frame::from_bgra(w, h, bgra)
+    };
+    let det = HexDetector::new();
+
+    // Bug #1 (Prior-attempt FATAL REGRESSION): Clean crimson Cursed icon on dark background under
+    // a warm ReShade LUT (dim blue channel -> gray_min fails, gray_luma needed) where every red
+    // ring pixel satisfies std_hit == is_crimson == is_strict -> Pass 2 MUST NOT skip gray_luma!
+    {
+        let cursed_ref = image::load_from_memory(include_bytes!(
+            "../../tests/fixtures/pablo/cursed-and-other-statuses.png"
+        ))
+        .unwrap()
+        .into_rgba8();
+        let mut strip = image::RgbaImage::from_pixel(324, 1080, image::Rgba([14, 14, 14, 255]));
+        // Paste ONLY the clean Cursed icon onto dark background, clamping ring pixels to pure
+        // saturated crimson (so BIT_STD == BIT_CRIMSON == BIT_STRICT) and applying warm ReShade
+        // (blue channel scaled by 0.48 so white glyph min_c < 140 fails gray_min while gray_luma passes).
+        for y in 12..58u32 {
+            for x in 42..90u32 {
+                let p = *cursed_ref.get_pixel(x, y);
+                let (mut r, mut g, mut b) = (p[0], p[1], p[2]);
+                let gb = g.max(b);
+                if r >= 28 && r.saturating_sub(gb) >= 10 {
+                    r = 165;
+                    g = 22;
+                    b = 22;
+                } else {
+                    b = (b as f32 * 0.45).round() as u8;
+                    g = (g as f32 * 0.94).round() as u8;
+                }
+                strip.put_pixel(215 + x, 296 + y, image::Rgba([r, g, b, 255]));
+            }
+        }
+        let warm_clean = to_bgra(&strip);
+        assert!(
+            det.visible(&warm_clean, 100),
+            "Bug #1: clean crimson Cursed icon under warm ReShade LUT (crimson_diff_std==false) must still detect via gray_luma"
+        );
+    }
+
+    // Bug #2 (Prior-attempt CPU STORM REGRESSION): Persistent Cursed status icon at y=488..536
+    // (45%..50% of 1080p, inside bottom of hex_notice_region 3%..49%) over bright Ormond snow
+    // with ZERO toast on screen MUST NOT return (true, true) on every frame!
+    let patch103 = image::load_from_memory(include_bytes!(
+        "../../tests/fixtures/pablo/patch103-cursed-and-broken.jpg"
+    ))
+    .unwrap()
+    .into_rgba8();
+    let grass = [37.0f32, 42.0, 36.0];
+    let alpha = 0.55f32;
+    let composite_icons = |bg: [f32; 3], boxes: &[(u32, u32, u32, u32)]| -> image::RgbaImage {
+        let bg_px = image::Rgba([bg[0] as u8, bg[1] as u8, bg[2] as u8, 255]);
+        let mut img = image::RgbaImage::from_pixel(patch103.width(), patch103.height(), bg_px);
+        for &(y0, y1, x0, x1) in boxes {
+            let cx = (x0 + x1) as f32 * 0.5;
+            let cy = (y0 + y1) as f32 * 0.5;
+            let r_max = ((x1 - x0).max(y1 - y0) as f32) * 0.5;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let dx = x as f32 - cx;
+                    let dy = y as f32 - cy;
+                    if dx * dx + dy * dy > r_max * r_max {
+                        continue;
+                    }
+                    let p = *patch103.get_pixel(x, y);
+                    let mut out = [0u8; 4];
+                    for c in 0..3 {
+                        let fg = ((p[c] as f32 - (1.0 - alpha) * grass[c]) / alpha).clamp(0.0, 255.0);
+                        out[c] = (alpha * fg + (1.0 - alpha) * bg[c]).round().clamp(0.0, 255.0) as u8;
+                    }
+                    out[3] = 255;
+                    img.put_pixel(x, y, image::Rgba(out));
+                }
+            }
+        }
+        img
+    };
+    let snow_persistent_icon = to_bgra(&composite_icons([215.0, 222.0, 230.0], &[(488, 536, 478, 526)]));
+    assert_eq!(
+        hex_notice_toast_profile(&hex_notice_region(&snow_persistent_icon)),
+        (false, false),
+        "Bug #2: persistent Cursed icon at y=45%..49% over Ormond snow with NO toast must not spam OCR"
+    );
+
+    // Bug #3: Stacked Patch 10.3 Cursed + Broken directly adjacent (10px gap) over bright Eyrie
+    // sky/fog (luma ~174) must still detect Cursed despite Broken darkening the bottom border!
+    let eyrie_stacked = to_bgra(&composite_icons(
+        [174.0, 174.0, 174.0],
+        &[(488, 536, 478, 526), (546, 594, 478, 526)],
+    ));
+    assert!(
+        det.visible(&eyrie_stacked, 100),
+        "Bug #3: Patch 10.3 Cursed stacked right above Broken over luma-174 Eyrie sky must detect"
+    );
+
+    // Bug #7: Single 220ms Unavailable HUD jitter + remote teammate Hex update must NOT wipe
+    // local cleanse `missing` progress (while sustained >1500ms Unavailable still resets it)!
+    {
+        let mut tr = HexTracker::default();
+        let t0 = Instant::now();
+        let ruin = vec![vec![
+            crate::vision::OcrLine { text: "CURSED".into(), bounds: (10.0, 10.0, 140.0, 32.0) },
+            crate::vision::OcrLine { text: "HEX: RUIN".into(), bounds: (10.0, 36.0, 190.0, 60.0) },
+        ]];
+        assert!(tr.observe_positioned(t0, HexSignal::Present, Some(&ruin)));
+        for i in 1..=7u64 {
+            assert!(!tr.observe_positioned(
+                t0 + Duration::from_millis(i * 420),
+                HexSignal::AbsentWithHud,
+                Some(&[]),
+            ));
+        }
+        // 1-frame Unavailable jitter + remote Plaything must NOT reset the 2.94s cleanse progress!
+        assert!(!tr.observe_positioned(
+            t0 + Duration::from_millis(3160),
+            HexSignal::Unavailable,
+            None,
+        ));
+        assert!(tr.apply_remote_hex_state_from("bob", true, &["Plaything".into()]));
+        assert!(
+            tr.observe_positioned(
+                t0 + Duration::from_millis(3450),
+                HexSignal::AbsentWithHud,
+                Some(&[]),
+            ),
+            "Bug #7: 1-frame Unavailable jitter + remote Hex update must not wipe local cleanse countdown"
+        );
+        assert!(!tr.is_locally_active(), "local Ruin should have cleansed cleanly");
+        assert_eq!(tr.names_snapshot(), vec!["Plaything".to_string()]);
+
+        // Sustained >1500ms Unavailable (e.g. Esc menu) must still reset `missing` cleanly!
+        let mut tr2 = HexTracker::default();
+        assert!(tr2.observe_positioned(t0, HexSignal::Present, Some(&ruin)));
+        for i in 1..=7u64 {
+            assert!(!tr2.observe_positioned(
+                t0 + Duration::from_millis(i * 420),
+                HexSignal::AbsentWithHud,
+                Some(&[]),
+            ));
+        }
+        assert!(!tr2.observe_positioned(
+            t0 + Duration::from_millis(4000),
+            HexSignal::Unavailable,
+            None,
+        ));
+        assert!(
+            !tr2.observe_positioned(
+                t0 + Duration::from_millis(4700),
+                HexSignal::AbsentWithHud,
+                Some(&[]),
+            ),
+            "Bug #7 guard: >1500ms Unavailable gap must still reset cleanse streak"
+        );
+        assert!(tr2.is_locally_active());
+    }
+
+    // Bug #8: 2-digit score event `"КАРА +50"`, Killer-only `"UNDETECTABLE"` / `"НЕЗАМЕТНОСТЬ"`,
+    // and non-Hex `"RUINS"` (distance-1 to DE `"ruine"`) must all be rejected!
+    assert_eq!(parse_reveal("ЗАБЫВЧИВОСТЬ", Some("КАРА +50")), None);
+    assert!(!is_hex_status_header("UNDETECTABLE"));
+    assert!(!is_hex_status_header("НЕЗАМЕТНОСТЬ"));
+    assert_eq!(known_title("RUINS"), None);
+}

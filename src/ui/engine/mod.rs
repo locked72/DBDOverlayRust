@@ -1,5 +1,6 @@
 use super::*;
-use bg_workers::{spawn_bw_preview_worker, spawn_hex_worker, BwPreviewJob, BwPreviewResult, HexJob};
+use bg_workers::{spawn_bw_preview_worker, spawn_hex_worker, BwPreviewJob, BwPreviewResult};
+pub(in crate::ui) use bg_workers::HexJob;
 
 mod bg_workers;
 mod hud;
@@ -8,6 +9,8 @@ mod ocr_hex;
 mod push;
 mod swf_sync;
 
+#[cfg(test)]
+pub(in crate::ui) use bg_workers::{HexOcrBackend, HexWorkerState};
 #[cfg(test)]
 pub(in crate::ui) use swf_sync::SwfSyncTracker;
 

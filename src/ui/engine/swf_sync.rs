@@ -79,6 +79,8 @@ impl SwfSyncTracker {
             let can_scan_hex = s.cfg.pablo_hex_tracker
                 && s.cfg.swf_sync_hex
                 && !s.cfg.swf_economy_mode
+                && s.dbd_running
+                && !s.match_state.is_confirmed_lobby()
                 && ocr_ready;
             let caps_changed = s.swf.local_capabilities() != (can_scan_map, can_scan_hex);
             let connected = s.swf.is_connected();
@@ -227,6 +229,13 @@ impl SwfSyncTracker {
                                     && !s.match_state.map_read_for_match
                                     && s.has_stale_match_state_for_intro()
                                 {
+                                    if self.last_pub_hex_was_local {
+                                        s.swf.publish_hex(SwfHexWire {
+                                            active: false,
+                                            names: Vec::new(),
+                                            sent_ms: 0,
+                                        });
+                                    }
                                     s.confirm_new_map_intro(now);
                                     // Consume the epoch bump before seeding the map deduplication key.
                                     self.last_epoch = s.match_state.epoch;
@@ -276,14 +285,21 @@ impl SwfSyncTracker {
                         if !s.cfg.swf_sync_hex || !s.cfg.pablo_hex_tracker {
                             continue;
                         }
-                        if from_snapshot
-                            && s.match_state.is_confirmed_lobby()
-                            && !s.match_state.has_strong_match_hud()
-                        {
-                            s.swf.clear_local_snapshot();
-                            continue;
+                        let in_lobby_no_hud = s.match_state.is_confirmed_lobby()
+                            && !s.match_state.has_strong_match_hud();
+                        if in_lobby_no_hud {
+                            if from_snapshot {
+                                s.swf.clear_local_snapshot();
+                                continue;
+                            }
+                            if data.active {
+                                // Ignore live active Hex events from teammates still finishing a match
+                                // while we are already back in Lobby (prevents Lobby flash & cleanup spam).
+                                continue;
+                            }
                         }
-                        if !from_peer_id.is_empty()
+                        if !from_snapshot
+                            && !from_peer_id.is_empty()
                             && !self.known_member_ids.iter().any(|id| id == &from_peer_id)
                         {
                             self.known_member_ids.push(from_peer_id.clone());
@@ -416,7 +432,9 @@ impl SwfSyncTracker {
             // Compare borrowed `&[&'static str]` directly -> 0 heap allocations in steady state!
             let locally_active = s.hex.is_locally_active();
             let local_slice = s.hex.local_names_slice();
-            let strong_hud = s.match_state.has_strong_match_hud();
+            let in_match_hud = s.match_state.in_match_hud_visible();
+            let swf_skip_hex =
+                s.cfg.swf_economy_mode && s.cfg.swf_sync_hex && s.swf.has_remote_hex_scanner();
             let changed = match self.last_pub_hex.as_ref() {
                 Some((prev_act, prev_names)) => {
                     *prev_act != locally_active
@@ -428,18 +446,15 @@ impl SwfSyncTracker {
                 }
                 None => true,
             };
-            // Broadcast a Hex cleanse when our local Hex expired in-match, OR when we exit to
-            // Lobby while another remote Hex scanner is active (releasing our own per-peer
-            // slot without wiping surviving teammates' local Hexes — while preserving Economy
-            // Mode teammates' Hex if we were the sole Hex scanner!).
+            // Broadcast a Hex cleanse when our local Hex expired in-match (including portrait-backed
+            // Wesker/Borgo HUD), when Economy Mode handed off scanning, OR when exiting to Lobby /
+            // crossing a match boundary (`confirm_new_map_intro` epoch bump)!
             let local_cleanse = self.last_pub_hex_was_local
                 && !locally_active
                 && !confirmed_lobby
-                && strong_hud;
-            let lobby_release = prev_pub_hex_was_local
-                && !locally_active
-                && confirmed_lobby
-                && s.swf.has_remote_hex_scanner();
+                && (in_match_hud || swf_skip_hex);
+            let boundary_release =
+                prev_pub_hex_was_local && !locally_active && (confirmed_lobby || epoch_changed);
             if locally_active && changed {
                 let local_names: Vec<String> = local_slice.iter().map(|&n| n.to_string()).collect();
                 self.last_pub_hex = Some((true, local_names.clone()));
@@ -449,7 +464,7 @@ impl SwfSyncTracker {
                     names: local_names,
                     sent_ms: 0,
                 });
-            } else if local_cleanse || lobby_release {
+            } else if local_cleanse || boundary_release {
                 self.last_pub_hex = None;
                 self.last_pub_hex_was_local = false;
                 s.swf.publish_hex(SwfHexWire {
@@ -461,6 +476,16 @@ impl SwfSyncTracker {
                 self.last_pub_hex = None;
                 self.last_pub_hex_was_local = false;
             }
+        } else if prev_pub_hex_was_local || self.last_pub_hex_was_local {
+            // Hex Tracker or SWF Hex sync was disabled (or profile switched) mid-match:
+            // release our per-peer Hex slot so teammates don't keep a stuck zombie Hex!
+            self.last_pub_hex = None;
+            self.last_pub_hex_was_local = false;
+            s.swf.publish_hex(SwfHexWire {
+                active: false,
+                names: Vec::new(),
+                sent_ms: 0,
+            });
         }
 
         if sync_perks && s.cfg.tp_enabled {

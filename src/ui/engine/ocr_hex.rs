@@ -309,23 +309,51 @@ impl EngineState {
             && (paired_hex_right.is_some() || now >= self.next_hex_scan)
             && !self.hex_busy.load(Ordering::Acquire)
         {
-            let hex_job = {
+            let (hex_job, clear_frozen_local) = {
                 let s = self.shared.read_or_recover();
                 let swf_skip_hex =
                     s.cfg.swf_economy_mode && s.cfg.swf_sync_hex && s.swf.has_remote_hex_scanner();
-                (s.cfg.pablo_hex_tracker && !swf_skip_hex).then(|| {
+                let clear_local =
+                    s.cfg.pablo_hex_tracker && swf_skip_hex && s.hex.is_locally_active();
+                let job = (s.cfg.pablo_hex_tracker && !swf_skip_hex).then(|| {
                     let recent = s.match_state.hex_match_hud_recent(now);
+                    let width = hex_strip_width(vp.logical_w, vp.logical_h);
+                    let sx0 = vp.phys.x + (vp.logical_w - width);
+                    let sx1 = vp.phys.x + vp.logical_w;
+                    let sy0 = vp.phys.y;
+                    let sy1 = vp.phys.y + vp.logical_h;
+                    let mut masked_rects = Vec::new();
+                    for r in s.all_capture_included_overlay_rects() {
+                        let lr = vp.phys_rect_to_logical_screen(r.0, r.1, r.2, r.3);
+                        let padded = (lr.0 - 2, lr.1 - 2, lr.2 + 4, lr.3 + 4);
+                        if padded.0 < sx1
+                            && padded.0 + padded.2 > sx0
+                            && padded.1 < sy1
+                            && padded.1 + padded.3 > sy0
+                        {
+                            masked_rects.push(padded);
+                        }
+                    }
                     (
                         (s.match_state.epoch, s.vision_revision, s.hex_revision),
                         s.effective_hud_scale(),
                         recent,
                         s.hex.is_active(),
-                        s.hex.needs_name(),
-                        s.hex_overlay_rect,
+                        s.hex.local_needs_name(),
+                        masked_rects,
                     )
-                })
+                });
+                (job, clear_local)
             };
-            if let Some((revision, scale, recent, active, needs_name, own_hex_rect)) = hex_job {
+            if clear_frozen_local {
+                // Economy Mode handed scanning to a remote teammate: release any locally detected
+                // Hex so `local_active` cannot freeze forever after local observation pauses!
+                let mut s = self.shared.write_or_recover();
+                if s.hex.clear_local_hex() {
+                    s.overlays_dirty = true;
+                }
+            }
+            if let Some((revision, scale, recent, active, local_needs_name, masked_rects)) = hex_job {
                 // Prefer zero-stall paired async HUD+Hex capture whenever the HUD scan loop is
                 // active (<= 300ms since last HUD scan), falling back to standalone capture only
                 // if HUD polling is paused!
@@ -339,23 +367,24 @@ impl EngineState {
                     let width = hex_strip_width(vp.logical_w, vp.logical_h);
                     let lx = vp.logical_w - width;
                     let (px, py, pw, ph) = vp.logical_to_phys_rect(lx, 0, width, vp.logical_h);
-                    vp.normalize_roi_frame(
-                        self.capturer.capture_hud_strip(px, py, pw, ph),
-                        lx,
-                        0,
-                        width,
-                        vp.logical_h,
-                    )
+                    self.capturer.capture_hud_strip(px, py, pw, ph)
                 });
-                let own_hex_logical = own_hex_rect
-                    .map(|r| vp.phys_rect_to_logical_screen(r.0, r.1, r.2, r.3));
                 let verified_hud = self.last_verified_hex_hud.is_some_and(|at| {
                     right.captured_at.max(at).duration_since(right.captured_at.min(at)) <= Duration::from_millis(300)
                 });
-                let queued = if usable_hex_strip(&right) && !self.hex_busy.swap(true, Ordering::AcqRel) {
+                let usable = usable_hex_strip(&right);
+                let queued = if usable && !self.hex_busy.swap(true, Ordering::AcqRel) {
                     if self
                         .hex_tx
-                        .try_send((revision, right, scale, recent, verified_hud, needs_name, own_hex_logical))
+                        .try_send(super::HexJob {
+                            revision,
+                            frame: right,
+                            vp,
+                            scale,
+                            match_hud_recent: recent,
+                            verified_hud,
+                            masked_rects,
+                        })
                         .is_ok()
                     {
                         true
@@ -367,7 +396,9 @@ impl EngineState {
                     false
                 };
                 let delay = if queued {
-                    if needs_name { 200 } else if recent || active { 220 } else { 750 }
+                    if local_needs_name { 200 } else if recent || active { 220 } else { 750 }
+                } else if !usable {
+                    250
                 } else {
                     75
                 };
