@@ -611,16 +611,6 @@ fn read_hud_slot_names_range(
         .collect()
 }
 
-pub(super) fn read_hud_slot_names(
-    hud: &Frame,
-    hud_scale: i32,
-    ocr: &WinOcr,
-    taken_hud_slots: u8,
-    excluded_rects: &[(i32, i32, i32, i32)],
-) -> Vec<Vec<(String, bool)>> {
-    read_hud_slot_names_range(hud, hud_scale, ocr, taken_hud_slots, excluded_rects, 1)
-}
-
 fn match_tab_names_to_hud_slots_n(
     tab_names_per_row: &[Vec<String>],
     hud_names: &[Vec<(String, bool)>],
@@ -678,15 +668,6 @@ fn match_tab_names_to_hud_slots_n(
     out
 }
 
-pub(super) fn match_tab_names_to_hud_slots(
-    tab_names_per_row: &[Vec<String>],
-    hud_names: &[Vec<(String, bool)>],
-    row_mask: [bool; 4],
-) -> [Option<usize>; 3] {
-    let full = match_tab_names_to_hud_slots_n(tab_names_per_row, hud_names, row_mask, 1);
-    [full[0], full[1], full[2]]
-}
-
 impl TabReadAnalysis {
     #[cfg(test)]
     pub fn resolve_duplicate_names(&mut self, hud: &Frame, hud_scale: i32, ocr: &WinOcr) {
@@ -726,11 +707,14 @@ impl TabReadAnalysis {
         taken_hud_slots: u8,
         excluded_rects: &[(i32, i32, i32, i32)],
     ) {
-        if !hud.is_valid() || self.rows.len() != 3 || !(0..3).any(|i| row_mask[i]) {
+        let n = self.rows.len();
+        if !hud.is_valid() || !matches!(n, 3 | 4) || !(0..n).any(|i| row_mask[i]) {
             return;
         }
-        let hud_names = read_hud_slot_names(hud, hud_scale, ocr, taken_hud_slots, excluded_rects);
-        let mut tab_names_per_row: Vec<Vec<String>> = vec![Vec::new(); 3];
+        let start_slot = if n == 4 { 0 } else { 1 };
+        let hud_names =
+            read_hud_slot_names_range(hud, hud_scale, ocr, taken_hud_slots, excluded_rects, start_slot);
+        let mut tab_names_per_row: Vec<Vec<String>> = vec![Vec::new(); n];
         for (ri, row) in self.rows.iter_mut().enumerate() {
             if !row_mask[ri] {
                 continue;
@@ -741,8 +725,9 @@ impl TabReadAnalysis {
             }
             tab_names_per_row[ri] = row.tab_names.clone();
         }
-        let matched = match_tab_names_to_hud_slots(&tab_names_per_row, &hud_names, row_mask);
-        for (ri, slot) in matched.into_iter().enumerate() {
+        let matched =
+            match_tab_names_to_hud_slots_n(&tab_names_per_row, &hud_names, row_mask, start_slot);
+        for (ri, slot) in matched.into_iter().take(n).enumerate() {
             if let Some(s) = slot {
                 self.rows[ri].name_slot = Some(s);
             }
@@ -809,7 +794,7 @@ impl TabReadAnalysis {
     /// Extracts and caches normalized Tab nicknames for unresolved rows even if no HUD frame is
     /// available yet (e.g. Tab pressed during intro), enabling automatic lazy HUD OCR later.
     pub fn extract_unresolved_tab_names(&mut self, ocr: &WinOcr, row_mask: [bool; 4]) {
-        if self.rows.len() != 3 {
+        if !matches!(self.rows.len(), 3 | 4) {
             return;
         }
         for (ri, row) in self.rows.iter_mut().enumerate() {

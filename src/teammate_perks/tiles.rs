@@ -91,98 +91,227 @@ pub(super) fn band_colours_excluding_portrait(
     )
 }
 
-/// Symmetric 4-quadrant diamond border alignment score so Tier-3 white ticks (`III`) never bias centering.
-pub(super) fn perk_center_symmetry_score(frame: &Frame, cx: i32, cy: i32, half: i32) -> f32 {
-    if !frame.is_valid() {
+/// Background-invariant 4-quadrant diamond frame alignment score.
+/// Anchors on the measured DBD dark 45° rotated diamond border (`nd ∈ [0.80, 0.91]`, i.e. `d ∈ [21, 24]`
+/// at 1080p) between the brighter interior (`[0.54, 0.75]`) and exterior backdrop (`[0.98, 1.10]`),
+/// ignoring pure white `III` tier ticks and the white survivor silhouette above slot 0 without ever
+/// degenerating to `-inf` on bright snow/sky backdrops.
+pub(super) fn perk_center_symmetry_score_aniso(
+    frame: &Frame,
+    cx: i32,
+    cy: i32,
+    half_x: i32,
+    half_y: i32,
+) -> f32 {
+    if !frame.is_valid() || half_x <= 0 || half_y <= 0 {
         return f32::NEG_INFINITY;
     }
-    let ext = ((half as f32 * 1.18).ceil() as i32).max(half + 4).max(12);
-    let x0 = cx - ext;
-    let y0 = cy - ext;
-    let side = ext * 2;
-    if x0 < 0 || y0 < 0 || x0 + side > frame.width as i32 || y0 + side > frame.height as i32 {
+    let ext_x = ((half_x as f32 * 1.12).ceil() as i32).max(half_x + 3).max(12);
+    let ext_y = ((half_y as f32 * 1.12).ceil() as i32).max(half_y + 3).max(12);
+    let x0 = cx - ext_x;
+    let y0 = cy - ext_y;
+    let side_w = ext_x * 2;
+    let side_h = ext_y * 2;
+    if x0 < 0
+        || y0 < 0
+        || x0 + side_w > frame.width as i32
+        || y0 + side_h > frame.height as i32
+    {
         return f32::NEG_INFINITY;
     }
-    let c = ext as f32;
-    let h = half as f32;
-    let in_lo = h * 0.58;
-    let in_hi = h * 0.84;
-    let out_lo = h * 0.96;
-    let out_hi = h * 1.15;
+    let c_x = ext_x as f32;
+    let c_y = ext_y as f32;
+    let inv_hx = 1.0 / half_x as f32;
+    let inv_hy = 1.0 / half_y as f32;
     let mut in_sum = [0.0f32; 4];
     let mut in_cnt = [0u32; 4];
+    let mut border_sum = [0.0f32; 4];
+    let mut border_cnt = [0u32; 4];
+    let mut border_raw_sum = [0.0f32; 4];
+    let mut border_raw_cnt = [0u32; 4];
     let mut out_sum = [0.0f32; 4];
     let mut out_cnt = [0u32; 4];
-    let step = (((half + 6) / 18).max(1)) as usize;
-    let side_u = side as usize;
+    let mut out_any = [false; 4];
+    let step = (((half_x.min(half_y) + 6) / 18).max(1)) as usize;
+    let sw_u = side_w as usize;
+    let sh_u = side_h as usize;
     let x0_u = x0 as usize;
-    for y in (0..side_u).step_by(step) {
-        let dy = y as f32 + 0.5 - c;
-        let ay = dy.abs();
+    for y in (0..sh_u).step_by(step) {
+        let dy = y as f32 + 0.5 - c_y;
+        let nay = dy.abs() * inv_hy;
         let q_y = usize::from(dy >= 0.0) << 1;
         let row = frame.row_bytes((y0 + y as i32) as u32);
-        for x in (0..side_u).step_by(step) {
-            let dx = x as f32 + 0.5 - c;
-            let d = dx.abs() + ay;
-            if d >= in_lo && d <= in_hi {
+        for x in (0..sw_u).step_by(step) {
+            let dx = x as f32 + 0.5 - c_x;
+            let nd = dx.abs() * inv_hx + nay;
+            if (0.54..=0.75).contains(&nd) {
                 let off = (x0_u + x) * 4;
                 let (s, v) = bgr_sv_fast(row[off], row[off + 1], row[off + 2]);
                 let q = q_y | usize::from(dx >= 0.0);
-                // Weight colored rarity fill rather than white `III` ticks so all 4 edges balance evenly!
-                in_sum[q] += (s as f32 * 0.65) + (v.min(180) as f32 * 0.35);
+                // Both white perk artwork and colored rarity fill sit above the dark border groove.
+                in_sum[q] += (v.min(200) as f32) + (s as f32 * 0.25);
                 in_cnt[q] += 1;
-            } else if d >= out_lo && d <= out_hi {
+            } else if (0.80..=0.91).contains(&nd) {
                 let off = (x0_u + x) * 4;
                 let (s, v) = bgr_sv_fast(row[off], row[off + 1], row[off + 2]);
                 let q = q_y | usize::from(dx >= 0.0);
-                out_sum[q] += (s as f32 * 0.65) + (v as f32 * 0.35);
+                border_raw_sum[q] += v as f32;
+                border_raw_cnt[q] += 1;
+                // Ignore bright white Tier-3 `III` ticks that cross the top-right diamond frame.
+                if q == 1 && s <= 52 && v >= 165 {
+                    continue;
+                }
+                border_sum[q] += v as f32;
+                border_cnt[q] += 1;
+            } else if (0.98..=1.10).contains(&nd) {
+                let off = (x0_u + x) * 4;
+                let (s, v) = bgr_sv_fast(row[off], row[off + 1], row[off + 2]);
+                let q = q_y | usize::from(dx >= 0.0);
+                out_any[q] = true;
+                // Ignore white `III` ticks (top-right) and white survivor silhouette above slot 0 (top-left).
+                if q_y == 0 && s <= 52 && v >= 165 {
+                    continue;
+                }
+                out_sum[q] += v.min(140) as f32;
                 out_cnt[q] += 1;
             }
         }
     }
-    let mut edge_drops = [0.0f32; 4];
+    let mut edge_scores = [0.0f32; 4];
     for q in 0..4 {
-        if in_cnt[q] == 0 || out_cnt[q] == 0 {
+        if in_cnt[q] == 0 || border_raw_cnt[q] == 0 || !out_any[q] {
             return f32::NEG_INFINITY;
         }
-        edge_drops[q] = (in_sum[q] / in_cnt[q] as f32) - (out_sum[q] / out_cnt[q] as f32);
+        let in_mean = in_sum[q] / in_cnt[q] as f32;
+        let border_mean = if border_cnt[q] > 0 {
+            border_sum[q] / border_cnt[q] as f32
+        } else {
+            border_raw_sum[q] / border_raw_cnt[q] as f32
+        };
+        // If all exterior pixels in a top quadrant were bright snow/sky (`v >= 165`), treat
+        // exterior as capped bright (`140.0`) rather than aborting with `-inf`.
+        let out_mean = if out_cnt[q] > 0 {
+            out_sum[q] / out_cnt[q] as f32
+        } else {
+            140.0
+        };
+        let in_drop = in_mean - border_mean;
+        let out_drop = (out_mean - border_mean).max(-12.0);
+        edge_scores[q] = in_drop + 0.55 * out_drop;
     }
-    let min_drop = edge_drops.into_iter().fold(f32::INFINITY, f32::min);
-    let sum_drop: f32 = edge_drops.iter().sum();
-    // Reward the shift where ALL 4 edges cleanly step down into the slate background simultaneously!
-    min_drop * 2.2 + sum_drop * 0.25
+    let min_edge = edge_scores.into_iter().fold(f32::INFINITY, f32::min);
+    let mean_edge = edge_scores.iter().sum::<f32>() * 0.25;
+    // Normalized luma-unit alignment score (~90..150 on-center, sharp drop off-center, never saturates).
+    min_edge * 0.65 + mean_edge * 0.35
 }
 
-/// Strict real DBD perk diamond detector:
-/// Requires ALL 4 invariants so solid yellow/gold UI bars or flat patches are NEVER falsely captured:
-/// 1. Colored DBD perk rarity fill inside the diamond (amber/green/blue/purple)
-/// 2. Crisp white perk artwork pixels (`5%..82%`) inside the diamond
-/// 3. High internal luminance contrast (`std_dev >= 26.0`)
-/// 4. Dark Tab slate backdrop in the 4 outer corners outside the 45° rotated diamond (`mean_v <= 118.0`)
-/// A saturated red notification can cover the original perk without hiding all of its rarity fill.
+/// Real DBD perk diamond detector (supports normal, ReShade, bright snow, dark fade-in,
+/// and Protanopia/Deuteranopia/Tritanopia colorblind filters while rejecting empty slots,
+/// flat UI bars, and saturated red notification popups).
+#[cfg(test)]
 pub fn perk_diamond_score(frame: &Frame, cx: i32, cy: i32, half: i32) -> f32 {
-    perk_diamond_score_step(frame, cx, cy, half, 1)
+    perk_diamond_score_aniso(frame, cx, cy, half, half, 1)
 }
 
-pub(super) fn perk_diamond_score_step(frame: &Frame, cx: i32, cy: i32, half: i32, min_step: usize) -> f32 {
-    if !frame.is_valid() || half <= 0 {
+#[inline(always)]
+fn is_saturated_red_notification_pixel(b: u8, g: u8, r: u8, max_c: u8, diff: u8, sat: u8) -> bool {
+    // Deep crimson/burgundy notification banners (`terrifier-invalid-perk`: S_avg ≈ 215, 47% >= 155)
+    // vs Tier-1 amber perks under 100% Tritanopia (`S ∈ [120, 140]`): 155 separates both cleanly.
+    if sat < 155 || max_c < 45 {
+        return false;
+    }
+    let hue = bgr_hue_cv_from_extrema(b, g, r, max_c, diff);
+    !(14..=165).contains(&hue)
+}
+
+/// Fast check used on already-locked scoreboard grid slots before direct-frame artwork matching:
+/// rejects empty dark slate slots (`luma_std < 13`) and saturated red notification overlays.
+pub(super) fn slot_is_empty_or_red_notification(
+    frame: &Frame,
+    cx: i32,
+    cy: i32,
+    half_x: i32,
+    half_y: i32,
+) -> bool {
+    if !frame.is_valid() || half_x <= 0 || half_y <= 0 {
+        return true;
+    }
+    let x0 = (cx - half_x).clamp(0, frame.width as i32);
+    let y0 = (cy - half_y).clamp(0, frame.height as i32);
+    let x1 = (cx + half_x).clamp(0, frame.width as i32);
+    let y1 = (cy + half_y).clamp(0, frame.height as i32);
+    let cw = (x1 - x0) as usize;
+    let ch = (y1 - y0) as usize;
+    if cw < 12 || ch < 12 {
+        return true;
+    }
+    let hw = cw as f32 * 0.5;
+    let hh = ch as f32 * 0.5;
+    let inv_hx = 1.0 / hw.max(1.0);
+    let inv_hy = 1.0 / hh.max(1.0);
+    let step = (((half_x.min(half_y) + 6) / 24).max(1)) as usize;
+    let x0_u = x0 as usize;
+    let mut cnt = 0u32;
+    let mut red_px = 0u32;
+    let mut luma_sum = 0.0f64;
+    let mut luma_sq = 0.0f64;
+    for y in (0..ch).step_by(step) {
+        let nay = (y as f32 + 0.5 - hh).abs() * inv_hy;
+        let row = frame.row_bytes((y0 + y as i32) as u32);
+        for x in (0..cw).step_by(step) {
+            if (x as f32 + 0.5 - hw).abs() * inv_hx + nay <= 0.72 {
+                let off = (x0_u + x) * 4;
+                let (b, g, r) = (row[off], row[off + 1], row[off + 2]);
+                let max_c = r.max(g).max(b);
+                let min_c = r.min(g).min(b);
+                let diff = max_c - min_c;
+                let sat = if max_c == 0 || diff == 0 {
+                    0
+                } else {
+                    ((u32::from(diff) * 255) / u32::from(max_c)) as u8
+                };
+                if is_saturated_red_notification_pixel(b, g, r, max_c, diff, sat) {
+                    red_px += 1;
+                }
+                let luma = 0.114 * b as f64 + 0.587 * g as f64 + 0.299 * r as f64;
+                luma_sum += luma;
+                luma_sq += luma * luma;
+                cnt += 1;
+            }
+        }
+    }
+    if cnt < 24 || red_px * 8 > cnt {
+        return true;
+    }
+    let mean = luma_sum / cnt as f64;
+    let std_dev = (luma_sq / cnt as f64 - mean * mean).max(0.0).sqrt();
+    std_dev < 13.0
+}
+
+pub(super) fn perk_diamond_score_aniso(
+    frame: &Frame,
+    cx: i32,
+    cy: i32,
+    half_x: i32,
+    half_y: i32,
+    min_step: usize,
+) -> f32 {
+    if !frame.is_valid() || half_x <= 0 || half_y <= 0 {
         return 0.0;
     }
-    let x0 = (cx - half).clamp(0, frame.width as i32);
-    let y0 = (cy - half).clamp(0, frame.height as i32);
-    let x1 = (cx + half).clamp(0, frame.width as i32);
-    let y1 = (cy + half).clamp(0, frame.height as i32);
+    let x0 = (cx - half_x).clamp(0, frame.width as i32);
+    let y0 = (cy - half_y).clamp(0, frame.height as i32);
+    let x1 = (cx + half_x).clamp(0, frame.width as i32);
+    let y1 = (cy + half_y).clamp(0, frame.height as i32);
     let cw = (x1 - x0) as usize;
     let ch = (y1 - y0) as usize;
     if cw < 12 || ch < 12 {
         return 0.0;
     }
-    let w = cw as f32;
-    let h = ch as f32;
-    let hw = w * 0.5;
-    let hh = h * 0.5;
-    let inner_lim = w.min(h) * 0.36;
-    let outer_lim = w.min(h) * 0.54;
+    let hw = cw as f32 * 0.5;
+    let hh = ch as f32 * 0.5;
+    let inv_hx = 1.0 / hw.max(1.0);
+    let inv_hy = 1.0 / hh.max(1.0);
 
     let mut rarity_px = 0u32;
     let mut red_px = 0u32;
@@ -192,18 +321,29 @@ pub(super) fn perk_diamond_score_step(frame: &Frame, cx: i32, cy: i32, half: i32
     let mut luma_sum = 0.0f64;
     let mut luma_sq = 0.0f64;
 
+    let mut border_v_sum = 0.0f64;
+    let mut border_cnt = 0u32;
+    let mut border_raw_v_sum = 0.0f64;
+    let mut border_raw_cnt = 0u32;
+    let mut border_top_v_sum = 0.0f64;
+    let mut border_top_cnt = 0u32;
+    let mut border_top_raw_cnt = 0u32;
+
     let mut corner_v_sum = 0.0f64;
     let mut corner_cnt = 0u32;
+    let mut corner_raw_v_sum = 0.0f64;
+    let mut corner_raw_cnt = 0u32;
 
-    // Adaptive subsampling keeps 1080p bit-exact (step=1) while accelerating 1440p/4K and Stage 1 coarse search!
-    let step = (((half + 6) / 24).max(min_step as i32)) as usize;
+    let step = (((half_x.min(half_y) + 6) / 24).max(min_step as i32)) as usize;
     let x0_u = x0 as usize;
     for y in (0..ch).step_by(step) {
-        let ay = (y as f32 + 0.5 - hh).abs();
+        let dy = y as f32 + 0.5 - hh;
+        let nay = dy.abs() * inv_hy;
         let row = frame.row_bytes((y0 + y as i32) as u32);
         for x in (0..cw).step_by(step) {
-            let d = (x as f32 + 0.5 - hw).abs() + ay;
-            if d <= inner_lim {
+            let dx = x as f32 + 0.5 - hw;
+            let nd = dx.abs() * inv_hx + nay;
+            if nd <= 0.72 {
                 let off = (x0_u + x) * 4;
                 let (b, g, r) = (row[off], row[off + 1], row[off + 2]);
                 let max_c = r.max(g).max(b);
@@ -224,30 +364,50 @@ pub(super) fn perk_diamond_score_step(frame: &Frame, cx: i32, cy: i32, half: i32
                     white_px += 1;
                     dim_white_px += 1;
                 } else {
-                    if sat <= 64 && val >= 124 && luma >= 115.0 {
+                    if sat <= 68 && val >= 104 && luma >= 96.0 {
                         dim_white_px += 1;
                     }
                     if sat >= 46 && val >= 38 {
-                        // Compute Hue lazily ONLY on chromatic pixels (skips white/gray/dark pixels!).
                         let hue = bgr_hue_cv_from_extrema(b, g, r, max_c, diff);
-                        // Valid DBD perk rarity hues: Tier 1 yellow/amber, Tier 2 green, blue, Tier 3 purple
-                        // (closes hue == 39 gap while preserving red notification rejection at hue <= 11 or >= 166)
                         if (14..=165).contains(&hue) {
                             rarity_px += 1;
-                        } else if !(12..=165).contains(&hue) && sat >= 110 {
+                        } else if is_saturated_red_notification_pixel(b, g, r, max_c, diff, sat) {
                             red_px += 1;
                         }
                     }
                 }
-            } else if d >= outer_lim {
+            } else if (0.80..=0.91).contains(&nd) {
                 let off = (x0_u + x) * 4;
-                corner_cnt += 1;
-                corner_v_sum += row[off].max(row[off + 1]).max(row[off + 2]) as f64;
+                let (s, v) = bgr_sv_fast(row[off], row[off + 1], row[off + 2]);
+                border_raw_cnt += 1;
+                border_raw_v_sum += v as f64;
+                if dy < 0.0 {
+                    border_top_raw_cnt += 1;
+                }
+                // Ignore top-right white `III` tier ticks and top-left white survivor silhouette
+                // crossing the dark border groove.
+                if !(dy < 0.0 && s <= 52 && v >= 165) {
+                    border_cnt += 1;
+                    border_v_sum += v as f64;
+                    if dy < 0.0 {
+                        border_top_cnt += 1;
+                        border_top_v_sum += v as f64;
+                    }
+                }
+            } else if nd >= 1.04 {
+                let off = (x0_u + x) * 4;
+                let (s, v) = bgr_sv_fast(row[off], row[off + 1], row[off + 2]);
+                corner_raw_cnt += 1;
+                corner_raw_v_sum += v as f64;
+                if !(dy < 0.0 && s <= 52 && v >= 165) {
+                    corner_cnt += 1;
+                    corner_v_sum += v as f64;
+                }
             }
         }
     }
 
-    if inner_cnt < 24 || corner_cnt < 12 || red_px * 8 > inner_cnt {
+    if inner_cnt < 24 || corner_raw_cnt < 10 || red_px * 8 > inner_cnt {
         return 0.0;
     }
     let rarity_frac = rarity_px as f32 / inner_cnt as f32;
@@ -256,27 +416,63 @@ pub(super) fn perk_diamond_score_step(frame: &Frame, cx: i32, cy: i32, half: i32
     let mean = luma_sum / inner_cnt as f64;
     let var = (luma_sq / inner_cnt as f64 - mean * mean).max(0.0);
     let luma_std = var.sqrt() as f32;
-    let corner_mean_v = (corner_v_sum / corner_cnt as f64) as f32;
+    // Only trust upper-quadrant white exclusion when the upper diamond border is intact AND
+    // forms a dark groove (prevents false positives on flat horizontal white-over-purple or
+    // white-over-dark boundaries while supporting white UI overlays and snow above slot 0
+    // even at small 70%@720p UI scales).
+    let corner_raw_mean_v = (corner_raw_v_sum / corner_raw_cnt as f64) as f32;
+    let upper_border_intact = border_top_raw_cnt == 0 || border_top_cnt * 4 >= border_top_raw_cnt;
+    let border_mean_v = if border_raw_cnt < 8 {
+        255.0
+    } else if upper_border_intact && border_cnt >= 4 {
+        (border_v_sum / border_cnt as f64) as f32
+    } else {
+        (border_raw_v_sum / border_raw_cnt as f64) as f32
+    };
+    let has_dark_frame = border_raw_cnt >= 8
+        && border_mean_v <= 118.0
+        && (mean as f32 - border_mean_v) >= 15.0;
+    let border_top_dark = border_top_cnt > 0
+        && (border_top_v_sum / border_top_cnt as f64) as f32 <= 64.0;
+    let corner_mean_v = if upper_border_intact && (has_dark_frame || border_top_dark) && corner_cnt > 0 {
+        (corner_v_sum / corner_cnt as f64) as f32
+    } else {
+        corner_raw_mean_v
+    };
 
-    let standard_perk = rarity_frac >= 0.15 && (0.06..=0.66).contains(&white_frac);
-    let thin_glyph_perk = rarity_frac >= 0.21 && (0.042..0.06).contains(&white_frac) && luma_std >= 27.0;
-    let dense_white_perk = rarity_frac >= 0.09 && (0.64..=0.82).contains(&white_frac) && luma_std >= 40.0;
-    // Mid-fade first-Tab perk diamonds (60-75% opacity over dark maps) dim white glyph strokes
-    // to val 124-159 while keeping strong rarity fill, dark outer corners, and clear contrast.
-    let dimmed_perk = rarity_frac >= 0.22
-        && (0.06..=0.66).contains(&dim_white_frac)
-        && luma_std >= 20.0
+    let standard_perk = rarity_frac >= 0.14 && (0.06..=0.66).contains(&white_frac) && luma_std >= 25.0;
+    let thin_glyph_perk = rarity_frac >= 0.18 && (0.042..0.06).contains(&white_frac) && luma_std >= 27.0;
+    let dense_white_perk = rarity_frac >= 0.09 && (0.56..=0.82).contains(&white_frac) && luma_std >= 36.0;
+    // Mid-fade first-Tab perk diamonds (55-75% opacity over dark maps) dim white glyph strokes
+    // while keeping clear rarity fill (or dark 45° frame), dark outer corners, and internal contrast.
+    let dimmed_perk = (rarity_frac >= 0.18 || (rarity_frac >= 0.10 && has_dark_frame))
+        && (0.06..=0.68).contains(&dim_white_frac)
+        && luma_std >= 16.0
         && corner_mean_v <= 92.0
-        && (mean as f32 - corner_mean_v) >= 12.0;
-    if !standard_perk && !thin_glyph_perk && !dense_white_perk && !dimmed_perk {
+        && (mean as f32 - corner_mean_v) >= 10.0;
+    // Colorblind (Protanopia / Deuteranopia / Tritanopia) & desaturated ReShade perks lose purple
+    // chroma while preserving crisp white glyph contrast AND the dark 45° rotated diamond border
+    // (on bright backdrops the border sits darker than corners; on dark indoor maps it sits below interior).
+    let frame_sep = (corner_mean_v - border_mean_v) >= 8.0
+        || (corner_mean_v <= 52.0 && corner_raw_mean_v <= 78.0 && (mean as f32 - corner_mean_v) >= 22.0);
+    let achromatic_framed_perk = has_dark_frame
+        && border_mean_v <= 104.0
+        && (0.045..=0.82).contains(&white_frac)
+        && luma_std >= 25.0
+        && frame_sep;
+
+    if !standard_perk && !thin_glyph_perk && !dense_white_perk && !dimmed_perk && !achromatic_framed_perk {
         return 0.0;
     }
-    if luma_std < 25.0 && !dimmed_perk {
-        return 0.0;
-    }
-    // Allow slightly brighter translucent Tab corners under lifted-gamma ReShade / snow maps
-    // when the inner diamond still has strong rarity + contrast above the backdrop!
-    let max_corner_v = if rarity_frac >= 0.20 && luma_std >= 32.0 && (mean as f32 - corner_mean_v) >= 16.0 {
+
+    // Allow bright translucent gold-banner / sunlit snow / lifted-gamma corners when the dark
+    // 45° diamond border groove cleanly separates the perk interior from the bright backdrop!
+    let max_corner_v = if has_dark_frame
+        && (corner_mean_v - border_mean_v) >= 14.0
+        && luma_std >= 22.0
+    {
+        196.0
+    } else if rarity_frac >= 0.20 && luma_std >= 32.0 && (mean as f32 - corner_mean_v) >= 16.0 {
         148.0
     } else if rarity_frac >= 0.20 && luma_std >= 32.0 {
         130.0
@@ -287,18 +483,39 @@ pub(super) fn perk_diamond_score_step(frame: &Frame, cx: i32, cy: i32, half: i32
         return 0.0;
     }
 
-    // Score prefers crisp white glyph + dark corners + rich rarity fill
     let dark_corner_bonus = ((120.0 - corner_mean_v) / 120.0).clamp(0.0, 1.0);
     let contrast_bonus = (luma_std / 80.0).clamp(0.0, 1.0);
     let eff_white = white_frac.max(dim_white_frac * 0.85);
-    0.45 * rarity_frac.min(0.75) + 0.35 * eff_white.min(0.45) + 0.20 * dark_corner_bonus + 0.15 * contrast_bonus
+    let eff_rarity = if achromatic_framed_perk && rarity_frac < 0.14 {
+        0.25
+    } else {
+        rarity_frac.min(0.75)
+    };
+    0.45 * eff_rarity + 0.35 * eff_white.min(0.45) + 0.20 * dark_corner_bonus + 0.15 * contrast_bonus
 }
 
+#[cfg(test)]
 pub(super) fn capture_diamond_tile(frame: &Frame, cx: i32, cy: i32, half: i32) -> Option<CapturedTile> {
-    let crop = frame.crop(cx - half, cy - half, half * 2, half * 2);
-    if !crop.is_valid() {
+    capture_diamond_tile_aniso(frame, cx, cy, half, half)
+}
+
+pub(super) fn capture_diamond_tile_aniso(
+    frame: &Frame,
+    cx: i32,
+    cy: i32,
+    half_x: i32,
+    half_y: i32,
+) -> Option<CapturedTile> {
+    let raw_crop = frame.crop(cx - half_x, cy - half_y, half_x * 2, half_y * 2);
+    if !raw_crop.is_valid() {
         return None;
     }
+    let crop = if half_x != half_y {
+        let side = (half_x.max(half_y) * 2).clamp(24, 128) as u32;
+        resize_bgra(&raw_crop, side, side)
+    } else {
+        raw_crop
+    };
     let w = crop.width;
     let h = crop.height;
     let mut rgba = vec![0u8; (w * h * 4) as usize];

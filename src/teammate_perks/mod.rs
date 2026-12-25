@@ -66,8 +66,13 @@ pub struct PortraitFeature {
 }
 
 impl PortraitFeature {
+    #[cfg(test)]
     pub fn extract(frame: &Frame, cx: i32, cy: i32, radius: i32) -> Option<Self> {
-        Self::extract_portrait(frame, cx, cy, radius, false)
+        Self::extract_portrait_aniso(frame, cx, cy, radius, radius, false)
+    }
+
+    pub(super) fn extract_aniso(frame: &Frame, cx: i32, cy: i32, rx: i32, ry: i32) -> Option<Self> {
+        Self::extract_portrait_aniso(frame, cx, cy, rx, ry, false)
     }
 
     pub(super) fn clean_pixel_count(&self) -> usize {
@@ -79,7 +84,11 @@ impl PortraitFeature {
     }
 
     pub(super) fn extract_portrait(frame: &Frame, cx: i32, cy: i32, radius: i32, hud: bool) -> Option<Self> {
-        let patch = frame.crop(cx - radius, cy - radius, radius * 2, radius * 2);
+        Self::extract_portrait_aniso(frame, cx, cy, radius, radius, hud)
+    }
+
+    fn extract_portrait_aniso(frame: &Frame, cx: i32, cy: i32, rx: i32, ry: i32, hud: bool) -> Option<Self> {
+        let patch = frame.crop(cx - rx, cy - ry, rx * 2, ry * 2);
         if !patch.is_valid() {
             return None;
         }
@@ -318,8 +327,24 @@ pub(super) struct TabRow {
     pub(super) is_obsession: bool,
 }
 
+pub(super) fn tab_names_overlap(a: &[String], b: &[String]) -> bool {
+    !a.is_empty()
+        && !b.is_empty()
+        && a.iter().any(|na| {
+            b.iter().any(|nb| {
+                na == nb
+                    || nick_ocr::fuzzy_suffix_similarity_opt(na, nb, false) >= 0.85
+                    || nick_ocr::fuzzy_suffix_similarity_opt(nb, na, false) >= 0.85
+            })
+        })
+}
+
 pub(super) fn same_tab_player(a: &TabRow, b: &TabRow) -> bool {
     if a.name_slot.zip(b.name_slot).is_some_and(|(a, b)| a != b) {
+        return false;
+    }
+    let names_overlap = tab_names_overlap(&a.tab_names, &b.tab_names);
+    if !a.tab_names.is_empty() && !b.tab_names.is_empty() && !names_overlap {
         return false;
     }
     let similarity = a.portrait.as_ref().zip(b.portrait.as_ref()).map(|(a, b)| a.similarity(b));
@@ -336,6 +361,7 @@ pub(super) fn same_tab_player(a: &TabRow, b: &TabRow) -> bool {
     }
     if !a.portrait_ambiguous && !b.portrait_ambiguous {
         return similarity.is_some_and(|s| s >= 0.85 || (s >= 0.75 && !perk_conflict && perk_matches >= 2))
+            || names_overlap
             || (similarity.is_none() && a.name_slot.is_some() && a.name_slot == b.name_slot);
     }
     if similarity.is_some_and(|s| s < 0.84) {
@@ -343,6 +369,9 @@ pub(super) fn same_tab_player(a: &TabRow, b: &TabRow) -> bool {
     }
     if let (Some(a), Some(b)) = (a.name_slot, b.name_slot) {
         return a == b;
+    }
+    if names_overlap {
+        return !perk_conflict;
     }
     // Same character with duplicate portraits: require multiple matching perk IDs,
     // without any contradictions. The caller also checks uniqueness in both tables.

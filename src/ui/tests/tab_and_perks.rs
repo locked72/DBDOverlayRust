@@ -1155,3 +1155,100 @@ fn killer_scoreboard_latches_perks_done_immediately_without_extra_polling() {
         "KillerBandRejected must latch perks_done and stop Tab polling immediately"
     );
 }
+
+#[test]
+fn swf_connected_tab_worker_continues_probing_until_own_row_reaches_four_perks() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let img = image::open(root.join("tests/fixtures/teammate-perks/pair02.png"))
+        .unwrap()
+        .to_rgba8();
+    let mut bgra = img.into_raw();
+    for p in bgra.chunks_exact_mut(4) {
+        p.swap(0, 2);
+    }
+    let frame = Frame::from_bgra(1920, 1080, bgra);
+    // Find the gold local-player row on `pair02` and paint its bottom-perk slot (x=744) dark slate
+    // so Probe 1 genuinely resolves 12 teammate perks + 3 own perks through `analyze_tab_for_overlay`.
+    let own_ry = [255i32, 368, 482, 596]
+        .into_iter()
+        .max_by_key(|&ry| {
+            let (b, _g, r) = frame.pixel_bgr(610, ry as u32);
+            i32::from(r) - i32::from(b)
+        })
+        .unwrap();
+    let mut partial_own_frame = frame.clone();
+    for dy in -24i32..=24 {
+        for dx in -24i32..=24 {
+            let off = (((own_ry + dy) as usize * 1920) + (744 + dx) as usize) * 4;
+            partial_own_frame.bgra_mut()[off..off + 4].copy_from_slice(&[48, 48, 48, 255]);
+        }
+    }
+
+    let mut cfg = Config::default();
+    cfg.tp_enabled = true;
+    cfg.map.enabled = false;
+    cfg.swf_sync_perks = true;
+    let mut rt = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
+    rt.tp.update_hud_portraits(&frame, 100, [false; 4]);
+    rt.swf
+        .start_direct_host("127.0.0.1", "127.0.0.1", 0, "Alice".into(), None)
+        .unwrap();
+    let shared = Arc::new(RwLock::new(rt));
+
+    let worker = TabWorker::spawn_with(
+        shared.clone(),
+        egui::Context::default(),
+        crate::teammate_perks::analyze_tab_for_overlay,
+    );
+
+    let mut capture = TabCapture::default();
+    let t0 = Instant::now();
+    let _ = capture.poll_elapsed(t0, true);
+    let _ = capture.poll_elapsed(t0 + Duration::from_millis(40), true);
+    let rev = shared.read_or_recover().tab_revision();
+    let mut f1 = partial_own_frame;
+    f1.captured_at = Instant::now();
+    worker.submit(
+        TabJob {
+            revision: rev,
+            map_generation: None,
+            map_ocr_lang_mode: 0,
+            press_seq: capture.press_seq,
+            since_press_ms: 40,
+            ui_scale_pct: 100,
+            frame: f1,
+        },
+        true,
+    );
+    assert!(worker.wait_until_idle(TAB_OCR_TIMEOUT));
+    worker.sync_completed(&mut capture);
+    assert!(
+        capture.pending_since.is_some(),
+        "SWF-connected TabWorker must NOT stop probing at +40ms while own_row is only 3/4"
+    );
+    assert!(!shared.read_or_recover().tp.has_complete_own_perks());
+
+    // Probe 2 at +120ms delivers the missing own_row.tiles[0] -> reaches 4/4 and stops probing!
+    let mut f2 = frame;
+    f2.captured_at = Instant::now();
+    worker.submit(
+        TabJob {
+            revision: rev,
+            map_generation: None,
+            map_ocr_lang_mode: 0,
+            press_seq: capture.press_seq,
+            since_press_ms: 120,
+            ui_scale_pct: 100,
+            frame: f2,
+        },
+        true,
+    );
+    assert!(worker.wait_until_idle(TAB_OCR_TIMEOUT));
+    worker.sync_completed(&mut capture);
+    assert!(shared.read_or_recover().tp.has_complete_own_perks());
+    assert!(
+        capture.pending_since.is_none(),
+        "TabWorker must stop probing once both 12 teammate perks and 4 own perks are complete"
+    );
+    shared.write_or_recover().swf.leave();
+}

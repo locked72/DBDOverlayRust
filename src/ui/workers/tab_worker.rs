@@ -492,10 +492,12 @@ impl TabWorker {
                 //    BEFORE running any WinRT OCR (~120-500ms) for Tab Map or duplicate nicknames!
                 let (read_perks, already_complete_match) = {
                     let s = shared_bg.read_or_recover();
+                    let need_own_for_swf = s.swf.is_connected() && s.cfg.swf_sync_perks;
                     let skip_done = skip_complete_match
                         && s.accepts_tab_revision(job.revision, job.frame.captured_at)
                         && s.tp.has_all_twelve_perks()
-                        && s.tp.scoreboard_read_complete();
+                        && s.tp.scoreboard_read_complete()
+                        && (!need_own_for_swf || s.tp.has_complete_own_perks());
                     (s.cfg.tp_enabled, skip_done)
                 };
                 let mut perks_done = !read_perks || perks_done_seq || already_complete_match;
@@ -675,8 +677,10 @@ impl TabWorker {
                                 }
                                 repaint = true;
                             }
+                            let own_ok = !(s.swf.is_connected() && s.cfg.swf_sync_perks)
+                                || s.tp.has_complete_own_perks();
                             if summary.outcome == TabOutcome::KillerBandRejected
-                                || s.tp.has_all_twelve_perks()
+                                || (s.tp.has_all_twelve_perks() && own_ok)
                                 || (s.tp.scoreboard_read_complete() && job.since_press_ms >= 450)
                             {
                                 perks_done = true;
@@ -908,8 +912,10 @@ impl TabWorker {
                                 }
                                 repaint = true;
                             }
+                            let own_ok = !(s.swf.is_connected() && s.cfg.swf_sync_perks)
+                                || s.tp.has_complete_own_perks();
                             if summary.outcome == TabOutcome::KillerBandRejected
-                                || s.tp.has_all_twelve_perks()
+                                || (s.tp.has_all_twelve_perks() && own_ok)
                                 || (s.tp.scoreboard_read_complete() && job.since_press_ms >= 450)
                             {
                                 perks_done = true;

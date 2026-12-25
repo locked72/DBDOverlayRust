@@ -109,30 +109,53 @@ pub(super) fn teammate_perks_layout_vp(
     let horizontal_mode = cfg.tp_layout_mode == 0;
 
     let size = cfg.tp_size_mode.clamp(0, 2) as usize;
-    let (diamond, stack_x, stack_y) = perk_layout_metrics(horizontal_mode, size, k);
     let slot1_y = crate::cv_util::hud_y_px_for_size(HUD_PORTRAIT_Y[1], lw as f32, lh as f32, hud_scale_pct) * sy;
 
-    let (cluster_w, total_h, def_x, def_y) = if horizontal_mode {
+    let pad_y_2x2 = (7.0 * k).max(4.0);
+    let (diamond, stack_x, stack_y, cluster_w, total_h, def_x, def_y) = if horizontal_mode {
+        let (diamond, stack_x, stack_y) = perk_layout_metrics(true, size, k);
         let step_x = diamond + 4.0 * k;
-        let cw = (step_x * 3.0 + diamond + 14.0).ceil() as u32;
-        let th = (pitch * 2.0 + diamond + 16.0).ceil() as u32;
+        let cw = (step_x * 3.0 + diamond + 14.0 * k).ceil() as u32;
+        let th = (pitch * 2.0 + diamond + 16.0 * k).ceil() as u32;
         let dx = if cfg.tp_position_mode == 1 || cw as f32 > (HUD_PORTRAIT_X - 42.0) * kx {
             (HUD_RIGHT_X * kx).round() as i32
         } else {
             ((HUD_PORTRAIT_X - 42.0) * kx - cw as f32).round().max(4.0) as i32
         };
-        let dy = (slot1_y - diamond * 0.5 - 8.0).round().max(2.0) as i32;
-        (cw, th, dx, dy)
+        let dy = (slot1_y - diamond * 0.5 - 8.0 * k).round().max(2.0) as i32;
+        (diamond, stack_x, stack_y, cw, th, dx, dy)
     } else {
-        let cw = (stack_x * 2.0 + diamond + 10.0).ceil() as u32;
-        let th = (pitch * 2.0 + stack_y * 2.0 + diamond + 14.0).ceil() as u32;
+        // Under vertical stretch (`sy > sx`, e.g. 1920x1080 -> 1920x1200) or horizontal squish,
+        // left-of-portraits 2x2 width is bounded by `kx` while vertical `pitch` stays aligned to `k`.
+        let mut k_2x2 = if cfg.tp_position_mode == 0 { k.min(kx) } else { k };
+        let (mut diamond, mut stack_x, mut stack_y) = perk_layout_metrics(false, size, k_2x2);
+        let mut pad_x = (6.0 * k_2x2).max(4.0);
+        let portrait_clear_right = ((HUD_PORTRAIT_X - 28.0) * kx).floor() as i32 - 2;
+        if cfg.tp_position_mode == 0 && portrait_clear_right > 16 {
+            let raw_w = stack_x * 2.0 + diamond + pad_x;
+            if raw_w.ceil() as i32 > portrait_clear_right {
+                let avail = (portrait_clear_right as f32 - pad_x - 0.5).max(12.0);
+                let shrink = (avail / (stack_x * 2.0 + diamond)).clamp(0.4, 1.0);
+                k_2x2 *= shrink;
+                (diamond, stack_x, stack_y) = perk_layout_metrics(false, size, k_2x2);
+                pad_x = ((portrait_clear_right as f32 - (stack_x * 2.0 + diamond)).floor())
+                    .clamp(0.0, (6.0 * k_2x2).max(2.0));
+            }
+        }
+        let mut cw = (stack_x * 2.0 + diamond + pad_x).ceil() as u32;
+        if cfg.tp_position_mode == 0 && portrait_clear_right > 16 {
+            cw = cw.min(portrait_clear_right as u32);
+        }
+        let th = (pitch * 2.0 + stack_y * 2.0 + diamond + pad_y_2x2 * 2.0).ceil() as u32;
         let dx = if cfg.tp_position_mode == 1 {
             (HUD_RIGHT_X * kx).round() as i32
         } else {
-            (HUD_CLUSTER_X * kx - cw as f32 * 0.5).round().max(2.0) as i32
+            let max_left = (portrait_clear_right - cw as i32).max(0);
+            let ideal = (HUD_CLUSTER_X * kx - cw as f32 * 0.5).round() as i32;
+            ideal.clamp(0, max_left)
         };
-        let dy = (slot1_y - (stack_y + diamond * 0.5 + 7.0)).round().max(2.0) as i32;
-        (cw, th, dx, dy)
+        let dy = (slot1_y - (stack_y + diamond * 0.5 + pad_y_2x2)).round().max(2.0) as i32;
+        (diamond, stack_x, stack_y, cw, th, dx, dy)
     };
 
     let custom = !(cfg.teammate_perks.x == -1 && cfg.teammate_perks.y == -1);
@@ -199,9 +222,9 @@ pub fn render_teammate_perks_overlay_vp(
 
     for slot in 1..4 {
         let positions: [(f32, f32); 4] = if horizontal_mode {
-            let cy = diamond * 0.5 + 8.0 + (slot - 1) as f32 * pitch;
+            let cy = diamond * 0.5 + 8.0 * k + (slot - 1) as f32 * pitch;
             let step_x = diamond + 4.0 * k;
-            let x0 = diamond * 0.5 + 7.0;
+            let x0 = diamond * 0.5 + 7.0 * k;
             [
                 (x0, cy),
                 (x0 + step_x, cy),
@@ -210,7 +233,8 @@ pub fn render_teammate_perks_overlay_vp(
             ]
         } else {
             let cx = cluster_w as f32 * 0.5;
-            let cy = stack_y + diamond * 0.5 + 7.0 + (slot - 1) as f32 * pitch;
+            let pad_y_2x2 = (7.0 * k).max(4.0);
+            let cy = stack_y + diamond * 0.5 + pad_y_2x2 + (slot - 1) as f32 * pitch;
             [
                 (cx, cy + stack_y),
                 (cx + stack_x, cy),
@@ -220,7 +244,7 @@ pub fn render_teammate_perks_overlay_vp(
         };
 
         if cfg.ui_theme.is_glass() && (state.slots[slot].is_some() || edit_override) {
-            let half = diamond * 0.5 + 2.0;
+            let half = diamond * 0.5 + (2.0 * k).clamp(0.8, 2.0);
             let top = positions.iter().map(|pos| pos.1).fold(f32::INFINITY, f32::min) - half;
             let bottom = positions.iter().map(|pos| pos.1).fold(f32::NEG_INFINITY, f32::max) + half;
             crate::overlay::glass_plate(&mut pm, 1.0, top, cluster_w as f32 - 2.0, bottom - top, 8.0 * k);

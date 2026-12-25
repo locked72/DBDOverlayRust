@@ -1375,3 +1375,1644 @@ fn partial_tab_with_one_nickname_cannot_erase_confirmed_perks() {
     tp.apply_tab_analysis(weak);
     assert!(tp.has_all_twelve_perks());
 }
+
+#[test]
+fn gold_row_bottom_perk_never_drifts_off_center_across_ui_scales_and_backdrops() {
+    fn place(png: &[u8], x: i64, y: i64) -> Frame {
+        let img = image::load_from_memory(png).unwrap().into_rgba8();
+        let mut canvas = image::RgbaImage::from_pixel(1920, 1080, image::Rgba([48, 48, 48, 255]));
+        image::imageops::replace(&mut canvas, &img, x, y);
+        let mut bgra = canvas.into_raw();
+        for px in bgra.chunks_exact_mut(4) { px.swap(0, 2); }
+        Frame::from_bgra(1920, 1080, bgra)
+    }
+    fn frame_to_rgba(f: &Frame) -> image::RgbaImage {
+        let mut raw = f.contiguous_bgra().into_owned();
+        for px in raw.chunks_exact_mut(4) { px.swap(0, 2); }
+        image::RgbaImage::from_raw(f.width, f.height, raw).unwrap()
+    }
+    fn rgba_to_frame(img: &image::RgbaImage) -> Frame {
+        let (w, h) = img.dimensions();
+        let mut raw = img.as_raw().clone();
+        for px in raw.chunks_exact_mut(4) { px.swap(0, 2); }
+        Frame::from_bgra(w, h, raw)
+    }
+    fn scale_ui(base: &image::RgbaImage, ui_s: f32) -> image::RgbaImage {
+        let sw = (1920.0 * ui_s).round() as u32;
+        let sh = (1080.0 * ui_s).round() as u32;
+        let scaled = image::imageops::resize(base, sw, sh, image::imageops::FilterType::Triangle);
+        let mut canvas = image::RgbaImage::from_pixel(1920, 1080, image::Rgba([38, 40, 46, 255]));
+        let ox = ((1920 - sw as i32) / 2) as i64;
+        let oy = ((1080 - sh as i32) / 2) as i64;
+        image::imageops::replace(&mut canvas, &scaled, ox, oy);
+        canvas
+    }
+
+    let wreckers = place(include_bytes!("../../tests/fixtures/teammate-perks/wreckers-tab.png"), 583, 178);
+    let eyrie = place(include_bytes!("../../tests/fixtures/teammate-perks/eyrie-bright-tab.png"), 565, 165);
+    let ormond = place(include_bytes!("../../tests/fixtures/teammate-perks/ormond-tab.png"), 565, 165);
+    let coal = place(include_bytes!("../../tests/fixtures/teammate-perks/dec1-coal-tab.png"), 583, 178);
+
+    // 1. UI scales that previously lost Row 0 Perk 0 (bottom perk) due to gold-banner symmetry drift
+    for (name, frame, scales) in [
+        ("wreckers", &wreckers, &[70i32, 80, 85, 88, 92, 95, 98, 100, 103][..]),
+        ("eyrie", &eyrie, &[70, 85, 92, 95, 100][..]),
+        ("ormond", &ormond, &[72, 85, 88, 95, 100][..]),
+    ] {
+        let base = frame_to_rgba(frame);
+        for &pct in scales {
+            let f = rgba_to_frame(&scale_ui(&base, pct as f32 / 100.0));
+            let res = analyze_tab_for_overlay(&f, 100);
+            let own_n = res.own_row.as_ref().map_or(0, |r| r.tiles.iter().flatten().count());
+            assert_eq!(
+                (res.read_perks, own_n),
+                (12, 4),
+                "{name} @ {pct}% must resolve all 12 teammate + 4 own perks (fitted={:?})",
+                res.fitted_scale
+            );
+            if name == "wreckers" {
+                assert_eq!(
+                    res.own_row.as_ref().unwrap().tiles[0].as_ref().and_then(|t| t.catalog_id),
+                    Some("perk_survivor_balanced_landing"),
+                    "wreckers @ {pct}% own bottom perk (tiles[0]) must resolve to Balanced Landing"
+                );
+            }
+        }
+    }
+
+    // 2. Bright snow blend, dark fade-in, and lifted gamma ReShade must preserve all 16 perks
+    for (label, tf) in [
+        ("Bright-Snow-70%", Box::new(|v: u8| ((u32::from(v) * 70 + 215 * 30) / 100) as u8) as Box<dyn Fn(u8) -> u8>),
+        ("Dark-Fade-55%", Box::new(|v: u8| ((u32::from(v) * 55 + 20 * 45) / 100) as u8)),
+        ("Lifted-Gamma-1.45", Box::new(|v: u8| ((v as f32 / 255.0).powf(1.0 / 1.45) * 255.0).clamp(0.0, 255.0) as u8)),
+    ] {
+        let mut f = coal.clone();
+        for px in f.bgra_mut().chunks_exact_mut(4) {
+            px[0] = tf(px[0]);
+            px[1] = tf(px[1]);
+            px[2] = tf(px[2]);
+        }
+        let res = analyze_tab_for_overlay(&f, 100);
+        let own_n = res.own_row.as_ref().map_or(0, |r| r.tiles.iter().flatten().count());
+        assert_eq!(
+            (res.read_perks, own_n),
+            (12, 4),
+            "coal under {label} must resolve all 12 teammate + 4 own perks"
+        );
+        assert_eq!(
+            res.own_row.as_ref().unwrap().tiles[0].as_ref().and_then(|t| t.catalog_id),
+            Some("perk_survivor_balanced_landing"),
+            "coal under {label} own bottom perk must be Balanced Landing"
+        );
+    }
+}
+
+#[test]
+fn colorblind_deuteranopia_and_tritanopia_scoreboards_resolve_all_sixteen_perks() {
+    fn place(png: &[u8], x: i64, y: i64) -> Frame {
+        let img = image::load_from_memory(png).unwrap().into_rgba8();
+        let mut canvas = image::RgbaImage::from_pixel(1920, 1080, image::Rgba([48, 48, 48, 255]));
+        image::imageops::replace(&mut canvas, &img, x, y);
+        let mut bgra = canvas.into_raw();
+        for px in bgra.chunks_exact_mut(4) { px.swap(0, 2); }
+        Frame::from_bgra(1920, 1080, bgra)
+    }
+    let coal = place(include_bytes!("../../tests/fixtures/teammate-perks/dec1-coal-tab.png"), 583, 178);
+    let ormond = place(include_bytes!("../../tests/fixtures/teammate-perks/ormond-tab.png"), 565, 165);
+    let apply_cb = |src: &Frame, mode: &str| -> Frame {
+        let mut f = src.clone();
+        for px in f.bgra_mut().chunks_exact_mut(4) {
+            let (bf, gf, rf) = (px[0] as f32, px[1] as f32, px[2] as f32);
+            let (nr, ng, nb) = match mode {
+                "Tritanopia" => (0.95 * rf + 0.05 * gf, 0.433 * gf + 0.567 * bf, 0.475 * gf + 0.525 * bf),
+                "Deuteranopia" => (0.625 * rf + 0.375 * gf, 0.70 * rf + 0.30 * gf, 0.30 * gf + 0.70 * bf),
+                _ => (0.567 * rf + 0.433 * gf, 0.558 * rf + 0.442 * gf, 0.242 * gf + 0.758 * bf),
+            };
+            px[0] = nb.clamp(0.0, 255.0) as u8;
+            px[1] = ng.clamp(0.0, 255.0) as u8;
+            px[2] = nr.clamp(0.0, 255.0) as u8;
+        }
+        f
+    };
+
+    for mode in ["Protanopia", "Deuteranopia", "Tritanopia"] {
+        for (fname, src) in [("coal", &coal), ("ormond", &ormond)] {
+            let f = apply_cb(src, mode);
+            let res = analyze_tab_for_overlay(&f, 100);
+            let own_n = res.own_row.as_ref().map_or(0, |r| r.tiles.iter().flatten().count());
+            assert_eq!(
+                (res.read_perks, own_n),
+                (12, 4),
+                "{fname} under {mode} must resolve all 12 teammate + 4 own perks (fail={:?})",
+                res.failure
+            );
+        }
+    }
+}
+
+#[test]
+fn stretched_aspect_ratio_scoreboards_recover_all_perks_including_bottom_slot() {
+    fn place(png: &[u8], x: i64, y: i64) -> image::RgbaImage {
+        let img = image::load_from_memory(png).unwrap().into_rgba8();
+        let mut canvas = image::RgbaImage::from_pixel(1920, 1080, image::Rgba([48, 48, 48, 255]));
+        image::imageops::replace(&mut canvas, &img, x, y);
+        canvas
+    }
+    let coal = place(include_bytes!("../../tests/fixtures/teammate-perks/dec1-coal-tab.png"), 583, 178);
+    let eyrie = place(include_bytes!("../../tests/fixtures/teammate-perks/eyrie-bright-tab.png"), 565, 165);
+
+    for (fname, base) in [("coal", &coal), ("eyrie", &eyrie)] {
+        for (label, src_w, src_h, dst_w, dst_h) in [
+            ("1440x1080->1920x1080", 1440u32, 1080u32, 1920u32, 1080u32),
+            ("1600x1080->1920x1080", 1600, 1080, 1920, 1080),
+            ("1728x1080->1920x1080", 1728, 1080, 1920, 1080),
+            ("1680x1050->1920x1080", 1680, 1050, 1920, 1080),
+            ("1920x1080->1920x1200", 1920, 1080, 1920, 1200),
+        ] {
+            let aspect = src_w as f32 / src_h as f32;
+            let rendered = if aspect < 16.0 / 9.0 - 0.01 {
+                let ch = (src_w as f32 * 9.0 / 16.0).round() as u32;
+                let scaled = image::imageops::resize(base, src_w, ch, image::imageops::FilterType::Triangle);
+                let mut canvas = image::RgbaImage::from_pixel(src_w, src_h, image::Rgba([38, 40, 46, 255]));
+                image::imageops::replace(&mut canvas, &scaled, 0, ((src_h - ch) / 2) as i64);
+                canvas
+            } else {
+                image::imageops::resize(base, src_w, src_h, image::imageops::FilterType::Triangle)
+            };
+            let stretched = image::imageops::resize(&rendered, dst_w, dst_h, image::imageops::FilterType::Triangle);
+            let (w, h) = stretched.dimensions();
+            let mut raw = stretched.into_raw();
+            for px in raw.chunks_exact_mut(4) { px.swap(0, 2); }
+            let frame = Frame::from_bgra(w, h, raw);
+            let res = analyze_tab_for_overlay(&frame, 100);
+            let own_n = res.own_row.as_ref().map_or(0, |r| r.tiles.iter().flatten().count());
+            assert_eq!(
+                (res.read_perks, own_n),
+                (12, 4),
+                "{fname} stretched {label} must resolve all 12 teammate + 4 own perks (scale={:?}, fail={:?})",
+                res.fitted_scale,
+                res.failure
+            );
+        }
+    }
+}
+
+#[test]
+fn four_row_fallback_and_own_row_merge_and_swf_own_anchor_work_end_to_end() {
+    let frame = sample("pair02");
+    let full = analyze_tab_for_overlay(&frame, 100);
+    assert_eq!(full.rows.len(), 3);
+    assert!(full.own_row.is_some());
+
+    // 1. `own_row` must MERGE partial reads instead of overwriting & losing tiles!
+    let mut tp = TeammatePerksState::new();
+    tp.update_hud_portraits(&frame, 100, [false; 4]);
+    let mut part1 = full.clone();
+    part1.own_row.as_mut().unwrap().tiles[0] = None; // missing bottom perk on own_row
+    tp.apply_tab_analysis(part1);
+    assert!(tp.has_all_twelve_perks());
+    assert!(!tp.has_complete_own_perks(), "own_row missing tiles[0] must not report complete");
+
+    let mut part2 = full.clone();
+    part2.own_row.as_mut().unwrap().tiles[3] = None; // has tiles[0], missing tiles[3]
+    tp.apply_tab_analysis(part2);
+    assert!(
+        tp.has_complete_own_perks(),
+        "own_row must merge tiles[0] from read 2 with tiles[3] from read 1 to reach 4/4!"
+    );
+
+    // 2. 4-row `TabReadAnalysis` (e.g. `own_highlighted == false`) must support OCR masking,
+    //    follow-up perk upgrades, and completion!
+    let mut four_row = full.clone();
+    let own = four_row.own_row.take().unwrap();
+    four_row.rows.insert(0, own);
+    four_row.rows[1].tiles[0] = None; // 11/12 teammate perks initially
+    four_row.read_perks = 15;
+    let mut tp4 = TeammatePerksState::new();
+    tp4.update_hud_portraits(&frame, 100, [false; 4]);
+    let mut ambig4 = four_row.clone();
+    ambig4.rows[0].portrait_ambiguous = true;
+    ambig4.rows[1].portrait_ambiguous = true;
+    let (mask4, _) = tp4.unresolved_row_mask_and_taken(&ambig4);
+    assert!(mask4[0] && mask4[1], "4-row analysis must report unresolved duplicate rows for OCR: {mask4:?}");
+
+    tp4.apply_tab_analysis(four_row);
+    assert_eq!(tp4.hud_summary().0, 11);
+    let mut four_row_full = full.clone();
+    let own_full = four_row_full.own_row.take().unwrap();
+    four_row_full.rows.insert(0, own_full);
+    four_row_full.read_perks = 16;
+    tp4.apply_tab_analysis(four_row_full);
+    assert_eq!(
+        tp4.hud_summary().0,
+        12,
+        "4-row follow-up Tab read must upgrade missing teammate perk from 11 -> 12"
+    );
+    assert!(tp4.has_all_twelve_perks());
+
+    // 3. `same_tab_player` must distinguish duplicate-portrait players with identical builds using `tab_names`!
+    let mut dup_a = full.rows[0].clone();
+    dup_a.portrait_ambiguous = true;
+    dup_a.tab_names = vec!["alice".into()];
+    let mut dup_b = dup_a.clone();
+    dup_b.tab_names = vec!["bob".into()];
+    assert!(same_tab_player(&dup_a, &dup_a), "same tab_name must match");
+    assert!(!same_tab_player(&dup_a, &dup_b), "disjoint tab_names must not match even with identical perks");
+
+    // 4. `apply_swf_perks` anchors local `own_row` to HUD slot 0 so local-player-duplicate characters
+    //    resolve in 0ms without OCR!
+    let mut tp_local = TeammatePerksState::new();
+    tp_local.update_hud_portraits(&frame, 100, [false; 4]);
+    let mut local_ana = full.clone();
+    // Make local player (own_row) and teammate 0 share the exact same portrait!
+    local_ana.own_row.as_mut().unwrap().portrait = local_ana.rows[0].portrait.clone();
+    tp_local.hud_portraits[0] = tp_local.hud_portraits[2].clone();
+    // Local Tab only captured 3/4 perks on teammate 0, while own_row is known to be slot 0!
+    local_ana.rows[0].tiles[0] = None;
+    tp_local.apply_tab_analysis(local_ana.clone());
+    // Incoming 4-row SWF payload from a friend has all 4 perks for teammate 0 (and duplicate portrait with local)
+    let mut friend_state = TeammatePerksState::new();
+    let mut friend_ana = full.clone();
+    friend_ana.own_row.as_mut().unwrap().portrait = friend_ana.rows[0].portrait.clone();
+    friend_state.pending_rows = friend_ana.rows;
+    friend_state.own_row = friend_ana.own_row;
+    let (_, swf_wire) = friend_state.export_swf_perks().unwrap();
+    assert!(tp_local.apply_swf_perks(&swf_wire, "Friend"));
+    assert_eq!(
+        tp_local.hud_summary().0,
+        12,
+        "local own_row anchored to slot 0 must disambiguate duplicate portrait during SWF merge"
+    );
+
+    // 5. `render_signature()` must change when a resolved tile's rarity background RGB changes.
+    let sig_purple = tp_local.render_signature();
+    if let Some(slot) = tp_local.slots[1].as_mut() {
+        let id = slot.tiles[0].as_ref().unwrap().catalog_id.unwrap();
+        slot.tiles[0] = crate::perk_artwork::build_tile_from_id(id, [52, 94, 49]); // Tier-2 green
+    }
+    assert_ne!(
+        sig_purple,
+        tp_local.render_signature(),
+        "render_signature must invalidate when a perk's rarity background changes"
+    );
+}
+
+#[test]
+fn resolve_strict_never_hallucinates_on_empty_slots_red_notifications_or_colorblind_killer() {
+    // 1. `pair03` has a genuine empty perk slot: `analyze_tab_for_overlay` (with `resolve_strict`)
+    //    must keep that slot empty and stay locked at ~1.00 without false anisotropic stretching.
+    let pair03 = sample("pair03");
+    let p3 = analyze_tab_for_overlay(&pair03, 100);
+    assert_eq!(p3.rows.len(), 3);
+    assert_eq!(p3.read_perks, 11, "pair03 empty slot must never be hallucinated by resolve_strict");
+    assert!(
+        p3.fitted_scale.is_some_and(|s| (s - 1.0).abs() <= 0.02),
+        "pair03 with 11 perks must stay unstretched at ~1.00, got {:?}",
+        p3.fitted_scale
+    );
+
+    // 2. Red notification popup (`terrifier-invalid-perk.png`) must still be rejected through
+    //    `analyze_tab_for_overlay` (not just `analyze_tab_scoreboard`).
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/teammate-perks");
+    let scoreboard = image::open(root.join("terrifier-scoreboard-perks.png")).unwrap().into_rgba8();
+    let notification = image::open(root.join("terrifier-invalid-perk.png")).unwrap().into_rgba8();
+    let mut obscured = Frame::from_bgra(1920, 1080, vec![48; 1920 * 1080 * 4]);
+    for (x, y, pixel) in scoreboard.enumerate_pixels() {
+        let offset = (((178 + y) * 1920 + 583 + x) * 4) as usize;
+        obscured.bgra_mut()[offset..offset + 4].copy_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+    }
+    for dy in -18i32..=18 {
+        for dx in -18i32..=18 {
+            if dx.abs() + dy.abs() <= 18 {
+                let pixel = notification.get_pixel((21 + dx) as u32, (23 + dy) as u32);
+                let offset = (((484 + dy) * 1920 + 798 + dx) * 4) as usize;
+                obscured.bgra_mut()[offset..offset + 4].copy_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+            }
+        }
+    }
+    let ov_obs = analyze_tab_for_overlay(&obscured, 100);
+    assert_eq!(ov_obs.read_perks, 11, "overlay resolver must still reject red notification text");
+    assert!(ov_obs.rows[1].tiles[1].is_none());
+
+    // 3. Killer scoreboard (4 blue survivor rows with 0 survivor perks + crimson row 4 with Killer perk)
+    //    must NEVER produce survivor perks even under Protanopia / Deuteranopia / Tritanopia!
+    let pair_img = image::open(root.join("pair02.png")).unwrap().into_rgba8();
+    let mut raw = vec![28u8; 1920 * 1080 * 4];
+    for &ry in &[255i32, 368, 482, 596] {
+        for y in (ry - 45)..(ry + 25) {
+            for x in 595..715 {
+                let off = (y as usize * 1920 + x as usize) * 4;
+                raw[off..off + 4].copy_from_slice(&[118, 84, 52, 255]);
+            }
+        }
+    }
+    for y in (710 - 45)..(710 + 25) {
+        for x in 595..715 {
+            let off = (y as usize * 1920 + x as usize) * 4;
+            raw[off..off + 4].copy_from_slice(&[22, 22, 155, 255]);
+        }
+    }
+    for dy in -26i32..26 {
+        for dx in -26i32..26 {
+            let p = pair_img.get_pixel((744 + dx) as u32, (255 + dy) as u32).0;
+            let off = ((710 + dy) as usize * 1920 + (744 + dx) as usize) * 4;
+            raw[off..off + 4].copy_from_slice(&[p[2], p[1], p[0], 255]);
+        }
+    }
+    let killer_base = Frame::from_bgra(1920, 1080, raw);
+    for mode in ["Normal", "Protanopia", "Deuteranopia", "Tritanopia"] {
+        let mut f = killer_base.clone();
+        if mode != "Normal" {
+            for px in f.bgra_mut().chunks_exact_mut(4) {
+                let (bf, gf, rf) = (px[0] as f32, px[1] as f32, px[2] as f32);
+                let (nr, ng, nb) = match mode {
+                    "Tritanopia" => (0.95 * rf + 0.05 * gf, 0.433 * gf + 0.567 * bf, 0.475 * gf + 0.525 * bf),
+                    "Deuteranopia" => (0.625 * rf + 0.375 * gf, 0.70 * rf + 0.30 * gf, 0.30 * gf + 0.70 * bf),
+                    _ => (0.567 * rf + 0.433 * gf, 0.558 * rf + 0.442 * gf, 0.242 * gf + 0.758 * bf),
+                };
+                px[0] = nb.clamp(0.0, 255.0) as u8;
+                px[1] = ng.clamp(0.0, 255.0) as u8;
+                px[2] = nr.clamp(0.0, 255.0) as u8;
+            }
+        }
+        let res = analyze_tab_for_overlay(&f, 100);
+        assert_eq!(res.read_perks, 0, "Killer scoreboard under {mode} must never return perks");
+        assert!(res.own_row.is_none(), "Killer scoreboard under {mode} must never set own_row");
+        assert!(res.failure.is_some(), "Killer scoreboard under {mode} must fail cleanly");
+    }
+}
+
+#[test]
+fn xl_2x2_cluster_at_low_hud_scale_stays_clear_of_portrait_occlusion_box() {
+    let mut tp = TeammatePerksState::new();
+    tp.toggle_demo();
+    let cfg = Config {
+        tp_enabled: true,
+        tp_layout_mode: 1,
+        tp_size_mode: 2,
+        tp_position_mode: 0,
+        ..Config::default()
+    };
+    let (vx, vy, _, _) = crate::capture::virtual_screen_bounds();
+    let game = crate::capture::WindowRect { hwnd: 0, pid: 0, x: vx, y: vy, width: 1920, height: 1080 };
+    for hud_scale in [70, 75, 85, 100] {
+        let vp = crate::capture::GameViewport::unstretched(game);
+        let (x, _y, w, _h) = teammate_perks_bounds_vp(&cfg, &tp, Some(vp), hud_scale, true, false).unwrap();
+        let h_scale = hud_scale as f32 / 100.0;
+        let portrait_left = (128.0 * h_scale).round() as i32 - (28.0 * h_scale).round() as i32;
+        let tp_right = (x - vx) + w as i32;
+        assert!(
+            tp_right + 2 <= portrait_left,
+            "XL 2x2 cluster at {hud_scale}% HUD scale (right={tp_right}) must stay clear of portrait occlusion box (left={portrait_left})"
+        );
+    }
+}
+
+#[test]
+fn all_180_bundled_perks_detect_and_resolve_across_rarities() {
+    #[derive(serde::Deserialize)]
+    struct M { tile_size: u32, columns: u32, records: Vec<R> }
+    #[derive(serde::Deserialize)]
+    struct R { id: String }
+    let manifest: M = serde_json::from_str(
+        include_str!("../../assets/data/teammate_perks.json").trim_start_matches('\u{feff}')
+    ).unwrap();
+    let atlas = image::load_from_memory(include_bytes!("../../assets/ui/teammate-perks.png")).unwrap().into_rgba8();
+
+    for (rname, bg) in [
+        ("T3-purple", [88u8, 48, 118]),
+        ("T2-green",  [44, 108, 52]),
+        ("T1-amber",  [148, 108, 36]),
+        ("Blue",      [44, 82, 126]),
+    ] {
+        for (idx, rec) in manifest.records.iter().enumerate() {
+            let ax = idx as u32 % manifest.columns * manifest.tile_size;
+            let ay = idx as u32 / manifest.columns * manifest.tile_size;
+            let art = image::imageops::crop_imm(&atlas, ax, ay, manifest.tile_size, manifest.tile_size).to_image();
+            let side = 120u32;
+            let (cx, cy, half) = (60i32, 60i32, 26i32);
+            let mut canvas = vec![0u8; (side * side * 4) as usize];
+            for px in canvas.chunks_exact_mut(4) {
+                px.copy_from_slice(&[54, 52, 46, 255]);
+            }
+            let art_sz = 44u32;
+            let art_r = image::imageops::resize(&art, art_sz, art_sz, image::imageops::FilterType::Lanczos3);
+            let art_off = cx - (art_sz as i32 / 2);
+            for y in 0..side as i32 {
+                for x in 0..side as i32 {
+                    let dx = (x - cx) as f32;
+                    let dy = (y - cy) as f32;
+                    let d = dx.abs() + dy.abs();
+                    let off = ((y as u32 * side + x as u32) * 4) as usize;
+                    if d <= 25.0 {
+                        let mut rgb = if d >= 23.0 { [26u8, 22, 24] } else { bg };
+                        let (lx, ly) = (x - art_off, y - art_off);
+                        if lx >= 0 && ly >= 0 && lx < art_sz as i32 && ly < art_sz as i32 {
+                            let [ar, ag, ab, aa] = art_r.get_pixel(lx as u32, ly as u32).0;
+                            if aa > 0 {
+                                for c in 0..3 {
+                                    let fg = (u16::from([ar, ag, ab][c]) * 8 / 5).min(255);
+                                    rgb[c] = ((fg * u16::from(aa) + u16::from(rgb[c]) * (255 - u16::from(aa))) / 255) as u8;
+                                }
+                            }
+                        }
+                        canvas[off] = rgb[2];
+                        canvas[off + 1] = rgb[1];
+                        canvas[off + 2] = rgb[0];
+                        canvas[off + 3] = 255;
+                    }
+                    if dx > 2.0 && dy < -2.0 && d >= 25.5 && d <= 29.5 && ((x + y) % 4 == 0) {
+                        canvas[off..off + 4].copy_from_slice(&[240, 240, 240, 255]);
+                    }
+                }
+            }
+            let frame = Frame::from_bgra(side, side, canvas);
+            assert!(perk_diamond_score(&frame, cx, cy, half) > 0.0, "{rname} failed perk_diamond_score: {}", rec.id);
+            let tile = capture_diamond_tile(&frame, cx, cy, half).unwrap();
+            let resolved = crate::perk_artwork::resolve(&tile)
+                .unwrap_or_else(|| panic!("{rname} failed resolve: {} ({:?})", rec.id, crate::perk_artwork::match_details(&tile)));
+            assert_eq!(resolved.catalog_id, Some(rec.id.as_str()), "{rname} misclassified {}", rec.id);
+        }
+    }
+}
+
+#[test]
+fn bright_snow_backdrop_does_not_cause_symmetry_neg_inf_or_drop_perks() {
+    fn place(png: &[u8], x: i64, y: i64) -> Frame {
+        let img = image::load_from_memory(png).unwrap().into_rgba8();
+        let mut canvas = image::RgbaImage::from_pixel(1920, 1080, image::Rgba([235, 240, 245, 255]));
+        image::imageops::replace(&mut canvas, &img, x, y);
+        let mut bgra = canvas.into_raw();
+        for px in bgra.chunks_exact_mut(4) { px.swap(0, 2); }
+        Frame::from_bgra(1920, 1080, bgra)
+    }
+
+    // 1. Realistic translucent Tab (65% opacity) over bright Ormond snow / Eyrie sky (`RGB = 240`).
+    let mut snow_coal = place(include_bytes!("../../tests/fixtures/teammate-perks/dec1-coal-tab.png"), 583, 178);
+    for px in snow_coal.bgra_mut().chunks_exact_mut(4) {
+        px[0] = ((u32::from(px[0]) * 65 + 242 * 35) / 100) as u8;
+        px[1] = ((u32::from(px[1]) * 65 + 240 * 35) / 100) as u8;
+        px[2] = ((u32::from(px[2]) * 65 + 238 * 35) / 100) as u8;
+    }
+    let res_snow = analyze_tab_for_overlay(&snow_coal, 100);
+    let own_snow = res_snow.own_row.as_ref().map_or(0, |r| r.tiles.iter().flatten().count());
+    assert_eq!(
+        (res_snow.read_perks, own_snow),
+        (12, 4),
+        "65% translucent Tab over bright snow must resolve all 12 teammate + 4 own perks (scale={:?}, fail={:?})",
+        res_snow.fitted_scale,
+        res_snow.failure
+    );
+
+    // 2. Direct white snow backdrop (`V = 215, S = 0`) behind the entire upper exterior (`d >= 25, dy < 0`)
+    //    of perk (744, 255): `perk_center_symmetry_score_aniso` MUST stay finite and never drop the perk!
+    let mut white_top = place(include_bytes!("../../tests/fixtures/teammate-perks/dec1-coal-tab.png"), 583, 178);
+    for dy in -34i32..0 {
+        for dx in -34i32..=34 {
+            if dx.abs() + dy.abs() >= 26 {
+                let off = (((255 + dy) as usize * 1920) + (744 + dx) as usize) * 4;
+                white_top.bgra_mut()[off..off + 4].copy_from_slice(&[215, 215, 215, 255]);
+            }
+        }
+    }
+    let sym = perk_center_symmetry_score_aniso(&white_top, 744, 255, 26, 26);
+    assert!(
+        sym.is_finite(),
+        "bright white snow above perk 0 must NEVER return NEG_INFINITY from symmetry score (got {sym})"
+    );
+    let res_wt = analyze_tab_for_overlay(&white_top, 100);
+    let own_wt = res_wt.own_row.as_ref().map_or(0, |r| r.tiles.iter().flatten().count());
+    assert_eq!((res_wt.read_perks, own_wt), (12, 4), "white snow above row 0 perk 0 must keep all 16 perks");
+}
+
+#[test]
+fn all_180_perks_resolve_at_70pct_ui_shifted_and_two_empty_slots_fast_lock() {
+    // 1. All 180 bundled perks at 70% UI scale (`half = 18`, `art_sz = 31`) with a `(+2, -1)`
+    //    crop offset must resolve cleanly through `resolve_in_frame` with zero failures!
+    #[derive(serde::Deserialize)]
+    struct M { tile_size: u32, columns: u32, records: Vec<R> }
+    #[derive(serde::Deserialize)]
+    struct R { id: String }
+    let manifest: M = serde_json::from_str(
+        include_str!("../../assets/data/teammate_perks.json").trim_start_matches('\u{feff}')
+    ).unwrap();
+    let atlas = image::load_from_memory(include_bytes!("../../assets/ui/teammate-perks.png")).unwrap().into_rgba8();
+    for (idx, rec) in manifest.records.iter().enumerate() {
+        let ax = idx as u32 % manifest.columns * manifest.tile_size;
+        let ay = idx as u32 / manifest.columns * manifest.tile_size;
+        let art = image::imageops::crop_imm(&atlas, ax, ay, manifest.tile_size, manifest.tile_size).to_image();
+        let side = 80u32;
+        let (cx, cy, half) = (40i32, 40i32, 18i32);
+        let mut canvas = vec![0u8; (side * side * 4) as usize];
+        for px in canvas.chunks_exact_mut(4) { px.copy_from_slice(&[54, 52, 46, 255]); }
+        let art_sz = 31u32;
+        let art_r = image::imageops::resize(&art, art_sz, art_sz, image::imageops::FilterType::Lanczos3);
+        let art_off = cx - (art_sz as i32 / 2);
+        for y in 0..side as i32 {
+            for x in 0..side as i32 {
+                let dx = (x - cx) as f32;
+                let dy = (y - cy) as f32;
+                let d = dx.abs() + dy.abs();
+                let off = ((y as u32 * side + x as u32) * 4) as usize;
+                if d <= 16.5 {
+                    let mut rgb = if d >= 14.5 { [24u8, 22, 24] } else { [88u8, 48, 118] };
+                    let (lx, ly) = (x - art_off, y - art_off);
+                    if lx >= 0 && ly >= 0 && lx < art_sz as i32 && ly < art_sz as i32 {
+                        let [ar, ag, ab, aa] = art_r.get_pixel(lx as u32, ly as u32).0;
+                        if aa > 0 {
+                            for c in 0..3 {
+                                let fg = (u16::from([ar, ag, ab][c]) * 8 / 5).min(255);
+                                rgb[c] = ((fg * u16::from(aa) + u16::from(rgb[c]) * (255 - u16::from(aa))) / 255) as u8;
+                            }
+                        }
+                    }
+                    canvas[off] = rgb[2];
+                    canvas[off + 1] = rgb[1];
+                    canvas[off + 2] = rgb[0];
+                    canvas[off + 3] = 255;
+                }
+            }
+        }
+        let frame = Frame::from_bgra(side, side, canvas);
+        let tile = capture_diamond_tile(&frame, cx + 2, cy - 1, half).unwrap();
+        let res = crate::perk_artwork::resolve_in_frame(&tile, |dx, dy| {
+            capture_diamond_tile(&frame, cx + 2 + dx, cy - 1 + dy, half)
+        });
+        assert_eq!(
+            res.as_ref().and_then(|t| t.catalog_id),
+            Some(rec.id.as_str()),
+            "70% shifted (+2,-1) perk failed resolve_in_frame: {} ({:?})",
+            rec.id,
+            crate::perk_artwork::match_details(&tile)
+        );
+    }
+
+    // 2. Partial normal scoreboard with 2 empty slots (14/16 perks) must stay exact at 1.00
+    //    without hallucinating either empty slot or falling into slow stretched search!
+    let mut p3_two_empty = sample("pair03");
+    for dy in -24i32..=24 {
+        for dx in -24i32..=24 {
+            let off = (((483 + dy) as usize * 1920) + (744 + dx) as usize) * 4;
+            p3_two_empty.bgra_mut()[off..off + 4].copy_from_slice(&[48, 48, 48, 255]);
+        }
+    }
+    let res = analyze_tab_for_overlay(&p3_two_empty, 100);
+    let own_n = res.own_row.as_ref().map_or(0, |r| r.tiles.iter().flatten().count());
+    assert_eq!((res.read_perks, own_n), (10, 4), "two empty slots must stay empty (10 teammate + 4 own)");
+    assert!(
+        res.fitted_scale.is_some_and(|s| (s - 1.0).abs() <= 0.01),
+        "14-perk unstretched scoreboard must fast-lock at 1.00, got {:?}",
+        res.fitted_scale
+    );
+}
+
+#[test]
+fn tritanopia_tier1_amber_and_dark_backdrop_colorblind_perks_resolve_and_killer_rejects() {
+    // 1. Tier-1 amber/yellow perk (`[148, 108, 36]` and `[120, 92, 40]`) under 100% Tritanopia
+    //    must NOT be misclassified as a red notification popup!
+    let atlas = image::load_from_memory(include_bytes!("../../assets/ui/teammate-perks.png")).unwrap().into_rgba8();
+    let art = image::imageops::crop_imm(&atlas, 0, 0, 96, 96).to_image(); // A Place For Us
+    let art_r = image::imageops::resize(&art, 44, 44, image::imageops::FilterType::Lanczos3);
+    for raw_bg in [[148u8, 108, 36], [120u8, 92, 40]] {
+        let side = 120u32;
+        let (cx, cy, half) = (60i32, 60i32, 26i32);
+        let mut canvas = vec![0u8; (side * side * 4) as usize];
+        for px in canvas.chunks_exact_mut(4) {
+            px.copy_from_slice(&[54, 52, 46, 255]);
+        }
+        let art_off = cx - 22;
+        for y in 0..side as i32 {
+            for x in 0..side as i32 {
+                let dx = (x - cx) as f32;
+                let dy = (y - cy) as f32;
+                let d = dx.abs() + dy.abs();
+                let off = ((y as u32 * side + x as u32) * 4) as usize;
+                if d <= 24.0 {
+                    let mut rgb = if d >= 21.0 { [24u8, 22, 24] } else { raw_bg };
+                    let (lx, ly) = (x - art_off, y - art_off);
+                    if lx >= 0 && ly >= 0 && lx < 44 && ly < 44 {
+                        let [ar, ag, ab, aa] = art_r.get_pixel(lx as u32, ly as u32).0;
+                        if aa > 0 {
+                            for c in 0..3 {
+                                let fg = (u16::from([ar, ag, ab][c]) * 8 / 5).min(255);
+                                rgb[c] = ((fg * u16::from(aa) + u16::from(rgb[c]) * (255 - u16::from(aa))) / 255) as u8;
+                            }
+                        }
+                    }
+                    canvas[off] = rgb[2];
+                    canvas[off + 1] = rgb[1];
+                    canvas[off + 2] = rgb[0];
+                    canvas[off + 3] = 255;
+                }
+            }
+        }
+        // Apply 100% Tritanopia transform
+        for px in canvas.chunks_exact_mut(4) {
+            let (bf, gf, rf) = (px[0] as f32, px[1] as f32, px[2] as f32);
+            px[2] = (0.95 * rf + 0.05 * gf).clamp(0.0, 255.0) as u8;
+            px[1] = (0.433 * gf + 0.567 * bf).clamp(0.0, 255.0) as u8;
+            px[0] = (0.475 * gf + 0.525 * bf).clamp(0.0, 255.0) as u8;
+        }
+        let frame = Frame::from_bgra(side, side, canvas);
+        assert!(
+            perk_diamond_score(&frame, cx, cy, half) > 0.0,
+            "Tier-1 amber {raw_bg:?} under 100% Tritanopia must pass perk_diamond_score"
+        );
+        assert!(
+            !slot_is_empty_or_red_notification(&frame, cx, cy, half, half),
+            "Tier-1 amber {raw_bg:?} under 100% Tritanopia must NOT be flagged as red notification"
+        );
+    }
+
+    // 2. Dark indoor map backdrop (`RGB = 22..28`) under Deuteranopia/Tritanopia must still detect
+    //    achromatic dark-framed perks (no failure from `corner_mean_v - border_mean_v < 8.0`).
+    let mut dark_pair = sample("pair02");
+    for px in dark_pair.bgra_mut().chunks_exact_mut(4) {
+        let (bf, gf, rf) = (px[0] as f32 * 0.72, px[1] as f32 * 0.72, px[2] as f32 * 0.72);
+        // Deuteranopia
+        px[2] = (0.625 * rf + 0.375 * gf).clamp(0.0, 255.0) as u8;
+        px[1] = (0.70 * rf + 0.30 * gf).clamp(0.0, 255.0) as u8;
+        px[0] = (0.30 * gf + 0.70 * bf).clamp(0.0, 255.0) as u8;
+    }
+    let res_dark_cb = analyze_tab_for_overlay(&dark_pair, 100);
+    let own_dark_cb = res_dark_cb.own_row.as_ref().map_or(0, |r| r.tiles.iter().flatten().count());
+    assert_eq!(
+        (res_dark_cb.read_perks, own_dark_cb),
+        (12, 4),
+        "dark indoor backdrop under Deuteranopia must still resolve all 16 perks (fail={:?})",
+        res_dark_cb.failure
+    );
+
+    // 3. Protanopia & Deuteranopia Killer scoreboards must specifically return `KillerBandRejected`
+    //    (not `NoScoreboardFit`) so TabWorker latches `perks_done` immediately!
+    let pair = sample("pair02");
+    let mut raw = vec![28u8; 1920 * 1080 * 4];
+    for &ry in &[255i32, 369, 483, 597] {
+        for y in (ry - 45)..(ry + 25) {
+            for x in 595..715 {
+                let off = (y as usize * 1920 + x as usize) * 4;
+                raw[off..off + 4].copy_from_slice(&[118, 84, 52, 255]);
+            }
+        }
+    }
+    for y in (710 - 45)..(710 + 25) {
+        for x in 595..715 {
+            let off = (y as usize * 1920 + x as usize) * 4;
+            raw[off..off + 4].copy_from_slice(&[22, 22, 155, 255]);
+        }
+    }
+    for dy in -26i32..26 {
+        for dx in -26i32..26 {
+            let (b, g, r) = pair.pixel_bgr((744 + dx) as u32, (255 + dy) as u32);
+            let off = ((710 + dy) as usize * 1920 + (744 + dx) as usize) * 4;
+            raw[off..off + 4].copy_from_slice(&[b, g, r, 255]);
+        }
+    }
+    for mode in ["Protanopia", "Deuteranopia", "Tritanopia"] {
+        let mut f = Frame::from_bgra(1920, 1080, raw.clone());
+        for px in f.bgra_mut().chunks_exact_mut(4) {
+            let (bf, gf, rf) = (px[0] as f32, px[1] as f32, px[2] as f32);
+            let (nr, ng, nb) = match mode {
+                "Tritanopia" => (0.95 * rf + 0.05 * gf, 0.433 * gf + 0.567 * bf, 0.475 * gf + 0.525 * bf),
+                "Deuteranopia" => (0.625 * rf + 0.375 * gf, 0.70 * rf + 0.30 * gf, 0.30 * gf + 0.70 * bf),
+                _ => (0.567 * rf + 0.433 * gf, 0.558 * rf + 0.442 * gf, 0.242 * gf + 0.758 * bf),
+            };
+            px[0] = nb.clamp(0.0, 255.0) as u8;
+            px[1] = ng.clamp(0.0, 255.0) as u8;
+            px[2] = nr.clamp(0.0, 255.0) as u8;
+        }
+        let res = analyze_tab_for_overlay(&f, 100);
+        assert!(
+            res.is_killer_scoreboard(),
+            "Killer scoreboard under {mode} must return KillerBandRejected, got {:?}",
+            res.failure
+        );
+    }
+}
+
+#[test]
+fn stretched_4x3_and_5x4_at_low_ui_scales_resolve_all_sixteen_perks() {
+    let img = image::load_from_memory(include_bytes!("../../tests/fixtures/teammate-perks/dec1-coal-tab.png"))
+        .unwrap()
+        .into_rgba8();
+    let mut base = image::RgbaImage::from_pixel(1920, 1080, image::Rgba([48, 48, 48, 255]));
+    image::imageops::replace(&mut base, &img, 583, 178);
+
+    for (label, src_w, src_h, ui_pct) in [
+        ("1440x1080@70%", 1440u32, 1080u32, 70i32),
+        ("1440x1080@75%", 1440, 1080, 75),
+        ("1440x1080@80%", 1440, 1080, 80),
+        ("1280x1024@75%", 1280, 1024, 75),
+        ("1280x1024@80%", 1280, 1024, 80),
+    ] {
+        let ui_s = ui_pct as f32 / 100.0;
+        let sw = (1920.0 * ui_s).round() as u32;
+        let sh = (1080.0 * ui_s).round() as u32;
+        let ui_scaled = image::imageops::resize(&base, sw, sh, image::imageops::FilterType::Triangle);
+        let mut ui_canvas = image::RgbaImage::from_pixel(1920, 1080, image::Rgba([38, 40, 46, 255]));
+        image::imageops::replace(&mut ui_canvas, &ui_scaled, ((1920 - sw as i32) / 2) as i64, ((1080 - sh as i32) / 2) as i64);
+
+        let ch = (src_w as f32 * 9.0 / 16.0).round() as u32;
+        let res_scaled = image::imageops::resize(&ui_canvas, src_w, ch, image::imageops::FilterType::Triangle);
+        let mut rendered = image::RgbaImage::from_pixel(src_w, src_h, image::Rgba([38, 40, 46, 255]));
+        image::imageops::replace(&mut rendered, &res_scaled, 0, ((src_h - ch) / 2) as i64);
+        let stretched = image::imageops::resize(&rendered, 1920, 1080, image::imageops::FilterType::Triangle);
+        let mut raw = stretched.into_raw();
+        for px in raw.chunks_exact_mut(4) { px.swap(0, 2); }
+        let frame = Frame::from_bgra(1920, 1080, raw);
+
+        // Test BOTH with configured ui_scale_pct=ui_pct AND default ui_scale_pct=100!
+        for cfg_pct in [ui_pct, 100] {
+            let res = analyze_tab_for_overlay(&frame, cfg_pct);
+            let own_n = res.own_row.as_ref().map_or(0, |r| r.tiles.iter().flatten().count());
+            assert_eq!(
+                (res.read_perks, own_n),
+                (12, 4),
+                "stretched {label} (cfg={cfg_pct}%) must resolve all 16 perks (scale={:?}, fail={:?})",
+                res.fitted_scale,
+                res.failure
+            );
+        }
+    }
+}
+
+#[test]
+fn symmetric_tab_names_stale_own_row_and_swf_mutual_uniqueness() {
+    let frame = sample("pair02");
+    let full = analyze_tab_for_overlay(&frame, 100);
+
+    // 1. `same_tab_player` must match symmetrically whether the shorter or longer OCR name is `a` or `b`!
+    let mut short_name = full.rows[0].clone();
+    short_name.tab_names = vec!["miranorth".into()];
+    let mut long_name = full.rows[0].clone();
+    long_name.tab_names = vec!["siennashawmiranorth".into()];
+    assert!(
+        same_tab_player(&long_name, &short_name),
+        "long -> short tab_names must match"
+    );
+    assert!(
+        same_tab_player(&short_name, &long_name),
+        "short -> long tab_names must ALSO match symmetrically!"
+    );
+
+    // 2. Transitioning from 3 rows + `own_row` (4/4) to a 4-row fallback where 1 row is missing a perk
+    //    must clear stale `self.own_row` so `has_complete_own_perks()` doesn't falsely stay true!
+    let mut tp = TeammatePerksState::new();
+    tp.update_hud_portraits(&frame, 100, [false; 4]);
+    let mut first = full.clone();
+    first.rows[0].tiles[0] = None;
+    first.read_perks = 11;
+    tp.apply_tab_analysis(first);
+    assert!(tp.has_complete_own_perks());
+
+    let mut four_row = full.clone();
+    let mut own = four_row.own_row.take().unwrap();
+    own.tiles[0] = None; // own row in 4-row fallback only has 3/4 perks
+    four_row.rows.insert(0, own);
+    four_row.read_perks = 15; // 12 teammate perks (upgrades 11 -> 12!) + 3 own perks
+    tp.apply_tab_analysis(four_row);
+    assert!(
+        tp.own_row.is_none(),
+        "stale own_row must be cleared when pending_rows transitions to 4-row fallback"
+    );
+    assert!(
+        !tp.has_complete_own_perks(),
+        "4-row fallback with a 3/4 row must not report complete own perks via stale own_row"
+    );
+
+    // 3. `apply_swf_perks` partial-subset merge must require MUTUAL uniqueness (must NOT greedily
+    //    bind the first of two duplicate-portrait incoming rows onto a single compatible existing row!).
+    let mut tp_swf = TeammatePerksState::new();
+    let mut base = full.clone();
+    // Make rows 0 and 1 share identical portraits AND share 3 perks (`tiles[0..3]`), differing only on `tiles[3]`!
+    let shared_portrait = base.rows[0].portrait.clone();
+    base.rows[1].portrait = shared_portrait.clone();
+    base.rows[1].tiles[0] = base.rows[0].tiles[0].clone();
+    base.rows[1].tiles[1] = base.rows[0].tiles[1].clone();
+    base.rows[1].tiles[2] = base.rows[0].tiles[2].clone();
+    // Local state only has 1 of those two rows so far, missing `tiles[3]` (so BOTH incoming rows match it!)
+    let mut partial_existing = base.rows[0].clone();
+    partial_existing.tiles[3] = None;
+    partial_existing.bound_slot = Some(2);
+    tp_swf.pending_rows = vec![partial_existing, base.rows[2].clone()];
+
+    // Incoming SWF wire has BOTH duplicate-portrait rows (with different `tiles[3]`), where row 0 is NOT slot 2!
+    let mut peer = TeammatePerksState::new();
+    peer.pending_rows = vec![base.rows[1].clone(), base.rows[0].clone(), base.rows[2].clone()];
+    peer.own_row = base.own_row.clone();
+    let (_, wire) = peer.export_swf_perks().unwrap();
+    let _ = tp_swf.apply_swf_perks(&wire, "Peer");
+    assert!(
+        tp_swf.pending_rows[0].bound_slot.is_none(),
+        "ambiguous partial-subset merge must NOT greedily assign bound_slot=Some(2) to the first matching duplicate row!"
+    );
+}
+
+#[test]
+fn xl_2x2_cluster_on_16x10_vertical_stretch_stays_clear_of_portraits_and_aligned() {
+    let mut tp = TeammatePerksState::new();
+    tp.toggle_demo();
+    let cfg = Config {
+        tp_enabled: true,
+        tp_layout_mode: 1,
+        tp_size_mode: 2,
+        tp_position_mode: 0,
+        ..Config::default()
+    };
+    let (vx, vy, _, _) = crate::capture::virtual_screen_bounds();
+    for (label, phys_w, phys_h, log_w, log_h) in [
+        ("16:10-vstretch-1920x1200", 1920, 1200, 1920, 1080),
+        ("4:3-hsquish-1440x1080", 1440, 1080, 1920, 1080),
+        ("720p-unstretched", 1280, 720, 1280, 720),
+    ] {
+        let vp = crate::capture::GameViewport {
+            phys: crate::capture::WindowRect { hwnd: 0, pid: 0, x: vx, y: vy, width: phys_w, height: phys_h },
+            logical_w: log_w,
+            logical_h: log_h,
+        };
+        for hud_scale in [65, 70, 85, 100, 115] {
+            let layout = render::teammate_perks_layout_vp(&cfg, &tp, Some(vp), hud_scale, true, false)
+                .expect("layout must exist");
+            let sx = phys_w as f32 / log_w as f32;
+            let sy = phys_h as f32 / log_h as f32;
+            let res_k = crate::cv_util::ui_ref_scale(log_w as f32, log_h as f32);
+            let hud_s = (hud_scale as f32 / 100.0).clamp(0.65, 1.15);
+            let kx = res_k * hud_s * sx;
+            let k = res_k * hud_s * sy;
+            let portrait_clear_right = ((HUD_PORTRAIT_X - 28.0) * kx).floor() as i32 - 2;
+            let rel_x = layout.x - vx;
+            let tp_right = rel_x + layout.width as i32;
+            assert!(
+                rel_x >= 0 && tp_right <= portrait_clear_right,
+                "{label} @ {hud_scale}%: XL 2x2 [x={rel_x}..{tp_right}] overlaps portrait_clear_right={portrait_clear_right}"
+            );
+            assert!(
+                (layout.pitch - 88.5 * k).abs() < 0.01,
+                "{label} @ {hud_scale}%: pitch {} must stay aligned to HUD portrait pitch {}",
+                layout.pitch,
+                88.5 * k
+            );
+            assert!(2.0 * layout.step_y > layout.diamond, "{label} @ {hud_scale}%: top/bottom overlap");
+            assert!(layout.pitch - 2.0 * layout.step_y > layout.diamond, "{label} @ {hud_scale}%: inter-row overlap");
+            assert!(2.0 * layout.step_x > layout.diamond, "{label} @ {hud_scale}%: left/right overlap");
+            assert!(layout.step_x + layout.step_y > layout.diamond, "{label} @ {hud_scale}%: diagonal overlap");
+        }
+    }
+}
+
+#[test]
+fn per_slot_monotonic_preservation_and_own_row_upgrade_on_early_return() {
+    let frame = sample("pair02");
+    let full = analyze_tab_for_overlay(&frame, 100);
+    assert_eq!(full.rows.len(), 3);
+    assert!(full.own_row.is_some());
+
+    // 1. Per-slot merge when total perks stay equal (Slot 1: 4 -> 3, Slot 2: 3 -> 4)
+    //    and `previous_tab_player` misses Slot 1's row (e.g. 3 -> 4 row switch with duplicate portrait).
+    let mut tp = TeammatePerksState::new();
+    tp.update_hud_portraits(&frame, 100, [false; 4]);
+    let mut initial = full.clone();
+    // In pair02: rows[0] -> slot 2, rows[1] -> slot 3, rows[2] -> slot 1
+    initial.rows[0].tiles[0] = None; // slot 2 starts with 3/4 perks
+    initial.read_perks = 11;
+    tp.apply_tab_analysis(initial);
+    assert_eq!(tp.slots[1].as_ref().unwrap().tiles.iter().flatten().count(), 4);
+    assert_eq!(tp.slots[2].as_ref().unwrap().tiles.iter().flatten().count(), 3);
+    assert_eq!(tp.slots[3].as_ref().unwrap().tiles.iter().flatten().count(), 4);
+    let slot1_perk0_id = tp.slots[1].as_ref().unwrap().tiles[0].as_ref().unwrap().catalog_id;
+
+    // Follow-up read drops perk 0 on Slot 1 (rows[2]) while upgrading perk 0 on Slot 2 (rows[0]).
+    // Make `dup_own` share BOTH portrait AND the remaining 3 perks with `rows[2]` so
+    // `previous_tab_player` genuinely returns None for `rows[2]` (two candidates match!).
+    let mut followup = full.clone();
+    followup.rows[2].tiles[0] = None; // Slot 1 drops 4 -> 3
+    followup.rows[2].portrait_ambiguous = true;
+    let mut dup_own = followup.own_row.take().unwrap();
+    dup_own.portrait = followup.rows[2].portrait.clone();
+    dup_own.tiles = followup.rows[2].tiles.clone();
+    dup_own.portrait_ambiguous = true;
+    dup_own.name_slot = Some(0);
+    followup.rows[2].name_slot = Some(1); // still binds to Slot 1 during assign_pending_rows
+    followup.rows.insert(0, dup_own);
+    followup.read_perks = 14;
+    tp.apply_tab_analysis(followup);
+    assert_eq!(
+        tp.slots[1].as_ref().unwrap().tiles[0].as_ref().and_then(|t| t.catalog_id),
+        slot1_perk0_id,
+        "compatible Slot 1 must NOT lose its confirmed 4th perk when total perks stayed equal"
+    );
+    assert_eq!(
+        tp.slots[2].as_ref().unwrap().tiles.iter().flatten().count(),
+        4,
+        "Slot 2 must simultaneously keep its newly gained 4th perk"
+    );
+    assert_eq!(tp.hud_summary().0, 12, "per-slot monotonic merge must yield 12/12 perks");
+    let bound_row1 = tp.pending_rows.iter().find(|r| r.bound_slot == Some(1)).unwrap();
+    assert_eq!(
+        bound_row1.tiles[0].as_ref().and_then(|t| t.catalog_id),
+        slot1_perk0_id,
+        "merged tile must also be preserved inside pending_rows"
+    );
+
+    // 2. Incompatible slot drop without `confirmed_remap` (Slot 1 drops 4 -> 3 with conflicting perk IDs
+    //    while Slot 2 gains 3 -> 4 so total stays 11 == 11) must roll back instead of losing Slot 1's perk!
+    let mut tp_incompat = TeammatePerksState::new();
+    tp_incompat.update_hud_portraits(&frame, 100, [false; 4]);
+    let mut init2 = full.clone();
+    init2.rows[0].tiles[0] = None; // Slot 2 starts at 3/4
+    init2.read_perks = 11;
+    tp_incompat.apply_tab_analysis(init2);
+    let orig_slot1_ids: Vec<_> = tp_incompat.slots[1].as_ref().unwrap().tiles.iter()
+        .map(|t| t.as_ref().and_then(|x| x.catalog_id)).collect();
+    let mut bad_followup = full.clone();
+    // Corrupt Slot 1's row (rows[2]) with a conflicting perk ID at tiles[1] and drop tiles[0]
+    bad_followup.rows[2].tiles[0] = None;
+    bad_followup.rows[2].tiles[1] = bad_followup.rows[0].tiles[1].clone();
+    bad_followup.rows[2].portrait = None;
+    bad_followup.rows[2].name_slot = Some(1);
+    bad_followup.read_perks = 11; // total stays 11 == 11!
+    let bad_sum = tp_incompat.apply_tab_analysis(bad_followup);
+    assert!(!bad_sum.changed, "incompatible per-slot perk drop without confirmed_remap must roll back");
+    let after_slot1_ids: Vec<_> = tp_incompat.slots[1].as_ref().unwrap().tiles.iter()
+        .map(|t| t.as_ref().and_then(|x| x.catalog_id)).collect();
+    assert_eq!(after_slot1_ids, orig_slot1_ids, "Slot 1 must keep all 4 original perks on rollback");
+
+    // 3. Early-return (`new_total_tiles < prev_assigned_perks`) must still merge `own_row` upgrades
+    //    (e.g. 3/4 -> 4/4 for SWF sync) and bump `swf_revision()`, while rejecting wrong-portrait `own_row`!
+    let mut tp_own = TeammatePerksState::new();
+    tp_own.update_hud_portraits(&frame, 100, [false; 4]);
+    let mut first_own = full.clone();
+    first_own.own_row.as_mut().unwrap().tiles[0] = None; // own_row starts at 3/4
+    tp_own.apply_tab_analysis(first_own);
+    assert!(tp_own.has_all_twelve_perks());
+    assert!(!tp_own.has_complete_own_perks());
+    let rev_before = tp_own.swf_revision();
+
+    // First send a weak follow-up whose `own_row` has a DIFFERENT survivor portrait -> must NOT corrupt own_row!
+    let mut bogus_own = full.clone();
+    for r in &mut bogus_own.rows {
+        r.tiles[1..].fill(None);
+        r.portrait = None;
+    }
+    bogus_own.read_perks = 3;
+    bogus_own.own_row.as_mut().unwrap().portrait = full.rows[0].portrait.clone();
+    tp_own.apply_tab_analysis(bogus_own);
+    assert!(!tp_own.has_complete_own_perks(), "mismatched-portrait own_row on early return must be ignored");
+    assert_eq!(tp_own.swf_revision(), rev_before);
+
+    // Now send a weak follow-up (`new_total_tiles = 3 < 12`) whose `own_row` IS the true local player with 4/4!
+    let mut weak_with_good_own = full.clone();
+    for r in &mut weak_with_good_own.rows {
+        r.tiles[1..].fill(None);
+        r.portrait = None;
+    }
+    weak_with_good_own.read_perks = 3;
+    let sum_early = tp_own.apply_tab_analysis(weak_with_good_own);
+    assert!(!sum_early.changed, "teammate overlay slots did not change");
+    assert!(
+        tp_own.has_complete_own_perks(),
+        "own_row must upgrade from 3/4 -> 4/4 even when teammate rows take the early return"
+    );
+    assert_ne!(
+        tp_own.swf_revision(),
+        rev_before,
+        "upgrading own_row on early return must bump swf_revision for SWF re-export"
+    );
+    assert_eq!(tp_own.hud_summary().0, 12, "all 12 teammate perks must stay intact");
+}
+
+#[test]
+fn perk_diamond_score_excludes_top_left_white_silhouette_without_false_positives() {
+    // Build a synthetic perk at both 1080p (half=26) and tiny 70%@720p (half=12, min_step=2)
+    // with bright white survivor silhouette over top-left AND white snow over both upper corners!
+    let atlas = image::load_from_memory(include_bytes!("../../assets/ui/teammate-perks.png"))
+        .unwrap()
+        .into_rgba8();
+    let art = image::imageops::crop_imm(&atlas, 0, 0, 96, 96).to_image();
+    let make_perk = |half: i32, white_top_left_border: bool, snow_upper_corners: bool| -> Frame {
+        let side = (half * 4).max(64) as u32;
+        let cx = side as i32 / 2;
+        let cy = side as i32 / 2;
+        let mut canvas = vec![0u8; (side * side * 4) as usize];
+        for px in canvas.chunks_exact_mut(4) {
+            px.copy_from_slice(&[54, 52, 46, 255]);
+        }
+        let art_sz = ((half as f32 * 1.65).round() as u32).max(16);
+        let art_r = image::imageops::resize(&art, art_sz, art_sz, image::imageops::FilterType::Lanczos3);
+        let art_off = cx - (art_sz as i32 / 2);
+        let rad = half as f32 * 0.92;
+        let inner_rad = half as f32 * 0.78;
+        for y in 0..side as i32 {
+            for x in 0..side as i32 {
+                let dx = (x - cx) as f32;
+                let dy = (y - cy) as f32;
+                let nd = (dx.abs() + dy.abs()) / half as f32;
+                let off = ((y as u32 * side + x as u32) * 4) as usize;
+                if dx.abs() + dy.abs() <= rad {
+                    let mut rgb = if dx.abs() + dy.abs() >= inner_rad { [24u8, 22, 24] } else { [88u8, 48, 118] };
+                    let (lx, ly) = (x - art_off, y - art_off);
+                    if lx >= 0 && ly >= 0 && lx < art_sz as i32 && ly < art_sz as i32 {
+                        let [ar, ag, ab, aa] = art_r.get_pixel(lx as u32, ly as u32).0;
+                        if aa > 0 {
+                            for c in 0..3 {
+                                let fg = (u16::from([ar, ag, ab][c]) * 8 / 5).min(255);
+                                rgb[c] = ((fg * u16::from(aa) + u16::from(rgb[c]) * (255 - u16::from(aa))) / 255) as u8;
+                            }
+                        }
+                    }
+                    canvas[off] = rgb[2];
+                    canvas[off + 1] = rgb[1];
+                    canvas[off + 2] = rgb[0];
+                    canvas[off + 3] = 255;
+                }
+                // Paint bright white survivor silhouette on top-left corner + grazing top-left border
+                if white_top_left_border && dx < 0.0 && dy < 0.0 && nd >= 0.80 {
+                    canvas[off..off + 4].copy_from_slice(&[230, 230, 230, 255]);
+                }
+                // Paint bright white snow across BOTH upper corner quadrants
+                if snow_upper_corners && dy < 0.0 && nd >= 1.02 {
+                    canvas[off..off + 4].copy_from_slice(&[225, 225, 225, 255]);
+                }
+            }
+        }
+        Frame::from_bgra(side, side, canvas)
+    };
+
+    // 1. Slot 0 with realistic translucent bright snow/gold backdrop (border V=92, bottom corners V=150)
+    //    plus white survivor silhouette over top-left (`dx < 0 && dy < 0 && nd >= 0.80`):
+    //    without top-left white exclusion, border_mean_v=(230+92+92+92)/4=126.5 > 118 breaks
+    //    `has_dark_frame` and corner_mean_v=(230+150+150)/3=176.7 > 148 falsely rejects slot 0!
+    let mut f_1080 = make_perk(26, true, true);
+    for y in 0..f_1080.height as i32 {
+        for x in 0..f_1080.width as i32 {
+            let dx = (x - 52) as f32;
+            let dy = (y - 52) as f32;
+            let nd = (dx.abs() + dy.abs()) / 26.0;
+            let off = ((y as u32 * f_1080.width + x as u32) * 4) as usize;
+            if (0.80..=0.91).contains(&nd) && !(dx < 0.0 && dy < 0.0) {
+                f_1080.bgra_mut()[off..off + 4].copy_from_slice(&[92, 92, 92, 255]);
+            } else if dy >= 0.0 && nd >= 1.02 {
+                f_1080.bgra_mut()[off..off + 4].copy_from_slice(&[150, 150, 150, 255]);
+            }
+        }
+    }
+    assert!(
+        perk_diamond_score_aniso(&f_1080, 52, 52, 26, 26, 1) > 0.0,
+        "perk with top-left white silhouette + translucent snow backdrop must pass perk_diamond_score_aniso"
+    );
+
+    // 2. Tiny UI scale (70% @ 720p, half=10..12, min_step=2) with snow covering BOTH upper corners:
+    //    must NOT drop corner_cnt < 10 and reject a valid perk!
+    let f_tiny = make_perk(10, false, true);
+    assert!(
+        perk_diamond_score_aniso(&f_tiny, 32, 32, 10, 10, 2) > 0.0,
+        "tiny 70%@720p perk with bright snow on both upper quadrants must not fail corner_cnt < 10"
+    );
+
+    // 3. False-positive guards: bright/white non-perk regions must NEVER pass!
+    let make_split = |top_bgra: [u8; 4], bot_bgra: [u8; 4]| -> Frame {
+        let mut raw = vec![0u8; 104 * 104 * 4];
+        for y in 0..104usize {
+            let px = if y < 52 { top_bgra } else { bot_bgra };
+            for x in 0..104usize {
+                let off = (y * 104 + x) * 4;
+                raw[off..off + 4].copy_from_slice(&px);
+            }
+        }
+        Frame::from_bgra(104, 104, raw)
+    };
+    let solid_white = make_split([235, 235, 235, 255], [235, 235, 235, 255]);
+    let white_over_dark = make_split([230, 230, 230, 255], [40, 40, 40, 255]);
+    let white_over_purple = make_split([230, 230, 230, 255], [130, 48, 110, 255]);
+    assert_eq!(perk_diamond_score(&solid_white, 52, 52, 26), 0.0, "solid white must be rejected");
+    assert_eq!(perk_diamond_score(&white_over_dark, 52, 52, 26), 0.0, "white-over-dark edge must be rejected");
+    assert_eq!(perk_diamond_score(&white_over_purple, 52, 52, 26), 0.0, "white-over-purple edge must be rejected");
+}
+
+#[test]
+fn resolve_strict_recovers_decisive_bypassed_and_diagonal_shifted_perks_with_zero_fp() {
+    // 1. Construct a real degraded perk tile whose match scores in 0.73..0.779 with
+    //    `margin >= 0.14 && agreeing_scales >= 2 && accepted()`: `resolve_strict` must accept it!
+    let pair = sample("pair02");
+    let base_tile = capture_diamond_tile(&pair, 744, 368, 26).unwrap();
+    let expected_id = crate::perk_artwork::resolve(&base_tile).unwrap().catalog_id.unwrap();
+    let mut mid_band_tile: Option<CapturedTile> = None;
+    for alpha in (15..=90).step_by(3) {
+        let mut noisy = base_tile.clone();
+        for (i, px) in noisy.rgba.chunks_exact_mut(4).enumerate() {
+            let x = (i as u32) % noisy.width;
+            let y = (i as u32) / noisy.width;
+            let noise = if ((x * 7 + y * 13) % 5) == 0 { 195u32 } else { 55u32 };
+            for c in 0..3 {
+                px[c] = ((u32::from(px[c]) * alpha + noise * (100 - alpha)) / 100) as u8;
+            }
+        }
+        if let Some((id, score, margin, agreeing, accepted)) = crate::perk_artwork::match_full_details(&noisy) {
+            if id == expected_id && accepted && (0.73..0.779).contains(&score) && margin >= 0.14 && agreeing >= 2 {
+                mid_band_tile = Some(noisy);
+                break;
+            }
+        }
+    }
+    let mid_tile = mid_band_tile.expect("expected to construct a degraded real perk tile in 0.73..0.779 with margin >= 0.14 & agreeing >= 2");
+    let strict_hit = crate::perk_artwork::resolve_strict(&mid_tile);
+    assert_eq!(
+        strict_hit.as_ref().and_then(|t| t.catalog_id),
+        Some(expected_id),
+        "resolve_strict must recover decisive perk scoring 0.73..0.779 ({:?})",
+        crate::perk_artwork::match_full_details(&mid_tile)
+    );
+
+    // 2. Diagonal-shifted locked-grid fallback: on a 1920x1080 scoreboard, bypass `perk_diamond_score`
+    //    on one slot (row 1, slot 0 = bottom perk at (744, 368)) by washing its outer border/corners,
+    //    and shift its inner diamond diagonally by (+1, +1) with mild contrast noise so center +
+    //    cardinal ±1px miss `resolve_strict` while diagonal (+1, +1) resolves cleanly inside
+    //    `analyze_tab_for_overlay`!
+    let mut orig_patch = vec![[0u8; 4]; 53 * 53];
+    for dy in -26i32..=26 {
+        for dx in -26i32..=26 {
+            let (b, g, r) = pair.pixel_bgr((744 + dx) as u32, (368 + dy) as u32);
+            orig_patch[((dy + 26) * 53 + (dx + 26)) as usize] = [b, g, r, 255];
+        }
+    }
+    let mut diag_only_frame: Option<Frame> = None;
+    'search_diag: for shift in [1i32, 2] {
+        for alpha in (28u32..=100).step_by(3) {
+            let mut cand_frame = pair.clone();
+            for dy in -26i32..=26 {
+                for dx in -26i32..=26 {
+                    let sdx = dx - shift;
+                    let sdy = dy - shift;
+                    let nd_shifted = (sdx.abs() + sdy.abs()) as f32 / 26.0;
+                    let off = (((368 + dy) as usize) * 1920 + (744 + dx) as usize) * 4;
+                    if nd_shifted <= 0.78 && (-26..=26).contains(&sdx) && (-26..=26).contains(&sdy) {
+                        let src = orig_patch[((sdy + 26) * 53 + (sdx + 26)) as usize];
+                        let noise = if (((dx + 26) * 7 + (dy + 26) * 13) % 5) == 0 { 195u32 } else { 55u32 };
+                        cand_frame.bgra_mut()[off] = ((u32::from(src[0]) * alpha + noise * (100 - alpha)) / 100) as u8;
+                        cand_frame.bgra_mut()[off + 1] = ((u32::from(src[1]) * alpha + noise * (100 - alpha)) / 100) as u8;
+                        cand_frame.bgra_mut()[off + 2] = ((u32::from(src[2]) * alpha + noise * (100 - alpha)) / 100) as u8;
+                        cand_frame.bgra_mut()[off + 3] = 255;
+                    } else {
+                        cand_frame.bgra_mut()[off..off + 4].copy_from_slice(&[195, 195, 195, 255]);
+                    }
+                }
+            }
+            if perk_diamond_score(&cand_frame, 744, 368, 26) > 0.0
+                || slot_is_empty_or_red_notification(&cand_frame, 744, 368, 26, 26)
+            {
+                continue;
+            }
+            let center_miss = capture_diamond_tile(&cand_frame, 744, 368, 26)
+                .and_then(|t| crate::perk_artwork::resolve_strict(&t))
+                .is_none();
+            let card_miss = [(0, -1), (0, 1), (-1, 0), (1, 0)].into_iter().all(|(dx, dy)| {
+                capture_diamond_tile(&cand_frame, 744 + dx, 368 + dy, 26)
+                    .and_then(|t| crate::perk_artwork::resolve_strict(&t))
+                    .is_none()
+            });
+            let diag_hit = capture_diamond_tile(&cand_frame, 745, 369, 26)
+                .and_then(|t| crate::perk_artwork::resolve_strict(&t))
+                .is_some_and(|t| t.catalog_id == Some(expected_id));
+            if center_miss && card_miss && diag_hit {
+                diag_only_frame = Some(cand_frame);
+                break 'search_diag;
+            }
+        }
+    }
+    let shifted_frame = diag_only_frame.expect("expected a diagonal-only shifted bypassed perk frame");
+    let diag_res = analyze_tab_for_overlay(&shifted_frame, 100);
+    assert_eq!(
+        diag_res.read_perks, 12,
+        "locked-grid diagonal fallback must recover diagonally shifted bypassed perk"
+    );
+    assert_eq!(
+        diag_res.rows[0].tiles[0].as_ref().and_then(|t| t.catalog_id),
+        Some(expected_id),
+        "recovered diagonally shifted perk must match exact catalog_id"
+    );
+
+    // 3. Zero false positives on `wreckers-text.png` and `terrifier-invalid-perk.png` directly through `resolve_strict`!
+    let text_img = image::load_from_memory(include_bytes!("../../tests/fixtures/teammate-perks/wreckers-text.png"))
+        .unwrap()
+        .into_rgba8();
+    let (tw, th) = text_img.dimensions();
+    let mut tbgra = text_img.into_raw();
+    for p in tbgra.chunks_exact_mut(4) { p.swap(0, 2); }
+    let tframe = Frame::from_bgra(tw, th, tbgra);
+    for (x, y) in [(39, 20), (17, 42)] {
+        let tile = capture_diamond_tile(&tframe, x, y, 17).unwrap();
+        assert!(
+            crate::perk_artwork::resolve_strict(&tile).is_none(),
+            "resolve_strict must reject wreckers-text fragment at ({x},{y}): {:?}",
+            crate::perk_artwork::match_full_details(&tile)
+        );
+    }
+    let notif_img = image::load_from_memory(include_bytes!("../../tests/fixtures/teammate-perks/terrifier-invalid-perk.png"))
+        .unwrap()
+        .into_rgba8();
+    let (nw, nh) = notif_img.dimensions();
+    let mut nbgra = notif_img.into_raw();
+    for p in nbgra.chunks_exact_mut(4) { p.swap(0, 2); }
+    let nframe = Frame::from_bgra(nw, nh, nbgra);
+    let ntile = capture_diamond_tile(&nframe, (nw / 2) as i32, (nh / 2) as i32, 18).unwrap();
+    assert!(
+        crate::perk_artwork::resolve_strict(&ntile).is_none(),
+        "resolve_strict must reject terrifier-invalid-perk notification: {:?}",
+        crate::perk_artwork::match_full_details(&ntile)
+    );
+}
+
+#[test]
+fn recenter_includes_grid_center_on_odd_search_r_and_scales_on_4k() {
+    // 1. Odd search_r == 3 (1080p @ 100% UI): true diamond at (0, 0) with a decoy diamond
+    //    at (-3, -3) that beats (±1, ±1) in coarse search, while (0, 0) decisively beats (-3, -3).
+    let side = 120u32;
+    let cx = 60i32;
+    let cy = 60i32;
+    let half = 26i32;
+    let mut bgra = vec![0u8; (side * side * 4) as usize];
+    for y in 0..side as i32 {
+        for x in 0..side as i32 {
+            // Match exact pixel-center convention `(x + 0.5 - cx)` used by `perk_center_symmetry_score_aniso`.
+            // Use saturated purple background (`S > 52`) so the white-tick filter never biases `q == 1`.
+            let dc = ((x as f32 + 0.5 - cx as f32).abs() + (y as f32 + 0.5 - cy as f32).abs()).round() as i32;
+            let dd = ((x as f32 + 0.5 - (cx - 3) as f32).abs() + (y as f32 + 0.5 - (cy - 3) as f32).abs()).round() as i32;
+            let px: [u8; 4] = if (21..=23).contains(&dc) {
+                [0, 0, 0, 255] // crisp 3px true border centered at (0, 0)
+            } else if (21..=23).contains(&dd) {
+                [18, 18, 18, 255] // slightly softer decoy border centered at (-3, -3)
+            } else {
+                [140, 80, 160, 255] // saturated purple interior/exterior (BGR)
+            };
+            let off = ((y as u32 * side + x as u32) * 4) as usize;
+            bgra[off..off + 4].copy_from_slice(&px);
+        }
+    }
+    let frame = Frame::from_bgra(side, side, bgra);
+    let score_at = |dx: i32, dy: i32| {
+        perk_center_symmetry_score_aniso(&frame, cx + dx, cy + dy, half, half)
+            - 2.5 * (dx.abs() + dy.abs()) as f32
+    };
+    let s0 = score_at(0, 0);
+    let sd = score_at(-3, -3);
+    let max_pm1 = [(-1, -1), (-1, 1), (1, -1), (1, 1)]
+        .into_iter()
+        .map(|(dx, dy)| score_at(dx, dy))
+        .fold(f32::NEG_INFINITY, f32::max);
+    let best_other = (-3i32..=3)
+        .flat_map(|dy| (-3i32..=3).map(move |dx| (dx, dy)))
+        .filter(|&(dx, dy)| dx != 0 || dy != 0)
+        .map(|(dx, dy)| score_at(dx, dy))
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        s0 > best_other && sd > max_pm1,
+        "test setup invariant failed: s(0,0)={s0:.1}, best_other={best_other:.1}, s(-3,-3)={sd:.1}, max(±1,±1)={max_pm1:.1}"
+    );
+    let peak = scoreboard::recenter_perk_slot(&frame, cx, cy, half, half, 3, 1.0);
+    assert_eq!(
+        peak,
+        (0, 0),
+        "coarse-to-fine recentering on odd search_r=3 must evaluate (0, 0) instead of drifting to {peak:?}"
+    );
+
+    // 2. search_r stays tight at 1080p and scales proportionally at 1440p / 4K (not hard-clamped at 4).
+    assert_eq!(scoreboard::recenter_search_radius(26, 26, 1.0), 3);
+    assert_eq!(scoreboard::recenter_search_radius(35, 35, 1440.0 / 1080.0), 4);
+    let r_4k = scoreboard::recenter_search_radius(52, 52, 2.0);
+    assert!(r_4k >= 5, "4K search_r must scale beyond 4px (got {r_4k})");
+
+    // 3. Verify a 4K diamond offset by (+5, 0) recenters accurately to (+5, 0).
+    let side4 = 220u32;
+    let c4 = 110i32;
+    let half4 = 52i32;
+    let mut bgra4 = vec![0u8; (side4 * side4 * 4) as usize];
+    for y in 0..side4 as i32 {
+        for x in 0..side4 as i32 {
+            let d = ((x as f32 + 0.5 - (c4 + 5) as f32).abs() + (y as f32 + 0.5 - c4 as f32).abs()) / half4 as f32;
+            let v: u8 = if (0.80..=0.91).contains(&d) {
+                10
+            } else if d <= 0.78 {
+                195
+            } else {
+                135
+            };
+            let off = ((y as u32 * side4 + x as u32) * 4) as usize;
+            bgra4[off..off + 4].copy_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let f4k = Frame::from_bgra(side4, side4, bgra4);
+    let peak4 = scoreboard::recenter_perk_slot(&f4k, c4, c4, half4, half4, r_4k, 2.0);
+    assert_eq!(peak4, (5, 0), "4K recentering must reach +5px offset (got {peak4:?})");
+}
+
+#[test]
+fn flat_white_over_purple_offset_split_never_false_positives_in_perk_diamond_score() {
+    // Regression: a flat horizontal white-over-purple or white-over-dark boundary (NO dark diamond
+    // border groove!) shifted slightly above center leaves >= 25% of upper border pixels non-white,
+    // so trusting upper white exclusion without verifying a dark diamond border groove caused a
+    // false positive!
+    for split_dy in [-16i32, -12, -8, -4, 0, 4] {
+        for bottom_bgra in [
+            [115u8, 42, 96, 255],
+            [130, 48, 110, 255],
+            [90, 30, 75, 255],
+            [40, 40, 40, 255],
+        ] {
+            let mut raw = vec![0u8; 104 * 104 * 4];
+            let split_y = 52 + split_dy;
+            for y in 0..104i32 {
+                let px = if y < split_y { [230, 230, 230, 255] } else { bottom_bgra };
+                for x in 0..104i32 {
+                    let off = ((y * 104 + x) * 4) as usize;
+                    raw[off..off + 4].copy_from_slice(&px);
+                }
+            }
+            let frame = Frame::from_bgra(104, 104, raw);
+            let sc = perk_diamond_score(&frame, 52, 52, 26);
+            assert_eq!(
+                sc, 0.0,
+                "flat white-over-color split at dy={split_dy} ({bottom_bgra:?}) must NOT false-positive (got {sc})"
+            );
+        }
+    }
+}
+
+#[test]
+fn bypassed_4k_perk_shifted_past_step_recovers_via_recentered_peak_in_resolve_strict() {
+    // 1. Direct locked-grid `resolve_row_tiles_in_frame` contract: when `perk_diamond_score_aniso`
+    //    bypassed a slot (`tiles[0] == None`) and the nominal grid center + ±step cardinal/diagonal
+    //    probes are too far off to resolve (or hit empty slate), probing the preserved recentered
+    //    peak `(slot.best_x, slot.best_y)` with `resolve_strict` must recover the perk without
+    //    false-positiving on empty slots.
+    let pair = sample("pair02");
+    let base_tile = capture_diamond_tile(&pair, 744, 368, 26).unwrap();
+    let expected_id = crate::perk_artwork::resolve(&base_tile).unwrap().catalog_id.unwrap();
+    let mut tiles: [Option<CapturedTile>; 4] = [None, None, None, None];
+    let slots = [
+        scoreboard::SlotCenter {
+            grid_x: 744 - 12, // off-center enough that grid + ±1px shifts miss resolve_strict
+            grid_y: 368,
+            best_x: 744,      // preserved recentered peak
+            best_y: 368,
+        },
+        // Empty dark canvas slot: must remain None even with best != grid!
+        scoreboard::SlotCenter {
+            grid_x: 100,
+            grid_y: 100,
+            best_x: 103,
+            best_y: 103,
+        },
+        scoreboard::SlotCenter { grid_x: 100, grid_y: 200, best_x: 100, best_y: 200 },
+        scoreboard::SlotCenter { grid_x: 100, grid_y: 300, best_x: 100, best_y: 300 },
+    ];
+    for (dx, dy) in [(0, 0), (0, -1), (0, 1), (-1, 0), (1, 0), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
+        assert!(
+            capture_diamond_tile(&pair, slots[0].grid_x + dx, slots[0].grid_y + dy, 26)
+                .and_then(|t| crate::perk_artwork::resolve_strict(&t))
+                .is_none(),
+            "setup invariant: grid + ±1px must not resolve on its own"
+        );
+    }
+    scoreboard::resolve_row_tiles_in_frame(&pair, &mut tiles, &slots, 26, 26);
+    assert_eq!(
+        tiles[0].as_ref().and_then(|t| t.catalog_id),
+        Some(expected_id),
+        "locked-grid resolve_strict fallback must recover bypassed perk at recentered peak"
+    );
+    assert!(tiles[1].is_none() && tiles[2].is_none() && tiles[3].is_none(), "empty slots must stay None");
+
+    // 2. End-to-end 4K (3840x2160, half=52, search_r=6): shift Row 1 Slot 0 by (-6, +6) over a
+    //    bright warm backdrop (`V = 225 > max_corner_v = 196, S = 73 > 52`) so `perk_diamond_score`
+    //    returns 0.0 at BOTH grid and peak while `recenter_perk_slot` locks onto (-6, +6) and
+    //    `analyze_tab_for_overlay` recovers all 12 teammate perks cleanly!
+    let mut rgba_1080 = pair.contiguous_bgra().into_owned();
+    for px in rgba_1080.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    let img_1080 = image::RgbaImage::from_raw(1920, 1080, rgba_1080).unwrap();
+    let img_4k = image::imageops::resize(&img_1080, 3840, 2160, image::imageops::FilterType::Triangle);
+    let mut raw_4k = img_4k.into_raw();
+    for px in raw_4k.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    let mut pair_4k = Frame::from_bgra(3840, 2160, raw_4k);
+    let (gx, gy, half) = (1488i32, 736i32, 52i32);
+    let mut orig_patch = vec![[0u8; 4]; 111 * 111];
+    for dy in -55i32..=55 {
+        for dx in -55i32..=55 {
+            let (b, g, r) = pair_4k.pixel_bgr((gx + dx) as u32, (gy + dy) as u32);
+            orig_patch[((dy + 55) * 111 + (dx + 55)) as usize] = [b, g, r, 255];
+        }
+    }
+    let shift = (-6i32, 6i32);
+    for dy in -62i32..=68 {
+        for dx in -68i32..=53 {
+            let sdx = dx - shift.0;
+            let sdy = dy - shift.1;
+            let nd_s = ((sdx as f32 + 0.5).abs() + (sdy as f32 + 0.5).abs()) / half as f32;
+            let off = (((gy + dy) as usize) * 3840 + (gx + dx) as usize) * 4;
+            if nd_s < 0.80 && (-55..=55).contains(&sdx) && (-55..=55).contains(&sdy) {
+                let src = orig_patch[((sdy + 55) * 111 + (sdx + 55)) as usize];
+                pair_4k.bgra_mut()[off..off + 4].copy_from_slice(&src);
+            } else if (0.80..=0.91).contains(&nd_s) {
+                pair_4k.bgra_mut()[off..off + 4].copy_from_slice(&[15, 15, 15, 255]);
+            } else {
+                pair_4k.bgra_mut()[off..off + 4].copy_from_slice(&[160, 200, 225, 255]);
+            }
+        }
+    }
+    let peak = scoreboard::recenter_perk_slot(&pair_4k, gx, gy, half, half, 6, 2.0);
+    assert_eq!(peak, shift, "4K recentering must lock onto (-6, +6)");
+    assert_eq!(perk_diamond_score(&pair_4k, gx, gy, half), 0.0);
+    assert_eq!(perk_diamond_score(&pair_4k, gx + peak.0, gy + peak.1, half), 0.0);
+    let res = analyze_tab_for_overlay(&pair_4k, 100);
+    assert_eq!(res.read_perks, 12, "4K bypassed shifted perk must resolve end-to-end");
+    assert_eq!(
+        res.rows[0].tiles[0].as_ref().and_then(|t| t.catalog_id),
+        Some(expected_id)
+    );
+}
+
+#[test]
+fn state_machine_guards_own_row_metadata_partial_slot_upgrades_and_swf_per_slot_monotonicity() {
+    let frame = sample("pair02");
+    let full = analyze_tab_for_overlay(&frame, 100);
+    assert_eq!(full.rows.len(), 3);
+    assert!(full.own_row.is_some());
+
+    // 1. No-op fading `own_row` (0 incoming tiles, `is_obsession = false`) on early return MUST NOT
+    //    wipe `prev_own.is_obsession = true`!
+    let mut tp_obs = TeammatePerksState::new();
+    tp_obs.update_hud_portraits(&frame, 100, [false; 4]);
+    let mut init_obs = full.clone();
+    init_obs.own_row.as_mut().unwrap().is_obsession = true;
+    tp_obs.apply_tab_analysis(init_obs);
+    assert!(tp_obs.own_row.as_ref().unwrap().is_obsession);
+
+    let mut fading_noop = full.clone();
+    for r in &mut fading_noop.rows {
+        r.tiles[1..].fill(None);
+        r.portrait = None;
+    }
+    fading_noop.read_perks = 3;
+    fading_noop.own_row.as_mut().unwrap().tiles = [None, None, None, None];
+    fading_noop.own_row.as_mut().unwrap().portrait = None;
+    fading_noop.own_row.as_mut().unwrap().is_obsession = false;
+    tp_obs.apply_tab_analysis(fading_noop);
+    assert!(
+        tp_obs.own_row.as_ref().unwrap().is_obsession,
+        "no-op fading own_row on rejected frame must NOT wipe existing own_row.is_obsession"
+    );
+
+    // 2. Mid-match Obsession swap must clear stale `is_obsession` on `own_row` too!
+    tp_obs.hud_obsession = Some(0);
+    let _ = tp_obs.update_hud_obsession(Some(2));
+    assert!(
+        !tp_obs.own_row.as_ref().unwrap().is_obsession,
+        "mid-match Obsession swap must clear stale is_obsession on own_row"
+    );
+
+    // 3. When `self.own_row` is `None`, a rejected fading frame whose `own_row` is a misclassified
+    //    teammate row MUST NOT install that teammate into `self.own_row`!
+    let mut tp_none_own = TeammatePerksState::new();
+    tp_none_own.update_hud_portraits(&frame, 100, [false; 4]);
+    let mut no_own_init = full.clone();
+    no_own_init.own_row = None;
+    tp_none_own.apply_tab_analysis(no_own_init);
+    assert!(tp_none_own.own_row.is_none());
+
+    let mut bogus_fading = full.clone();
+    for r in &mut bogus_fading.rows {
+        r.tiles[1..].fill(None);
+        r.portrait = None;
+    }
+    bogus_fading.read_perks = 3;
+    // Misclassify teammate row 0 as `own_row` on a rejected fading frame!
+    bogus_fading.own_row = Some(full.rows[0].clone());
+    let rev_before = tp_none_own.swf_revision();
+    tp_none_own.apply_tab_analysis(bogus_fading);
+    assert!(
+        tp_none_own.own_row.is_none(),
+        "rejected fading frame must NOT install a misclassified teammate row into empty self.own_row"
+    );
+    assert_eq!(tp_none_own.swf_revision(), rev_before);
+
+    // 4. Premature early-return & metadata preservation:
+    //    Slot 1 starts at 4/4 (with portrait + tab_names), Slot 2 starts at 3/4 (missing tiles[0]),
+    //    Slot 3 starts at 4/4 (`prev_assigned_perks = 11`).
+    //    Follow-up read recovers Slot 2's bottom perk (4/4), while Slot 1 temporarily drops to 2/4
+    //    with `portrait = None` and empty `tab_names` (so `previous_tab_player` misses Slot 1 and
+    //    `new_total_tiles = 2 + 4 + 4 = 10 < 11`!).
+    //    Must STILL upgrade Slot 2 to 4/4, keep Slot 1 at 4/4 (12/12 total), AND preserve Slot 1's
+    //    portrait and tab_names in `pending_rows`!
+    let mut tp_upgrade = TeammatePerksState::new();
+    tp_upgrade.update_hud_portraits(&frame, 100, [false; 4]);
+    let mut init_11 = full.clone();
+    init_11.rows[0].tiles[0] = None; // Slot 2 starts at 3/4
+    init_11.rows[2].tab_names = vec!["slotonealice".into()]; // Slot 1 cached nickname
+    init_11.read_perks = 11;
+    tp_upgrade.apply_tab_analysis(init_11);
+    assert_eq!(tp_upgrade.hud_summary().0, 11);
+
+    let mut mixed_10 = full.clone();
+    // Slot 2 (rows[0]) now has all 4/4 perks!
+    // Slot 1 (rows[2]) temporarily missed 2 perks + portrait + tab_names, bound via name_slot = Some(1)
+    mixed_10.rows[2].tiles[0] = None;
+    mixed_10.rows[2].tiles[1] = None;
+    mixed_10.rows[2].portrait = None;
+    mixed_10.rows[2].tab_names.clear();
+    mixed_10.rows[2].name_slot = Some(1);
+    mixed_10.read_perks = 10;
+    let mixed_sum = tp_upgrade.apply_tab_analysis(mixed_10);
+    assert!(mixed_sum.changed, "recovering Slot 2's bottom perk must succeed even when Slot 1 temporarily dropped 4->2");
+    assert_eq!(tp_upgrade.hud_summary().0, 12, "per-slot merge must produce 12/12 perks");
+    let row_slot1 = tp_upgrade.pending_rows.iter().find(|r| r.bound_slot == Some(1)).unwrap();
+    assert!(row_slot1.portrait.is_some(), "per-slot merge must preserve Slot 1's portrait in pending_rows");
+    assert!(
+        row_slot1.tab_names.iter().any(|n| n == "slotonealice"),
+        "per-slot merge must preserve Slot 1's tab_names in pending_rows"
+    );
+
+    // 5. `apply_swf_perks` per-slot monotonic merge:
+    //    Local has Slot 1 = 4/4, Slot 2 = 3/4, Slot 3 = 4/4 (11 perks), and Slot 1 shares portrait
+    //    with Own (blocking pre-assignment unique portrait merge).
+    //    Peer sends 4-row SWF payload (15 tiles) where Slot 1 = 3/4 (missing tiles[0]) and Slot 2 = 4/4.
+    //    `apply_swf_perks` MUST preserve Slot 1's 4th perk and adopt Slot 2's 4th perk -> 12/12!
+    let mut tp_swf = TeammatePerksState::new();
+    tp_swf.update_hud_portraits(&frame, 100, [false; 4]);
+    tp_swf.hud_obsession = Some(1);
+    let mut local_swf = full.clone();
+    local_swf.rows[0].tiles[0] = None; // Slot 2 starts at 3/4
+    local_swf.rows[2].portrait = local_swf.own_row.as_ref().unwrap().portrait.clone(); // Slot 1 duplicates Own
+    tp_swf.hud_portraits[0] = tp_swf.hud_portraits[1].clone(); // local HUD slot 0 & slot 1 same character
+    local_swf.rows[2].name_slot = Some(1);
+    local_swf.rows[2].is_obsession = true;
+    local_swf.read_perks = 11;
+    tp_swf.apply_tab_analysis(local_swf);
+    assert_eq!(tp_swf.slots[1].as_ref().unwrap().tiles.iter().flatten().count(), 4);
+    assert_eq!(tp_swf.slots[2].as_ref().unwrap().tiles.iter().flatten().count(), 3);
+    let slot1_p0 = tp_swf.slots[1].as_ref().unwrap().tiles[0].as_ref().unwrap().catalog_id;
+
+    let mut peer = TeammatePerksState::new();
+    let mut peer_ana = full.clone();
+    peer_ana.rows[2].portrait = peer_ana.own_row.as_ref().unwrap().portrait.clone();
+    peer_ana.rows[2].tiles[0] = None; // Peer missed Slot 1's bottom perk!
+    peer_ana.rows[2].is_obsession = true;
+    // Peer HAS Slot 2's bottom perk (rows[0] is 4/4)!
+    // Give Own and Slot 1 the same 3 remaining perks so pre-assignment partial-subset merge cannot
+    // match Slot 1 uniquely!
+    peer_ana.own_row.as_mut().unwrap().tiles[1] = peer_ana.rows[2].tiles[1].clone();
+    peer_ana.own_row.as_mut().unwrap().tiles[2] = peer_ana.rows[2].tiles[2].clone();
+    peer_ana.own_row.as_mut().unwrap().tiles[3] = peer_ana.rows[2].tiles[3].clone();
+    peer.pending_rows = peer_ana.rows;
+    peer.own_row = peer_ana.own_row;
+    let (_, wire) = peer.export_swf_perks().unwrap();
+    let _ = tp_swf.apply_swf_perks(&wire, "Peer");
+    assert_eq!(
+        tp_swf.slots[1].as_ref().unwrap().tiles[0].as_ref().and_then(|t| t.catalog_id),
+        slot1_p0,
+        "apply_swf_perks must NEVER erase Slot 1's confirmed 4th perk when peer missed it"
+    );
+    assert_eq!(
+        tp_swf.slots[2].as_ref().unwrap().tiles.iter().flatten().count(),
+        4,
+        "apply_swf_perks must simultaneously accept Slot 2's newly gained 4th perk"
+    );
+    assert_eq!(tp_swf.hud_summary().0, 12);
+
+    // 6. Rendered Liquid Glass overlay at 1920x1080->1920x1200 and 1280x720@65% must produce valid
+    //    pixmaps with non-overlapping per-slot glass plates and clear right boundary!
+    let mut glass_cfg = Config {
+        tp_enabled: true,
+        tp_layout_mode: 1,
+        tp_size_mode: 2,
+        tp_position_mode: 0,
+        ui_theme: crate::config::UiTheme::LiquidGlass,
+        ..Config::default()
+    };
+    let mut demo = TeammatePerksState::new();
+    demo.toggle_demo();
+    let (vx, vy, _, _) = crate::capture::virtual_screen_bounds();
+    for (pw, ph, lw, lh, hscale) in [(1920, 1200, 1920, 1080, 100), (1280, 720, 1280, 720, 65)] {
+        glass_cfg.hud_scale_pct = hscale;
+        let vp = crate::capture::GameViewport {
+            phys: crate::capture::WindowRect { hwnd: 0, pid: 0, x: vx, y: vy, width: pw, height: ph },
+            logical_w: lw,
+            logical_h: lh,
+        };
+        let (pm, ox, _oy) = render_teammate_perks_overlay_vp(&glass_cfg, &demo, Some(vp), hscale, true, false)
+            .expect("Liquid Glass XL 2x2 overlay must render");
+        let layout = render::teammate_perks_layout_vp(&glass_cfg, &demo, Some(vp), hscale, true, false).unwrap();
+        assert_eq!((pm.width(), pm.height()), (layout.width, layout.height));
+        let plate_half = layout.diamond * 0.5 + (2.0 * layout.scale).clamp(0.8, 2.0);
+        assert!(
+            layout.pitch - 2.0 * layout.step_y - 2.0 * plate_half > 0.0,
+            "{pw}x{ph}@{hscale}%: adjacent Liquid Glass plates must not overlap"
+        );
+        let kx = crate::cv_util::ui_ref_scale(lw as f32, lh as f32)
+            * (hscale as f32 / 100.0).clamp(0.65, 1.15)
+            * (pw as f32 / lw as f32);
+        let clear_right = ((HUD_PORTRAIT_X - 28.0) * kx).floor() as i32 - 2;
+        assert!((ox - vx) + pm.width() as i32 <= clear_right);
+    }
+}

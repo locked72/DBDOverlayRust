@@ -693,7 +693,11 @@ impl EngineState {
             let (enabled, ui_scale_pct, revision, map_generation, map_ocr_lang_mode, match_tab_complete) = {
                 let s = self.shared.read_or_recover();
                 let map_generation = (s.cfg.map.enabled && s.cfg.map_detect_on_tab).then_some(s.map_requests.generation);
-                let need_tab_perks = s.cfg.tp_enabled && !(s.tp.has_all_twelve_perks() && s.tp.scoreboard_read_complete());
+                let need_own_for_swf = s.swf.is_connected() && s.cfg.swf_sync_perks;
+                let perks_complete = s.tp.has_all_twelve_perks()
+                    && s.tp.scoreboard_read_complete()
+                    && (!need_own_for_swf || s.tp.has_complete_own_perks());
+                let need_tab_perks = s.cfg.tp_enabled && !perks_complete;
                 let map_already_read = map_generation.is_none() || s.match_state.map_read_for_match;
                 (
                     need_tab_perks || map_generation.is_some(),

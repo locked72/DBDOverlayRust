@@ -165,10 +165,10 @@ fn adaptive_captured_values(image: &image::RgbaImage, side: u32, radius: f32) ->
     } else {
         (&raw_mins, &inner_mins)
     };
-    let p35 = sorted[sorted.len() * 35 / 100];
+    let p25 = sorted[sorted.len() * 25 / 100];
     let p95 = sorted[sorted.len() * 95 / 100];
-    let max_floor = (p95 - 35.0).clamp(42.0, 155.0);
-    let floor = (p35 + 22.0).clamp(42.0, max_floor);
+    let max_floor = (p95 - 35.0).clamp(42.0, 185.0);
+    let floor = (p25 + 22.0).clamp(42.0, max_floor);
     let denom = (p95.max(220.0) - floor).max(40.0);
     let mut out = vec![0.0f32; (side * side) as usize];
     for y in 0..side {
@@ -502,15 +502,17 @@ fn rarity_background(tile: &CapturedTile) -> [u8; 3] {
 impl Identification {
     fn accepted(&self) -> bool {
         // High-res zero-mean NCC cleanly separates real perks (score 0.76..0.97) from text/noise (< 0.55).
-        let decisive_lead = self.score >= 0.72 && self.margin >= 0.14 && self.agreeing_scales >= 2;
+        let decisive_lead = (self.score >= 0.72 && self.margin >= 0.14 && self.agreeing_scales >= 2)
+            || (self.score >= 0.70 && self.margin >= 0.17 && self.agreeing_scales >= 3);
         let clear_lead = self.score >= 0.78
             && self.margin >= if self.score >= 0.86 { 0.025 } else { 0.055 };
         // Visually similar perk families (e.g. eye perks: Kindred / Déjà Vu / Dark Sense / Eyes of Belmont /
         // Object of Obsession) share ~80% of their glyph, so #1..#5 are close while towering above #8+.
-        let twin_family = self.tail_margin >= 0.16
+        let twin_family = (self.tail_margin >= 0.16
             && self.margin >= 0.004
             && ((self.score >= 0.75 && self.agreeing_scales >= 2)
-                || (self.score >= 0.84 && self.margin >= 0.007));
+                || (self.score >= 0.84 && self.margin >= 0.007)))
+            || (self.score >= 0.86 && self.margin >= 0.002);
         decisive_lead || clear_lead || twin_family
     }
 }
@@ -558,17 +560,29 @@ pub fn tile_rarity_bg(tile: &CapturedTile) -> [u8; 3] {
     rarity_background(tile)
 }
 
+fn shift_image_clamped(src: &image::RgbaImage, dx: i32, dy: i32, dst: &mut image::RgbaImage) {
+    let w = src.width() as i32;
+    let h = src.height() as i32;
+    for y in 0..h {
+        let sy = (y - dy).clamp(0, h - 1) as u32;
+        for x in 0..w {
+            let sx = (x - dx).clamp(0, w - 1) as u32;
+            dst.put_pixel(x as u32, y as u32, *src.get_pixel(sx, sy));
+        }
+    }
+}
+
 pub fn resolve(tile: &CapturedTile) -> Option<CapturedTile> {
     let image = image::RgbaImage::from_raw(tile.width, tile.height, tile.rgba.clone())?;
     let initial = identify_image(&image)?;
     let mut icon = initial.icon;
     if !initial.accepted() {
         // If border centering landed slightly off-center (common at non-100% UI scale), verify with
-        // resolution-scaled pixel nudges: require >= 2 agreeing accepted nudges so noise cannot slip in.
+        // resolution-scaled edge-clamped pixel nudges: require >= 2 agreeing accepted nudges.
         if initial.score < 0.68 {
             return None;
         }
-        let step = (tile.width as i64 / 26).max(1);
+        let step = (tile.width as i32 / 26).max(1);
         let mut counts: Vec<(&'static Icon, usize, f32)> = Vec::new();
         let mut early_winner: Option<&'static Icon> = None;
         let mut aligned = image::RgbaImage::new(tile.width, tile.height);
@@ -582,8 +596,7 @@ pub fn resolve(tile: &CapturedTile) -> Option<CapturedTile> {
             (step, -step),
             (-step, -step),
         ] {
-            aligned.as_mut().fill(0);
-            image::imageops::replace(&mut aligned, &image, dx, dy);
+            shift_image_clamped(&image, dx, dy, &mut aligned);
             if let Some(m) = identify_image(&aligned) {
                 if m.accepted() {
                     if let Some(slot) = counts.iter_mut().find(|(ic, _, _)| std::ptr::eq(*ic, m.icon)) {
@@ -614,6 +627,92 @@ pub fn resolve(tile: &CapturedTile) -> Option<CapturedTile> {
     Some(render_icon_tile(icon, bg))
 }
 
+/// Resolves a tile with direct source-frame nudge fallback so border clipping on an off-center
+/// pre-crop can NEVER hide real pixels from the classifier!
+pub fn resolve_in_frame(
+    tile: &CapturedTile,
+    crop_shifted: impl Fn(i32, i32) -> Option<CapturedTile>,
+) -> Option<CapturedTile> {
+    let image = image::RgbaImage::from_raw(tile.width, tile.height, tile.rgba.clone())?;
+    let initial = identify_image(&image)?;
+    if initial.accepted() {
+        return Some(render_icon_tile(initial.icon, rarity_background(tile)));
+    }
+    if initial.score < 0.60 {
+        return None;
+    }
+    let step = (tile.width as i32 / 26).max(1);
+    let mut counts: Vec<(&'static Icon, usize, f32, f32, usize, [u8; 3])> = Vec::new();
+    for (dx, dy) in [
+        (0, step),
+        (0, -step),
+        (step, 0),
+        (-step, 0),
+        (step, step),
+        (-step, step),
+        (step, -step),
+        (-step, -step),
+    ] {
+        let Some(shifted_tile) = crop_shifted(dx, dy) else {
+            continue;
+        };
+        let Some(shifted_img) = image::RgbaImage::from_raw(
+            shifted_tile.width,
+            shifted_tile.height,
+            shifted_tile.rgba.clone(),
+        ) else {
+            continue;
+        };
+        if let Some(m) = identify_image(&shifted_img) {
+            if m.accepted() {
+                if let Some(slot) = counts.iter_mut().find(|s| std::ptr::eq(s.0, m.icon)) {
+                    slot.1 += 1;
+                    if m.score > slot.2 {
+                        slot.2 = m.score;
+                        slot.3 = m.margin;
+                        slot.4 = m.agreeing_scales;
+                        slot.5 = rarity_background(&shifted_tile);
+                    }
+                    if slot.1 >= 2 {
+                        return Some(render_icon_tile(slot.0, slot.5));
+                    }
+                } else {
+                    counts.push((
+                        m.icon,
+                        1,
+                        m.score,
+                        m.margin,
+                        m.agreeing_scales,
+                        rarity_background(&shifted_tile),
+                    ));
+                }
+            }
+        }
+    }
+    counts
+        .into_iter()
+        .filter(|&(_, cnt, sc, margin, agreeing, _)| {
+            cnt >= 2 || sc >= 0.84 || (sc >= 0.76 && margin >= 0.14 && agreeing >= 2)
+        })
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)))
+        .map(|(ic, _, _, _, _, bg)| render_icon_tile(ic, bg))
+}
+
+/// High-confidence resolver for locked grid slots that were bypassed by `perk_diamond_score`:
+/// requires strong zero-mean NCC acceptance (`score >= 0.78`, or `score >= 0.73` with decisive
+/// runner-up margin and multi-scale agreement) so empty slots or text never pass.
+pub fn resolve_strict(tile: &CapturedTile) -> Option<CapturedTile> {
+    let image = image::RgbaImage::from_raw(tile.width, tile.height, tile.rgba.clone())?;
+    let m = identify_image(&image)?;
+    if m.accepted()
+        && (m.score >= 0.78 || (m.score >= 0.73 && m.margin >= 0.14 && m.agreeing_scales >= 2))
+    {
+        Some(render_icon_tile(m.icon, rarity_background(tile)))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn match_details(tile: &CapturedTile) -> Option<(&str, f32, f32)> {
     identify_image(&image::RgbaImage::from_raw(
@@ -622,6 +721,16 @@ pub(crate) fn match_details(tile: &CapturedTile) -> Option<(&str, f32, f32)> {
         tile.rgba.clone(),
     )?)
     .map(|m| (m.icon.id.as_str(), m.score, m.margin))
+}
+
+#[cfg(test)]
+pub(crate) fn match_full_details(tile: &CapturedTile) -> Option<(&str, f32, f32, usize, bool)> {
+    identify_image(&image::RgbaImage::from_raw(
+        tile.width,
+        tile.height,
+        tile.rgba.clone(),
+    )?)
+    .map(|m| (m.icon.id.as_str(), m.score, m.margin, m.agreeing_scales, m.accepted()))
 }
 
 #[cfg(test)]
