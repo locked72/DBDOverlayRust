@@ -7,6 +7,10 @@
 
 use crate::desktop_wallpaper::Wallpaper;
 use crate::glass_scene::{is_menu_source, register_optical_wake, Source, SourceKind, Surface};
+use crate::overlay::gpu::{
+    adapter_matches_monitor, create_dcomp_overlay_hwnd, present_dirty, present_full, present_test,
+    reapply_exclude_capture_if_active, DCompCore, PresentOutcome, MAX_DCOMP_CANVAS_DIM,
+};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -14,55 +18,44 @@ use std::time::{Duration, Instant};
 use windows::core::{s, Interface, PCSTR, PCWSTR};
 use windows::Foundation::{EventRegistrationToken, TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
+    GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{
-    CloseHandle, COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{
-    ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0,
-    D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-    D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+    ID3DBlob, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11DepthStencilState, ID3D11Device,
-    ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11InputLayout, ID3D11Multithread,
-    ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
-    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER,
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VERTEX_BUFFER,
-    D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BOX,
-    D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CPU_ACCESS_WRITE,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CULL_NONE, D3D11_DEPTH_STENCIL_DESC,
-    D3D11_FEATURE_D3D11_OPTIONS, D3D11_FEATURE_DATA_D3D11_OPTIONS, D3D11_FILL_SOLID,
-    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_INPUT_ELEMENT_DESC, D3D11_INPUT_PER_INSTANCE_DATA,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD, D3D11_RASTERIZER_DESC,
-    D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
-    D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP,
+    ID3D11BlendState, ID3D11Buffer, ID3D11DepthStencilState, ID3D11Device, ID3D11DeviceContext,
+    ID3D11DeviceContext1, ID3D11InputLayout, ID3D11PixelShader, ID3D11RasterizerState,
+    ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
+    ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VERTEX_BUFFER, D3D11_BLEND_DESC,
+    D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BOX, D3D11_BUFFER_DESC,
+    D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE,
+    D3D11_DEPTH_STENCIL_DESC, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_INPUT_ELEMENT_DESC, D3D11_INPUT_PER_INSTANCE_DATA, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_MAP_WRITE_DISCARD, D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
+    D3D11_SAMPLER_DESC, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP,
     D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+    IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT,
-    DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC,
 };
-use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIDevice1, IDXGIFactory1,
-    IDXGIFactory2, IDXGISwapChain1, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
-    DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT,
-};
+use windows::Win32::Graphics::Dxgi::{IDXGISwapChain1, DXGI_SWAP_CHAIN_FLAG};
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, MonitorFromPoint, HMONITOR, MONITOR_DEFAULTTOPRIMARY,
+    ClientToScreen, MonitorFromPoint, HMONITOR, MONITOR_DEFAULTTONEAREST,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -71,14 +64,19 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetCursorPos, GetWindowRect, MsgWaitForMultipleObjectsEx, PeekMessageW, RegisterClassW,
-    SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
-    TranslateMessage, HTTRANSPARENT, LWA_ALPHA, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetWindowRect,
+    IsWindowVisible, MsgWaitForMultipleObjectsEx, PeekMessageW, SetWindowDisplayAffinity,
+    SetWindowPos, ShowWindow, TranslateMessage, HTTRANSPARENT, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE,
+    QS_ALLINPUT, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE,
+    WDA_NONE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_ERASEBKGND,
+    WM_NCHITTEST,
 };
+#[cfg(test)]
+use windows::Win32::Foundation::COLORREF;
+#[cfg(test)]
+use windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+#[cfg(test)]
+use windows::Win32::UI::WindowsAndMessaging::{SetLayeredWindowAttributes, LWA_ALPHA};
 
 /// Optical glass material parameters (identical semantics to the original WebGL Liquid Glass shader).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -205,6 +203,8 @@ impl Drop for WakeEvent {
     }
 }
 
+static OPTICAL_DISPLAY_CHANGED: AtomicBool = AtomicBool::new(false);
+
 unsafe extern "system" fn optical_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -214,7 +214,11 @@ unsafe extern "system" fn optical_wnd_proc(
     match msg {
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_ERASEBKGND => LRESULT(1),
-        WM_DISPLAYCHANGE => {
+        // All optical plane coordinates are physical desktop pixels under Per-Monitor V2;
+        // never let Windows auto-resize/reposition the DComp HWND on heterogeneous-DPI monitors.
+        WM_DPICHANGED => LRESULT(0),
+        WM_DISPLAYCHANGE | WM_DWMCOMPOSITIONCHANGED => {
+            OPTICAL_DISPLAY_CHANGED.store(true, Ordering::Release);
             mark_scene_dirty();
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -253,6 +257,44 @@ pub fn mark_scene_dirty() {
     SCENE_DIRTY.store(true, Ordering::Release);
 }
 
+/// Computes the exact `MsgWaitForMultipleObjectsEx` timeout (in ms) for `run_native_loop`.
+/// While occluded (`DXGI_STATUS_OCCLUDED`), paces probes strictly off `last_occlusion_probe_at`
+/// (~250 ms / 4 Hz) regardless of `last_present_at` (which may be `None` on first-frame occlusion
+/// or arbitrarily stale during UAC / Lock Screen / exclusive fullscreen).
+pub(super) fn compute_loop_wait_ms(
+    pending_present: bool,
+    present_occluded: bool,
+    stale_wait_active: bool,
+    pending_present_interval_ms: u32,
+    last_present_at: Option<Instant>,
+    last_occlusion_probe_at: Option<Instant>,
+    now: Instant,
+) -> u32 {
+    if !pending_present {
+        return 250;
+    }
+    if present_occluded {
+        let target = Duration::from_millis(u64::from(pending_present_interval_ms.max(250)));
+        return match last_occlusion_probe_at {
+            Some(t) => {
+                let rem = target.saturating_sub(now.saturating_duration_since(t));
+                let ms = rem.as_micros().saturating_add(999) / 1000;
+                (ms as u32).clamp(1, 250)
+            }
+            None => 250,
+        };
+    }
+    if stale_wait_active {
+        return 4;
+    }
+    let target = Duration::from_millis(u64::from(pending_present_interval_ms));
+    let rem = last_present_at
+        .map(|t| target.saturating_sub(now.saturating_duration_since(t)))
+        .unwrap_or(Duration::ZERO);
+    let ms = rem.as_micros().saturating_add(999) / 1000;
+    (ms as u32).clamp(1, 250)
+}
+
 /// Runs the dedicated native GPU optical loop until `poll_state` returns `enabled == false`.
 pub fn run_native_loop(
     handle_out: &AtomicIsize,
@@ -289,7 +331,8 @@ pub fn run_native_loop(
             }
         }
 
-        let scene_dirty = SCENE_DIRTY.swap(false, Ordering::AcqRel);
+        let display_changed = OPTICAL_DISPLAY_CHANGED.swap(false, Ordering::AcqRel);
+        let scene_dirty = SCENE_DIRTY.swap(false, Ordering::AcqRel) || display_changed;
         let (enabled, scene, material, state_changed) = poll_state(scene_dirty);
         if !enabled {
             // Clear published HWND before destroying window so other threads never touch a dead handle.
@@ -300,16 +343,33 @@ pub fn run_native_loop(
             return;
         }
 
+        let target_mon = scene.as_ref().map(|sc| unsafe {
+            MonitorFromPoint(
+                POINT {
+                    x: sc.monitor[0].saturating_add(sc.monitor[2] / 2),
+                    y: sc.monitor[1].saturating_add(sc.monitor[3] / 2),
+                },
+                MONITOR_DEFAULTTONEAREST,
+            )
+        });
+        if display_changed {
+            if let Some(r) = renderer.as_mut() {
+                r.invalidate_monitor_cache();
+                r.force_dcomp_recommit();
+            }
+        }
+        // Optimus / multi-GPU safety: if the active gaming monitor is scanned out by a different
+        // DXGI adapter than the one used at startup/prewarm, migrate the optical D3D11 device so
+        // WGC captures and DirectComposition stay zero-copy on the target monitor's exact GPU!
+        if let (Some(mon), Some(r)) = (target_mon, renderer.as_mut()) {
+            if !r.matches_monitor_adapter(mon) {
+                crate::log_step("Liquid Glass: monitor GPU changed, migrating optical D3D11 device");
+                handle_out.store(0, Ordering::Release);
+                drop(renderer.take());
+            }
+        }
+
         if renderer.is_none() {
-            let target_mon = scene.as_ref().map(|sc| unsafe {
-                MonitorFromPoint(
-                    POINT {
-                        x: sc.monitor[0].saturating_add(sc.monitor[2] / 2),
-                        y: sc.monitor[1].saturating_add(sc.monitor[3] / 2),
-                    },
-                    MONITOR_DEFAULTTOPRIMARY,
-                )
-            });
             match NativeOpticalRenderer::create_for_monitor(target_mon) {
                 Ok(r) => {
                     handle_out.store(r.hwnd().0 as isize, Ordering::Release);
@@ -334,7 +394,7 @@ pub fn run_native_loop(
             let (status_change, miss_hwnd, device_lost) = r.step(
                 scene.as_ref(),
                 material,
-                state_changed,
+                state_changed || display_changed,
                 scene_dirty || state_changed,
                 &wake_event,
                 &keep_below_fn,
@@ -364,14 +424,16 @@ pub fn run_native_loop(
         // or a Win32 message arrives (MWMO_INPUTAVAILABLE ensures queued Win32 messages wake immediately!).
         let wait_ms = renderer
             .as_ref()
-            .filter(|r| r.pending_present)
             .map(|r| {
-                let target = Duration::from_millis(u64::from(r.pending_present_interval_ms));
-                let rem = r
-                    .last_present_at
-                    .map(|t| target.saturating_sub(t.elapsed()))
-                    .unwrap_or(Duration::ZERO);
-                (rem.as_millis().saturating_add(1) as u32).clamp(1, 50)
+                compute_loop_wait_ms(
+                    r.pending_present,
+                    r.present_occluded,
+                    r.stale_refresh_wait_since.is_some(),
+                    r.pending_present_interval_ms,
+                    r.last_present_at,
+                    r.last_occlusion_probe_at,
+                    Instant::now(),
+                )
             })
             .unwrap_or(250);
         let handles = [wake_event.0];

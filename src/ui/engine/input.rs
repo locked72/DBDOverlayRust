@@ -289,7 +289,13 @@ impl EngineState {
         }
 
         // O(1) memoized check OUTSIDE `shared` lock: only queries Win32 monitor bounds when DBD
-        // window or menu HWND changes, keeping Crosshair preview dimensions live even before enabled.
+        // window, menu HWND, or OS display topology changes, keeping Crosshair & overlays aligned!
+        let cur_display_gen = self.host.display_change_generation();
+        let display_topology_changed = cur_display_gen != self.seen_display_change_gen;
+        if display_topology_changed {
+            self.seen_display_change_gen = cur_display_gen;
+            self.last_cross_inputs = None;
+        }
         let menu_epoch = hud_w_for_cross
             .is_none()
             .then(crate::glass_scene::menu_rect_epoch)
@@ -422,6 +428,7 @@ impl EngineState {
         }
 
         let need_shared_write = core_status_changed
+            || display_topology_changed
             || cross_bounds_update.is_some()
             || opt_status_changed
             || overlay_err_differs
@@ -437,6 +444,9 @@ impl EngineState {
             let mut repaint_after = false;
             {
                 let mut s = self.shared.write_or_recover();
+                if display_topology_changed {
+                    s.overlays_dirty = true;
+                }
                 if core_status_changed {
                     s.dbd_running = dbd_running_now;
                     s.dbd_foreground = dbd_fg;

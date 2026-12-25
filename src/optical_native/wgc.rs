@@ -299,46 +299,43 @@ pub fn render_wallpaper_bgra(wp: &Wallpaper) -> (u32, u32, Vec<u8>) {
 
 
 pub(super) fn create_optical_hwnd() -> Result<HWND, String> {
-    unsafe {
-        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-        let class_name: Vec<u16> = "DBDOverlaySuiteOpticalDCompClass\0"
-            .encode_utf16()
-            .collect();
-        OPTICAL_CLASS_REGISTERED.get_or_init(|| {
-            let wc = WNDCLASSW {
-                lpfnWndProc: Some(optical_wnd_proc),
-                hInstance: hinst,
-                lpszClassName: PCWSTR(class_name.as_ptr()),
-                ..Default::default()
-            };
-            let _ = RegisterClassW(&wc);
-        });
-        let ex = WS_EX_NOREDIRECTIONBITMAP
-            | WS_EX_LAYERED
-            | WS_EX_TRANSPARENT
-            | WS_EX_TOPMOST
-            | WS_EX_TOOLWINDOW
-            | WS_EX_NOACTIVATE;
-        let hwnd = CreateWindowExW(
-            ex,
-            PCWSTR(class_name.as_ptr()),
-            PCWSTR(class_name.as_ptr()),
-            WS_POPUP,
-            0,
-            0,
-            1,
-            1,
-            None,
-            None,
-            hinst,
-            None,
-        )
-        .map_err(|e| format!("CreateWindowExW optical: {e}"))?;
-        // WS_EX_LAYERED requires initializing layered attributes (255 = full DComp visual opacity)
-        // while keeping kernel-level cross-process WS_EX_TRANSPARENT click-through intact.
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-        Ok(hwnd)
+    create_dcomp_overlay_hwnd(
+        "DBDOverlaySuiteOpticalDCompClass\0",
+        &OPTICAL_CLASS_REGISTERED,
+        optical_wnd_proc,
+        2,
+        2,
+    )
+}
+
+/// Computes the exact WGC partial-copy margin in screen pixels required so both refracted bevel
+/// rays (`bevel_width * 1.65 * 2 + 12`) AND Dual-Kawase Pass-0 halo (`+48 px`) stay 100% inside
+/// copied regions without ever sampling stale outer pixels.
+pub(super) fn compute_wgc_copy_pad_px(bevel_width: f32) -> i32 {
+    ((bevel_width.clamp(2.0, 48.0) * 1.65 * 2.0 + 12.0 + 48.0).ceil() as i32).clamp(112, 224)
+}
+
+/// Returns `true` when every required sample box is completely contained inside at least one
+/// freshly copied `valid_box`.
+pub(super) fn boxes_cover_required(valid_boxes: &[D3D11_BOX], required: &[D3D11_BOX]) -> bool {
+    if required.is_empty() {
+        return true;
     }
+    required.iter().all(|req| {
+        valid_boxes.iter().any(|val| {
+            val.left <= req.left
+                && val.top <= req.top
+                && val.right >= req.right
+                && val.bottom >= req.bottom
+        })
+    })
+}
+
+/// Returns `true` when a WGC frame's reported `ContentSize` exceeds the backing texture allocated
+/// by the old frame pool (e.g. window maximized or resolution grew). Copying that clipped top-left
+/// crop would keep the same aspect ratio and stretch 1.5x across the screen until `pool.Recreate`!
+pub(super) fn is_frame_truncated(content_w: i32, content_h: i32, tex_w: u32, tex_h: u32) -> bool {
+    content_w > tex_w as i32 || content_h > tex_h as i32
 }
 
 /// Maps active overlay surfaces into tight merged `D3D11_BOX` regions inside a captured source
@@ -346,6 +343,25 @@ pub(super) fn create_optical_hwnd() -> Result<HWND, String> {
 /// Returns `Some(boxes)` ONLY when total copied area is `< 45%` of the full source texture so
 /// steady single-layer gameplay frames skip ~80-90% of VRAM copy bandwidth while staying bit-for-bit identical!
 pub(super) fn compute_wgc_copy_boxes(
+    surfaces: &[Surface],
+    source: &Source,
+    tex_w: u32,
+    tex_h: u32,
+    pad_px: i32,
+) -> Option<Vec<D3D11_BOX>> {
+    let boxes = compute_wgc_required_boxes(surfaces, source, tex_w, tex_h, pad_px)?;
+    let copied_area: u64 = boxes
+        .iter()
+        .map(|b| u64::from(b.right - b.left) * u64::from(b.bottom - b.top))
+        .sum();
+    let total_area = (u64::from(tex_w) * u64::from(tex_h)).max(1);
+    (copied_area.saturating_mul(100) < total_area.saturating_mul(45)).then_some(boxes)
+}
+
+/// Computes merged padded `D3D11_BOX` sample regions for `surfaces` inside `(tex_w, tex_h)`
+/// without applying the 45% area cutoff (used to verify whether partial `valid_boxes` cover
+/// newly appeared or moved surfaces).
+pub(super) fn compute_wgc_required_boxes(
     surfaces: &[Surface],
     source: &Source,
     tex_w: u32,
@@ -385,13 +401,11 @@ pub(super) fn compute_wgc_copy_boxes(
     }
     super::renderer::merge_blur_clusters_in_place(&mut rects, 48.0);
     let mut boxes = Vec::with_capacity(rects.len());
-    let mut copied_area = 0u64;
     for [x0, y0, x1, y1] in rects {
         let left = (x0 as u32).min(tex_w.saturating_sub(1));
         let top = (y0 as u32).min(tex_h.saturating_sub(1));
         let right = (x1 as u32).clamp(left + 1, tex_w);
         let bottom = (y1 as u32).clamp(top + 1, tex_h);
-        copied_area += u64::from(right - left) * u64::from(bottom - top);
         boxes.push(D3D11_BOX {
             left,
             top,
@@ -401,8 +415,7 @@ pub(super) fn compute_wgc_copy_boxes(
             back: 1,
         });
     }
-    let total_area = (u64::from(tex_w) * u64::from(tex_h)).max(1);
-    (copied_area.saturating_mul(100) < total_area.saturating_mul(45)).then_some(boxes)
+    Some(boxes)
 }
 
 #[derive(Default)]
@@ -412,7 +425,9 @@ pub(super) struct SharpBackdrop {
     pub(super) w: u32,
     pub(super) h: u32,
     pub(super) valid_rect: Option<[u32; 4]>,
+    pub(super) valid_boxes: Vec<D3D11_BOX>,
     pub(super) full_valid: bool,
+    pub(super) partial_gen: u64,
     pub(super) source_key: String,
 }
 
@@ -436,6 +451,13 @@ pub(super) struct BlurTarget {
     pub(super) h: u32,
 }
 
+struct CaptureFrameGuard(Direct3D11CaptureFrame);
+impl Drop for CaptureFrameGuard {
+    fn drop(&mut self) {
+        let _ = self.0.Close();
+    }
+}
+
 pub(super) struct WgcCapture {
     pub(super) item: GraphicsCaptureItem,
     pub(super) pool: Direct3D11CaptureFramePool,
@@ -448,6 +470,7 @@ pub(super) struct WgcCapture {
     pub(super) closed: Arc<AtomicBool>,
     pub(super) cursor_enabled: bool,
     pub(super) min_interval_100ns: i64,
+    pub(super) supports_min_interval: bool,
 }
 
 impl WgcCapture {
@@ -455,6 +478,8 @@ impl WgcCapture {
         winrt_device: &IDirect3DDevice,
         source: &Source,
         wake_event: &Arc<WakeEvent>,
+        initial_cursor: bool,
+        initial_min_interval_100ns: i64,
     ) -> Result<Self, String> {
         if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
             return Err("Windows.Graphics.Capture не поддерживается".into());
@@ -473,10 +498,10 @@ impl WgcCapture {
             }
             SourceKind::Screen => {
                 let pt = POINT {
-                    x: source.x + source.w / 2,
-                    y: source.y + source.h / 2,
+                    x: source.x.saturating_add(source.w / 2),
+                    y: source.y.saturating_add(source.h / 2),
                 };
-                let hmon: HMONITOR = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY) };
+                let hmon: HMONITOR = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
                 if hmon.is_invalid() {
                     return Err("Монитор недоступен".into());
                 }
@@ -541,12 +566,16 @@ impl WgcCapture {
             }
         };
         // Suppress the yellow WGC capture border on Windows 11 (safely ignored on Win10),
-        // keep cursor capture enabled so the pointer visibly refracts through glass, and
-        // let WGC deliver every native DWM VBlank immediately (Duration = 0: zero skipped VBlanks
-        // on 120/144/165/240 Hz monitors or variable-FPS GPU-bound gameplay!).
+        // configure cursor capture and native Win11 24H2+ `SetMinUpdateInterval` before starting
+        // capture, and record whether the OS actually supports `SetMinUpdateInterval` so Windows 10
+        // and Win11 <24H2 can apply a clean 60 Hz software cadence during 240/360 Hz gameplay!
         let _ = session.SetIsBorderRequired(false);
-        let _ = session.SetIsCursorCaptureEnabled(true);
-        let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 0 });
+        let _ = session.SetIsCursorCaptureEnabled(initial_cursor);
+        let supports_min_interval = session
+            .SetMinUpdateInterval(TimeSpan {
+                Duration: initial_min_interval_100ns,
+            })
+            .is_ok();
         if let Err(e) = session.StartCapture() {
             let _ = pool.RemoveFrameArrived(frame_token);
             let _ = item.RemoveClosed(closed_token);
@@ -565,8 +594,9 @@ impl WgcCapture {
             pool_buffers,
             frame_ready,
             closed,
-            cursor_enabled: true,
-            min_interval_100ns: 0,
+            cursor_enabled: initial_cursor,
+            min_interval_100ns: initial_min_interval_100ns,
+            supports_min_interval,
         })
     }
 
@@ -579,7 +609,17 @@ impl WgcCapture {
 
     pub(super) fn set_min_interval_100ns(&mut self, interval_100ns: i64) {
         if self.min_interval_100ns != interval_100ns {
-            let _ = self.session.SetMinUpdateInterval(TimeSpan { Duration: interval_100ns });
+            if self.supports_min_interval {
+                if self
+                    .session
+                    .SetMinUpdateInterval(TimeSpan {
+                        Duration: interval_100ns,
+                    })
+                    .is_err()
+                {
+                    self.supports_min_interval = false;
+                }
+            }
             self.min_interval_100ns = interval_100ns;
         }
     }
@@ -601,13 +641,15 @@ impl WgcCapture {
         let Ok(first) = self.pool.TryGetNextFrame() else {
             return Ok(false);
         };
-        let mut latest = first;
+        let mut latest = CaptureFrameGuard(first);
         while let Ok(newer) = self.pool.TryGetNextFrame() {
-            let _ = latest.Close();
-            latest = newer;
+            latest = CaptureFrameGuard(newer);
         }
-        let content_size = latest.ContentSize().map_err(|e| format!("ContentSize: {e}"))?;
-        let surface = latest.Surface().map_err(|e| format!("Surface: {e}"))?;
+        let content_size = latest
+            .0
+            .ContentSize()
+            .map_err(|e| format!("ContentSize: {e}"))?;
+        let surface = latest.0.Surface().map_err(|e| format!("Surface: {e}"))?;
         let access: IDirect3DDxgiInterfaceAccess =
             surface.cast().map_err(|e| format!("DxgiAccess: {e}"))?;
         let src_tex: ID3D11Texture2D = unsafe { access.GetInterface() }
@@ -615,6 +657,35 @@ impl WgcCapture {
 
         let mut src_desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { src_tex.GetDesc(&mut src_desc) };
+
+        // If the window grew larger than the old frame pool texture (e.g. 1280x720 -> 1920x1080),
+        // the captured texture only contains a clipped top-left crop with identical aspect ratio.
+        // Drop it, recreate the pool at the new ContentSize, and wait for the unclipped frame!
+        if content_size.Width > 0
+            && content_size.Height > 0
+            && is_frame_truncated(
+                content_size.Width,
+                content_size.Height,
+                src_desc.Width,
+                src_desc.Height,
+            )
+        {
+            drop(src_tex);
+            drop(access);
+            drop(surface);
+            drop(latest);
+            self.pool
+                .Recreate(
+                    winrt_device,
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    self.pool_buffers,
+                    content_size,
+                )
+                .map_err(|e| format!("WGC pool.Recreate(grow): {e}"))?;
+            self.pool_size = content_size;
+            return Ok(false);
+        }
+
         let cw = (content_size.Width.max(1) as u32).min(src_desc.Width.max(1));
         let ch = (content_size.Height.max(1) as u32).min(src_desc.Height.max(1));
 
@@ -644,7 +715,9 @@ impl WgcCapture {
             sharp.w = cw;
             sharp.h = ch;
             sharp.valid_rect = None;
+            sharp.valid_boxes.clear();
             sharp.full_valid = false;
+            sharp.partial_gen = 0;
         }
 
         if let Some(dst) = sharp.tex.as_ref() {
@@ -653,6 +726,7 @@ impl WgcCapture {
                 && partial_boxes.is_some_and(|b| !b.is_empty());
             if can_partial {
                 let boxes = partial_boxes.unwrap();
+                sharp.valid_boxes.clear();
                 for b in boxes {
                     let left = b.left.min(cw.saturating_sub(1));
                     let top = b.top.min(ch.saturating_sub(1));
@@ -663,16 +737,20 @@ impl WgcCapture {
                         unsafe {
                             ctx.CopySubresourceRegion(dst, 0, left, top, 0, &src_tex, 0, Some(&clamped));
                         }
+                        sharp.valid_boxes.push(clamped);
                     }
                 }
                 sharp.full_valid = false;
+                sharp.partial_gen = sharp.partial_gen.wrapping_add(1).max(1);
             } else {
                 let box_rect = D3D11_BOX { left: 0, top: 0, front: 0, right: cw, bottom: ch, back: 1 };
                 unsafe {
                     ctx.CopySubresourceRegion(dst, 0, 0, 0, 0, &src_tex, 0, Some(&box_rect));
                 }
                 sharp.valid_rect = Some([0, 0, cw, ch]);
+                sharp.valid_boxes.clear();
                 sharp.full_valid = true;
+                sharp.partial_gen = 0;
             }
         }
         // Explicitly release D3D/WinRT surface refs and Close() the WGC frame immediately
@@ -680,7 +758,6 @@ impl WgcCapture {
         drop(src_tex);
         drop(access);
         drop(surface);
-        let _ = latest.Close();
         drop(latest);
 
         if content_size.Width > 0

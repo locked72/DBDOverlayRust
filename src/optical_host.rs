@@ -29,6 +29,8 @@ struct Request {
     failed: bool,
     last_shapes_gen: u64,
     last_fg: isize,
+    last_screen_safe: bool,
+    last_display_gen: u64,
     last_build_at: Option<Instant>,
 }
 
@@ -39,6 +41,7 @@ struct DesktopLayerCache {
     fg: isize,
     fg_rect: [i32; 4],
     top_hwnd: isize,
+    monitor_rect: Option<[i32; 4]>,
     surfaces: Vec<Surface>,
     layers: Vec<Source>,
     at: Option<Instant>,
@@ -85,13 +88,36 @@ impl OpticalHost {
     }
 }
 
-fn desktop_fallback_source(surfaces: &[Surface], excluded: bool) -> Option<Source> {
-    if excluded {
-        crate::desktop_wallpaper::screen_source(surfaces)
-            .or_else(|| crate::desktop_wallpaper::wallpaper_source(surfaces))
-    } else {
-        crate::desktop_wallpaper::wallpaper_source(surfaces)
+fn desktop_fallback_source(
+    surfaces: &[Surface],
+    monitor_rect: Option<[i32; 4]>,
+    excluded: bool,
+) -> Option<Source> {
+    let screen = || {
+        monitor_rect
+            .and_then(crate::desktop_wallpaper::screen_source_for_monitor)
             .or_else(|| crate::desktop_wallpaper::screen_source(surfaces))
+    };
+    let wallpaper = || {
+        monitor_rect
+            .and_then(crate::desktop_wallpaper::wallpaper_source_for_monitor)
+            .or_else(|| crate::desktop_wallpaper::wallpaper_source(surfaces))
+    };
+    if excluded {
+        screen().or_else(wallpaper)
+    } else {
+        wallpaper().or_else(screen)
+    }
+}
+
+/// Steady-state scene rebuild cadence for `OpticalHost::update`: uses 1000 ms ONLY when capture
+/// is genuinely single-source (`screen_capture_safe` or foreground DBD), keeping 80 ms tracking
+/// for multi-layer desktop mode (including Win10 <2004 when `excluded == true` is unsupported!).
+fn optical_update_refresh_period(screen_capture_safe: bool, game_is_fg: bool) -> Duration {
+    if screen_capture_safe || game_is_fg {
+        Duration::from_millis(1000)
+    } else {
+        Duration::from_millis(80)
     }
 }
 
@@ -461,23 +487,29 @@ impl OpticalHost {
                     vec![dbd_src]
                 } else {
                     let mut list = Vec::with_capacity(2);
-                    if let Some(base) = desktop_fallback_source(&surfaces, can_screen_capture) {
+                    if let Some(base) = desktop_fallback_source(&surfaces, monitor_rect, can_screen_capture) {
                         list.push(base);
                     }
                     list.push(dbd_src);
                     list
                 }
             } else {
-                desktop_fallback_source(&surfaces, can_screen_capture)
+                desktop_fallback_source(&surfaces, monitor_rect, can_screen_capture)
                     .into_iter()
                     .collect()
             }
         } else if can_screen_capture {
             // Case 2: Overlays are confirmed hidden from capture ("Hide from OBS" ON) ->
             // live zero-copy monitor capture refracts ALL windows, taskbar, icons & Wallpaper Engine!
-            crate::desktop_wallpaper::screen_source(&surfaces)
+            monitor_rect
+                .and_then(crate::desktop_wallpaper::screen_source_for_monitor)
+                .or_else(|| crate::desktop_wallpaper::screen_source(&surfaces))
                 .or_else(|| find_backing_window(plane, &surfaces, &skip))
-                .or_else(|| crate::desktop_wallpaper::wallpaper_source(&surfaces))
+                .or_else(|| {
+                    monitor_rect
+                        .and_then(crate::desktop_wallpaper::wallpaper_source_for_monitor)
+                        .or_else(|| crate::desktop_wallpaper::wallpaper_source(&surfaces))
+                })
                 .into_iter()
                 .collect()
         } else {
@@ -502,6 +534,7 @@ impl OpticalHost {
                     && cache.fg == fg_raw
                     && cache.fg_rect == fg_rect
                     && cache.top_hwnd == top_raw
+                    && cache.monitor_rect == monitor_rect
                     && cache.surfaces == surfaces
                     && cache.layers.iter().all(|s| {
                         if s.kind != SourceKind::Window {
@@ -519,11 +552,12 @@ impl OpticalHost {
             if let Some(layers) = cached_hit {
                 layers
             } else {
-                let collected = collect_backing_layers(plane, &surfaces, &skip);
+                let collected = collect_backing_layers(plane, &surfaces, &skip, monitor_rect);
                 let mut cache = self.desktop_cache.lock_or_recover();
                 cache.fg = fg_raw;
                 cache.fg_rect = fg_rect;
                 cache.top_hwnd = top_raw;
+                cache.monitor_rect = monitor_rect;
                 cache.surfaces = surfaces.clone();
                 cache.layers = collected.clone();
                 cache.at = Some(Instant::now());
@@ -582,34 +616,40 @@ impl OpticalHost {
 
         let cur_gen = self.shapes_gen.load(Ordering::Acquire);
         let has_shapes = self.shapes_count.load(Ordering::Acquire) > 0;
+        let screen_safe = self.screen_capture_safe(excluded);
+        let display_gen = crate::overlay::display_change_generation();
         let fg_raw = if has_shapes {
             unsafe { GetForegroundWindow().0 as isize }
         } else {
             0
         };
-        {
+        let display_changed = {
             let r = self.request.lock_or_recover();
-            let params_same = r.enabled == enabled && r.excluded == excluded && r.game == game;
+            let display_changed = r.last_display_gen != display_gen;
+            let params_same = r.enabled == enabled
+                && r.excluded == excluded
+                && r.game == game
+                && r.last_screen_safe == screen_safe
+                && !display_changed;
             if params_same && r.material == material && r.started && !r.failed && r.last_shapes_gen == cur_gen {
                 if !has_shapes && r.scene.is_none() {
                     return;
                 }
                 if has_shapes && r.last_fg == fg_raw {
-                    let steady_single_source = excluded || game.is_some_and(|g| g.hwnd == fg_raw);
-                    let refresh_period = if steady_single_source {
-                        Duration::from_millis(1000)
-                    } else {
-                        Duration::from_millis(80)
-                    };
+                    let refresh_period = optical_update_refresh_period(
+                        screen_safe,
+                        game.is_some_and(|g| g.hwnd == fg_raw),
+                    );
                     if r.last_build_at.is_some_and(|t| t.elapsed() < refresh_period) {
                         return;
                     }
                 }
             }
-        }
+            display_changed
+        };
 
         let scene = if has_shapes {
-            self.build_scene(excluded, game, false)
+            self.build_scene(excluded, game, display_changed)
         } else {
             None
         };
@@ -617,6 +657,8 @@ impl OpticalHost {
         let mut r = self.request.lock_or_recover();
         r.last_shapes_gen = cur_gen;
         r.last_fg = fg_raw;
+        r.last_screen_safe = screen_safe;
+        r.last_display_gen = display_gen;
         r.last_build_at = Some(Instant::now());
         let params_changed = r.enabled != enabled || r.excluded != excluded || r.game != game;
         if params_changed || r.scene != scene || r.material != material {
@@ -745,13 +787,39 @@ mod tests {
             h: 140,
             r: 14,
         };
-        let visible_src = desktop_fallback_source(&[surface], false).expect("wallpaper fallback");
+        let visible_src = desktop_fallback_source(&[surface], None, false).expect("wallpaper fallback");
         assert_eq!(visible_src.kind, SourceKind::Wallpaper);
         assert!(visible_src.wallpaper.is_some());
 
-        let excluded_src = desktop_fallback_source(&[surface], true).expect("screen fallback");
+        let excluded_src = desktop_fallback_source(&[surface], None, true).expect("screen fallback");
         assert_eq!(excluded_src.kind, SourceKind::Screen);
         assert!(excluded_src.wallpaper.is_none());
+
+        // Explicit monitor_rect must keep desktop fallback locked to Monitor 1 even when a surface
+        // overhangs past Monitor 1's right edge with midpoint on Monitor 2!
+        let mon1 = [0, 0, 1920, 1080];
+        let overhang = Surface {
+            x: 1850,
+            y: 120,
+            w: 240,
+            h: 100,
+            r: 12,
+        };
+        let pinned_screen =
+            desktop_fallback_source(&[overhang], Some(mon1), true).expect("pinned screen");
+        assert_eq!([pinned_screen.x, pinned_screen.y, pinned_screen.w, pinned_screen.h], mon1);
+        let pinned_wall =
+            desktop_fallback_source(&[overhang], Some(mon1), false).expect("pinned wallpaper");
+        assert_eq!([pinned_wall.x, pinned_wall.y, pinned_wall.w, pinned_wall.h], mon1);
+    }
+
+    #[test]
+    fn optical_update_refresh_period_uses_80ms_when_screen_capture_not_confirmed() {
+        // When `excluded == true` on Win10 <2004 (or unconfirmed), `screen_capture_safe` is false -> 80ms!
+        assert_eq!(optical_update_refresh_period(false, false), Duration::from_millis(80));
+        // Confirmed screen capture OR foreground DBD -> 1000ms steady-state cadence!
+        assert_eq!(optical_update_refresh_period(true, false), Duration::from_millis(1000));
+        assert_eq!(optical_update_refresh_period(false, true), Duration::from_millis(1000));
     }
 
     #[test]

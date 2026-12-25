@@ -132,6 +132,7 @@ pub(super) struct EngineState {
     pub(super) cached_hotkeys: HashMap<String, String>,
     pub(super) last_alt_down_at: Option<Instant>,
     pub(super) last_cross_inputs: Option<(Option<WindowRect>, isize, u64)>,
+    pub(super) seen_display_change_gen: u64,
     pub(super) no_dbd_since: Option<Instant>,
     pub(super) idle_capture_released: bool,
     pub(super) dbd_fg_lost_at: Option<Instant>,
@@ -264,6 +265,7 @@ impl EngineState {
         let (hex_tx, hex_busy) = spawn_hex_worker(shared.clone(), egui_ctx.clone());
         let (preview_tx, preview_rx) = spawn_bw_preview_worker(bw_detector.clone(), bw_catalog.clone());
 
+        let seen_display_change_gen = host.display_change_generation();
         let now = Instant::now();
         let past = now - Duration::from_secs(5);
         Self {
@@ -285,6 +287,7 @@ impl EngineState {
             cached_hotkeys: HashMap::new(),
             last_alt_down_at: None,
             last_cross_inputs: None,
+            seen_display_change_gen,
             no_dbd_since: Some(now),
             idle_capture_released: false,
             dbd_fg_lost_at: None,

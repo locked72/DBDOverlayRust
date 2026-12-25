@@ -19,7 +19,20 @@ pub(in crate::ui) fn record_viewport_geometry(ctx: &egui::Context) {
 
 impl eframe::App for DbdSuiteApp {
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
-        [0.0; 4]
+        // Keep Graphite's WGL framebuffer opaque matching `BG_CANVAS` (#0D1015) so resize edges
+        // never flash pure black, while preserving 0-alpha transparency for Liquid Glass Acrylic.
+        // Fall back to `is_menu_glass_active()` on transient lock contention so Liquid Glass never
+        // flashes opaque dark for 1 frame while the engine thread holds a write lock.
+        let is_glass = self
+            .shared
+            .try_read()
+            .map(|s| s.cfg.ui_theme.is_glass())
+            .unwrap_or_else(|_| crate::glass_scene::is_menu_glass_active());
+        if is_glass {
+            [0.0; 4]
+        } else {
+            [13.0 / 255.0, 16.0 / 255.0, 21.0 / 255.0, 1.0]
+        }
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {

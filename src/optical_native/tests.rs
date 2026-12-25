@@ -273,9 +273,13 @@ fn native_d3d11_dcomp_pipeline_initializes_and_renders_wallpaper() {
     ];
     // Render enough frames to populate all buffers of the flip swapchain before readback.
     for _ in 0..renderer.buffer_count {
-        renderer
-            .render_frame(comp_srv.clone(), comp_w, comp_h, &[surface], uv, OpticalMaterial::default())
-            .expect("multi-layer composite + 3-pass Kawase + Liquid Glass GPU render");
+        assert_eq!(
+            renderer
+                .render_frame(comp_srv.clone(), comp_w, comp_h, &[surface], uv, OpticalMaterial::default())
+                .expect("multi-layer composite + 3-pass Kawase + Liquid Glass GPU render"),
+            renderer::RenderOutcome::Presented,
+            "expected non-occluded GPU present"
+        );
     }
     assert!(!renderer.visible, "smoke test keeps window hidden");
 
@@ -401,7 +405,12 @@ fn external_object_36px_below_card_does_not_ghost_clone_into_bevel() {
     let surface = Surface { x: 106, y: 68, w: 300, h: 120, r: 15 };
     let uv = [96.0 / bw as f32, 58.0 / bh as f32, 320.0 / bw as f32, 140.0 / bh as f32];
     for _ in 0..renderer.buffer_count {
-        renderer.render_frame(srv.clone(), bw, bh, &[surface], uv, OpticalMaterial::default()).unwrap();
+        assert_eq!(
+            renderer
+                .render_frame(srv.clone(), bw, bh, &[surface], uv, OpticalMaterial::default())
+                .unwrap(),
+            renderer::RenderOutcome::Presented
+        );
     }
 
     let back: ID3D11Texture2D = unsafe { renderer.swap_chain.GetBuffer(0) }.unwrap();
@@ -552,9 +561,12 @@ fn dirty_present_and_wgc_copy_boxes_render_cleanly_without_ghost_pixels() {
     ];
     // Render buffer_count + 2 frames: first 2 do full clear, next 2 exercise live ClearView + Present1 DirtyRects!
     for _ in 0..(renderer.buffer_count + 2) {
-        renderer
-            .render_frame(srv.clone(), bw, bh, &initial, uv, OpticalMaterial::default())
-            .expect("initial & dirty-rect Present1 frames succeed");
+        assert_eq!(
+            renderer
+                .render_frame(srv.clone(), bw, bh, &initial, uv, OpticalMaterial::default())
+                .expect("initial & dirty-rect Present1 frames succeed"),
+            renderer::RenderOutcome::Presented
+        );
     }
     assert_eq!(renderer.full_clear_frames, 0);
     assert!(renderer.supports_dirty_present, "Present1 dirty rects must succeed on FLIP_SEQUENTIAL");
@@ -564,10 +576,19 @@ fn dirty_present_and_wgc_copy_boxes_render_cleanly_without_ghost_pixels() {
         Surface { x: 10, y: 10, w: 120, h: 60, r: 12 },
         Surface { x: 240, y: 20, w: 120, h: 60, r: 12 },
     ];
-    for _ in 0..(renderer.buffer_count + 1) {
-        renderer
-            .render_frame(srv.clone(), bw, bh, &moved, uv, OpticalMaterial::default())
-            .expect("post-move frames succeed");
+    for i in 0..(renderer.buffer_count + 1) {
+        assert_eq!(
+            renderer
+                .render_frame(srv.clone(), bw, bh, &moved, uv, OpticalMaterial::default())
+                .expect("post-move frames succeed"),
+            renderer::RenderOutcome::Presented
+        );
+        if i == 0 {
+            assert_eq!(
+                renderer.full_clear_frames, 0,
+                "first post-move/Tab frame on steady swapchain must NOT trigger full_clear_frames"
+            );
+        }
     }
 
     let back: ID3D11Texture2D = unsafe { renderer.swap_chain.GetBuffer(0) }.unwrap();
@@ -608,4 +629,680 @@ fn dirty_present_and_wgc_copy_boxes_render_cleanly_without_ghost_pixels() {
         assert_eq!(px_at(280, 150), [0, 0, 0, 0]);
         renderer.ctx.Unmap(&staging, 0);
     }
+}
+
+#[test]
+fn optical_canvas_plan_wgc_pad_truncation_and_partial_coverage_invariants() {
+    let mon = [0, 0, 1920, 1080];
+    let with_perks = [
+        Surface { x: 20, y: 490, w: 96, h: 72, r: 12 },
+        Surface { x: 760, y: 24, w: 400, h: 96, r: 16 },
+    ];
+    let without_perks = [Surface { x: 760, y: 24, w: 400, h: 96, r: 16 }];
+
+    // Monitor-aligned canvas stays IDENTICAL on Tab hide/show -> 0 ResizeBuffers / 0 SetWindowPos!
+    let (canvas_a, bbox_a) = renderer::plan_optical_canvas(mon, &with_perks);
+    let (canvas_b, bbox_b) = renderer::plan_optical_canvas(mon, &without_perks);
+    assert_eq!(canvas_a, mon);
+    assert_eq!(canvas_b, mon);
+    // Tight surface bbox shrinks so composite_target / blur_targets stay VRAM-efficient!
+    assert_eq!(bbox_a, [20, 24, 1140, 538]);
+    assert_eq!(bbox_b, [760, 24, 400, 96]);
+
+    // Invalid or oversized (>8192) monitor falls back cleanly to tight surface bbox.
+    let (fb_canvas, _) = renderer::plan_optical_canvas([0, 0, 12000, 2160], &without_perks);
+    assert_eq!(fb_canvas, bbox_b);
+
+    // Dynamic WGC copy pad always exceeds actual bevel*1.65*2 + 12 + Kawase halo(48) across full clamped domain.
+    for bevel in [4.0_f32, 18.0, 28.0, 36.0, 48.0] {
+        let pad = compute_wgc_copy_pad_px(bevel);
+        let needed = (bevel * 1.65 * 2.0 + 12.0 + 48.0).ceil() as i32;
+        assert!(
+            pad >= needed,
+            "copy pad {pad} too small for bevel={bevel} (needed >= {needed})"
+        );
+    }
+
+    // Truncated WGC pool frame detection on window grow (1280x720 pool vs 1920x1080 content).
+    assert!(is_frame_truncated(1920, 1080, 1280, 720));
+    assert!(is_frame_truncated(1920, 720, 1280, 720));
+    assert!(!is_frame_truncated(1280, 720, 1280, 720));
+    assert!(!is_frame_truncated(1000, 600, 1280, 720));
+
+    // Partial WGC valid_boxes containment rejects uncopied screen corners (prevents stale ghosts!).
+    let pablo_box = D3D11_BOX { left: 640, top: 0, front: 0, right: 1280, bottom: 240, back: 1 };
+    let pablo_req = D3D11_BOX { left: 660, top: 0, front: 0, right: 1260, bottom: 220, back: 1 };
+    let hex_req = D3D11_BOX { left: 1500, top: 480, front: 0, right: 1920, bottom: 760, back: 1 };
+    assert!(boxes_cover_required(&[pablo_box], &[pablo_req]));
+    assert!(!boxes_cover_required(&[pablo_box], &[pablo_req, hex_req]));
+
+    // 2-buffer FLIP_SEQUENTIAL dirty-rect union `D_0 ∪ D_1 ∪ D_2` covers rapid show->hide!
+    let r_map = RECT { left: 10, top: 10, right: 130, bottom: 130 };
+    let r_perks = RECT { left: 10, top: 500, right: 200, bottom: 720 };
+    let mut out = Vec::new();
+    renderer::merge_dirty_rect_sets(&[r_map], &[r_map, r_perks], &[r_map], &mut out);
+    assert_eq!(out.len(), 2, "disappeared Perks rect from D_1 must remain in Present1 DirtyRects");
+    assert!(out.contains(&r_map) && out.contains(&r_perks));
+}
+
+#[test]
+fn optical_monitor_aligned_rapid_tab_hide_and_composite_leaves_zero_ghosts_without_full_clear() {
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_USAGE_STAGING,
+    };
+    let _com = ComGuard::init_mta();
+    let mut renderer = NativeOpticalRenderer::create().expect("init D3D11");
+    // Simulate a monitor-aligned 640x360 canvas with a tighter 320x200 composite texture
+    // (proving `min_bx/max_bx` clamp math works when composite_target < monitor canvas!).
+    let (cw, ch) = (320u32, 200u32);
+    let mut bgra = vec![0u8; (cw * ch * 4) as usize];
+    for px in bgra.chunks_exact_mut(4) {
+        px.copy_from_slice(&[180, 120, 60, 255]);
+    }
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: cw,
+        Height: ch,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let init = D3D11_SUBRESOURCE_DATA {
+        pSysMem: bgra.as_ptr().cast(),
+        SysMemPitch: cw * 4,
+        SysMemSlicePitch: 0,
+    };
+    let mut tex = None;
+    unsafe { renderer.device.CreateTexture2D(&desc, Some(&init), Some(&mut tex)) }.unwrap();
+    let tex = tex.unwrap();
+    let mut srv = None;
+    unsafe { renderer.device.CreateShaderResourceView(&tex, None, Some(&mut srv)) }.unwrap();
+    let srv = srv.unwrap();
+
+    // Monitor canvas = [0, 0, 640, 360]; tight composite rect = [160, 40, 320, 200].
+    renderer.win_x = 0;
+    renderer.win_y = 0;
+    renderer.win_w = 640;
+    renderer.win_h = 360;
+    renderer.ensure_swapchain_size(640, 360).unwrap();
+    let comp_rect = [160i32, 40, 320, 200];
+    let uv = [
+        (0 - comp_rect[0]) as f32 / comp_rect[2] as f32,
+        (0 - comp_rect[1]) as f32 / comp_rect[3] as f32,
+        640.0 / comp_rect[2] as f32,
+        360.0 / comp_rect[3] as f32,
+    ];
+
+    let s_pablo = Surface { x: 200, y: 60, w: 120, h: 60, r: 12 };
+    let s_perks = Surface { x: 340, y: 140, w: 100, h: 70, r: 12 };
+    // Prime both flip buffers with Pablo only.
+    for _ in 0..renderer.buffer_count {
+        assert_eq!(
+            renderer
+                .render_frame(srv.clone(), cw, ch, &[s_pablo], uv, OpticalMaterial::default())
+                .expect("prime"),
+            renderer::RenderOutcome::Presented
+        );
+    }
+    assert_eq!(renderer.full_clear_frames, 0);
+
+    // Rapid 1-frame show (Perks appears on Tab release), then immediate hide (Tab pressed again),
+    // then 1 more frame to rotate both flip buffers -> MUST keep full_clear_frames == 0 throughout!
+    assert_eq!(
+        renderer
+            .render_frame(srv.clone(), cw, ch, &[s_pablo, s_perks], uv, OpticalMaterial::default())
+            .expect("rapid show"),
+        renderer::RenderOutcome::Presented
+    );
+    assert_eq!(renderer.full_clear_frames, 0);
+    assert_eq!(
+        renderer
+            .render_frame(srv.clone(), cw, ch, &[s_pablo], uv, OpticalMaterial::default())
+            .expect("rapid hide 1"),
+        renderer::RenderOutcome::Presented
+    );
+    assert_eq!(renderer.full_clear_frames, 0);
+    assert_eq!(
+        renderer
+            .render_frame(srv.clone(), cw, ch, &[s_pablo], uv, OpticalMaterial::default())
+            .expect("rapid hide 2"),
+        renderer::RenderOutcome::Presented
+    );
+    assert_eq!(renderer.full_clear_frames, 0);
+
+    let back: ID3D11Texture2D = unsafe { renderer.swap_chain.GetBuffer(0) }.unwrap();
+    let st_desc = D3D11_TEXTURE2D_DESC {
+        Width: 640,
+        Height: 360,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+    };
+    let mut staging = None;
+    unsafe { renderer.device.CreateTexture2D(&st_desc, None, Some(&mut staging)) }.unwrap();
+    let staging = staging.unwrap();
+    unsafe {
+        renderer.ctx.CopyResource(&staging, &back);
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        renderer.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+        let pitch = m.RowPitch as usize;
+        let ptr = m.pData.cast::<u8>();
+        let px_at = |x: usize, y: usize| -> [u8; 4] {
+            let p = ptr.add(y * pitch + x * 4);
+            [*p, *p.add(1), *p.add(2), *p.add(3)]
+        };
+        // Pablo inside tight composite rect renders solid glass with non-zero color
+        let pablo_px = px_at(260, 90);
+        assert!(pablo_px[3] > 200 && pablo_px[0] > 40, "Pablo inside smaller composite rect failed: {pablo_px:?}");
+        // Perks after rapid show->hide MUST be 100% cleared transparent on both flip buffers!
+        assert_eq!(
+            px_at(390, 175),
+            [0, 0, 0, 0],
+            "rapid show->hide left ghost pixel on FLIP_SEQUENTIAL backbuffer"
+        );
+        renderer.ctx.Unmap(&staging, 0);
+    }
+}
+
+#[test]
+fn surface_motion_tracker_separates_tab_toggles_from_continuous_drag() {
+    let mut tracker = renderer::SurfaceMotionTracker::default();
+    let t0 = Instant::now();
+    // Tab press hides 2 cards (5 -> 3): one-shot toggle must NOT trigger 350ms uncapped burst!
+    tracker.on_surfaces_changed(t0, 3);
+    assert!(!tracker.is_dragging(t0));
+    // Rapid Tab release 80ms later restores 2 cards (3 -> 5): count changed -> still NOT a drag!
+    let t1 = t0 + Duration::from_millis(80);
+    tracker.on_surfaces_changed(t1, 5);
+    assert!(!tracker.is_dragging(t1));
+    // Hex popup 60ms later (5 -> 6): still NOT a drag!
+    let t2 = t1 + Duration::from_millis(60);
+    tracker.on_surfaces_changed(t2, 6);
+    assert!(!tracker.is_dragging(t2));
+    // Consecutive Edit Mode drag frame 16ms later (same count 6 -> 6 within 140ms) -> DOES engage drag!
+    let t3 = t2 + Duration::from_millis(16);
+    tracker.on_surfaces_changed(t3, 6);
+    assert!(tracker.is_dragging(t3));
+    assert!(tracker.is_dragging(t3 + Duration::from_millis(300)));
+    assert!(!tracker.is_dragging(t3 + Duration::from_millis(360)));
+    // Canvas bounds resize also engages smooth drag tracking cleanly.
+    let t4 = t3 + Duration::from_millis(400);
+    tracker.on_bounds_changed(t4);
+    assert!(tracker.is_dragging(t4 + Duration::from_millis(100)));
+    assert!(!tracker.is_dragging(t4 + Duration::from_millis(400)));
+}
+
+#[test]
+fn optical_step_recovers_from_occlusion_and_external_win_d_hide_on_static_wallpaper() {
+    let _com = ComGuard::init_mta();
+    let mut renderer = NativeOpticalRenderer::create().expect("init D3D11");
+    let wake = Arc::new(WakeEvent::create().expect("wake event"));
+    let mon = [0, 0, 640, 360];
+    let wall = Wallpaper {
+        path: String::new(),
+        position: 4,
+        color: 0x00_44_33_22,
+        monitor: mon,
+        layout: mon,
+    };
+    let src = Source {
+        kind: SourceKind::Wallpaper,
+        id: "wallpaper:0:0:640:360".into(),
+        x: 0,
+        y: 0,
+        w: 640,
+        h: 360,
+        client: mon,
+        win_rect: mon,
+        wallpaper: Some(wall),
+    };
+    let scene = NativeScene {
+        layers: vec![src],
+        monitor: mon,
+        surfaces: vec![Surface {
+            x: 40,
+            y: 40,
+            w: 160,
+            h: 80,
+            r: 12,
+        }],
+        excluded: false,
+        lowest_overlay: 0,
+    };
+
+    // Initial render shows optical HWND cleanly.
+    let (_, _, lost) = renderer.step(Some(&scene), OpticalMaterial::default(), true, true, &wake, |_, _| {});
+    assert!(!lost);
+    assert!(renderer.visible && renderer.has_rendered);
+    assert!(unsafe { IsWindowVisible(renderer.hwnd()).as_bool() });
+
+    // Simulate Win+D / OS externally hiding the HWND on static wallpaper (no new frames, force_redraw=false):
+    // Z-sync wakeup MUST restore OS visibility cleanly!
+    unsafe {
+        let _ = ShowWindow(renderer.hwnd(), SW_HIDE);
+    }
+    assert!(!unsafe { IsWindowVisible(renderer.hwnd()).as_bool() });
+    let (_, _, lost) = renderer.step(Some(&scene), OpticalMaterial::default(), false, true, &wake, |_, _| {});
+    assert!(!lost);
+    assert!(
+        unsafe { IsWindowVisible(renderer.hwnd()).as_bool() },
+        "optical plane must recover visibility after external Win+D hide on static wallpaper"
+    );
+
+    // Simulate post-UAC/Lock-Screen DXGI_STATUS_OCCLUDED recovery on static wallpaper (force_redraw=false):
+    // `DXGI_PRESENT_TEST` must detect un-occlusion, clear `present_occluded`, and re-present cleanly!
+    renderer.present_occluded = true;
+    renderer.pending_present = true;
+    let (_, _, lost) = renderer.step(Some(&scene), OpticalMaterial::default(), false, false, &wake, |_, _| {});
+    assert!(!lost);
+    assert!(!renderer.present_occluded, "active desktop must clear optical occlusion flag");
+    assert!(!renderer.pending_present, "recovered frame must clear pending_present");
+
+    // Hide must hide HWND AND shrink swapchain to 2x2 cleanly.
+    renderer.hide();
+    assert!(!renderer.visible);
+    assert!(!unsafe { IsWindowVisible(renderer.hwnd()).as_bool() });
+    assert_eq!((renderer.swap_w, renderer.swap_h), (2, 2));
+}
+
+#[test]
+fn force_redraw_with_unchanged_surfaces_does_not_arm_surface_motion_tracker() {
+    let _com = ComGuard::init_mta();
+    let mut renderer = NativeOpticalRenderer::create().expect("init D3D11");
+    let wake = Arc::new(WakeEvent::create().expect("wake event"));
+    let mon = [0, 0, 640, 360];
+    let wall = Wallpaper {
+        path: String::new(),
+        position: 4,
+        color: 0x00_44_33_22,
+        monitor: mon,
+        layout: mon,
+    };
+    let src = Source {
+        kind: SourceKind::Wallpaper,
+        id: "wallpaper:0:0:640:360".into(),
+        x: 0,
+        y: 0,
+        w: 640,
+        h: 360,
+        client: mon,
+        win_rect: mon,
+        wallpaper: Some(wall),
+    };
+    let scene = NativeScene {
+        layers: vec![src.clone()],
+        monitor: mon,
+        surfaces: vec![Surface {
+            x: 40,
+            y: 40,
+            w: 160,
+            h: 80,
+            r: 12,
+        }],
+        excluded: false,
+        lowest_overlay: 0,
+    };
+
+    // Initial frame renders cleanly; reset motion tracker to simulate steady gameplay >350ms later.
+    let (_, _, lost) = renderer.step(Some(&scene), OpticalMaterial::default(), true, true, &wake, |_, _| {});
+    assert!(!lost);
+    renderer.motion.reset();
+
+    // Repeated force_redraw = true ticks (e.g. Z-sync / state_changed) within 140 ms with
+    // IDENTICAL surface geometry MUST NOT arm 350 ms drag tracking!
+    for _ in 0..3 {
+        let (_, _, lost) = renderer.step(Some(&scene), OpticalMaterial::default(), true, true, &wake, |_, _| {});
+        assert!(!lost);
+        assert!(
+            !renderer.motion.is_dragging(Instant::now()),
+            "force_redraw with unchanged surfaces must NEVER engage SurfaceMotionTracker dragging"
+        );
+    }
+
+    // Genuine continuous surface movement (2 consecutive frames moving the same surface count
+    // within 140 ms) MUST still engage drag tracking cleanly!
+    let mut moved_scene = scene.clone();
+    moved_scene.surfaces[0].x = 48;
+    let (_, _, lost) = renderer.step(Some(&moved_scene), OpticalMaterial::default(), true, false, &wake, |_, _| {});
+    assert!(!lost);
+    moved_scene.surfaces[0].x = 56;
+    let (_, _, lost) = renderer.step(Some(&moved_scene), OpticalMaterial::default(), true, false, &wake, |_, _| {});
+    assert!(!lost);
+    assert!(
+        renderer.motion.is_dragging(Instant::now()),
+        "two consecutive surface rect moves within 140ms must still engage dragging"
+    );
+}
+
+#[test]
+fn render_frame_missing_rtv_returns_device_lost_instead_of_occluded() {
+    let _com = ComGuard::init_mta();
+    let mut renderer = NativeOpticalRenderer::create().expect("init D3D11");
+    let (bw, bh) = (64u32, 64u32);
+    let bgra = vec![255u8; (bw * bh * 4) as usize];
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: bw,
+        Height: bh,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let init = D3D11_SUBRESOURCE_DATA {
+        pSysMem: bgra.as_ptr().cast(),
+        SysMemPitch: bw * 4,
+        SysMemSlicePitch: 0,
+    };
+    let mut tex = None;
+    unsafe { renderer.device.CreateTexture2D(&desc, Some(&init), Some(&mut tex)) }.unwrap();
+    let tex = tex.unwrap();
+    let mut srv = None;
+    unsafe { renderer.device.CreateShaderResourceView(&tex, None, Some(&mut srv)) }.unwrap();
+    let srv = srv.unwrap();
+
+    // Empty / degenerate surfaces must return Skipped (NOT Occluded!) and never arm present_occluded.
+    let skipped = renderer
+        .render_frame(
+            srv.clone(),
+            bw,
+            bh,
+            &[Surface { x: 4, y: 4, w: 1, h: 1, r: 0 }],
+            [0.0, 0.0, 1.0, 1.0],
+            OpticalMaterial::default(),
+        )
+        .expect("degenerate surfaces return Ok(Skipped)");
+    assert_eq!(skipped, renderer::RenderOutcome::Skipped);
+    assert!(!renderer.present_occluded);
+
+    // End-to-end `PresentOutcome::DirtyRejected` fallback inside `render_frame`:
+    // prime both flip buffers until `use_dirty_present == true` (`full_clear_frames == 0`),
+    // poison the entire backbuffer with vivid magenta outside the dirty rect, inject
+    // `DirtyRejected`, and verify `render_frame` disables dirty presents, performs a full
+    // ClearRenderTargetView + lens redraw, presents cleanly, and leaves ZERO magenta pixels!
+    renderer.win_x = 0;
+    renderer.win_y = 0;
+    renderer.win_w = bw as i32;
+    renderer.win_h = bh as i32;
+    renderer.ensure_swapchain_size(bw, bh).unwrap();
+    let surface = Surface { x: 8, y: 8, w: 32, h: 32, r: 8 };
+    for _ in 0..renderer.buffer_count {
+        assert_eq!(
+            renderer
+                .render_frame(srv.clone(), bw, bh, &[surface], [0.0, 0.0, 1.0, 1.0], OpticalMaterial::default())
+                .expect("prime lens render"),
+            renderer::RenderOutcome::Presented
+        );
+    }
+    assert_eq!(renderer.full_clear_frames, 0);
+    assert!(renderer.supports_dirty_present);
+    let back_rtv = renderer.rtv.clone().unwrap();
+    unsafe {
+        // Poison entire current backbuffer (Buffer A) with vivid magenta outside the dirty rect.
+        renderer.ctx.ClearRenderTargetView(&back_rtv, &[1.0, 0.0, 1.0, 1.0]);
+    }
+    renderer.force_dirty_rejected_once = true;
+    assert_eq!(
+        renderer
+            .render_frame(srv.clone(), bw, bh, &[surface], [0.0, 0.0, 1.0, 1.0], OpticalMaterial::default())
+            .expect("DirtyRejected fallback must recover via full redraw + present_full"),
+        renderer::RenderOutcome::Presented
+    );
+    assert!(
+        !renderer.supports_dirty_present,
+        "DirtyRejected must disable supports_dirty_present"
+    );
+    assert_eq!(
+        renderer.full_clear_frames,
+        renderer.buffer_count.saturating_sub(1) as u8,
+        "DirtyRejected full fallback must decrement full_clear_frames from buffer_count by 1"
+    );
+    // Present one more frame into Buffer B so Buffer A (the exact buffer presented by the
+    // DirtyRejected fallback) rotates directly back to GetBuffer(0) for GPU pixel readback!
+    assert_eq!(
+        renderer
+            .render_frame(srv.clone(), bw, bh, &[surface], [0.0, 0.0, 1.0, 1.0], OpticalMaterial::default())
+            .expect("post-fallback full present"),
+        renderer::RenderOutcome::Presented
+    );
+    assert_eq!(renderer.full_clear_frames, 0);
+    {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_USAGE_STAGING,
+        };
+        let back: ID3D11Texture2D = unsafe { renderer.swap_chain.GetBuffer(0) }.unwrap();
+        let st_desc = D3D11_TEXTURE2D_DESC {
+            Width: bw,
+            Height: bh,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging = None;
+        unsafe { renderer.device.CreateTexture2D(&st_desc, None, Some(&mut staging)) }.unwrap();
+        let staging = staging.unwrap();
+        unsafe {
+            renderer.ctx.CopyResource(&staging, &back);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            renderer.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+            let pitch = m.RowPitch as usize;
+            let ptr = m.pData.cast::<u8>();
+            let px_at = |x: usize, y: usize| -> [u8; 4] {
+                let p = ptr.add(y * pitch + x * 4);
+                [*p, *p.add(1), *p.add(2), *p.add(3)]
+            };
+            assert_eq!(
+                px_at(60, 60),
+                [0, 0, 0, 0],
+                "DirtyRejected full-clear fallback must wipe stale pixels outside dirty rects"
+            );
+            assert!(
+                px_at(24, 24)[3] > 120,
+                "DirtyRejected full-clear fallback must redraw glass surface cleanly: {:?}",
+                px_at(24, 24)
+            );
+            renderer.ctx.Unmap(&staging, 0);
+        }
+    }
+
+    renderer.rtv = None;
+    let res = renderer.render_frame(srv, bw, bh, &[surface], [0.0, 0.0, 1.0, 1.0], OpticalMaterial::default());
+    assert_eq!(res, Err(true), "missing RTV must signal device rebuild Err(true), never Occluded");
+}
+
+#[test]
+fn compute_loop_wait_ms_paces_occlusion_stale_wait_and_normal_cadence() {
+    let now = Instant::now();
+    // Idle (`pending_present = false`) sleeps full 250 ms.
+    assert_eq!(compute_loop_wait_ms(false, false, false, 16, None, None, now), 250);
+
+    // First-frame occlusion (`last_present_at = None`, just probed): must sleep 250 ms, NEVER 1 ms!
+    assert_eq!(
+        compute_loop_wait_ms(true, true, false, 250, None, Some(now), now),
+        250
+    );
+
+    // Occluded with stale `last_present_at` (5s ago) and recent probe (50 ms ago): sleeps ~200 ms, NEVER 1 ms!
+    let stale_present = now.checked_sub(Duration::from_secs(5));
+    let probe_50ms_ago = now.checked_sub(Duration::from_millis(50));
+    assert_eq!(
+        compute_loop_wait_ms(true, true, false, 250, stale_present, probe_50ms_ago, now),
+        200
+    );
+
+    // Occluded with missing probe timestamp falls back to 250 ms (never busy-spins at 1 ms).
+    assert_eq!(
+        compute_loop_wait_ms(true, true, false, 250, stale_present, None, now),
+        250
+    );
+
+    // Occluded takes precedence over stale_wait_active so occlusion never drops to 4 ms spin.
+    assert_eq!(
+        compute_loop_wait_ms(true, true, true, 250, stale_present, Some(now), now),
+        250
+    );
+
+    // Overdue occlusion probe (>= 250 ms elapsed) wakes promptly (1 ms) to probe DXGI_PRESENT_TEST.
+    let probe_300ms_ago = now.checked_sub(Duration::from_millis(300));
+    assert_eq!(
+        compute_loop_wait_ms(true, true, false, 250, stale_present, probe_300ms_ago, now),
+        1
+    );
+
+    // Active stale partial-backdrop wait sleeps 4 ms.
+    assert_eq!(
+        compute_loop_wait_ms(true, false, true, 16, Some(now), None, now),
+        4
+    );
+
+    // Normal 60 Hz pacing: 6 ms elapsed of 16 ms interval -> 10 ms remaining.
+    let present_6ms_ago = now.checked_sub(Duration::from_millis(6));
+    assert_eq!(
+        compute_loop_wait_ms(true, false, false, 16, present_6ms_ago, None, now),
+        10
+    );
+    // Normal pacing past interval or without prior present wakes promptly (1 ms).
+    let present_20ms_ago = now.checked_sub(Duration::from_millis(20));
+    assert_eq!(
+        compute_loop_wait_ms(true, false, false, 16, present_20ms_ago, None, now),
+        1
+    );
+    assert_eq!(
+        compute_loop_wait_ms(true, false, false, 16, None, None, now),
+        1
+    );
+}
+
+#[test]
+fn optical_wnd_proc_marks_display_and_scene_dirty_on_dwm_composition_changed() {
+    OPTICAL_DISPLAY_CHANGED.store(false, Ordering::Release);
+    SCENE_DIRTY.store(false, Ordering::Release);
+    unsafe {
+        let _ = optical_wnd_proc(
+            HWND::default(),
+            WM_DWMCOMPOSITIONCHANGED,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+    assert!(
+        OPTICAL_DISPLAY_CHANGED.swap(false, Ordering::AcqRel),
+        "WM_DWMCOMPOSITIONCHANGED must flag OPTICAL_DISPLAY_CHANGED for full DComp re-commit + affinity reapply"
+    );
+    assert!(
+        SCENE_DIRTY.swap(false, Ordering::AcqRel),
+        "WM_DWMCOMPOSITIONCHANGED must mark optical scene dirty"
+    );
+}
+
+#[test]
+fn stale_partial_backdrop_wait_does_not_arm_motion_tracker_on_one_shot_popup() {
+    let _com = ComGuard::init_mta();
+    let mut renderer = NativeOpticalRenderer::create().expect("init D3D11");
+    let wake = Arc::new(WakeEvent::create().expect("wake event"));
+    let mon = [0, 0, 640, 360];
+    let wall = Wallpaper {
+        path: String::new(),
+        position: 4,
+        color: 0x00_44_33_22,
+        monitor: mon,
+        layout: mon,
+    };
+    let src = Source {
+        kind: SourceKind::Wallpaper,
+        id: "wallpaper:0:0:640:360".into(),
+        x: 0,
+        y: 0,
+        w: 640,
+        h: 360,
+        client: mon,
+        win_rect: mon,
+        wallpaper: Some(wall),
+    };
+    let pablo = Surface { x: 20, y: 20, w: 140, h: 60, r: 12 };
+    let hex = Surface { x: 460, y: 240, w: 140, h: 60, r: 12 };
+    let scene_one = NativeScene {
+        layers: vec![src.clone()],
+        monitor: mon,
+        surfaces: vec![pablo],
+        excluded: false,
+        lowest_overlay: 0,
+    };
+    // Initial render commits prev_surface_rects = [pablo].
+    let (_, _, lost) = renderer.step(Some(&scene_one), OpticalMaterial::default(), true, true, &wake, |_, _| {});
+    assert!(!lost);
+    renderer.motion.reset();
+
+    // Simulate steady partial-copy WGC backdrop covering ONLY `pablo` (not `hex`).
+    {
+        let entry = renderer.layer_cache.values_mut().next().expect("cached base layer");
+        entry.sharp.full_valid = false;
+        entry.sharp.partial_gen = 7;
+        entry.sharp.valid_boxes = vec![D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: 260,
+            bottom: 180,
+            back: 1,
+        }];
+    }
+
+    // One-shot Hex popup adds a second surface outside `valid_boxes`: 2 consecutive 4ms
+    // `stale_refresh_wait_since` ticks before WGC delivers a full frame must NEVER arm dragging!
+    let scene_two = NativeScene {
+        layers: vec![src],
+        monitor: mon,
+        surfaces: vec![pablo, hex],
+        excluded: false,
+        lowest_overlay: 0,
+    };
+    for _ in 0..2 {
+        let (_, _, lost) = renderer.step(Some(&scene_two), OpticalMaterial::default(), false, false, &wake, |_, _| {});
+        assert!(!lost);
+        assert!(renderer.stale_refresh_wait_since.is_some(), "should still be waiting on stale partial backdrop");
+        assert!(
+            !renderer.motion.is_dragging(Instant::now()),
+            "repeated 4ms stale-wait ticks for a one-shot popup must NEVER arm 350ms drag tracking"
+        );
+    }
+}
+
+#[test]
+fn force_dcomp_recommit_invalidates_cached_exclusion_for_dwm_restart_safety() {
+    let _com = ComGuard::init_mta();
+    let mut renderer = NativeOpticalRenderer::create().expect("init D3D11");
+    renderer.excluded = Some(true);
+    renderer.dcomp_dirty = false;
+    renderer.full_clear_frames = 0;
+
+    renderer.force_dcomp_recommit();
+    assert!(renderer.dcomp_dirty);
+    assert_eq!(renderer.full_clear_frames, renderer.buffer_count as u8);
+    assert_eq!(
+        renderer.excluded, None,
+        "DWM/display reset must invalidate cached excluded=Some(true) so Step 1 re-applies WDA_EXCLUDEFROMCAPTURE before WGC capture"
+    );
+
+    // Non-excluded state stays Some(false) to avoid needless syscalls.
+    renderer.excluded = Some(false);
+    renderer.force_dcomp_recommit();
+    assert_eq!(renderer.excluded, Some(false));
 }

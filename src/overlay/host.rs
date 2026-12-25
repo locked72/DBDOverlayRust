@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,16 +19,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     UpdateLayeredWindow, GWL_EXSTYLE, GW_HWNDNEXT, HTCAPTION, HWND_TOPMOST, IDC_ARROW, MSG,
     MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOWPOS, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_LBUTTONDOWN,
-    WM_MOVING, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCRBUTTONUP, WM_RBUTTONUP, WM_WINDOWPOSCHANGED,
-    WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOWPOS, WM_DPICHANGED, WM_EXITSIZEMOVE,
+    WM_LBUTTONDOWN, WM_MOVING, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCRBUTTONUP, WM_RBUTTONUP,
+    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use super::dcomp::{
+    display_change_generation, is_display_or_dwm_reset_msg, note_display_changed,
     plan_monitor_canvas, take_display_changed, DirtyRect, LayerState, UnifiedDCompHost,
     GAMEPLAY_Z_ORDER,
 };
+use super::gpu::reapply_exclude_capture_if_active;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OverlayId {
@@ -90,34 +93,68 @@ pub struct OverlayHost {
     toggled: Arc<Mutex<Vec<OverlayId>>>,
     error: Arc<Mutex<Option<String>>>,
     wake: Option<Arc<OverlayWake>>,
+    shutdown: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 static OVERLAY_EDIT_FLAGS: OnceLock<Mutex<HashMap<isize, (OverlayId, bool)>>> = OnceLock::new();
-static OVERLAY_MOVED_CB: OnceLock<Arc<Mutex<HashMap<OverlayId, (i32, i32)>>>> = OnceLock::new();
+static OVERLAY_MOVED_CB: OnceLock<Mutex<Option<Arc<Mutex<HashMap<OverlayId, (i32, i32)>>>>>> =
+    OnceLock::new();
 static OVERLAY_ACTUAL_POS: OnceLock<Mutex<HashMap<OverlayId, (i32, i32)>>> = OnceLock::new();
-static OVERLAY_TOGGLED_CB: OnceLock<Arc<Mutex<Vec<OverlayId>>>> = OnceLock::new();
+static OVERLAY_TOGGLED_CB: OnceLock<Mutex<Option<Arc<Mutex<Vec<OverlayId>>>>>> = OnceLock::new();
 
 impl OverlayHost {
     pub fn spawn() -> Self {
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let moved = Arc::new(Mutex::new(HashMap::new()));
         let toggled = Arc::new(Mutex::new(Vec::new()));
-        let _ = OVERLAY_MOVED_CB.set(moved.clone());
-        let _ = OVERLAY_TOGGLED_CB.set(toggled.clone());
+        if let Ok(mut cb) = OVERLAY_MOVED_CB.get_or_init(|| Mutex::new(None)).lock() {
+            *cb = Some(moved.clone());
+        }
+        if let Ok(mut cb) = OVERLAY_TOGGLED_CB.get_or_init(|| Mutex::new(None)).lock() {
+            *cb = Some(toggled.clone());
+        }
         let pending_bg = pending.clone();
         let error = Arc::new(Mutex::new(None));
         let error_bg = error.clone();
         let wake = OverlayWake::create().map(Arc::new);
         let wake_bg = wake.clone();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = shutdown.clone();
 
         let optical: Arc<crate::optical_host::OpticalHost> = Default::default();
         let optical_bg = optical.clone();
 
-        thread::spawn(move || {
-            run_overlay_thread(pending_bg, error_bg, optical_bg, wake_bg);
+        let moved_bg = moved.clone();
+        let toggled_bg = toggled.clone();
+        let worker = thread::spawn(move || {
+            run_overlay_thread(
+                pending_bg,
+                moved_bg,
+                toggled_bg,
+                error_bg,
+                optical_bg,
+                wake_bg,
+                shutdown_bg,
+            );
         });
 
-        Self { pending, moved, toggled, error, optical, wake }
+        Self {
+            pending,
+            moved,
+            toggled,
+            error,
+            optical,
+            wake,
+            shutdown,
+            worker: Some(worker),
+        }
+    }
+
+    /// Monotonically incremented whenever Windows sends `WM_DISPLAYCHANGE` (resolution, DPI,
+    /// or monitor topology change) so the engine can re-layout overlays & re-center Crosshair.
+    pub fn display_change_generation(&self) -> u64 {
+        display_change_generation()
     }
 
     pub fn push(&self, update: OverlayUpdate) {
@@ -162,6 +199,148 @@ impl OverlayHost {
 
     pub fn take_error(&self) -> Option<String> {
         self.error.lock().ok()?.take()
+    }
+}
+
+impl Drop for OverlayHost {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(ref wake) = self.wake {
+            wake.signal();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Pure decision helper: determines whether `UnifiedDCompHost` must force a full-canvas clear
+/// and redraw instead of incremental dirty-rect `Present1`.
+/// Routine show/hide on the SAME monitor (e.g. Tab toggling Teammate Perks & DS, Hex appearing)
+/// AND showing/hiding secondary-monitor overflow overlays (never hosted in `dcomp_ids`) MUST
+/// return `false` so unaffected overlays are untouched and zero full-screen clears occur.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compute_dcomp_force_full(
+    prev_using_unified: bool,
+    display_changed: bool,
+    prev_monitor: isize,
+    next_monitor: isize,
+    prev_dcomp: &[OverlayId],
+    next_dcomp: &[OverlayId],
+    prev_overflow: &[OverlayId],
+    next_overflow: &[OverlayId],
+) -> bool {
+    let migrated_across_overflow = prev_overflow.iter().any(|id| next_dcomp.contains(id))
+        || next_overflow.iter().any(|id| prev_dcomp.contains(id));
+    !prev_using_unified
+        || display_changed
+        || next_monitor != prev_monitor
+        || migrated_across_overflow
+}
+
+/// Filters tagged gameplay dirty rects down to overlays that are currently or were previously
+/// hosted inside `UnifiedDCompHost` (`prev_dcomp_ids ∪ cur_dcomp_ids`), so overlays migrating out
+/// of DComp still clear their old area while steady seam-straddling overflow overlays trigger zero
+/// DComp dirty clears or `Present1` calls.
+pub(super) fn filter_dcomp_changed_rects(
+    changed: &[(OverlayId, DirtyRect)],
+    prev_dcomp_ids: &[OverlayId],
+    cur_dcomp_ids: &[OverlayId],
+) -> Vec<DirtyRect> {
+    changed
+        .iter()
+        .filter(|(id, _)| prev_dcomp_ids.contains(id) || cur_dcomp_ids.contains(id))
+        .map(|&(_, rect)| rect)
+        .collect()
+}
+
+/// Pure capture-exclusion confirmation invariant: returns `true` ONLY when at least one overlay
+/// window is currently visible AND every single visible overlay window has confirmed
+/// `WDA_EXCLUDEFROMCAPTURE` active. Returns `false` when no overlays are visible so a newly shown
+/// overlay whose affinity fails on Win10 <2004 can never briefly see a stale `confirmed = true`!
+pub(super) fn all_visible_overlays_excluded(
+    dcomp_vis_and_excl: Option<(bool, bool)>,
+    legacy_vis_and_excl: impl IntoIterator<Item = (bool, bool)>,
+) -> bool {
+    let mut any_visible = false;
+    if let Some((vis, excl)) = dcomp_vis_and_excl {
+        if vis {
+            any_visible = true;
+            if !excl {
+                return false;
+            }
+        }
+    }
+    for (vis, excl) in legacy_vis_and_excl {
+        if vis {
+            any_visible = true;
+            if !excl {
+                return false;
+            }
+        }
+    }
+    any_visible
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ZOrderDecision {
+    pub(super) need_promote: bool,
+    pub(super) optical_dirty: bool,
+}
+
+/// Pure top-to-bottom Z-order walk classifier: verifies all visible overlay HWNDs sit above both
+/// the optical Liquid Glass plane and the foreground game window, and detects when a fullscreen
+/// game slips strictly between our overlays and the optical glass plane.
+pub(super) fn decide_z_order_from_walk(
+    active_hwnds: &[isize],
+    plane_hwnd: isize,
+    plane_visible: bool,
+    cur_fg: isize,
+    cur_fg_is_ours: bool,
+    top_to_bottom: impl IntoIterator<Item = isize>,
+) -> ZOrderDecision {
+    let visible_count = active_hwnds.len();
+    if visible_count == 0 {
+        return ZOrderDecision {
+            need_promote: false,
+            optical_dirty: false,
+        };
+    }
+    let mut seen_ours = 0usize;
+    let mut need_promote = false;
+    let mut optical_dirty = false;
+    for cur in top_to_bottom {
+        if active_hwnds.contains(&cur) {
+            seen_ours += 1;
+            if seen_ours >= visible_count && (!plane_visible || cur_fg_is_ours) {
+                break;
+            }
+        } else if plane_hwnd != 0 && cur == plane_hwnd {
+            if seen_ours < visible_count {
+                // Optical glass plane slipped ABOVE at least one visible overlay!
+                need_promote = true;
+            }
+            break;
+        } else if !cur_fg_is_ours && cur == cur_fg {
+            if seen_ours < visible_count {
+                // Foreground app slipped ABOVE at least one visible overlay!
+                need_promote = true;
+            } else if plane_visible {
+                // Foreground app (e.g. fullscreen DBD) slipped strictly between our overlays
+                // and the optical Liquid Glass plane -> wake optical Z-sync immediately!
+                optical_dirty = true;
+            }
+            break;
+        }
+    }
+    if !need_promote && seen_ours < visible_count {
+        // At least one visible overlay was not found within the top walk window (e.g. buried
+        // beneath topmost shell/overlay windows) -> promote overlays back to the top!
+        need_promote = true;
+    }
+    ZOrderDecision {
+        need_promote,
+        optical_dirty,
     }
 }
 
@@ -383,8 +562,20 @@ unsafe fn apply_legacy_slot_update(
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
+        // Re-apply WDA_EXCLUDEFROMCAPTURE after hidden->visible ShowWindow so Win10 2004-22H2
+        // never silently drops exclusion on restored layered windows (e.g. Edit Mode / overflow).
+        if !reapply_exclude_capture_if_active(slot.hwnd, &mut slot.exclude_capture)
+            && optical.set_overlays_excluded_confirmed(false)
+        {
+            *optical_dirty = true;
+        }
         slot.visible = true;
         *promoted_any = true;
+    }
+    // Confirm unexcluded state BEFORE publishing optical shapes so OpticalHost never sees
+    // shapes > 0 with a stale `overlays_excluded_confirmed == true` on Win10 <2004 or overflow!
+    if !slot.exclude_capture && optical.set_overlays_excluded_confirmed(false) {
+        *optical_dirty = true;
     }
     // Record optical glass surfaces AFTER the layered window is actually drawn & shown,
     // so the glass plane NEVER flashes on screen 1 frame before the overlay text/icons!
@@ -430,13 +621,21 @@ unsafe extern "system" fn overlay_wnd_proc(
                 .and_then(|m| m.lock().ok())
                 .and_then(|m| m.get(&(hwnd.0 as isize)).copied())
             {
-                if let Some(toggled) = OVERLAY_TOGGLED_CB.get() {
+                if let Some(toggled) = OVERLAY_TOGGLED_CB
+                    .get()
+                    .and_then(|m| m.lock().ok())
+                    .and_then(|g| g.clone())
+                {
                     if let Ok(mut list) = toggled.lock() {
                         list.push(id);
                     }
                 }
                 return LRESULT(0);
             }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        m if is_display_or_dwm_reset_msg(m) => {
+            note_display_changed();
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DPICHANGED => {
@@ -478,7 +677,11 @@ unsafe extern "system" fn overlay_wnd_proc(
                     .and_then(|m| m.lock().ok())
                     .and_then(|m| m.get(&(hwnd.0 as isize)).map(|x| x.0))
                 {
-                    if let Some(moved_map) = OVERLAY_MOVED_CB.get() {
+                    if let Some(moved_map) = OVERLAY_MOVED_CB
+                        .get()
+                        .and_then(|m| m.lock().ok())
+                        .and_then(|g| g.clone())
+                    {
                         if let Ok(mut mm) = moved_map.lock() {
                             mm.insert(id, (rc.left, rc.top));
                         }
@@ -497,9 +700,12 @@ unsafe extern "system" fn overlay_wnd_proc(
 
 fn run_overlay_thread(
     pending: Arc<Mutex<HashMap<OverlayId, OverlayUpdate>>>,
+    moved_cb: Arc<Mutex<HashMap<OverlayId, (i32, i32)>>>,
+    toggled_cb: Arc<Mutex<Vec<OverlayId>>>,
     last_error: Arc<Mutex<Option<String>>>,
     optical: Arc<crate::optical_host::OpticalHost>,
     wake: Option<Arc<OverlayWake>>,
+    shutdown: Arc<AtomicBool>,
 ) {
     unsafe {
         let _ = OVERLAY_EDIT_FLAGS.set(Mutex::new(HashMap::new()));
@@ -558,6 +764,9 @@ fn run_overlay_thread(
         let mut msg = MSG::default();
 
         loop {
+            if shutdown.load(Ordering::Acquire) {
+                break;
+            }
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -573,7 +782,7 @@ fn run_overlay_thread(
 
             let mut promoted_any = false;
             let mut optical_dirty = false;
-            let mut dcomp_changed_rects: Vec<DirtyRect> = Vec::new();
+            let mut dcomp_changed_rects: Vec<(OverlayId, DirtyRect)> = Vec::new();
             let mut updated_gameplay_ids: Vec<OverlayId> = Vec::new();
 
             for upd in updates {
@@ -592,7 +801,8 @@ fn run_overlay_thread(
                 let (eff_x, eff_y) = OVERLAY_MOVED_CB
                     .get()
                     .and_then(|m| m.lock().ok())
-                    .and_then(|m| m.get(&upd.id).copied())
+                    .and_then(|g| g.clone())
+                    .and_then(|m| m.lock().ok().and_then(|mm| mm.get(&upd.id).copied()))
                     .unwrap_or((upd.x, upd.y));
 
                 if !is_gameplay_overlay(upd.id) {
@@ -632,7 +842,7 @@ fn run_overlay_thread(
                 if !upd.visible {
                     if entry.visible || entry.pixmap.is_some() {
                         if let Some(r) = old_rect {
-                            dcomp_changed_rects.push(r);
+                            dcomp_changed_rects.push((upd.id, r));
                         }
                         entry.visible = false;
                         entry.w = 0;
@@ -665,7 +875,7 @@ fn run_overlay_thread(
                         || entry.opacity != upd.opacity;
                     if visual_changed {
                         if let Some(r) = old_rect {
-                            dcomp_changed_rects.push(r);
+                            dcomp_changed_rects.push((upd.id, r));
                         }
                         entry.visible = true;
                         entry.x = eff_x;
@@ -675,7 +885,7 @@ fn run_overlay_thread(
                         entry.opacity = upd.opacity;
                         entry.pixmap = next_pm;
                         if let Some(r) = entry.screen_rect() {
-                            dcomp_changed_rects.push(r);
+                            dcomp_changed_rects.push((upd.id, r));
                         }
                         if geom_changed {
                             plan_dirty = true;
@@ -693,6 +903,13 @@ fn run_overlay_thread(
                 plan_dirty = true;
                 if let Some(ref mut u) = unified_dcomp {
                     u.invalidate_monitor_cache();
+                }
+                // Live DWM restarts (`WM_DWMCOMPOSITIONCHANGED`) can drop WDA_EXCLUDEFROMCAPTURE
+                // on visible overflow, BloodwebPreview, Edit Mode, and fallback layered windows too.
+                for slot in windows_map.values_mut() {
+                    if slot.visible {
+                        reapply_exclude_capture_if_active(slot.hwnd, &mut slot.exclude_capture);
+                    }
                 }
             }
             // Recover unified DirectComposition after a GPU TDR / driver reset instead of staying
@@ -718,9 +935,23 @@ fn run_overlay_thread(
                 }
             }
             let mut use_unified_now = !any_gameplay_edit && unified_dcomp.is_some();
+            let mut occluded_recovered = false;
+            if use_unified_now {
+                if let Some(ref mut u) = unified_dcomp {
+                    if u.is_occluded() {
+                        match u.probe_occlusion_cleared() {
+                            Ok(true) | Err(_) => occluded_recovered = true,
+                            Ok(false) => {}
+                        }
+                    }
+                }
+            }
 
             if use_unified_now
-                && (!updated_gameplay_ids.is_empty() || !prev_using_unified || display_changed)
+                && (!updated_gameplay_ids.is_empty()
+                    || !prev_using_unified
+                    || display_changed
+                    || occluded_recovered)
             {
                 let any_gameplay_visible = GAMEPLAY_Z_ORDER
                     .iter()
@@ -733,16 +964,20 @@ fn run_overlay_thread(
                 if let Some(plan) = plan_opt {
                     let membership_changed =
                         plan.dcomp_ids != prev_dcomp_ids || plan.overflow_ids != prev_overflow_ids;
-                    let monitor_changed = (plan.monitor.0 as isize) != prev_dcomp_monitor;
-                    let overflow_migrated = plan.overflow_ids != prev_overflow_ids;
                     // Routine overlay show/hide on the SAME monitor (e.g. Tab toggling Teammate
                     // Perks & DS, Hex appearing/clearing) updates strictly via dirty-rect Present1
                     // using `dcomp_changed_rects` + `prev_frame_dirty` — NEVER force a full-screen
                     // clear + re-upload of every unaffected overlay!
-                    let mut force_full = !prev_using_unified
-                        || display_changed
-                        || monitor_changed
-                        || overflow_migrated;
+                    let mut force_full = compute_dcomp_force_full(
+                        prev_using_unified,
+                        display_changed || occluded_recovered,
+                        prev_dcomp_monitor,
+                        plan.monitor.0 as isize,
+                        &prev_dcomp_ids,
+                        &plan.dcomp_ids,
+                        &prev_overflow_ids,
+                        &plan.overflow_ids,
+                    );
                     // On Optimus / AMD Hybrid laptops & multi-GPU desktops, ensure the DComp device
                     // lives on the exact GPU scanning out the target gaming monitor!
                     if let Some(ref mut u) = unified_dcomp {
@@ -779,11 +1014,16 @@ fn run_overlay_thread(
                         } else {
                             exclude_err_reported_for = None;
                         }
+                        let filtered_dcomp_rects = filter_dcomp_changed_rects(
+                            &dcomp_changed_rects,
+                            &prev_dcomp_ids,
+                            &plan.dcomp_ids,
+                        );
                         u.sync_and_present(
                             &layers,
                             plan.rect,
                             &plan.dcomp_ids,
-                            &dcomp_changed_rects,
+                            &filtered_dcomp_rects,
                             force_full,
                         )
                     } else {
@@ -890,6 +1130,15 @@ fn run_overlay_thread(
                                 slot.free_dib();
                                 slot.last_pixmap = None;
                             }
+                        }
+                        // Confirm capture-exclusion state BEFORE publishing optical shapes so
+                        // OpticalHost never sees shapes > 0 with a stale confirmed = true!
+                        let confirmed_now = all_visible_overlays_excluded(
+                            unified_dcomp.as_ref().map(|u| (u.is_visible(), u.is_excluded())),
+                            windows_map.values().map(|s| (s.visible, s.exclude_capture)),
+                        );
+                        if optical.set_overlays_excluded_confirmed(confirmed_now) {
+                            optical_dirty = true;
                         }
                         if !prev_using_unified || display_changed || membership_changed {
                             for id in GAMEPLAY_Z_ORDER {
@@ -1024,7 +1273,6 @@ fn run_overlay_thread(
             };
             if any_visible && (fg_switched || last_z_pulse.elapsed() >= z_pulse_interval) {
                 last_z_pulse = Instant::now();
-                let visible_count = active_hwnds.len();
                 let plane_raw = optical.plane_hwnd();
                 let plane_hwnd = HWND(plane_raw as *mut _);
                 let cur_fg_is_ours = cur_fg.0.is_null()
@@ -1047,62 +1295,35 @@ fn run_overlay_thread(
                     }
                 }
                 if !need_promote {
-                    let mut seen_ours = 0usize;
-                    if let Ok(mut cur) = GetTopWindow(None) {
-                        for _ in 0..256 {
-                            if active_hwnds.contains(&cur) {
-                                seen_ours += 1;
-                                if seen_ours >= visible_count && (!plane_visible || cur_fg_is_ours) {
-                                    break;
-                                }
-                            } else if plane_raw != 0 && cur == plane_hwnd {
-                                if seen_ours < visible_count {
-                                    // Optical glass plane slipped ABOVE at least one visible overlay!
-                                    need_promote = true;
-                                }
-                                // Either plane slipped above overlays, or all overlays are above plane
-                                // and plane sits cleanly above `cur_fg` -> done walking!
-                                break;
-                            } else if !cur_fg_is_ours && cur == cur_fg {
-                                if seen_ours < visible_count {
-                                    // Foreground app slipped ABOVE at least one visible overlay!
-                                    need_promote = true;
-                                } else if plane_visible {
-                                    // Foreground app (e.g. fullscreen DBD) slipped strictly between our overlays
-                                    // and the optical Liquid Glass plane -> wake optical Z-sync immediately!
-                                    optical_dirty = true;
-                                }
-                                break;
-                            }
-                            let Ok(next) = GetWindow(cur, GW_HWNDNEXT) else {
-                                break;
-                            };
-                            cur = next;
-                        }
-                    }
+                    let active_raw: Vec<isize> = active_hwnds.iter().map(|h| h.0 as isize).collect();
+                    let top_to_bottom = std::iter::successors(
+                        GetTopWindow(None).ok(),
+                        |&cur| GetWindow(cur, GW_HWNDNEXT).ok(),
+                    )
+                    .take(256)
+                    .map(|h| h.0 as isize);
+                    let decision = decide_z_order_from_walk(
+                        &active_raw,
+                        plane_raw,
+                        plane_visible,
+                        cur_fg.0 as isize,
+                        cur_fg_is_ours,
+                        top_to_bottom,
+                    );
+                    need_promote = decision.need_promote;
+                    optical_dirty |= decision.optical_dirty;
                 }
                 if need_promote {
-                    if let Some(ref u) = unified_dcomp {
-                        if u.is_visible() {
-                            if !IsWindowVisible(u.hwnd()).as_bool() {
-                                let _ = ShowWindow(u.hwnd(), SW_SHOWNOACTIVATE);
-                            }
-                            let _ = SetWindowPos(
-                                u.hwnd(),
-                                HWND_TOPMOST,
-                                0,
-                                0,
-                                0,
-                                0,
-                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
-                            );
+                    if let Some(ref mut u) = unified_dcomp {
+                        if u.reassert_topmost() {
                             promoted_any = true;
                         }
                     }
                     for id in all_ids {
-                        if let Some(slot) = windows_map.get(&id) {
+                        if let Some(slot) = windows_map.get_mut(&id) {
                             if slot.visible {
-                                if !IsWindowVisible(slot.hwnd).as_bool() {
+                                let was_hidden = !IsWindowVisible(slot.hwnd).as_bool();
+                                if was_hidden {
                                     let _ = ShowWindow(slot.hwnd, SW_SHOWNOACTIVATE);
                                 }
                                 let _ = SetWindowPos(
@@ -1114,6 +1335,12 @@ fn run_overlay_thread(
                                     0,
                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
                                 );
+                                if was_hidden {
+                                    reapply_exclude_capture_if_active(
+                                        slot.hwnd,
+                                        &mut slot.exclude_capture,
+                                    );
+                                }
                                 promoted_any = true;
                             }
                         }
@@ -1124,13 +1351,10 @@ fn run_overlay_thread(
                 }
             }
 
-            let all_visible_excluded = unified_dcomp
-                .as_ref()
-                .is_none_or(|u| !u.is_visible() || u.is_excluded())
-                && windows_map
-                    .values()
-                    .filter(|slot| slot.visible)
-                    .all(|slot| slot.exclude_capture);
+            let all_visible_excluded = all_visible_overlays_excluded(
+                unified_dcomp.as_ref().map(|u| (u.is_visible(), u.is_excluded())),
+                windows_map.values().map(|slot| (slot.visible, slot.exclude_capture)),
+            );
             if optical.set_overlays_excluded_confirmed(all_visible_excluded) {
                 optical_dirty = true;
             }
@@ -1139,9 +1363,16 @@ fn run_overlay_thread(
                 optical.signal_z_sync();
             }
 
+            if shutdown.load(Ordering::Acquire) {
+                break;
+            }
+
+            let dcomp_occluded = unified_dcomp.as_ref().is_some_and(UnifiedDCompHost::is_occluded);
             if let Some(ref w) = wake {
                 let handles = [w.0];
-                let timeout_ms = if !any_visible {
+                let timeout_ms = if dcomp_occluded {
+                    250
+                } else if !any_visible {
                     2000
                 } else if steady_z_clean {
                     1000
@@ -1154,13 +1385,32 @@ fn run_overlay_thread(
             }
         }
 
-        #[allow(unreachable_code)]
-        {
-            drop(unified_dcomp);
-            for slot in windows_map.values_mut() {
-                slot.free_dib();
-                let _ = DestroyWindow(slot.hwnd);
+        optical.register_unified_hwnd(0);
+        drop(unified_dcomp);
+        if let Some(flags) = OVERLAY_EDIT_FLAGS.get() {
+            if let Ok(mut map) = flags.lock() {
+                for slot in windows_map.values() {
+                    map.remove(&(slot.hwnd.0 as isize));
+                }
             }
+        }
+        if let Some(cb) = OVERLAY_MOVED_CB.get() {
+            if let Ok(mut guard) = cb.lock() {
+                if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &moved_cb)) {
+                    *guard = None;
+                }
+            }
+        }
+        if let Some(cb) = OVERLAY_TOGGLED_CB.get() {
+            if let Ok(mut guard) = cb.lock() {
+                if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &toggled_cb)) {
+                    *guard = None;
+                }
+            }
+        }
+        for slot in windows_map.values_mut() {
+            slot.free_dib();
+            let _ = DestroyWindow(slot.hwnd);
         }
     }
 }
@@ -1226,4 +1476,273 @@ unsafe fn push_pixmap_to_layered_window(
         Some(&blend),
         ULW_ALPHA,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_dcomp_force_full_avoids_full_redraw_on_same_monitor_tab_toggle() {
+        let dcomp_base = [OverlayId::Map, OverlayId::ChaseTimer];
+        let dcomp_with_swf = [OverlayId::Map, OverlayId::ChaseTimer, OverlayId::SwfParty];
+
+        // Same monitor, same overflow list (empty), steady unified DComp -> NEVER force_full!
+        assert!(!compute_dcomp_force_full(
+            true,
+            false,
+            100,
+            100,
+            &dcomp_base,
+            &dcomp_base,
+            &[],
+            &[]
+        ));
+
+        // Returning from Edit Mode / legacy fallback -> must force_full
+        assert!(compute_dcomp_force_full(
+            false,
+            false,
+            100,
+            100,
+            &dcomp_base,
+            &dcomp_base,
+            &[],
+            &[]
+        ));
+        // WM_DISPLAYCHANGE / WM_DWMCOMPOSITIONCHANGED -> must force_full
+        assert!(compute_dcomp_force_full(
+            true,
+            true,
+            100,
+            100,
+            &dcomp_base,
+            &dcomp_base,
+            &[],
+            &[]
+        ));
+        // Primary monitor changed -> must force_full
+        assert!(compute_dcomp_force_full(
+            true,
+            false,
+            100,
+            200,
+            &dcomp_base,
+            &dcomp_base,
+            &[],
+            &[]
+        ));
+        // Showing or hiding a pure Monitor-2 / seam overflow overlay (never in dcomp_ids) ->
+        // MUST NOT force a full-screen DComp clear on Monitor 1!
+        assert!(!compute_dcomp_force_full(
+            true,
+            false,
+            100,
+            100,
+            &dcomp_base,
+            &dcomp_base,
+            &[],
+            &[OverlayId::SwfParty]
+        ));
+        assert!(!compute_dcomp_force_full(
+            true,
+            false,
+            100,
+            100,
+            &dcomp_base,
+            &dcomp_base,
+            &[OverlayId::SwfParty],
+            &[]
+        ));
+        // Overlay genuinely migrating DComp -> overflow or overflow -> DComp -> must force_full!
+        assert!(compute_dcomp_force_full(
+            true,
+            false,
+            100,
+            100,
+            &dcomp_with_swf,
+            &dcomp_base,
+            &[],
+            &[OverlayId::SwfParty]
+        ));
+        assert!(compute_dcomp_force_full(
+            true,
+            false,
+            100,
+            100,
+            &dcomp_base,
+            &dcomp_with_swf,
+            &[OverlayId::SwfParty],
+            &[]
+        ));
+    }
+
+    #[test]
+    fn filter_dcomp_changed_rects_skips_steady_overflow_and_preserves_migrations() {
+        let r_seam = DirtyRect { x: 1860, y: 120, w: 200, h: 80 };
+        let r_pablo = DirtyRect { x: 760, y: 24, w: 400, h: 96 };
+        let r_perks = DirtyRect { x: 20, y: 490, w: 120, h: 240 };
+
+        // 1. Steady seam-straddling overflow overlay (neither in prev_dcomp_ids nor cur_dcomp_ids)
+        //    must produce ZERO dirty rects for UnifiedDCompHost!
+        assert!(
+            filter_dcomp_changed_rects(
+                &[(OverlayId::SwfParty, r_seam)],
+                &[OverlayId::ChaseTimer],
+                &[OverlayId::ChaseTimer],
+            )
+            .is_empty()
+        );
+
+        // 2. Mixed batch (steady overflow + steady DComp) forwards ONLY the DComp overlay's rect.
+        assert_eq!(
+            filter_dcomp_changed_rects(
+                &[
+                    (OverlayId::SwfParty, r_seam),
+                    (OverlayId::ChaseTimer, r_pablo),
+                ],
+                &[OverlayId::ChaseTimer],
+                &[OverlayId::ChaseTimer],
+            ),
+            vec![r_pablo]
+        );
+
+        // 3. Overlay migrating OUT of DComp (into overflow or hidden) MUST keep its old rect
+        //    so UnifiedDCompHost clears its previous pixels cleanly!
+        assert_eq!(
+            filter_dcomp_changed_rects(
+                &[(OverlayId::TeammatePerks, r_perks)],
+                &[OverlayId::ChaseTimer, OverlayId::TeammatePerks],
+                &[OverlayId::ChaseTimer],
+            ),
+            vec![r_perks]
+        );
+
+        // 4. Overlay migrating INTO DComp (from overflow or newly shown) MUST keep its new rect!
+        assert_eq!(
+            filter_dcomp_changed_rects(
+                &[(OverlayId::TeammatePerks, r_perks)],
+                &[OverlayId::ChaseTimer],
+                &[OverlayId::ChaseTimer, OverlayId::TeammatePerks],
+            ),
+            vec![r_perks]
+        );
+    }
+
+    #[test]
+    fn all_visible_overlays_excluded_never_vacuously_confirms_when_all_hidden() {
+        // All hidden -> MUST be false (prevents 1-tick self-capture race on Win10 <2004!)
+        assert!(!all_visible_overlays_excluded(None, []));
+        assert!(!all_visible_overlays_excluded(Some((false, false)), [(false, false)]));
+        assert!(!all_visible_overlays_excluded(Some((false, true)), [(false, true)]));
+
+        // Visible DComp excluded + hidden non-excluded legacy slot -> confirmed true
+        assert!(all_visible_overlays_excluded(Some((true, true)), [(false, false)]));
+        // Visible DComp NOT excluded -> false
+        assert!(!all_visible_overlays_excluded(Some((true, false)), [(false, true)]));
+        // Visible DComp excluded + visible overflow NOT excluded -> false
+        assert!(!all_visible_overlays_excluded(Some((true, true)), [(true, false)]));
+        // Visible DComp excluded + visible overflow excluded -> true
+        assert!(all_visible_overlays_excluded(Some((true, true)), [(true, true)]));
+    }
+
+    #[test]
+    fn decide_z_order_from_walk_handles_topmost_game_and_optical_plane_slips() {
+        let ov1 = 0x100isize;
+        let ov2 = 0x101isize;
+        let plane = 0x200isize;
+        let game = 0x300isize;
+
+        // Clean order: [ov1, plane, game] -> zero Z-order churn!
+        assert_eq!(
+            decide_z_order_from_walk(&[ov1], plane, true, game, false, [ov1, plane, game]),
+            ZOrderDecision {
+                need_promote: false,
+                optical_dirty: false,
+            }
+        );
+
+        // Fullscreen game slipped strictly between overlay and optical plane: [ov1, game, plane]
+        // -> overlays stay untouched, wake optical plane Z-sync only!
+        assert_eq!(
+            decide_z_order_from_walk(&[ov1], plane, true, game, false, [ov1, game, plane]),
+            ZOrderDecision {
+                need_promote: false,
+                optical_dirty: true,
+            }
+        );
+
+        // Fullscreen game slipped ABOVE our overlay: [game, ov1, plane] -> must promote overlays!
+        assert_eq!(
+            decide_z_order_from_walk(&[ov1], plane, true, game, false, [game, ov1, plane]),
+            ZOrderDecision {
+                need_promote: true,
+                optical_dirty: false,
+            }
+        );
+
+        // Optical plane slipped ABOVE one of two visible overlays: [ov1, plane, ov2, game]
+        // -> must promote overlays!
+        assert_eq!(
+            decide_z_order_from_walk(&[ov1, ov2], plane, true, game, false, [ov1, plane, ov2, game]),
+            ZOrderDecision {
+                need_promote: true,
+                optical_dirty: false,
+            }
+        );
+
+        // Own menu/overlay focused (`cur_fg_is_ours = true`): [ov1, plane] -> clean!
+        assert_eq!(
+            decide_z_order_from_walk(&[ov1], plane, true, 0x999, true, [ov1, plane]),
+            ZOrderDecision {
+                need_promote: false,
+                optical_dirty: false,
+            }
+        );
+
+        // Visible overlay fell below the walk limit (not seen in top-to-bottom walk at all)
+        // -> MUST promote overlays instead of assuming Z-order is healthy!
+        assert_eq!(
+            decide_z_order_from_walk(&[ov1], plane, true, game, false, [0x901, 0x902]),
+            ZOrderDecision {
+                need_promote: true,
+                optical_dirty: false,
+            }
+        );
+    }
+
+    #[test]
+    fn overlay_host_spawns_accepts_batch_and_shuts_down_cleanly() {
+        let host = OverlayHost::spawn();
+        let before_gen = host.display_change_generation();
+        let mut pm = Pixmap::new(32, 32).expect("pixmap");
+        pm.fill(tiny_skia::Color::from_rgba8(20, 40, 80, 200));
+        host.push_batch([
+            OverlayUpdate {
+                id: OverlayId::Timer,
+                visible: true,
+                x: 64,
+                y: 64,
+                opacity: 240,
+                edit_mode: false,
+                exclude_from_capture: false,
+                pixmap: Some(Arc::new(pm)),
+                surfaces: Vec::new(),
+            },
+            OverlayUpdate {
+                id: OverlayId::TeammatePerks,
+                visible: false,
+                x: 0,
+                y: 0,
+                opacity: 255,
+                edit_mode: false,
+                exclude_from_capture: false,
+                pixmap: None,
+                surfaces: Vec::new(),
+            },
+        ]);
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(host.display_change_generation(), before_gen);
+        drop(host);
+    }
 }

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -101,7 +101,7 @@ fn query_monitors() -> Option<Vec<Wallpaper>> {
 pub fn monitor_rect_for_point(x: i32, y: i32) -> Option<[i32; 4]> {
     let pt = POINT { x, y };
     unsafe {
-        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         if hmon.is_invalid() {
             return None;
         }
@@ -164,7 +164,7 @@ pub fn monitor_rect_for_game_or_surfaces(
     best.map(|(m, _)| m)
 }
 
-static WALLPAPER_CACHE: OnceLock<Mutex<Option<(Instant, [i32; 4], Vec<Wallpaper>)>>> =
+static WALLPAPER_CACHE: OnceLock<Mutex<Option<(Instant, [i32; 4], u64, Vec<Wallpaper>)>>> =
     OnceLock::new();
 
 fn virtual_desktop_rect() -> [i32; 4] {
@@ -178,60 +178,30 @@ fn virtual_desktop_rect() -> [i32; 4] {
     }
 }
 
-pub fn wallpaper_source(surfaces: &[Surface]) -> Option<Source> {
+fn cached_monitor_wallpapers() -> Vec<Wallpaper> {
     let vrect = virtual_desktop_rect();
+    let display_gen = crate::overlay::display_change_generation();
     let cache_lock = WALLPAPER_CACHE.get_or_init(|| Mutex::new(None));
-    let monitors = {
-        let cached = cache_lock.lock().ok().and_then(|g| {
-            g.as_ref().and_then(|(t, vr, list)| {
-                (t.elapsed() <= Duration::from_secs(12) && *vr == vrect).then(|| list.clone())
-            })
-        });
-        if let Some(list) = cached {
-            list
-        } else {
-            let fresh = query_monitors().unwrap_or_default();
-            if let Ok(mut g) = cache_lock.lock() {
-                *g = Some((Instant::now(), vrect, fresh.clone()));
-            }
-            fresh
-        }
-    };
-    let target_mon = monitor_rect_for_surfaces(surfaces);
-    let wall = target_mon
-        .and_then(|mon| monitors.iter().find(|m| m.monitor == mon).cloned())
-        .or_else(|| {
-            let first = surfaces.first()?;
-            let cx = first.x + first.w / 2;
-            let cy = first.y + first.h / 2;
-            monitors
-                .iter()
-                .find(|m| {
-                    let [x, y, w, h] = m.monitor;
-                    cx >= x && cx < x + w && cy >= y && cy < y + h
-                })
-                .or_else(|| {
-                    surfaces.iter().find_map(|s| {
-                        monitors.iter().find(|m| {
-                            let [x, y, w, h] = m.monitor;
-                            s.intersects(x, y, w, h)
-                        })
-                    })
-                })
-                .cloned()
-        });
-    let wall = wall.or_else(|| {
-        let monitor = target_mon?;
-        Some(Wallpaper {
-            path: String::new(),
-            position: 4,
-            color: 0x0018_1412,
-            monitor,
-            layout: monitor,
+    let cached = cache_lock.lock().ok().and_then(|g| {
+        g.as_ref().and_then(|(t, vr, dg, list)| {
+            (t.elapsed() <= Duration::from_secs(12) && *vr == vrect && *dg == display_gen)
+                .then(|| list.clone())
         })
-    })?;
+    });
+    if let Some(list) = cached {
+        list
+    } else {
+        let fresh = query_monitors().unwrap_or_default();
+        if let Ok(mut g) = cache_lock.lock() {
+            *g = Some((Instant::now(), vrect, display_gen, fresh.clone()));
+        }
+        fresh
+    }
+}
+
+fn source_from_wallpaper(wall: Wallpaper) -> Source {
     let [x, y, w, h] = wall.monitor;
-    Some(Source {
+    Source {
         kind: SourceKind::Wallpaper,
         id: format!("wallpaper:{x}:{y}:{w}:{h}"),
         x,
@@ -241,12 +211,58 @@ pub fn wallpaper_source(surfaces: &[Surface]) -> Option<Source> {
         client: wall.monitor,
         win_rect: wall.monitor,
         wallpaper: Some(wall),
-    })
+    }
 }
 
-pub fn screen_source(surfaces: &[Surface]) -> Option<Source> {
-    let [x, y, w, h] = monitor_rect_for_surfaces(surfaces)?;
-    Some(Source {
+/// Resolves the wallpaper source anchored strictly to the given physical monitor rect `[x, y, w, h]`.
+pub fn wallpaper_source_for_monitor(mon: [i32; 4]) -> Option<Source> {
+    if mon[2] <= 0 || mon[3] <= 0 {
+        return None;
+    }
+    let monitors = cached_monitor_wallpapers();
+    let wall = monitors
+        .into_iter()
+        .find(|m| m.monitor == mon)
+        .unwrap_or(Wallpaper {
+            path: String::new(),
+            position: 4,
+            color: 0x0018_1412,
+            monitor: mon,
+            layout: mon,
+        });
+    Some(source_from_wallpaper(wall))
+}
+
+pub fn wallpaper_source(surfaces: &[Surface]) -> Option<Source> {
+    if let Some(mon) = monitor_rect_for_surfaces(surfaces) {
+        return wallpaper_source_for_monitor(mon);
+    }
+    let monitors = cached_monitor_wallpapers();
+    let first = surfaces.first()?;
+    let cx = first.x + first.w / 2;
+    let cy = first.y + first.h / 2;
+    let wall = monitors
+        .iter()
+        .find(|m| {
+            let [x, y, w, h] = m.monitor;
+            cx >= x && cx < x + w && cy >= y && cy < y + h
+        })
+        .or_else(|| {
+            surfaces.iter().find_map(|s| {
+                monitors.iter().find(|m| {
+                    let [x, y, w, h] = m.monitor;
+                    s.intersects(x, y, w, h)
+                })
+            })
+        })
+        .cloned()?;
+    Some(source_from_wallpaper(wall))
+}
+
+/// Builds a `SourceKind::Screen` capture descriptor anchored strictly to physical monitor `[x, y, w, h]`.
+pub fn screen_source_for_monitor(mon: [i32; 4]) -> Option<Source> {
+    let [x, y, w, h] = mon;
+    (w > 0 && h > 0).then(|| Source {
         kind: SourceKind::Screen,
         id: format!("screen:{x}:{y}:{w}:{h}"),
         x,
@@ -257,6 +273,11 @@ pub fn screen_source(surfaces: &[Surface]) -> Option<Source> {
         win_rect: [x, y, w, h],
         wallpaper: None,
     })
+}
+
+pub fn screen_source(surfaces: &[Surface]) -> Option<Source> {
+    let mon = monitor_rect_for_surfaces(surfaces)?;
+    screen_source_for_monitor(mon)
 }
 
 #[cfg(test)]

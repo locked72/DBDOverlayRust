@@ -9,6 +9,8 @@ pub struct NativeOpticalRenderer {
     pub(super) ctx: ID3D11DeviceContext,
     pub(super) ctx1: Option<ID3D11DeviceContext1>,
     pub(super) supports_clear_view: bool,
+    pub(super) adapter_luid: i64,
+    pub(super) last_monitor: isize,
     pub(super) winrt_device: IDirect3DDevice,
     pub(super) dcomp: IDCompositionDevice,
     pub(super) _target: IDCompositionTarget,
@@ -58,11 +60,15 @@ pub struct NativeOpticalRenderer {
     pub(super) excluded_failed: bool,
     pub(super) excluded_unsupported: bool,
     pub(super) last_layer_rects: Vec<(String, [i32; 4])>,
+    pub(super) last_partial_src_bounds: Option<[i32; 4]>,
     pub(super) scratch_instances: Vec<SurfaceInstance>,
     pub(super) scratch_clusters: Vec<[f32; 4]>,
     pub(super) scratch_draw_list: Vec<(ID3D11ShaderResourceView, [i32; 4], [f32; 4], bool)>,
     pub(super) prev_surface_rects: Vec<[i32; 4]>,
     pub(super) scratch_surface_rects: Vec<[i32; 4]>,
+    pub(super) scratch_cur_dirty_rects: Vec<RECT>,
+    pub(super) prev_front_dirty_rects: Vec<RECT>,
+    pub(super) prev_back_dirty_rects: Vec<RECT>,
     pub(super) scratch_dirty_rects: Vec<RECT>,
     pub(super) scratch_active_keys: Vec<String>,
     pub(super) scratch_live_sources: Vec<Source>,
@@ -71,12 +77,86 @@ pub struct NativeOpticalRenderer {
     pub(super) dcomp_dirty: bool,
     pub(super) pending_present: bool,
     pub(super) pending_present_interval_ms: u32,
+    pub(super) present_occluded: bool,
+    pub(super) last_occlusion_probe_at: Option<Instant>,
+    pub(super) stale_refresh_wait_since: Option<Instant>,
+    pub(super) stale_timed_out_gen: Option<u64>,
     pub(super) last_present_at: Option<Instant>,
     pub(super) last_z_check_at: Option<Instant>,
     pub(super) last_bounds_check_at: Option<Instant>,
-    pub(super) last_bounds_changed_at: Option<Instant>,
+    pub(super) motion: SurfaceMotionTracker,
     pub(super) cached_live_sources: Vec<Source>,
     pub(super) last_status_key: StatusKey,
+    #[cfg(test)]
+    pub(super) force_dirty_rejected_once: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RenderOutcome {
+    Presented,
+    Occluded,
+    Skipped,
+}
+
+/// Distinguishes genuine continuous surface dragging (Edit Mode / active resize) from one-shot
+/// gameplay show/hide toggles (Tab hiding/showing Teammate Perks & DS, Hex/DS popups).
+/// Prevents Tab / popup toggles during 240–360 Hz fullscreen DBD from triggering a 350 ms
+/// uncapped full-screen WGC copy + Kawase GPU storm!
+#[derive(Default)]
+pub(super) struct SurfaceMotionTracker {
+    last_change_at: Option<Instant>,
+    last_count: usize,
+    last_rects: Vec<[i32; 4]>,
+    drag_until: Option<Instant>,
+}
+
+impl SurfaceMotionTracker {
+    pub(super) fn on_bounds_changed(&mut self, now: Instant) {
+        self.drag_until = Some(now + Duration::from_millis(350));
+    }
+
+    pub(super) fn on_surfaces_changed(&mut self, now: Instant, new_count: usize) {
+        let consecutive_same_count = new_count > 0
+            && new_count == self.last_count
+            && self
+                .last_change_at
+                .is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_millis(140));
+        if consecutive_same_count {
+            self.drag_until = Some(now + Duration::from_millis(350));
+        }
+        self.last_change_at = Some(now);
+        self.last_count = new_count;
+    }
+
+    /// Deduplicates repeated pre-present ticks (e.g. 4 ms stale partial-backdrop waits or
+    /// pre-first-frame ticks before `render_frame` commits `prev_surface_rects`) so one-shot
+    /// popups or Tab toggles never arm 350 ms drag tracking twice on the same pending geometry.
+    pub(super) fn observe_surfaces(&mut self, now: Instant, rects: &[[i32; 4]]) {
+        if self.last_rects.as_slice() == rects {
+            return;
+        }
+        self.on_surfaces_changed(now, rects.len());
+        self.last_rects.clear();
+        self.last_rects.extend_from_slice(rects);
+    }
+
+    pub(super) fn sync_observed_rects(&mut self, rects: &[[i32; 4]]) {
+        if self.last_rects.as_slice() != rects {
+            self.last_rects.clear();
+            self.last_rects.extend_from_slice(rects);
+        }
+    }
+
+    pub(super) fn is_dragging(&self, now: Instant) -> bool {
+        self.drag_until.is_some_and(|until| now < until)
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.last_change_at = None;
+        self.last_count = 0;
+        self.last_rects.clear();
+        self.drag_until = None;
+    }
 }
 
 struct HwndGuard(HWND);
@@ -97,26 +177,35 @@ impl Drop for HwndGuard {
     }
 }
 
-
-fn find_adapter_for_monitor(monitor: HMONITOR) -> Option<IDXGIAdapter1> {
-    if monitor.is_invalid() {
-        return None;
-    }
-    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1().ok()? };
-    let mut adapter_idx = 0u32;
-    while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapter_idx) } {
-        adapter_idx += 1;
-        let mut out_idx = 0u32;
-        while let Ok(output) = unsafe { adapter.EnumOutputs(out_idx) } {
-            out_idx += 1;
-            if let Ok(desc) = unsafe { output.GetDesc() } {
-                if desc.AttachedToDesktop.as_bool() && desc.Monitor == monitor {
-                    return Some(adapter);
-                }
-            }
-        }
-    }
-    None
+/// Pure canvas planner for `NativeOpticalRenderer`: returns `(canvas_rect, surface_bbox)`.
+/// Anchors the DirectComposition HWND & swapchain to the physical gaming monitor (`monitor`)
+/// whenever valid (<= 8192 px) so Tab toggling Teammate Perks, Hex/DS popping up, or Edit Mode
+/// drags NEVER trigger mid-match `SetWindowPos`, `ResizeBuffers`, `dcomp.Commit()`, or MPO drops,
+/// while keeping `composite_target` and `blur_targets` tightly cropped to `surface_bbox`.
+pub(super) fn plan_optical_canvas(monitor: [i32; 4], surfaces: &[Surface]) -> ([i32; 4], [i32; 4]) {
+    let min_x = surfaces.iter().map(|s| s.x).min().unwrap_or(0);
+    let min_y = surfaces.iter().map(|s| s.y).min().unwrap_or(0);
+    let max_x = surfaces
+        .iter()
+        .map(|s| s.x.saturating_add(s.w))
+        .max()
+        .unwrap_or(min_x.saturating_add(1));
+    let max_y = surfaces
+        .iter()
+        .map(|s| s.y.saturating_add(s.h))
+        .max()
+        .unwrap_or(min_y.saturating_add(1));
+    let surface_bbox = [min_x, min_y, (max_x - min_x).max(1), (max_y - min_y).max(1)];
+    let monitor_usable = monitor[2] > 0
+        && monitor[3] > 0
+        && monitor[2] <= MAX_DCOMP_CANVAS_DIM
+        && monitor[3] <= MAX_DCOMP_CANVAS_DIM;
+    let canvas_rect = if monitor_usable {
+        monitor
+    } else {
+        surface_bbox
+    };
+    (canvas_rect, surface_bbox)
 }
 
 impl NativeOpticalRenderer {
@@ -129,142 +218,24 @@ impl NativeOpticalRenderer {
         let hwnd_guard = HwndGuard(create_optical_hwnd()?);
         let hwnd = hwnd_guard.0;
 
-        let feature_levels = [
-            D3D_FEATURE_LEVEL_11_0,
-            D3D_FEATURE_LEVEL_10_1,
-            D3D_FEATURE_LEVEL_10_0,
-        ];
-        let mut device: Option<ID3D11Device> = None;
-        let mut ctx: Option<ID3D11DeviceContext> = None;
-        // Pick the DXGI adapter driving the target monitor (Optimus / multi-GPU safety),
-        // falling back cleanly to the default hardware adapter.
-        let mut created = false;
-        if let Some(adapter) = target_monitor.and_then(find_adapter_for_monitor) {
-            if let Ok(base_adapter) = adapter.cast::<IDXGIAdapter>() {
-                if unsafe {
-                    D3D11CreateDevice(
-                        &base_adapter,
-                        D3D_DRIVER_TYPE_UNKNOWN,
-                        None,
-                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                        Some(&feature_levels),
-                        D3D11_SDK_VERSION,
-                        Some(&mut device),
-                        None,
-                        Some(&mut ctx),
-                    )
-                }
-                .is_ok()
-                {
-                    created = true;
-                }
-            }
-        }
-        if !created {
-            unsafe {
-                D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_HARDWARE,
-                    None,
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    Some(&feature_levels),
-                    D3D11_SDK_VERSION,
-                    Some(&mut device),
-                    None,
-                    Some(&mut ctx),
-                )
-            }
-            .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
-        }
-        let device = device.ok_or_else(|| "null ID3D11Device".to_string())?;
-        let ctx = ctx.ok_or_else(|| "null ID3D11DeviceContext".to_string())?;
-        let ctx1 = ctx.cast::<ID3D11DeviceContext1>().ok();
-        let mut d3d11_opts = D3D11_FEATURE_DATA_D3D11_OPTIONS::default();
-        let supports_clear_view = ctx1.is_some()
-            && unsafe {
-                device.CheckFeatureSupport(
-                    D3D11_FEATURE_D3D11_OPTIONS,
-                    (&mut d3d11_opts as *mut D3D11_FEATURE_DATA_D3D11_OPTIONS).cast(),
-                    std::mem::size_of::<D3D11_FEATURE_DATA_D3D11_OPTIONS>() as u32,
-                )
-            }
-            .is_ok()
-            && d3d11_opts.ClearView.as_bool();
-
-        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-            unsafe {
-                let _ = mt.SetMultithreadProtected(true);
-            }
-        }
-
-        let dxgi_device: IDXGIDevice = device.cast().map_err(|e| format!("IDXGIDevice: {e}"))?;
-        // Keep max frame latency at 1 so Liquid Glass never queues >1 DWM frame while avoiding
-        // lowered GPU priority (which caused 2-buffer FLIP_SEQUENTIAL spin-waits under HAGS).
-        unsafe {
-            if let Ok(dxgi1) = dxgi_device.cast::<IDXGIDevice1>() {
-                let _ = dxgi1.SetMaximumFrameLatency(1);
-            }
-        }
-        let winrt_insp = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device) }
+        let core = DCompCore::create(hwnd, target_monitor, true)?;
+        let winrt_insp = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&core.dxgi_device) }
             .map_err(|e| format!("CreateDirect3D11DeviceFromDXGIDevice: {e}"))?;
         let winrt_device: IDirect3DDevice = winrt_insp
             .cast()
             .map_err(|e| format!("IDirect3DDevice cast: {e}"))?;
-
-        let adapter = unsafe { dxgi_device.GetAdapter() }.map_err(|e| format!("GetAdapter: {e}"))?;
-        let factory: IDXGIFactory2 =
-            unsafe { adapter.GetParent() }.map_err(|e| format!("GetParent IDXGIFactory2: {e}"))?;
-
-        // Strictly 2-buffer FLIP_SEQUENTIAL with Flags=0 (uncapped immediate Present1(0, 0)):
-        // physically impossible to build a >1-frame DWM queue, preserves clean transparent regions
-        // outside our glass overlays so `ClearView` + `Present1` DirtyRects skip ~85-90% of clear
-        // and DWM composition pixels whenever overlays sit in separate corners!
-        let sc_desc_seq = DXGI_SWAP_CHAIN_DESC1 {
-            Width: 2,
-            Height: 2,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            Stereo: false.into(),
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 2,
-            Scaling: DXGI_SCALING_STRETCH,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-            Flags: 0,
-        };
-        let (swap_chain, swap_flags, buffer_count, supports_dirty_present) = match unsafe {
-            factory.CreateSwapChainForComposition(&device, &sc_desc_seq, None)
-        } {
-            Ok(sc) => (sc, DXGI_SWAP_CHAIN_FLAG(0), 2u32, true),
-            Err(_) => {
-                let sc_desc_discard = DXGI_SWAP_CHAIN_DESC1 {
-                    BufferCount: 2,
-                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                    Flags: 0,
-                    ..sc_desc_seq
-                };
-                let sc = unsafe {
-                    factory.CreateSwapChainForComposition(&device, &sc_desc_discard, None)
-                }
-                .map_err(|e| format!("CreateSwapChainForComposition: {e}"))?;
-                (sc, DXGI_SWAP_CHAIN_FLAG(0), 2u32, false)
-            }
-        };
-
-        let dcomp: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi_device) }
-            .map_err(|e| format!("DCompositionCreateDevice: {e}"))?;
-        let target = unsafe { dcomp.CreateTargetForHwnd(hwnd, true) }
-            .map_err(|e| format!("CreateTargetForHwnd: {e}"))?;
-        let visual = unsafe { dcomp.CreateVisual() }.map_err(|e| format!("CreateVisual: {e}"))?;
-        unsafe {
-            visual
-                .SetContent(&swap_chain)
-                .map_err(|e| format!("visual.SetContent: {e}"))?;
-            target
-                .SetRoot(&visual)
-                .map_err(|e| format!("target.SetRoot: {e}"))?;
-            dcomp.Commit().map_err(|e| format!("dcomp.Commit: {e}"))?;
-        }
+        let device = core.device;
+        let ctx = core.ctx;
+        let ctx1 = core.ctx1;
+        let supports_clear_view = core.supports_clear_view;
+        let adapter_luid = core.adapter_luid;
+        let dcomp = core.dcomp;
+        let target = core.target;
+        let visual = core.visual;
+        let swap_chain = core.swap_chain;
+        let swap_flags = core.swap_flags;
+        let buffer_count = core.buffer_count;
+        let supports_dirty_present = core.supports_dirty_present;
 
         // Compile embedded HLSL shaders ONCE per process (cached across Graphite<->Glass toggles & TDR recovery).
         let bc = cached_hlsl_bytecodes()?;
@@ -416,6 +387,8 @@ impl NativeOpticalRenderer {
             ctx,
             ctx1,
             supports_clear_view,
+            adapter_luid,
+            last_monitor: target_monitor.map_or(0, |m| m.0 as isize),
             winrt_device,
             dcomp,
             _target: target,
@@ -460,11 +433,15 @@ impl NativeOpticalRenderer {
             excluded_failed: false,
             excluded_unsupported: false,
             last_layer_rects: Vec::new(),
+            last_partial_src_bounds: None,
             scratch_instances: Vec::with_capacity(16),
             scratch_clusters: Vec::with_capacity(8),
             scratch_draw_list: Vec::with_capacity(8),
             prev_surface_rects: Vec::with_capacity(16),
             scratch_surface_rects: Vec::with_capacity(16),
+            scratch_cur_dirty_rects: Vec::with_capacity(16),
+            prev_front_dirty_rects: Vec::with_capacity(16),
+            prev_back_dirty_rects: Vec::with_capacity(16),
             scratch_dirty_rects: Vec::with_capacity(16),
             scratch_active_keys: Vec::with_capacity(4),
             scratch_live_sources: Vec::with_capacity(4),
@@ -473,16 +450,42 @@ impl NativeOpticalRenderer {
             dcomp_dirty: true,
             pending_present: false,
             pending_present_interval_ms: 4,
+            present_occluded: false,
+            last_occlusion_probe_at: None,
+            stale_refresh_wait_since: None,
+            stale_timed_out_gen: None,
             last_present_at: None,
             last_z_check_at: None,
             last_bounds_check_at: None,
-            last_bounds_changed_at: None,
+            motion: SurfaceMotionTracker::default(),
             cached_live_sources: Vec::with_capacity(4),
             last_status_key: StatusKey::None,
+            #[cfg(test)]
+            force_dirty_rejected_once: false,
         };
         this.rebuild_backbuffer_rtv()?;
         let _ = hwnd_guard.into_raw();
         Ok(this)
+    }
+
+    pub(super) fn matches_monitor_adapter(&mut self, mon: HMONITOR) -> bool {
+        adapter_matches_monitor(self.adapter_luid, &mut self.last_monitor, mon)
+    }
+
+    pub(super) fn invalidate_monitor_cache(&mut self) {
+        self.last_monitor = 0;
+    }
+
+    pub(super) fn force_dcomp_recommit(&mut self) {
+        self.dcomp_dirty = true;
+        self.full_clear_frames = self.buffer_count as u8;
+        self.prev_front_dirty_rects.clear();
+        self.prev_back_dirty_rects.clear();
+        // DWM/display reset can drop WDA_EXCLUDEFROMCAPTURE; invalidate cached exclusion so
+        // Step 1 immediately re-applies affinity BEFORE WGC starts/acquires SourceKind::Screen.
+        if self.excluded == Some(true) {
+            self.excluded = None;
+        }
     }
 
     fn is_device_lost(&self) -> bool {
@@ -539,6 +542,8 @@ impl NativeOpticalRenderer {
         self.dcomp_dirty = true;
         self.full_clear_frames = self.buffer_count as u8;
         self.prev_surface_rects.clear();
+        self.prev_front_dirty_rects.clear();
+        self.prev_back_dirty_rects.clear();
         self.rebuild_backbuffer_rtv()?;
         Ok(())
     }
@@ -671,16 +676,32 @@ impl NativeOpticalRenderer {
             w: cw,
             h: ch,
             valid_rect: Some([0, 0, cw, ch]),
+            valid_boxes: Vec::new(),
             full_valid: true,
+            partial_gen: 0,
             source_key: String::new(),
         })
     }
 
-    fn hide(&mut self) {
+    pub(super) fn hide(&mut self) {
+        // Hide the HWND FIRST before shrinking the swapchain to 2x2 so DWM never stretches a
+        // 2x2 swapchain across the monitor for 1 frame on Alt-Tab / hide!
+        if self.visible {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            self.visible = false;
+        }
         // Keep `cached_wallpaper` warm across Alt-Tab hides, but release active WGC sessions
         // and transient blur/composite render targets to reclaim VRAM when hidden.
         self.layer_cache.clear();
         self.last_layer_rects.clear();
+        self.last_partial_src_bounds = None;
+        self.present_occluded = false;
+        self.last_occlusion_probe_at = None;
+        self.stale_refresh_wait_since = None;
+        self.stale_timed_out_gen = None;
+        self.motion.reset();
         self.blur_targets.clear();
         self.blur_crop_w = 0;
         self.blur_crop_h = 0;
@@ -689,6 +710,8 @@ impl NativeOpticalRenderer {
         self.dcomp_dirty = true;
         self.full_clear_frames = self.buffer_count as u8;
         self.prev_surface_rects.clear();
+        self.prev_front_dirty_rects.clear();
+        self.prev_back_dirty_rects.clear();
         // Shrink swapchain down to 2x2 while hidden to immediately reclaim 16-66 MB VRAM!
         // Reset cached window size so returning to identical overlay bounds still resizes
         // the swapchain back from 2x2 to (bw, bh).
@@ -696,12 +719,6 @@ impl NativeOpticalRenderer {
         self.win_h = 0;
         if self.swap_w > 2 || self.swap_h > 2 {
             let _ = self.ensure_swapchain_size(2, 2);
-        }
-        if self.visible {
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-            }
-            self.visible = false;
         }
     }
 
@@ -823,11 +840,47 @@ impl NativeOpticalRenderer {
             self.hide();
             return (self.emit_status_key(StatusKey::WaitingOverlays), None, false);
         };
-        if scene.surfaces.is_empty() || scene.layers.is_empty() {
+        if !scene.surfaces.iter().any(|s| s.w > 1 && s.h > 1) || scene.layers.is_empty() {
             self.pending_present = false;
             self.hide();
             return (self.emit_status_key(StatusKey::WaitingOverlays), None, false);
         }
+
+        // Zero-GPU-work occlusion gate: while desktop is occluded (UAC / Lock Screen / exclusive
+        // fullscreen), probe `DXGI_PRESENT_TEST` BEFORE running WGC copies, Composite, Kawase, or
+        // Lens passes, and immediately fall through to a full recovery frame once un-occluded!
+        let mut recovered_from_occlusion = false;
+        if self.present_occluded {
+            match present_test(&self.swap_chain, &self.device) {
+                PresentOutcome::Occluded => {
+                    self.pending_present = true;
+                    self.pending_present_interval_ms = 250;
+                    self.last_occlusion_probe_at = Some(Instant::now());
+                    return (None, None, false);
+                }
+                PresentOutcome::Presented => {
+                    self.present_occluded = false;
+                    self.pending_present = false;
+                    self.last_occlusion_probe_at = None;
+                    self.dcomp_dirty = true;
+                    self.full_clear_frames = self.buffer_count as u8;
+                    self.prev_front_dirty_rects.clear();
+                    self.prev_back_dirty_rects.clear();
+                    if self.excluded == Some(true) {
+                        self.excluded = None;
+                    }
+                    recovered_from_occlusion = true;
+                }
+                PresentOutcome::DeviceLost => return (None, None, true),
+                PresentOutcome::Failed | PresentOutcome::DirtyRejected => {
+                    self.pending_present = true;
+                    self.pending_present_interval_ms = 250;
+                    self.last_occlusion_probe_at = Some(Instant::now());
+                    return (None, None, self.is_device_lost());
+                }
+            }
+        }
+        let force_redraw = force_redraw || recovered_from_occlusion;
 
         // 1. Update capture exclusion BEFORE showing or changing capture source.
         // Check SetWindowDisplayAffinity Result: if WDA_EXCLUDEFROMCAPTURE fails, NEVER allow
@@ -866,16 +919,15 @@ impl NativeOpticalRenderer {
         if (self.excluded_failed || self.excluded_unsupported)
             && scene.layers.iter().any(|l| l.kind == SourceKind::Screen)
         {
+            self.pending_present = false;
             return (None, None, false);
         }
 
-        // 2. Compute physical bounding box of all visible overlay surfaces.
-        let min_x = scene.surfaces.iter().map(|s| s.x).min().unwrap_or(0);
-        let min_y = scene.surfaces.iter().map(|s| s.y).min().unwrap_or(0);
-        let max_x = scene.surfaces.iter().map(|s| s.x + s.w).max().unwrap_or(min_x + 1);
-        let max_y = scene.surfaces.iter().map(|s| s.y + s.h).max().unwrap_or(min_y + 1);
-        let bw = (max_x - min_x).max(1);
-        let bh = (max_y - min_y).max(1);
+        // 2. Anchor the optical DComp HWND & swapchain to the physical gaming monitor (<= 8192 px)
+        //    so Tab toggling Teammate Perks or Hex/DS appearing NEVER triggers mid-match
+        //    SetWindowPos / ResizeBuffers / dcomp.Commit() / MPO plane demotion! Keep `surface_bbox`
+        //    for tightly cropped multi-layer `composite_target` and Kawase `blur_targets`.
+        let ([min_x, min_y, bw, bh], surface_bbox) = plan_optical_canvas(scene.monitor, &scene.surfaces);
 
         let bounds_changed = min_x != self.win_x
             || min_y != self.win_y
@@ -899,7 +951,7 @@ impl NativeOpticalRenderer {
             self.win_y = min_y;
             self.win_w = bw;
             self.win_h = bh;
-            self.last_bounds_changed_at = Some(Instant::now());
+            self.motion.on_bounds_changed(Instant::now());
             if let Err(e) = self.ensure_swapchain_size(bw as u32, bh as u32) {
                 crate::log_step(&format!("Native optical resize failed: {e}"));
                 return (None, None, true);
@@ -908,6 +960,7 @@ impl NativeOpticalRenderer {
 
         // 3. Keep Z-order strictly beneath lowest visible overlay — only walk HWNDs when scene/bounds
         //    changed, visibility changed, or every 500ms (never 144-300x/sec on routine WGC frames!).
+        //    Also detects external OS hides (e.g. Win+D / shell restart) even on static wallpaper!
         let now = Instant::now();
         let low_ov = (scene.lowest_overlay != 0).then_some(HWND(scene.lowest_overlay as *mut _));
         if force_redraw
@@ -916,6 +969,13 @@ impl NativeOpticalRenderer {
             || !self.visible
             || self.last_z_check_at.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(500))
         {
+            if self.visible && self.has_rendered && !unsafe { IsWindowVisible(self.hwnd).as_bool() } {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                    let _ = self.dcomp.Commit();
+                }
+                self.reapply_exclude_capture();
+            }
             keep_below_fn(self.hwnd, low_ov);
             self.last_z_check_at = Some(now);
         }
@@ -929,11 +989,12 @@ impl NativeOpticalRenderer {
         let mut new_frame = false;
         let mut uncapturable_hwnd = None;
         let single_steady = scene.layers.len() == 1
+            && scene.layers[0].kind == SourceKind::Window
             && !force_redraw
             && !bounds_changed
             && self.cached_live_sources.len() == 1
             && self.cached_live_sources[0].id == scene.layers[0].id
-            && self.cached_live_sources[0].kind == scene.layers[0].kind
+            && self.cached_live_sources[0].kind == SourceKind::Window
             && self.last_bounds_check_at.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(250));
         let mut live_sources = std::mem::take(&mut self.scratch_live_sources);
         live_sources.clear();
@@ -952,10 +1013,70 @@ impl NativeOpticalRenderer {
             && !is_menu_source(&live_sources[0])
             && live_sources[0].w >= scene.monitor[2].saturating_sub(4)
             && live_sources[0].h >= scene.monitor[3].saturating_sub(4);
-        let recently_moved = bounds_changed
-            || self
-                .last_bounds_changed_at
-                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(350));
+        self.scratch_surface_rects.clear();
+        for s in scene.surfaces.iter().filter(|s| s.w > 1 && s.h > 1) {
+            self.scratch_surface_rects
+                .push([s.x - self.win_x, s.y - self.win_y, s.w, s.h]);
+        }
+        let surface_rects_unchanged = self.has_rendered
+            && !bounds_changed
+            && self.scratch_surface_rects == self.prev_surface_rects;
+        if surface_rects_unchanged {
+            self.motion.sync_observed_rects(&self.scratch_surface_rects);
+        } else {
+            self.motion
+                .observe_surfaces(now, &self.scratch_surface_rects);
+        }
+        let surfaces_unchanged = surface_rects_unchanged && !force_redraw;
+        let dragging_surfaces = bounds_changed || self.motion.is_dragging(now);
+        let copy_pad_px = compute_wgc_copy_pad_px(material.bevel_width);
+        let uncovered_by_partial = live_sources.len() == 1
+            && self.layer_cache.get(&active_keys[0]).is_some_and(|entry| {
+                entry.sharp.srv.is_some()
+                    && !entry.sharp.full_valid
+                    && !compute_wgc_required_boxes(
+                        &scene.surfaces,
+                        &live_sources[0],
+                        entry.sharp.w,
+                        entry.sharp.h,
+                        copy_pad_px,
+                    )
+                    .is_some_and(|req| boxes_cover_required(&entry.sharp.valid_boxes, &req))
+            });
+
+        // Windows 10 & Windows 11 (<24H2) fallback 60 Hz pacing: `SetMinUpdateInterval` is a
+        // Win11 24H2+ API and returns E_NOINTERFACE on older builds; without a software cadence
+        // fallback, 240/360 Hz gameplay would run WGC copy + 3-pass Kawase + lens at 240-360 Hz!
+        // Still allows immediate 0 ms render on surface show/hide (`!surfaces_unchanged`) or
+        // uncovered partial regions without triggering a 350 ms uncapped burst!
+        if live_sources.len() == 1
+            && fullscreen_game_steady
+            && surfaces_unchanged
+            && !dragging_surfaces
+            && !uncovered_by_partial
+            && self.has_rendered
+            && self.stale_refresh_wait_since.is_none()
+        {
+            if let Some(entry) = self.layer_cache.get(&active_keys[0]) {
+                if let Some(wgc) = entry.wgc.as_ref() {
+                    if !wgc.supports_min_interval && !wgc.closed.load(Ordering::Acquire) {
+                        let min_interval = Duration::from_millis(16);
+                        if self
+                            .last_present_at
+                            .is_some_and(|t| now.saturating_duration_since(t) < min_interval)
+                        {
+                            if wgc.frame_ready.load(Ordering::Acquire) {
+                                self.pending_present = true;
+                                self.pending_present_interval_ms = 16;
+                            }
+                            self.scratch_active_keys = active_keys;
+                            self.scratch_live_sources = live_sources;
+                            return (None, None, false);
+                        }
+                    }
+                }
+            }
+        }
 
         let mut cursor_owner_idx: Option<usize> = None;
         if live_sources.len() == 1 {
@@ -985,6 +1106,12 @@ impl NativeOpticalRenderer {
             }
         }
 
+        let desired_min_interval = if fullscreen_game_steady && !dragging_surfaces {
+            166_666
+        } else {
+            0
+        };
+
         for (idx, (src, key)) in live_sources.iter().zip(active_keys.iter()).enumerate() {
             let needs_start = match self.layer_cache.get(key) {
                 None => true,
@@ -1006,7 +1133,9 @@ impl NativeOpticalRenderer {
                                 w: wp_sharp.w,
                                 h: wp_sharp.h,
                                 valid_rect: wp_sharp.valid_rect,
+                                valid_boxes: Vec::new(),
                                 full_valid: true,
+                                partial_gen: 0,
                                 source_key: wp_k.clone(),
                             };
                             self.layer_cache.insert(
@@ -1031,7 +1160,9 @@ impl NativeOpticalRenderer {
                                             w: sharp.w,
                                             h: sharp.h,
                                             valid_rect: sharp.valid_rect,
+                                            valid_boxes: Vec::new(),
                                             full_valid: true,
+                                            partial_gen: 0,
                                             source_key: key.clone(),
                                         },
                                     ));
@@ -1056,7 +1187,13 @@ impl NativeOpticalRenderer {
                         }
                     }
                     SourceKind::Window | SourceKind::Screen => {
-                        match WgcCapture::start(&self.winrt_device, src, wake_event) {
+                        match WgcCapture::start(
+                            &self.winrt_device,
+                            src,
+                            wake_event,
+                            cursor_owner_idx == Some(idx),
+                            desired_min_interval,
+                        ) {
                             Ok(cap) => {
                                 let prev_sharp = self
                                     .layer_cache
@@ -1095,40 +1232,40 @@ impl NativeOpticalRenderer {
                 entry.last_used = now;
                 if let Some(wgc) = entry.wgc.as_mut() {
                     wgc.set_cursor_enabled(cursor_owner_idx == Some(idx));
-                    // Cap steady fullscreen game capture to ~60 Hz (16.67 ms = 166_666 × 100ns)
-                    // so optical Liquid Glass refraction halves WGC capture, 3-pass Dual-Kawase
-                    // blur, and DComp flip contention during 120–240+ FPS DBD gameplay while
-                    // keeping desktop/menu/drag uncapped!
-                    let min_interval_100ns = if fullscreen_game_steady && !recently_moved {
-                        166_666
-                    } else {
-                        0
-                    };
-                    wgc.set_min_interval_100ns(min_interval_100ns);
-                    // On steady single-layer gameplay frames (overlays unmoved + baseline full frame already
-                    // copied), copy ONLY the padded overlay cluster boxes in VRAM (~80-90% less copy bandwidth!).
-                    let surfaces_steady = self.has_rendered
-                        && !bounds_changed
-                        && !force_redraw
+                    let src_bounds = [src.x, src.y, src.w, src.h];
+                    // Only use partial VRAM copies during live steady fullscreen gameplay (where
+                    // frames arrive continuously). Tab hide keeps partial boxes active with 0 Hz
+                    // spike; Tab show / popup on an uncopied corner forces strictly 1 full frame!
+                    let can_use_partial = live_sources.len() == 1
+                        && fullscreen_game_steady
+                        && !dragging_surfaces
+                        && !uncovered_by_partial
                         && self.full_clear_frames == 0
-                        && self.prev_surface_rects.len() == scene.surfaces.len()
-                        && scene.surfaces.iter().zip(&self.prev_surface_rects).all(|(s, p)| {
-                            [s.x - self.win_x, s.y - self.win_y, s.w, s.h] == *p
-                        });
-                    let partial_boxes = if live_sources.len() == 1
-                        && surfaces_steady
-                        && entry.sharp.valid_rect.is_some()
-                    {
+                        && self.last_partial_src_bounds == Some(src_bounds)
+                        && entry.sharp.valid_rect.is_some();
+                    let partial_boxes = if can_use_partial {
                         compute_wgc_copy_boxes(
                             &scene.surfaces,
                             src,
                             entry.sharp.w,
                             entry.sharp.h,
-                            96,
+                            copy_pad_px,
                         )
                     } else {
                         None
                     };
+                    // If `sharp` only has partial boxes and new/moved surfaces require uncopied
+                    // regions, uncap WGC interval for strictly ONE full frame so refresh is instant!
+                    let need_full_refresh = !entry.sharp.full_valid
+                        && (uncovered_by_partial || dragging_surfaces)
+                        && entry.sharp.srv.is_some();
+                    let effective_interval = if need_full_refresh {
+                        0
+                    } else {
+                        desired_min_interval
+                    };
+                    wgc.set_min_interval_100ns(effective_interval);
+
                     match wgc.acquire_latest(
                         &self.device,
                         &self.ctx,
@@ -1138,11 +1275,19 @@ impl NativeOpticalRenderer {
                     ) {
                         Ok(true) => {
                             entry.sharp.source_key = key.clone();
+                            self.last_partial_src_bounds = Some(src_bounds);
+                            if entry.sharp.full_valid {
+                                self.stale_refresh_wait_since = None;
+                                self.stale_timed_out_gen = None;
+                            }
                             new_frame = true;
                         }
                         Ok(false) => {}
                         Err(e) => {
                             crate::log_step(&format!("WGC acquire failed: {e}"));
+                            // Drop broken WGC session so the next tick cleanly restarts capture
+                            // instead of getting stuck with an invalid frame pool.
+                            entry.wgc = None;
                             if self.is_device_lost() {
                                 return (None, None, true);
                             }
@@ -1215,6 +1360,7 @@ impl NativeOpticalRenderer {
                 .first()
                 .is_some_and(|base_key| ready_layers[0].0 != *base_key)
         {
+            self.pending_present = false;
             self.scratch_active_keys = active_keys;
             if !self.has_rendered {
                 let st = self.emit_status_key(StatusKey::WaitingFirstFrame);
@@ -1233,15 +1379,56 @@ impl NativeOpticalRenderer {
         );
         let rects_changed = current_rects != self.last_layer_rects;
 
-        if !new_frame && !self.pending_present && !bounds_changed && !rects_changed && !force_redraw && self.has_rendered {
+        if !new_frame && !self.pending_present && !bounds_changed && !rects_changed && !force_redraw && surfaces_unchanged && self.has_rendered {
             self.scratch_current_rects = current_rects;
             return (None, uncapturable_hwnd, false);
         }
+
+        // Stale partial-backdrop guard: if `sharp` only refreshed partial boxes on earlier frames
+        // and a newly appeared/moved surface now samples outside `valid_boxes`, briefly wait (up to
+        // 48 ms with uncapped WGC interval) for the next full GPU frame instead of refracting stale
+        // 10-minute-old pixels! Records `stale_timed_out_gen` so a frozen 0-FPS window never
+        // re-stalls for another 48 ms on subsequent redraws until a new partial frame arrives.
+        if ready_layers.len() == 1 {
+            let (ref base_key, ref base_src, _, sw, sh, _, _, _) = ready_layers[0];
+            if let Some(entry) = self.layer_cache.get(base_key) {
+                if !entry.sharp.full_valid {
+                    let covered = compute_wgc_required_boxes(
+                        &scene.surfaces,
+                        base_src,
+                        sw,
+                        sh,
+                        copy_pad_px,
+                    )
+                    .is_some_and(|req| boxes_cover_required(&entry.sharp.valid_boxes, &req));
+                    if !covered && self.stale_timed_out_gen != Some(entry.sharp.partial_gen) {
+                        let wait_since = *self.stale_refresh_wait_since.get_or_insert(now);
+                        if now.saturating_duration_since(wait_since) < Duration::from_millis(48) {
+                            self.pending_present = true;
+                            self.pending_present_interval_ms = 4;
+                            self.scratch_current_rects = current_rects;
+                            return (None, uncapturable_hwnd, false);
+                        }
+                        self.stale_timed_out_gen = Some(entry.sharp.partial_gen);
+                    } else if covered {
+                        self.stale_timed_out_gen = None;
+                    }
+                    self.stale_refresh_wait_since = None;
+                } else {
+                    self.stale_refresh_wait_since = None;
+                    self.stale_timed_out_gen = None;
+                }
+            }
+        } else {
+            self.stale_refresh_wait_since = None;
+            self.stale_timed_out_gen = None;
+        }
+
         // In single-layer gameplay mode (`ready_layers.len() == 1`), WGC `FrameArrived` is already
         // strictly paced to DWM VBlank — present IMMEDIATELY with 0 ms artificial sleep (avoiding
         // Windows' 15.6 ms timer quantization and unflushed `CopySubresourceRegion` stalls!).
         // Keep a 4 ms storm guard ONLY when 2+ desktop WGC windows fire back-to-back in Composite mode.
-        if ready_layers.len() > 1 && !bounds_changed && !rects_changed && !force_redraw && self.has_rendered {
+        if ready_layers.len() > 1 && !bounds_changed && !rects_changed && !force_redraw && surfaces_unchanged && self.has_rendered {
             let min_interval_ms = 4u32;
             let min_interval = Duration::from_millis(u64::from(min_interval_ms));
             if self.last_present_at.is_some_and(|t| now.saturating_duration_since(t) < min_interval) {
@@ -1262,6 +1449,8 @@ impl NativeOpticalRenderer {
             self.composite_target = None;
             let (_, ref src, ref srv, sw, sh, _, _, _) = ready_layers[0];
             let Some(uv) = capture_uv_top_down(view, src, sw, sh) else {
+                self.pending_present = false;
+                self.scratch_current_rects = current_rects;
                 return (None, uncapturable_hwnd, false);
             };
             let status_key = match src.kind {
@@ -1272,11 +1461,12 @@ impl NativeOpticalRenderer {
             (srv.clone(), sw, sh, uv, status_key)
         } else {
             let [mx, my, mw, mh] = scene.monitor;
-            let pad = 64;
-            let comp_x = (self.win_x - pad).max(mx);
-            let comp_y = (self.win_y - pad).max(my);
-            let comp_r = (self.win_x + self.win_w + pad).min(mx + mw).max(comp_x + 1);
-            let comp_b = (self.win_y + self.win_h + pad).min(my + mh).max(comp_y + 1);
+            let [sx, sy, sw_box, sh_box] = surface_bbox;
+            let pad = copy_pad_px;
+            let comp_x = (sx - pad).max(mx);
+            let comp_y = (sy - pad).max(my);
+            let comp_r = (sx + sw_box + pad).min(mx + mw).max(comp_x + 1);
+            let comp_b = (sy + sh_box + pad).min(my + mh).max(comp_y + 1);
             let comp_rect = [comp_x, comp_y, comp_r - comp_x, comp_b - comp_y];
             let mut draw_list = std::mem::take(&mut self.scratch_draw_list);
             draw_list.clear();
@@ -1287,6 +1477,8 @@ impl NativeOpticalRenderer {
             draw_list.clear();
             self.scratch_draw_list = draw_list;
             let Ok((srv, cw_u, ch_u)) = comp_res else {
+                self.pending_present = false;
+                self.scratch_current_rects = current_rects;
                 return (None, uncapturable_hwnd, self.is_device_lost());
             };
             let uv = [
@@ -1298,26 +1490,66 @@ impl NativeOpticalRenderer {
             (srv, cw_u, ch_u, uv, StatusKey::Composite(ready_layers.len()))
         };
 
+        let committed_dcomp = self.dcomp_dirty;
         match self.render_frame(sharp_srv, sharp_w, sharp_h, &scene.surfaces, uv, material) {
-            Ok(()) => {
+            Ok(RenderOutcome::Presented) => {
                 self.pending_present = false;
+                self.last_occlusion_probe_at = None;
                 self.last_present_at = Some(Instant::now());
                 std::mem::swap(&mut self.last_layer_rects, &mut current_rects);
                 self.scratch_current_rects = current_rects;
                 self.has_rendered = true;
-                if !self.visible {
+                // Detect both initial show AND external OS hide (e.g. Win+D / shell restart) so
+                // Liquid Glass recovers cleanly alongside UnifiedDCompHost!
+                let need_show = !self.visible || !unsafe { IsWindowVisible(self.hwnd).as_bool() };
+                if need_show {
                     keep_below_fn(self.hwnd, low_ov);
                     unsafe {
                         let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                        let _ = self.dcomp.Commit();
                     }
                     keep_below_fn(self.hwnd, low_ov);
                     self.visible = true;
+                    // Re-apply WDA_EXCLUDEFROMCAPTURE after hidden->visible ShowWindow so Win10
+                    // 2004-22H2 never drops exclusion on restored DComp optical targets!
+                    self.reapply_exclude_capture();
+                } else if bounds_changed || committed_dcomp {
+                    self.reapply_exclude_capture();
                 }
                 (self.emit_status_key(status_key), uncapturable_hwnd, false)
             }
+            Ok(RenderOutcome::Skipped) => {
+                self.pending_present = false;
+                self.scratch_current_rects = current_rects;
+                (None, uncapturable_hwnd, false)
+            }
+            Ok(RenderOutcome::Occluded) => {
+                // Present returned DXGI_STATUS_OCCLUDED (UAC / Lock Screen / exclusive fullscreen):
+                // keep `pending_present` armed at 250ms and stamp `last_occlusion_probe_at` so
+                // `DXGI_PRESENT_TEST` probes at ~4 Hz without ever spinning at 1,000 Hz.
+                self.pending_present = true;
+                self.pending_present_interval_ms = 250;
+                self.last_occlusion_probe_at = Some(Instant::now());
+                self.scratch_current_rects = current_rects;
+                (None, uncapturable_hwnd, false)
+            }
             Err(lost) => {
+                self.pending_present = false;
                 self.scratch_current_rects = current_rects;
                 (None, uncapturable_hwnd, lost)
+            }
+        }
+    }
+
+    fn reapply_exclude_capture(&mut self) {
+        if self.excluded == Some(true) {
+            let mut excl = true;
+            if !reapply_exclude_capture_if_active(self.hwnd, &mut excl) {
+                self.excluded = Some(false);
+                self.excluded_unsupported = true;
+                self.excluded_failed = true;
+                self.layer_cache
+                    .retain(|_, layer| layer.kind != SourceKind::Screen);
             }
         }
     }
@@ -1341,7 +1573,9 @@ impl NativeOpticalRenderer {
 
     /// Executes the 3-pass Dual-Kawase blur + instanced Liquid Glass refraction lens pass on GPU,
     /// then presents with 0-wait `Present(0, 0)` and commits DirectComposition.
-    /// Returns `Err(true)` if the D3D11 device was lost/reset.
+    /// Returns `Ok(RenderOutcome::Presented)` when presented, `Ok(RenderOutcome::Occluded)` when
+    /// occluded (`DXGI_STATUS_OCCLUDED`), `Ok(RenderOutcome::Skipped)` when no drawable surfaces
+    /// were emitted, or `Err(true)` if the backbuffer/device must be rebuilt.
     pub(super) fn render_frame(
         &mut self,
         sharp_srv: ID3D11ShaderResourceView,
@@ -1350,9 +1584,9 @@ impl NativeOpticalRenderer {
         surfaces: &[Surface],
         uv: [f32; 4],
         mat: OpticalMaterial,
-    ) -> Result<(), bool> {
+    ) -> Result<RenderOutcome, bool> {
         let Some(back_rtv) = self.rtv.clone() else {
-            return Ok(());
+            return Err(true);
         };
         let w_f = self.swap_w as f32;
         let h_f = self.swap_h as f32;
@@ -1410,19 +1644,23 @@ impl NativeOpticalRenderer {
             });
         }
         if self.scratch_instances.is_empty() {
-            return Ok(());
+            return Ok(RenderOutcome::Skipped);
         }
-        // Whenever surface positions/sizes change within the swapchain, schedule a full clear+present
-        // across all flip-chain buffers so zero stale pixels can ever linger outside dirty rects.
-        if self.scratch_surface_rects != self.prev_surface_rects {
-            self.prev_surface_rects.clear();
-            self.prev_surface_rects.extend_from_slice(&self.scratch_surface_rects);
-            self.full_clear_frames = self.buffer_count as u8;
-        }
+        // Build current surface dirty rects `D_0`, then unite `U = D_0 ∪ D_1 ∪ D_2`:
+        // - `D_2` clears any stale pixels on the rotating 2-buffer FLIP_SEQUENTIAL backbuffer.
+        // - `D_1` invalidates disappeared regions on DWM's frontbuffer via Present1 DirtyRects.
+        // - `D_0` covers every surface drawn on this frame.
+        // Result: Tab show/hide, Hex/DS popups, and surface moves NEVER trigger `full_clear_frames`!
         build_dirty_rects_in_place(
             &self.scratch_surface_rects,
             self.swap_w as i32,
             self.swap_h as i32,
+            &mut self.scratch_cur_dirty_rects,
+        );
+        merge_dirty_rect_sets(
+            &self.scratch_cur_dirty_rects,
+            &self.prev_front_dirty_rects,
+            &self.prev_back_dirty_rects,
             &mut self.scratch_dirty_rects,
         );
         let dirty_area: u64 = self
@@ -1434,32 +1672,31 @@ impl NativeOpticalRenderer {
         let use_dirty_present = self.supports_dirty_present
             && self.full_clear_frames == 0
             && !self.scratch_dirty_rects.is_empty()
+            && self.scratch_dirty_rects.len() <= 16
             && dirty_area.saturating_mul(100) < total_area.saturating_mul(65);
         // Merge overlapping/adjacent glass surface boxes into tight clusters (e.g. 3 Teammate Perks
         // cards become 1 tight cluster; distant top-center + far-right overlays stay separate so
         // Kawase pixel shaders skip 90%+ of empty middle-screen pixels!).
         merge_blur_clusters_in_place(&mut self.scratch_clusters, 48.0);
 
-        // Expand the Kawase blur crop box into the available sharpTex margin (up to 64 px) so
-        // refracted bevel rays sample real blurred pixels beyond overlay edges without edge smearing.
+        // Clamp the Kawase blur crop box to the valid sharpTex domain (supporting both full-monitor
+        // textures and tight multi-layer composite textures smaller than the monitor-aligned canvas).
         let (min_bx, max_bx) = if uv[2] > 1e-5 {
-            (
-                (-uv[0] / uv[2] * w_f).clamp(-64.0, 0.0),
-                ((1.0 - uv[0]) / uv[2] * w_f).clamp(w_f, w_f + 64.0),
-            )
+            let min_x = (-uv[0] / uv[2] * w_f).clamp(-64.0, w_f);
+            let max_x = ((1.0 - uv[0]) / uv[2] * w_f).clamp(min_x, w_f + 64.0);
+            (min_x, max_x)
         } else {
             (0.0, w_f)
         };
         let (min_by, max_by) = if uv[3] > 1e-5 {
-            (
-                (-uv[1] / uv[3] * h_f).clamp(-64.0, 0.0),
-                ((1.0 - uv[1]) / uv[3] * h_f).clamp(h_f, h_f + 64.0),
-            )
+            let min_y = (-uv[1] / uv[3] * h_f).clamp(-64.0, h_f);
+            let max_y = ((1.0 - uv[1]) / uv[3] * h_f).clamp(min_y, h_f + 64.0);
+            (min_y, max_y)
         } else {
             (0.0, h_f)
         };
-        let cx = bx0.floor().max(min_bx);
-        let cy = by0.floor().max(min_by);
+        let cx = bx0.floor().clamp(min_bx, (max_bx - 1.0).max(min_bx));
+        let cy = by0.floor().clamp(min_by, (max_by - 1.0).max(min_by));
         let cw = (bx1.ceil().min(max_bx) - cx).max(1.0);
         let ch = (by1.ceil().min(max_by) - cy).max(1.0);
 
@@ -1595,6 +1832,98 @@ impl NativeOpticalRenderer {
             return Err(self.is_device_lost());
         }
 
+        self.draw_lens_pass(
+            &back_rtv,
+            &sharp_srv,
+            &input_srv,
+            inst_count as u32,
+            use_dirty_present && self.supports_clear_view,
+        );
+
+        // Uncapped 0-wait FLIP_SEQUENTIAL Present1: pass tight `U = D_0 ∪ D_1 ∪ D_2` DirtyRects
+        // so DWM composites only changed/active glass pixels (~10-20% of monitor) with zero ghosts!
+        // Once `visual.SetContent(&swap_chain)` is committed, DWM picks up every present automatically
+        // without needing a redundant synchronous `dcomp.Commit()` RPC on steady-state frames.
+        let gpu_t0 = crate::perf_diag::start();
+        let mut did_full_present = !use_dirty_present;
+        let outcome = if use_dirty_present {
+            let dirty_outcome = {
+                #[cfg(test)]
+                let forced = std::mem::replace(&mut self.force_dirty_rejected_once, false);
+                #[cfg(not(test))]
+                let forced = false;
+                if forced {
+                    PresentOutcome::DirtyRejected
+                } else {
+                    present_dirty(&self.swap_chain, &self.device, &self.scratch_dirty_rects)
+                }
+            };
+            match dirty_outcome {
+                PresentOutcome::DirtyRejected => {
+                    crate::log_step("Native optical Present1 dirty rects unsupported, redrawing full frame and falling back to full Present");
+                    self.supports_dirty_present = false;
+                    self.full_clear_frames = self.buffer_count as u8;
+                    self.draw_lens_pass(&back_rtv, &sharp_srv, &input_srv, inst_count as u32, false);
+                    did_full_present = true;
+                    present_full(&self.swap_chain, &self.device)
+                }
+                other => other,
+            }
+        } else {
+            present_full(&self.swap_chain, &self.device)
+        };
+        match outcome {
+            PresentOutcome::Presented => {
+                if self.scratch_surface_rects != self.prev_surface_rects {
+                    self.prev_surface_rects.clear();
+                    self.prev_surface_rects
+                        .extend_from_slice(&self.scratch_surface_rects);
+                }
+                if did_full_present && self.full_clear_frames > 0 {
+                    self.full_clear_frames -= 1;
+                }
+                // Rotate 2-buffer FLIP_SEQUENTIAL dirty-rect history: old front becomes new back.
+                std::mem::swap(&mut self.prev_back_dirty_rects, &mut self.prev_front_dirty_rects);
+                self.prev_front_dirty_rects.clear();
+                self.prev_front_dirty_rects.extend_from_slice(&self.scratch_cur_dirty_rects);
+            }
+            PresentOutcome::Occluded => {
+                // DXGI did NOT rotate flip buffers while occluded (UAC / Lock Screen / FSE):
+                // arm occlusion probe & full priming across both buffers so recovery is coherent.
+                self.present_occluded = true;
+                self.last_occlusion_probe_at = Some(Instant::now());
+                self.stale_refresh_wait_since = None;
+                self.full_clear_frames = self.buffer_count as u8;
+                self.prev_front_dirty_rects.clear();
+                self.prev_back_dirty_rects.clear();
+                return Ok(RenderOutcome::Occluded);
+            }
+            PresentOutcome::DeviceLost | PresentOutcome::Failed | PresentOutcome::DirtyRejected => {
+                let lost = matches!(outcome, PresentOutcome::DeviceLost) || self.is_device_lost();
+                crate::log_step(&format!("Native optical present failed (outcome={outcome:?}, lost={lost}), recreating"));
+                return Err(true);
+            }
+        }
+        if self.dcomp_dirty {
+            if unsafe { self.dcomp.Commit() }.is_err() && self.is_device_lost() {
+                return Err(true);
+            }
+            self.dcomp_dirty = false;
+        }
+        crate::perf_diag::record(crate::perf_diag::PerfMetric::GpuWait, gpu_t0);
+        Ok(RenderOutcome::Presented)
+    }
+
+    pub(super) fn draw_lens_pass(
+        &self,
+        back_rtv: &ID3D11RenderTargetView,
+        sharp_srv: &ID3D11ShaderResourceView,
+        blur_srv: &ID3D11ShaderResourceView,
+        inst_count: u32,
+        use_clear_view: bool,
+    ) {
+        let w_f = self.swap_w as f32;
+        let h_f = self.swap_h as f32;
         let main_vp = D3D11_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
@@ -1606,23 +1935,29 @@ impl NativeOpticalRenderer {
         let stride = std::mem::size_of::<SurfaceInstance>() as u32;
         let offset = 0u32;
         let clear = [0.0_f32, 0.0, 0.0, 0.0];
-
+        let main_scissor = RECT {
+            left: 0,
+            top: 0,
+            right: self.swap_w as i32,
+            bottom: self.swap_h as i32,
+        };
         unsafe {
             self.ctx.PSSetShaderResources(0, Some(&[None, None]));
+            self.ctx.RSSetState(&self.rasterizer);
+            self.ctx.OMSetDepthStencilState(&self.depth_state, 0);
             // Premultiplied alpha blend prevents overlapping glass surfaces' 1px AA edge from punching notches.
             self.ctx.OMSetBlendState(&self.blend_premul, None, 0xFFFF_FFFF);
             self.ctx.OMSetRenderTargets(Some(&[Some(back_rtv.clone())]), None);
-            if use_dirty_present && self.supports_clear_view {
+            if use_clear_view {
                 if let Some(ctx1) = self.ctx1.as_ref() {
-                    ctx1.ClearView(&back_rtv, &clear, Some(&self.scratch_dirty_rects));
+                    ctx1.ClearView(back_rtv, &clear, Some(&self.scratch_dirty_rects));
                 } else {
-                    self.ctx.ClearRenderTargetView(&back_rtv, &clear);
+                    self.ctx.ClearRenderTargetView(back_rtv, &clear);
                 }
             } else {
-                self.ctx.ClearRenderTargetView(&back_rtv, &clear);
+                self.ctx.ClearRenderTargetView(back_rtv, &clear);
             }
             self.ctx.RSSetViewports(Some(&[main_vp]));
-            let main_scissor = RECT { left: 0, top: 0, right: self.swap_w as i32, bottom: self.swap_h as i32 };
             self.ctx.RSSetScissorRects(Some(&[main_scissor]));
             self.ctx.IASetInputLayout(&self.input_layout);
             self.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
@@ -1637,52 +1972,12 @@ impl NativeOpticalRenderer {
             self.ctx.VSSetConstantBuffers(0, Some(&[Some(self.lens_cb.clone())]));
             self.ctx.PSSetShader(&self.ps_lens, None);
             self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.lens_cb.clone())]));
+            self.ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             self.ctx
-                .PSSetShaderResources(0, Some(&[Some(sharp_srv), Some(input_srv)]));
-            self.ctx.DrawInstanced(4, inst_count as u32, 0, 0);
+                .PSSetShaderResources(0, Some(&[Some(sharp_srv.clone()), Some(blur_srv.clone())]));
+            self.ctx.DrawInstanced(4, inst_count, 0, 0);
             self.ctx.PSSetShaderResources(0, Some(&[None, None]));
         }
-
-        // Uncapped 0-wait FLIP_SEQUENTIAL Present1: on steady multi-corner layouts pass tight
-        // DirtyRects so DWM composites only the ~10-20% glass pixels instead of the full bounding box!
-        // Once `visual.SetContent(&swap_chain)` is committed, DWM picks up every present automatically
-        // without needing a redundant synchronous `dcomp.Commit()` RPC on steady-state frames.
-        let gpu_t0 = crate::perf_diag::start();
-        let hr = if use_dirty_present {
-            let params = DXGI_PRESENT_PARAMETERS {
-                DirtyRectsCount: self.scratch_dirty_rects.len() as u32,
-                pDirtyRects: self.scratch_dirty_rects.as_ptr() as *mut RECT,
-                pScrollRect: std::ptr::null_mut(),
-                pScrollOffset: std::ptr::null_mut(),
-            };
-            let res = unsafe { self.swap_chain.Present1(0, DXGI_PRESENT(0), &params) };
-            if res.is_err() && res != DXGI_ERROR_DEVICE_REMOVED && res != DXGI_ERROR_DEVICE_RESET {
-                crate::log_step(&format!("Native optical Present1 dirty rects unsupported ({res:?}), falling back to full Present"));
-                self.supports_dirty_present = false;
-                self.full_clear_frames = self.buffer_count as u8;
-                unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) }
-            } else {
-                res
-            }
-        } else {
-            let res = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
-            if res.is_ok() && self.full_clear_frames > 0 {
-                self.full_clear_frames -= 1;
-            }
-            res
-        };
-        if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || self.is_device_lost() {
-            crate::log_step(&format!("Native optical D3D11 device lost ({hr:?}), recreating"));
-            return Err(true);
-        }
-        if self.dcomp_dirty {
-            if unsafe { self.dcomp.Commit() }.is_err() && self.is_device_lost() {
-                return Err(true);
-            }
-            self.dcomp_dirty = false;
-        }
-        crate::perf_diag::record(crate::perf_diag::PerfMetric::GpuWait, gpu_t0);
-        Ok(())
     }
 }
 
@@ -1708,6 +2003,25 @@ pub(super) fn build_dirty_rects_in_place(
             out.push(RECT { left, top, right, bottom });
         }
     }
+    merge_win_rects_in_place(out, 16);
+}
+
+/// Unites current (`D_0`), previous-front (`D_1`), and previous-back (`D_2`) dirty rects into a
+/// small disjoint set covering both rotating backbuffer clearing and DWM frontbuffer invalidation.
+pub(super) fn merge_dirty_rect_sets(
+    cur: &[RECT],
+    prev_front: &[RECT],
+    prev_back: &[RECT],
+    out: &mut Vec<RECT>,
+) {
+    out.clear();
+    out.extend_from_slice(cur);
+    out.extend_from_slice(prev_front);
+    out.extend_from_slice(prev_back);
+    merge_win_rects_in_place(out, 16);
+}
+
+fn merge_win_rects_in_place(out: &mut Vec<RECT>, gap: i32) {
     let mut changed = true;
     while changed && out.len() > 1 {
         changed = false;
@@ -1715,10 +2029,10 @@ pub(super) fn build_dirty_rects_in_place(
             for j in (i + 1)..out.len() {
                 let a = out[i];
                 let b = out[j];
-                if a.left - 16 <= b.right
-                    && a.right + 16 >= b.left
-                    && a.top - 16 <= b.bottom
-                    && a.bottom + 16 >= b.top
+                if a.left.saturating_sub(gap) <= b.right
+                    && a.right.saturating_add(gap) >= b.left
+                    && a.top.saturating_sub(gap) <= b.bottom
+                    && a.bottom.saturating_add(gap) >= b.top
                 {
                     out[i] = RECT {
                         left: a.left.min(b.left),

@@ -102,6 +102,8 @@ pub fn control(ui: &egui::Ui, rect: egui::Rect, radius: f32) {
 }
 static MENU_HWND: AtomicIsize = AtomicIsize::new(0);
 static MENU_AFFINITY: AtomicI8 = AtomicI8::new(-1);
+static MENU_DESIRED_EXCLUDED: AtomicI8 = AtomicI8::new(-1);
+static MENU_WAS_MINIMIZED: AtomicBool = AtomicBool::new(false);
 static MENU_GLASS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MENU_SUBCLASSED: AtomicBool = AtomicBool::new(false);
 static PREV_MENU_WNDPROC: AtomicIsize = AtomicIsize::new(0);
@@ -555,6 +557,7 @@ unsafe extern "system" fn menu_snap_wnd_proc(
     // resizing, maximizing, and restoring — ONLY suppress it while Windows 11's top Snap Bar
     // shrinks the dragged window thumbnail, which otherwise detaches the legacy WCA Acrylic quad
     // as a giant empty blurred ghost sheet behind the window.
+    let mut reapply_affinity = false;
     match msg {
         WM_ENTERSIZEMOVE => {
             MENU_IN_MOVESIZE.store(true, Ordering::Relaxed);
@@ -592,56 +595,102 @@ unsafe extern "system" fn menu_snap_wnd_proc(
         WM_EXITSIZEMOVE => {
             MENU_IN_MOVESIZE.store(false, Ordering::Relaxed);
             MENU_TOUCHED_TOP_SNAP.store(false, Ordering::Relaxed);
+            MENU_SNAP_PAUSED.store(false, Ordering::Relaxed);
             MENU_RECT_EPOCH.fetch_add(1, Ordering::AcqRel);
             if let Ok(mut cache) = MENU_RECT_CACHE.lock() {
                 *cache = None;
             }
-            if MENU_SNAP_PAUSED.swap(false, Ordering::Relaxed)
-                && MENU_GLASS_ACTIVE.load(Ordering::Relaxed)
-                && !MENU_BG_OCCLUDED.load(Ordering::Relaxed)
-            {
-                apply_wca_blur(hwnd, true);
-                let _ = InvalidateRect(hwnd, None, false);
-            }
+            // Converge WCA Acrylic to the exact desired state unconditionally (catches cases
+            // where `MENU_BG_OCCLUDED` cleared while `MENU_IN_MOVESIZE` deferred WCA updates!).
+            sync_menu_wca_state(hwnd, true);
             if OPTICAL_WAKE_ACTIVE.load(Ordering::Relaxed) {
                 signal_optical_wake();
             }
         }
-        WM_SIZE if !MENU_IN_MOVESIZE.load(Ordering::Relaxed) => {
-            if MENU_SNAP_PAUSED.swap(false, Ordering::Relaxed)
-                && MENU_GLASS_ACTIVE.load(Ordering::Relaxed)
-                && !MENU_BG_OCCLUDED.load(Ordering::Relaxed)
-            {
-                apply_wca_blur(hwnd, true);
+        WM_SIZE => {
+            if wparam.0 == SIZE_MINIMIZED as usize {
+                MENU_WAS_MINIMIZED.store(true, Ordering::Relaxed);
+                MENU_IN_MOVESIZE.store(false, Ordering::Relaxed);
+            } else if wparam.0 == SIZE_RESTORED as usize || wparam.0 == SIZE_MAXIMIZED as usize {
+                if MENU_WAS_MINIMIZED.swap(false, Ordering::Relaxed) {
+                    MENU_BG_OCCLUDED.store(false, Ordering::Relaxed);
+                    // Force capture affinity & WCA Acrylic re-application after taskbar
+                    // minimize -> restore (Win32 sends `WM_SIZE`, not `WM_SHOWWINDOW`).
+                    MENU_AFFINITY.store(-1, Ordering::Relaxed);
+                    MENU_SNAP_PAUSED.store(false, Ordering::Relaxed);
+                    if let Ok(mut guard) = WCA_STATE_LOCK.lock() {
+                        *guard = None;
+                    }
+                    reapply_affinity = true;
+                    if !MENU_IN_MOVESIZE.load(Ordering::Relaxed) {
+                        sync_menu_wca_state(hwnd, true);
+                    }
+                } else if !MENU_IN_MOVESIZE.load(Ordering::Relaxed)
+                    && MENU_SNAP_PAUSED.swap(false, Ordering::Relaxed)
+                {
+                    sync_menu_wca_state(hwnd, false);
+                }
             }
         }
         WM_ACTIVATE if (wparam.0 & 0xFFFF) != 0 => {
-            if MENU_BG_OCCLUDED.swap(false, Ordering::Relaxed)
-                && MENU_GLASS_ACTIVE.load(Ordering::Relaxed)
-                && !MENU_SNAP_PAUSED.load(Ordering::Relaxed)
-            {
-                apply_wca_blur(hwnd, true);
-                let _ = InvalidateRect(hwnd, None, false);
+            MENU_BG_OCCLUDED.store(false, Ordering::Relaxed);
+            if !MENU_IN_MOVESIZE.load(Ordering::Relaxed) {
+                sync_menu_wca_state(hwnd, true);
             }
         }
         WM_SHOWWINDOW if wparam.0 != 0 => {
-            if MENU_BG_OCCLUDED.swap(false, Ordering::Relaxed)
-                && MENU_GLASS_ACTIVE.load(Ordering::Relaxed)
-                && !MENU_SNAP_PAUSED.load(Ordering::Relaxed)
-            {
-                apply_wca_blur(hwnd, true);
-                let _ = InvalidateRect(hwnd, None, false);
+            MENU_WAS_MINIMIZED.store(false, Ordering::Relaxed);
+            MENU_BG_OCCLUDED.store(false, Ordering::Relaxed);
+            // Force capture affinity & WCA Acrylic re-application after hidden -> shown so
+            // Windows 10 2004-22H2 never drops menu exclusion or DWM Acrylic on restore.
+            MENU_AFFINITY.store(-1, Ordering::Relaxed);
+            if let Ok(mut guard) = WCA_STATE_LOCK.lock() {
+                *guard = None;
             }
+            reapply_affinity = true;
+            if !MENU_IN_MOVESIZE.load(Ordering::Relaxed) {
+                sync_menu_wca_state(hwnd, true);
+            }
+        }
+        WM_DWMCOMPOSITIONCHANGED => {
+            // DWM restart / TDR drops cached WCA Acrylic policy, frame margins, and capture affinity:
+            // invalidate our caches and re-apply the active theme's full DWM caption/backdrop state.
+            if let Ok(mut guard) = WCA_STATE_LOCK.lock() {
+                *guard = None;
+            }
+            MENU_AFFINITY.store(-1, Ordering::Relaxed);
+            reapply_affinity = true;
+            let theme = if MENU_GLASS_ACTIVE.load(Ordering::Relaxed) {
+                crate::config::UiTheme::LiquidGlass
+            } else {
+                crate::config::UiTheme::Graphite
+            };
+            caption(theme);
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+        WM_DISPLAYCHANGE => {
+            MENU_RECT_EPOCH.fetch_add(1, Ordering::AcqRel);
+            if let Ok(mut cache) = MENU_RECT_CACHE.lock() {
+                *cache = None;
+            }
+            crate::overlay::note_display_changed();
         }
         _ => {}
     }
     let prev = PREV_MENU_WNDPROC.load(Ordering::Acquire);
-    if prev != 0 {
+    let res = if prev != 0 {
         let prev_proc: WNDPROC = std::mem::transmute(prev);
         CallWindowProcW(prev_proc, hwnd, msg, wparam, lparam)
     } else {
         DefWindowProcW(hwnd, msg, wparam, lparam)
+    };
+    if reapply_affinity && !hwnd.0.is_null() {
+        let desired = MENU_DESIRED_EXCLUDED.load(Ordering::Relaxed);
+        if desired >= 0 {
+            sync_menu_capture_affinity(desired != 0);
+        }
     }
+    res
 }
 
 unsafe fn ensure_menu_subclass(hwnd: HWND) {
@@ -649,6 +698,7 @@ unsafe fn ensure_menu_subclass(hwnd: HWND) {
         let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, menu_snap_wnd_proc as *const () as isize);
         if prev != 0 {
             PREV_MENU_WNDPROC.store(prev, Ordering::Release);
+            MENU_WAS_MINIMIZED.store(IsIconic(hwnd).as_bool(), Ordering::Relaxed);
         } else {
             MENU_SUBCLASSED.store(false, Ordering::Release);
         }
@@ -656,7 +706,9 @@ unsafe fn ensure_menu_subclass(hwnd: HWND) {
 }
 
 pub fn menu_window(hwnd: isize) {
-    MENU_HWND.store(hwnd, Ordering::Release);
+    if MENU_HWND.swap(hwnd, Ordering::AcqRel) != hwnd {
+        MENU_AFFINITY.store(-1, Ordering::Relaxed);
+    }
     if let Ok(mut cache) = MENU_RECT_CACHE.lock() {
         *cache = None;
     }
@@ -684,13 +736,25 @@ pub fn menu_hwnd() -> Option<HWND> {
     let raw = MENU_HWND.load(Ordering::Acquire);
     (raw != 0).then_some(HWND(raw as *mut _))
 }
+#[inline]
+pub(crate) fn effective_menu_capture_excluded(excluded: bool, os_supported: bool) -> bool {
+    excluded && os_supported
+}
+
 pub fn sync_menu_capture_affinity(excluded: bool) {
-    let target = i8::from(excluded);
+    MENU_DESIRED_EXCLUDED.store(i8::from(excluded), Ordering::Relaxed);
+    // On Windows 10 <2004 (build <19041), WDA_EXCLUDEFROMCAPTURE degrades to WDA_MONITOR and
+    // turns the settings menu into a solid black box in OBS/Discord — gate with OS check!
+    let effective = effective_menu_capture_excluded(
+        excluded,
+        crate::overlay::supports_exclude_from_capture_os(),
+    );
+    let target = i8::from(effective);
     if MENU_AFFINITY.load(Ordering::Relaxed) == target {
         return;
     }
     let Some(hwnd) = menu_hwnd() else { return };
-    let aff = if excluded {
+    let aff = if effective {
         WDA_EXCLUDEFROMCAPTURE
     } else {
         WDA_NONE
@@ -813,19 +877,33 @@ pub fn sync_menu_background_occlusion(dbd_fg: bool, dbd_win: Option<crate::captu
             false
         }
     };
-    let prev = MENU_BG_OCCLUDED.swap(occluded, Ordering::Relaxed);
-    if prev != occluded
-        && MENU_GLASS_ACTIVE.load(Ordering::Relaxed)
-        && !MENU_SNAP_PAUSED.load(Ordering::Relaxed)
-    {
+    MENU_BG_OCCLUDED.store(occluded, Ordering::Relaxed);
+    if !MENU_IN_MOVESIZE.load(Ordering::Relaxed) {
         unsafe {
-            apply_wca_blur(hwnd, !occluded);
-            if !occluded {
-                let _ = InvalidateRect(hwnd, None, false);
-            }
+            sync_menu_wca_state(hwnd, true);
         }
     }
     occluded
+}
+
+#[inline]
+pub(crate) fn desired_menu_wca_blur(glass_active: bool, snap_paused: bool, bg_occluded: bool) -> bool {
+    glass_active && !snap_paused && !bg_occluded
+}
+
+/// Converges the main window's WCA Acrylic state to `desired_menu_wca_blur(...)`.
+/// Idempotent via `WCA_STATE_LOCK`: emits zero syscalls when already in the target state, and
+/// invalidates the window when transitioning into enabled Acrylic so DWM repaints immediately.
+unsafe fn sync_menu_wca_state(hwnd: HWND, invalidate_on_enable: bool) {
+    let desired = desired_menu_wca_blur(
+        MENU_GLASS_ACTIVE.load(Ordering::Relaxed),
+        MENU_SNAP_PAUSED.load(Ordering::Relaxed),
+        MENU_BG_OCCLUDED.load(Ordering::Relaxed),
+    );
+    let changed = apply_wca_blur(hwnd, desired);
+    if changed && desired && invalidate_on_enable {
+        let _ = InvalidateRect(hwnd, None, false);
+    }
 }
 
 /// Applies persistent native hardware DWM blur behind a transparent WGL (`eframe/glow`) window
@@ -833,7 +911,10 @@ pub fn sync_menu_background_occlusion(dbd_fg: bool, dbd_win: Option<crate::captu
 /// Uses `ACCENT_ENABLE_ACRYLICBLURBEHIND` (4) with an ultra-light 8% dark tint so blur stays active
 /// continuously (including during dragging, resizing, maximizing, and when unfocused) without the
 /// Windows 11 Solitaire drag-trail artifacts of legacy state 3, falling back to state 3 on Win10 <1803.
-unsafe fn apply_wca_blur(hwnd: HWND, enable: bool) {
+unsafe fn apply_wca_blur(hwnd: HWND, enable: bool) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
     #[repr(C)]
     struct AccentPolicy {
         accent_state: u32,
@@ -859,13 +940,13 @@ unsafe fn apply_wca_blur(hwnd: HWND, enable: bool) {
         let proc = GetProcAddress(module, windows::core::s!("SetWindowCompositionAttribute"))?;
         Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, SetWcaFn>(proc))
     }) else {
-        return;
+        return false;
     };
     let Ok(mut state_guard) = WCA_STATE_LOCK.lock() else {
-        return;
+        return false;
     };
     if *state_guard == Some(enable) {
-        return;
+        return false;
     }
     let mut policy = if enable {
         AccentPolicy {
@@ -901,21 +982,28 @@ unsafe fn apply_wca_blur(hwnd: HWND, enable: bool) {
     }
     if ok != 0 {
         *state_guard = Some(enable);
+        true
+    } else {
+        false
     }
+}
+
+pub fn is_menu_glass_active() -> bool {
+    MENU_GLASS_ACTIVE.load(Ordering::Relaxed)
 }
 
 /// Applies native see-through DWM blur to the main settings window in Liquid Glass mode
 /// while preserving `winit`/`eframe` WGL per-pixel alpha transparency, or restores a clean
 /// 100% solid opaque Win11 titlebar matching `BG_SIDEBAR` (`#12151B`) in Graphite mode.
 pub fn caption(theme: crate::config::UiTheme) {
-    let Some(hwnd) = menu_hwnd() else { return };
-    let dark: i32 = 1;
     let glass = theme.is_glass();
     MENU_GLASS_ACTIVE.store(glass, Ordering::Relaxed);
     if !glass {
         MENU_SNAP_PAUSED.store(false, Ordering::Relaxed);
         MENU_BG_OCCLUDED.store(false, Ordering::Relaxed);
     }
+    let Some(hwnd) = menu_hwnd() else { return };
+    let dark: i32 = 1;
     let backdrop = DWMSBT_NONE;
     let corners = DWMWCP_ROUND;
     // Exact BGR match for `ui_kit::BG_SIDEBAR` = RGB(18, 21, 27) -> 0x001B1512
@@ -988,12 +1076,7 @@ pub fn caption(theme: crate::config::UiTheme) {
             std::ptr::from_ref(&backdrop).cast(),
             std::mem::size_of_val(&backdrop) as u32,
         );
-        apply_wca_blur(
-            hwnd,
-            glass
-                && !MENU_SNAP_PAUSED.load(Ordering::Relaxed)
-                && !MENU_BG_OCCLUDED.load(Ordering::Relaxed),
-        );
+        sync_menu_wca_state(hwnd, false);
         let _ = SetWindowPos(
             hwnd,
             None,
@@ -1219,6 +1302,7 @@ pub fn collect_backing_layers(
     plane: HWND,
     surfaces: &[Surface],
     skip_hwnds: &[isize],
+    monitor_rect: Option<[i32; 4]>,
 ) -> Vec<Source> {
     if surfaces.is_empty() {
         return Vec::new();
@@ -1269,7 +1353,10 @@ pub fn collect_backing_layers(
     }
 
     if !has_full_opaque_base {
-        if let Some(wp) = crate::desktop_wallpaper::wallpaper_source(surfaces) {
+        if let Some(wp) = monitor_rect
+            .and_then(crate::desktop_wallpaper::wallpaper_source_for_monitor)
+            .or_else(|| crate::desktop_wallpaper::wallpaper_source(surfaces))
+        {
             front_to_back.push(wp);
         }
     }
@@ -1468,5 +1555,154 @@ mod tests {
         assert_eq!(vb_mixed.position, Some(egui::pos2(2100.0, 150.0)));
         assert_eq!(pending_mixed, Some((2100, 150)));
         assert_eq!(vb_mixed.inner_size, Some(egui::vec2(1120.0, 740.0)));
+    }
+
+    #[test]
+    fn desired_menu_wca_blur_converges_across_occlusion_snap_and_theme() {
+        assert!(!desired_menu_wca_blur(false, false, false), "Graphite never enables WCA blur");
+        assert!(desired_menu_wca_blur(true, false, false), "Liquid Glass enables WCA blur when visible");
+        assert!(!desired_menu_wca_blur(true, true, false), "Win11 top snap bar pauses WCA blur");
+        assert!(!desired_menu_wca_blur(true, false, true), "Background occlusion pauses WCA blur");
+        // After un-occlusion during MOVESIZE, exiting MOVESIZE clears snap_paused & converges back to true:
+        assert!(desired_menu_wca_blur(true, false, false));
+    }
+
+    #[test]
+    fn menu_minimize_restore_via_wm_size_invalidates_cached_capture_affinity() {
+        // Seed state as if menu is visible with WDA_EXCLUDEFROMCAPTURE cached (= 1).
+        MENU_IN_MOVESIZE.store(false, Ordering::Relaxed);
+        MENU_WAS_MINIMIZED.store(false, Ordering::Relaxed);
+        MENU_AFFINITY.store(1, Ordering::Relaxed);
+
+        // Routine non-minimized resize must NOT needlessly invalidate cached MENU_AFFINITY.
+        unsafe {
+            let _ = menu_snap_wnd_proc(
+                HWND::default(),
+                WM_SIZE,
+                WPARAM(SIZE_RESTORED as usize),
+                LPARAM(0),
+            );
+        }
+        assert_eq!(MENU_AFFINITY.load(Ordering::Relaxed), 1);
+
+        // Simulate taskbar minimize (WM_SIZE / SIZE_MINIMIZED) -> restore (WM_SIZE / SIZE_RESTORED).
+        if let Ok(mut guard) = WCA_STATE_LOCK.lock() {
+            *guard = Some(true);
+        }
+        unsafe {
+            let _ = menu_snap_wnd_proc(
+                HWND::default(),
+                WM_SIZE,
+                WPARAM(SIZE_MINIMIZED as usize),
+                LPARAM(0),
+            );
+            let _ = menu_snap_wnd_proc(
+                HWND::default(),
+                WM_SIZE,
+                WPARAM(SIZE_RESTORED as usize),
+                LPARAM(0),
+            );
+        }
+        assert_eq!(
+            MENU_AFFINITY.load(Ordering::Relaxed),
+            -1,
+            "restoring minimized menu via WM_SIZE(SIZE_RESTORED) must invalidate MENU_AFFINITY"
+        );
+        assert_eq!(
+            *WCA_STATE_LOCK.lock().unwrap(),
+            None,
+            "restoring minimized menu via WM_SIZE must invalidate cached WCA_STATE_LOCK so Acrylic blur re-applies"
+        );
+
+        // Also verify minimize -> direct maximize (WM_SIZE / SIZE_MAXIMIZED) invalidates affinity & WCA.
+        MENU_AFFINITY.store(1, Ordering::Relaxed);
+        if let Ok(mut guard) = WCA_STATE_LOCK.lock() {
+            *guard = Some(true);
+        }
+        unsafe {
+            let _ = menu_snap_wnd_proc(
+                HWND::default(),
+                WM_SIZE,
+                WPARAM(SIZE_MINIMIZED as usize),
+                LPARAM(0),
+            );
+            let _ = menu_snap_wnd_proc(
+                HWND::default(),
+                WM_SIZE,
+                WPARAM(SIZE_MAXIMIZED as usize),
+                LPARAM(0),
+            );
+        }
+        assert_eq!(
+            MENU_AFFINITY.load(Ordering::Relaxed),
+            -1,
+            "restoring minimized menu directly to maximized via WM_SIZE(SIZE_MAXIMIZED) must invalidate MENU_AFFINITY"
+        );
+        assert_eq!(
+            *WCA_STATE_LOCK.lock().unwrap(),
+            None,
+            "restoring minimized menu directly to maximized must invalidate cached WCA_STATE_LOCK"
+        );
+
+        // Verify WM_SHOWWINDOW(TRUE) also clears WCA_STATE_LOCK and MENU_AFFINITY cleanly.
+        MENU_AFFINITY.store(1, Ordering::Relaxed);
+        if let Ok(mut guard) = WCA_STATE_LOCK.lock() {
+            *guard = Some(true);
+        }
+        unsafe {
+            let _ = menu_snap_wnd_proc(HWND::default(), WM_SHOWWINDOW, WPARAM(1), LPARAM(0));
+        }
+        assert_eq!(MENU_AFFINITY.load(Ordering::Relaxed), -1);
+        assert_eq!(*WCA_STATE_LOCK.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn effective_menu_capture_excluded_guards_win10_pre_2004() {
+        assert!(
+            !effective_menu_capture_excluded(true, false),
+            "Win10 <2004 must never request WDA_EXCLUDEFROMCAPTURE on main settings window"
+        );
+        assert!(effective_menu_capture_excluded(true, true));
+        assert!(!effective_menu_capture_excluded(false, true));
+        assert!(!effective_menu_capture_excluded(false, false));
+    }
+
+    #[test]
+    fn collect_backing_layers_pins_wallpaper_to_monitor_rect_for_overhanging_surfaces() {
+        // Synthetic virtual-desktop coordinates with zero real windows present:
+        // Monitor 1 = [50000, 50000, 1920, 1080] (right edge = 51920),
+        // Overhanging surface = [51850, 50100, 300, 120] whose midpoint (52000) sits past Monitor 1!
+        let mon1 = [50_000, 50_000, 1920, 1080];
+        let overhang = Surface {
+            x: 51_850,
+            y: 50_100,
+            w: 300,
+            h: 120,
+            r: 12,
+        };
+        let layers = collect_backing_layers(HWND::default(), &[overhang], &[], Some(mon1));
+        assert!(
+            !layers.is_empty(),
+            "collect_backing_layers must return a wallpaper base layer"
+        );
+        assert_eq!(layers[0].kind, SourceKind::Wallpaper);
+        assert_eq!(
+            [layers[0].x, layers[0].y, layers[0].w, layers[0].h],
+            mon1,
+            "OBS-visible wallpaper base must pin strictly to monitor_rect instead of overhanging surface midpoint"
+        );
+
+        // When monitor_rect is None (or invalid), falls back cleanly to wallpaper_source(surfaces).
+        let primary_surface = Surface {
+            x: 100,
+            y: 100,
+            w: 300,
+            h: 120,
+            r: 12,
+        };
+        let fallback_layers =
+            collect_backing_layers(HWND::default(), &[primary_surface], &[], None);
+        assert!(!fallback_layers.is_empty());
+        assert!(fallback_layers[0].w > 0 && fallback_layers[0].h > 0);
     }
 }

@@ -13,53 +13,41 @@
 //! - Consolidating ALL gameplay overlays into ONE monitor-aligned `CreateSwapChainForComposition`
 //!   plane uses strictly 1 overlay plane regardless of whether 1 or 9 modules are enabled, updates
 //!   only changed widget rectangles via 2-buffer `Present1` dirty rects (0 Hz when static, ~15 µs
-//!   DMA when Pablo ticks), runs at lowest WDDM GPU priority (`-7`) with `MaxFrameLatency(1)`,
+//!   DMA when Pablo ticks), keeps `MaxFrameLatency(1)` without WDDM GPU priority (`-7`) throttling,
 //!   and never resizes/moves/shows/hides HWNDs when Tab toggles Teammate Perks or Hex/DS appear.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use tiny_skia::Pixmap;
-use windows::core::{Interface, PCSTR, PCWSTR};
-use windows::Win32::Foundation::{
-    COLORREF, E_NOTIMPL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
-};
-use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0,
-    D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0,
-};
+use windows::core::{PCSTR, PCWSTR};
+use windows::Win32::Foundation::{BOOL, E_NOTIMPL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11DeviceContext1,
-    ID3D11RenderTargetView, ID3D11Texture2D, D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_FEATURE_D3D11_OPTIONS, D3D11_FEATURE_DATA_D3D11_OPTIONS, D3D11_SDK_VERSION,
+    ID3D11Device, ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11RenderTargetView,
+    ID3D11Texture2D, D3D11_BOX,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+    IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
-};
-use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIDevice1, IDXGIFactory1,
-    IDXGIFactory2, IDXGISwapChain1, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
-    DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT,
-};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::{IDXGISwapChain1, DXGI_SWAP_CHAIN_FLAG};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetLayeredWindowAttributes,
-    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, HTTRANSPARENT, HWND_TOPMOST, LWA_ALPHA,
-    SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    DefWindowProcW, DestroyWindow, IsWindowVisible, SetWindowDisplayAffinity, SetWindowPos,
+    ShowWindow, HTTRANSPARENT, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_ERASEBKGND, WM_NCHITTEST,
 };
 
+use super::gpu::{
+    adapter_matches_monitor, create_dcomp_overlay_hwnd, present_dirty, present_full, present_test,
+    reapply_exclude_capture_if_active, DCompCore, PresentOutcome, MAX_DCOMP_CANVAS_DIM,
+};
 use super::OverlayId;
 
 /// Deterministic bottom-to-top draw order for all gameplay overlays inside the unified DComp canvas.
@@ -78,7 +66,7 @@ pub(super) const GAMEPLAY_Z_ORDER: [OverlayId; 9] = [
 ];
 
 /// Maximum single-surface canvas dimension we will allocate in VRAM (covers up to dual-4K spans).
-const MAX_CANVAS_DIM: i32 = 8192;
+const MAX_CANVAS_DIM: i32 = MAX_DCOMP_CANVAS_DIM;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct DirtyRect {
@@ -91,12 +79,12 @@ pub(super) struct DirtyRect {
 impl DirtyRect {
     #[inline]
     pub(super) fn right(self) -> i32 {
-        self.x + self.w
+        self.x.saturating_add(self.w)
     }
 
     #[inline]
     pub(super) fn bottom(self) -> i32 {
-        self.y + self.h
+        self.y.saturating_add(self.h)
     }
 
     #[inline]
@@ -118,10 +106,10 @@ impl DirtyRect {
     pub(super) fn overlaps_or_adjacent(self, other: Self, pad: i32) -> bool {
         self.is_valid()
             && other.is_valid()
-            && self.x <= other.right() + pad
-            && other.x <= self.right() + pad
-            && self.y <= other.bottom() + pad
-            && other.y <= self.bottom() + pad
+            && self.x <= other.right().saturating_add(pad)
+            && other.x <= self.right().saturating_add(pad)
+            && self.y <= other.bottom().saturating_add(pad)
+            && other.y <= self.bottom().saturating_add(pad)
     }
 
     #[inline]
@@ -140,6 +128,9 @@ impl DirtyRect {
 
     #[inline]
     pub(super) fn clamp_to_canvas(self, cw: i32, ch: i32) -> Option<Self> {
+        if cw <= 0 || ch <= 0 || !self.is_valid() {
+            return None;
+        }
         let x0 = self.x.clamp(0, cw);
         let y0 = self.y.clamp(0, ch);
         let x1 = self.right().clamp(0, cw);
@@ -255,7 +246,7 @@ pub(super) fn blend_layer_over_bgra(
     opacity: u8,
     overwrite_dest: bool,
 ) {
-    if opacity == 0 || dst_w <= 0 || dst_h <= 0 {
+    if dst_w <= 0 || dst_h <= 0 || (opacity == 0 && !overwrite_dest) {
         return;
     }
     let lw = pm.width() as i32;
@@ -265,6 +256,15 @@ pub(super) fn blend_layer_over_bgra(
     let x1 = (dst_x + dst_w).min(layer_x + lw);
     let y1 = (dst_y + dst_h).min(layer_y + lh);
     if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    if opacity == 0 {
+        let span = (x1 - x0) as usize;
+        for y in y0..y1 {
+            let dy = (y - dst_y) as usize;
+            let dx = (x0 - dst_x) as usize;
+            dst_bgra[dy * dst_w as usize + dx..dy * dst_w as usize + dx + span].fill(0);
+        }
         return;
     }
     let src = pm.data();
@@ -380,36 +380,84 @@ pub fn supports_exclude_from_capture_os() -> bool {
     build == 0 || build >= 19041
 }
 
-#[inline]
-fn luid_key(luid: windows::Win32::Foundation::LUID) -> i64 {
-    ((luid.HighPart as i64) << 32) | (luid.LowPart as i64 & 0xFFFF_FFFF)
+/// Returns up to 4 overhanging screen rectangles (left, right, top, bottom) wherever `sr`
+/// extends past `mon` by more than `seam_pad` pixels. Used with `EnumDisplayMonitors` to detect
+/// overlays genuinely intersecting a different physical monitor (including offset/mixed-resolution
+/// seams where a single midpoint probe would land in virtual-desktop dead space).
+pub(super) fn multi_monitor_overhang_rects(
+    sr: DirtyRect,
+    mon: DirtyRect,
+    seam_pad: i32,
+) -> [Option<DirtyRect>; 4] {
+    if !sr.is_valid() || !mon.is_valid() {
+        return [None; 4];
+    }
+    let left_over = mon.x.saturating_sub(sr.x);
+    let right_over = sr.right().saturating_sub(mon.right());
+    let top_over = mon.y.saturating_sub(sr.y);
+    let bottom_over = sr.bottom().saturating_sub(mon.bottom());
+    let left = (left_over > seam_pad).then_some(DirtyRect {
+        x: sr.x,
+        y: sr.y,
+        w: left_over,
+        h: sr.h,
+    });
+    let right = (right_over > seam_pad).then_some(DirtyRect {
+        x: mon.right(),
+        y: sr.y,
+        w: right_over,
+        h: sr.h,
+    });
+    let top = (top_over > seam_pad).then_some(DirtyRect {
+        x: sr.x,
+        y: sr.y,
+        w: sr.w,
+        h: top_over,
+    });
+    let bottom = (bottom_over > seam_pad).then_some(DirtyRect {
+        x: sr.x,
+        y: mon.bottom(),
+        w: sr.w,
+        h: bottom_over,
+    });
+    [left, right, top, bottom]
 }
 
-/// Finds the DXGI adapter that physically drives `target_mon` so on Optimus / AMD Hybrid laptops
-/// and multi-GPU desktops the DirectComposition swapchain lives on the exact GPU scanning out the
-/// gaming monitor (mandatory for hardware MPO and zero cross-adapter PCIe copies!).
-fn find_adapter_for_monitor(target_mon: HMONITOR) -> Option<(IDXGIAdapter1, i64)> {
-    if target_mon.is_invalid() {
-        return None;
+unsafe fn rect_intersects_other_monitor(r: DirtyRect, primary_raw: isize) -> bool {
+    struct EnumCtx {
+        primary_raw: isize,
+        found_other: bool,
     }
-    unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let mut ai = 0u32;
-        while let Ok(adapter) = factory.EnumAdapters1(ai) {
-            ai += 1;
-            let mut oi = 0u32;
-            while let Ok(output) = adapter.EnumOutputs(oi) {
-                oi += 1;
-                if let Ok(desc) = output.GetDesc() {
-                    if desc.Monitor == target_mon {
-                        let key = adapter.GetDesc1().map_or(0, |d| luid_key(d.AdapterLuid));
-                        return Some((adapter, key));
-                    }
-                }
-            }
+    unsafe extern "system" fn cb(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rc: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let ctx = &mut *(data.0 as *mut EnumCtx);
+        if !hmon.is_invalid() && hmon.0 as isize != ctx.primary_raw {
+            ctx.found_other = true;
+            return BOOL(0);
         }
-        None
+        BOOL(1)
     }
+    let clip = RECT {
+        left: r.x,
+        top: r.y,
+        right: r.right(),
+        bottom: r.bottom(),
+    };
+    let mut ctx = EnumCtx {
+        primary_raw,
+        found_other: false,
+    };
+    let _ = EnumDisplayMonitors(
+        HDC::default(),
+        Some(&clip),
+        Some(cb),
+        LPARAM(&mut ctx as *mut EnumCtx as isize),
+    );
+    ctx.found_other
 }
 
 /// Pure monitor partitioner: given visible overlay `(id, monitor_handle, monitor_rect)` entries,
@@ -471,13 +519,15 @@ pub(super) struct MonitorCanvasPlan {
 }
 
 /// Resolves the exact monitor-aligned canvas for `UnifiedDCompHost` from current visible gameplay
-/// layers. Even if an overlay slightly overhangs a monitor edge (e.g. `x = -4` or `bottom = 1084`),
-/// its center still resolves to the monitor rect so the swapchain NEVER resizes mid-match!
+/// layers. Single-monitor edge overhang (e.g. `x = -4` off-screen) stays inside the monitor-aligned
+/// swapchain so it NEVER resizes mid-match; overlays genuinely straddling >8 px onto a DIFFERENT
+/// adjacent physical monitor are routed to `overflow_ids` so zero pixels are clipped at the seam.
 pub(super) fn plan_monitor_canvas(
     layers: &HashMap<OverlayId, LayerState>,
     preferred_mon: isize,
 ) -> Option<MonitorCanvasPlan> {
     let mut entries: Vec<(OverlayId, isize, DirtyRect)> = Vec::with_capacity(GAMEPLAY_Z_ORDER.len());
+    let mut layer_rects: Vec<(OverlayId, DirtyRect)> = Vec::with_capacity(GAMEPLAY_Z_ORDER.len());
     for id in GAMEPLAY_Z_ORDER {
         let Some(sr) = layers.get(&id).and_then(LayerState::screen_rect) else {
             continue;
@@ -501,15 +551,34 @@ pub(super) fn plan_monitor_canvas(
                 h: m.bottom - m.top,
             };
             entries.push((id, mon.0 as isize, rect));
+            layer_rects.push((id, sr));
         }
     }
-    let (primary_raw, primary_rect, overflow_ids) =
+    let (primary_raw, primary_rect, mut overflow_ids) =
         partition_monitor_overlays(&entries, preferred_mon)?;
-    let dcomp_ids: Vec<OverlayId> = entries
-        .iter()
-        .filter(|&&(_, mon, _)| mon == primary_raw)
-        .map(|&(id, _, _)| id)
-        .collect();
+    let mut dcomp_ids: Vec<OverlayId> = Vec::with_capacity(entries.len());
+    for &(id, mon, _) in &entries {
+        if mon != primary_raw {
+            continue;
+        }
+        let straddles_other_monitor = layer_rects
+            .iter()
+            .find(|&&(lid, _)| lid == id)
+            .is_some_and(|&(_, sr)| {
+                multi_monitor_overhang_rects(sr, primary_rect, 8)
+                    .into_iter()
+                    .flatten()
+                    .any(|ov| unsafe { rect_intersects_other_monitor(ov, primary_raw) })
+            });
+        if straddles_other_monitor {
+            overflow_ids.push(id);
+        } else {
+            dcomp_ids.push(id);
+        }
+    }
+    if dcomp_ids.is_empty() {
+        return None;
+    }
     Some(MonitorCanvasPlan {
         monitor: HMONITOR(primary_raw as *mut _),
         rect: primary_rect,
@@ -520,9 +589,24 @@ pub(super) fn plan_monitor_canvas(
 
 static DCOMP_CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
 static DCOMP_DISPLAY_CHANGED: AtomicBool = AtomicBool::new(false);
+static DCOMP_DISPLAY_CHANGE_GEN: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_display_changed() {
+    DCOMP_DISPLAY_CHANGED.store(true, Ordering::Release);
+    DCOMP_DISPLAY_CHANGE_GEN.fetch_add(1, Ordering::AcqRel);
+}
 
 pub(super) fn take_display_changed() -> bool {
     DCOMP_DISPLAY_CHANGED.swap(false, Ordering::AcqRel)
+}
+
+pub(crate) fn display_change_generation() -> u64 {
+    DCOMP_DISPLAY_CHANGE_GEN.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(super) fn is_display_or_dwm_reset_msg(msg: u32) -> bool {
+    matches!(msg, WM_DISPLAYCHANGE | WM_DWMCOMPOSITIONCHANGED)
 }
 
 unsafe extern "system" fn dcomp_wnd_proc(
@@ -535,8 +619,8 @@ unsafe extern "system" fn dcomp_wnd_proc(
         WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
         WM_ERASEBKGND => return LRESULT(1),
         WM_DPICHANGED => return LRESULT(0),
-        WM_DISPLAYCHANGE => {
-            DCOMP_DISPLAY_CHANGED.store(true, Ordering::Release);
+        m if is_display_or_dwm_reset_msg(m) => {
+            note_display_changed();
         }
         _ => {}
     }
@@ -563,11 +647,16 @@ pub(super) struct UnifiedDCompHost {
     visible: bool,
     exclude_capture: bool,
     canvas: DirtyRect,
+    hwnd_bounds_dirty: bool,
     swap_w: u32,
     swap_h: u32,
     /// Number of full-frame `Present(0, 0)` passes still needed to prime alternating
     /// `FLIP_SEQUENTIAL` buffers (never blocks by double-presenting in the same frame!).
     full_present_remaining: u8,
+    /// `true` when the last `Present`/`Present1` returned `DXGI_STATUS_OCCLUDED` (UAC / Lock Screen /
+    /// exclusive fullscreen) so `OverlayHost` probes `DXGI_PRESENT_TEST` and re-presents cleanly
+    /// upon un-occlusion even when all overlays are static.
+    present_occluded: bool,
     /// Dirty rects from the previous frame (in canvas-local coords) that must also be refreshed into
     /// the alternating `FLIP_SEQUENTIAL` backbuffer on the next present.
     prev_frame_dirty: Vec<DirtyRect>,
@@ -581,236 +670,84 @@ impl UnifiedDCompHost {
     }
 
     pub(super) fn create_for_monitor(target_mon: Option<HMONITOR>) -> Result<Self, String> {
-        unsafe {
-            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-            let class_name: Vec<u16> = "DBDOverlaySuiteUnifiedDCompClass\0"
-                .encode_utf16()
-                .collect();
-            DCOMP_CLASS_REGISTERED.get_or_init(|| {
-                let wc = WNDCLASSW {
-                    lpfnWndProc: Some(dcomp_wnd_proc),
-                    hInstance: hinst,
-                    lpszClassName: PCWSTR(class_name.as_ptr()),
-                    ..Default::default()
-                };
-                let _ = RegisterClassW(&wc);
-            });
-            let ex = WS_EX_NOREDIRECTIONBITMAP
-                | WS_EX_LAYERED
-                | WS_EX_TRANSPARENT
-                | WS_EX_TOPMOST
-                | WS_EX_TOOLWINDOW
-                | WS_EX_NOACTIVATE;
-            let hwnd = CreateWindowExW(
-                ex,
-                PCWSTR(class_name.as_ptr()),
-                PCWSTR(class_name.as_ptr()),
-                WS_POPUP,
-                0,
-                0,
-                2,
-                2,
-                None,
-                None,
-                hinst,
-                None,
-            )
-            .map_err(|e| format!("CreateWindowExW unified dcomp: {e}"))?;
-            // Keep kernel cross-process WS_EX_TRANSPARENT click-through active with full DComp alpha.
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-
-            let feature_levels = [
-                D3D_FEATURE_LEVEL_11_0,
-                D3D_FEATURE_LEVEL_10_1,
-                D3D_FEATURE_LEVEL_10_0,
-            ];
-            let mut device = None;
-            let mut ctx = None;
-            let mut created = false;
-            if let Some((mon_adapter, _)) = target_mon.and_then(find_adapter_for_monitor) {
-                if let Ok(base_adapter) = mon_adapter.cast::<IDXGIAdapter>() {
-                    if D3D11CreateDevice(
-                        Some(&base_adapter),
-                        D3D_DRIVER_TYPE_UNKNOWN,
-                        None,
-                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                        Some(&feature_levels),
-                        D3D11_SDK_VERSION,
-                        Some(&mut device),
-                        None,
-                        Some(&mut ctx),
-                    )
-                    .is_ok()
-                    {
-                        created = true;
-                    }
+        let hwnd = create_dcomp_overlay_hwnd(
+            "DBDOverlaySuiteUnifiedDCompClass\0",
+            &DCOMP_CLASS_REGISTERED,
+            dcomp_wnd_proc,
+            2,
+            2,
+        )?;
+        let core = match DCompCore::create(hwnd, target_mon, false) {
+            Ok(core) => core,
+            Err(e) => {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
                 }
+                return Err(format!("unified dcomp init: {e}"));
             }
-            if !created {
-                if let Err(e) = D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_HARDWARE,
-                    None,
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    Some(&feature_levels),
-                    D3D11_SDK_VERSION,
-                    Some(&mut device),
-                    None,
-                    Some(&mut ctx),
-                ) {
-                    let _ = DestroyWindow(hwnd);
-                    return Err(format!("D3D11CreateDevice unified dcomp: {e}"));
-                }
-            }
-            let (Some(device), Some(ctx)) = (device, ctx) else {
-                let _ = DestroyWindow(hwnd);
-                return Err("null D3D11 device/context".into());
-            };
-            let ctx1 = ctx.cast::<ID3D11DeviceContext1>().ok();
-            // Explicitly query D3D11.1 `ClearView` hardware support so older Intel/AMD/FL10 drivers
-            // that expose `ID3D11DeviceContext1` without ClearView never leave stale ghost pixels!
-            let mut d3d11_opts = D3D11_FEATURE_DATA_D3D11_OPTIONS::default();
-            let supports_clear_view = ctx1.is_some()
-                && device
-                    .CheckFeatureSupport(
-                        D3D11_FEATURE_D3D11_OPTIONS,
-                        (&mut d3d11_opts as *mut D3D11_FEATURE_DATA_D3D11_OPTIONS).cast(),
-                        std::mem::size_of::<D3D11_FEATURE_DATA_D3D11_OPTIONS>() as u32,
-                    )
-                    .is_ok()
-                && d3d11_opts.ClearView.as_bool();
-            let dxgi_dev: IDXGIDevice = match device.cast() {
-                Ok(d) => d,
-                Err(e) => {
-                    let _ = DestroyWindow(hwnd);
-                    return Err(format!("IDXGIDevice: {e}"));
-                }
-            };
-            // Keep max frame latency at 1 so overlays never build a >1-frame DWM queue, while
-            // intentionally avoiding lowered GPU priority (`-7`), which causes 2-buffer
-            // FLIP_SEQUENTIAL spin-waits under HAGS when DBD saturates the GPU at 99%!
-            if let Ok(dxgi1) = dxgi_dev.cast::<IDXGIDevice1>() {
-                let _ = dxgi1.SetMaximumFrameLatency(1);
-            }
-            let adapter = match dxgi_dev.GetAdapter() {
-                Ok(a) => a,
-                Err(e) => {
-                    let _ = DestroyWindow(hwnd);
-                    return Err(format!("GetAdapter: {e}"));
-                }
-            };
-            let adapter_luid = adapter.GetDesc().map_or(0, |d| luid_key(d.AdapterLuid));
-            let factory: IDXGIFactory2 = match adapter.GetParent() {
-                Ok(f) => f,
-                Err(e) => {
-                    let _ = DestroyWindow(hwnd);
-                    return Err(format!("GetParent IDXGIFactory2: {e}"));
-                }
-            };
-            let sc_desc_seq = DXGI_SWAP_CHAIN_DESC1 {
-                Width: 2,
-                Height: 2,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                Stereo: false.into(),
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                Flags: 0,
-            };
-            let (swap_chain, swap_flags, buffer_count, supports_dirty_present) =
-                match factory.CreateSwapChainForComposition(&device, &sc_desc_seq, None) {
-                    Ok(sc) => (sc, DXGI_SWAP_CHAIN_FLAG(0), 2u32, true),
-                    Err(_) => {
-                        let sc_desc_discard = DXGI_SWAP_CHAIN_DESC1 {
-                            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                            ..sc_desc_seq
-                        };
-                        match factory.CreateSwapChainForComposition(&device, &sc_desc_discard, None) {
-                            Ok(sc) => (sc, DXGI_SWAP_CHAIN_FLAG(0), 2u32, false),
-                            Err(e) => {
-                                let _ = DestroyWindow(hwnd);
-                                return Err(format!("CreateSwapChainForComposition: {e}"));
-                            }
-                        }
-                    }
-                };
-            let dcomp: IDCompositionDevice = match DCompositionCreateDevice(&dxgi_dev) {
-                Ok(d) => d,
-                Err(e) => {
-                    let _ = DestroyWindow(hwnd);
-                    return Err(format!("DCompositionCreateDevice: {e}"));
-                }
-            };
-            let target = match dcomp.CreateTargetForHwnd(hwnd, true) {
-                Ok(t) => t,
-                Err(e) => {
-                    let _ = DestroyWindow(hwnd);
-                    return Err(format!("CreateTargetForHwnd: {e}"));
-                }
-            };
-            let visual = match dcomp.CreateVisual() {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = DestroyWindow(hwnd);
-                    return Err(format!("CreateVisual: {e}"));
-                }
-            };
-            if let Err(e) = visual
-                .SetContent(&swap_chain)
-                .and_then(|()| target.SetRoot(&visual))
-                .and_then(|()| dcomp.Commit())
-            {
-                let _ = DestroyWindow(hwnd);
-                return Err(format!("DirectComposition bind/commit: {e}"));
-            }
-
-            let mut host = Self {
-                hwnd,
-                device,
-                ctx,
-                ctx1,
-                supports_clear_view,
-                adapter_luid,
-                last_monitor: target_mon.map_or(0, |m| m.0 as isize),
-                dcomp,
-                _target: target,
-                _visual: visual,
-                swap_chain,
-                swap_flags,
-                buffer_count,
-                supports_dirty_present,
-                back_tex: None,
-                rtv: None,
-                visible: false,
-                exclude_capture: false,
-                canvas: DirtyRect { x: 0, y: 0, w: 2, h: 2 },
-                swap_w: 2,
-                swap_h: 2,
-                full_present_remaining: buffer_count as u8,
-                prev_frame_dirty: Vec::with_capacity(8),
-                scratch_bgra: Vec::new(),
-            };
-            host.rebuild_backbuffer()?;
-            Ok(host)
-        }
+        };
+        let mut host = Self {
+            hwnd,
+            device: core.device,
+            ctx: core.ctx,
+            ctx1: core.ctx1,
+            supports_clear_view: core.supports_clear_view,
+            adapter_luid: core.adapter_luid,
+            last_monitor: target_mon.map_or(0, |m| m.0 as isize),
+            dcomp: core.dcomp,
+            _target: core.target,
+            _visual: core.visual,
+            swap_chain: core.swap_chain,
+            swap_flags: core.swap_flags,
+            buffer_count: core.buffer_count,
+            supports_dirty_present: core.supports_dirty_present,
+            back_tex: None,
+            rtv: None,
+            visible: false,
+            exclude_capture: false,
+            canvas: DirtyRect { x: 0, y: 0, w: 2, h: 2 },
+            hwnd_bounds_dirty: false,
+            swap_w: 2,
+            swap_h: 2,
+            full_present_remaining: core.buffer_count as u8,
+            present_occluded: false,
+            prev_frame_dirty: Vec::with_capacity(8),
+            scratch_bgra: Vec::new(),
+        };
+        host.rebuild_backbuffer()?;
+        Ok(host)
     }
 
     pub(super) fn matches_monitor_adapter(&mut self, mon: HMONITOR) -> bool {
-        let raw = mon.0 as isize;
-        if raw == 0 || (self.last_monitor == raw && self.adapter_luid != 0) {
-            return true;
+        adapter_matches_monitor(self.adapter_luid, &mut self.last_monitor, mon)
+    }
+
+    /// Re-asserts TOPMOST Z-order and restores visibility (e.g. after Win+D / UAC / fullscreen focus).
+    /// When recovering from a hidden OS state, commits DComp and re-applies Win10 capture affinity.
+    pub(super) fn reassert_topmost(&mut self) -> bool {
+        if !self.visible {
+            return false;
         }
-        let ok = match find_adapter_for_monitor(mon) {
-            Some((_, luid)) if luid != 0 && self.adapter_luid != 0 => luid == self.adapter_luid,
-            _ => true,
-        };
-        if ok {
-            self.last_monitor = raw;
+        unsafe {
+            let was_hidden = !IsWindowVisible(self.hwnd).as_bool();
+            if was_hidden {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
+            );
+            if was_hidden {
+                let _ = self.dcomp.Commit();
+                reapply_exclude_capture_if_active(self.hwnd, &mut self.exclude_capture);
+            }
         }
-        ok
+        true
     }
 
     pub(super) fn invalidate_monitor_cache(&mut self) {
@@ -827,6 +764,27 @@ impl UnifiedDCompHost {
 
     pub(super) fn is_excluded(&self) -> bool {
         self.exclude_capture
+    }
+
+    pub(super) fn is_occluded(&self) -> bool {
+        self.present_occluded
+    }
+
+    /// Zero-GPU-work occlusion recovery check via `DXGI_PRESENT_TEST`: returns `Ok(true)` once
+    /// desktop occlusion clears so the caller immediately triggers a full-frame `sync_and_present`.
+    pub(super) fn probe_occlusion_cleared(&mut self) -> Result<bool, bool> {
+        if !self.present_occluded {
+            return Ok(false);
+        }
+        match present_test(&self.swap_chain, &self.device) {
+            PresentOutcome::Occluded => Ok(false),
+            PresentOutcome::Presented => {
+                self.present_occluded = false;
+                Ok(true)
+            }
+            PresentOutcome::DeviceLost => Err(true),
+            PresentOutcome::Failed | PresentOutcome::DirtyRejected => Err(false),
+        }
     }
 
     pub(super) fn is_device_lost(&self) -> bool {
@@ -891,6 +849,8 @@ impl UnifiedDCompHost {
             self.scratch_bgra.shrink_to_fit();
         }
         self.prev_frame_dirty.clear();
+        self.present_occluded = false;
+        self.hwnd_bounds_dirty = false;
     }
 
     pub(super) fn set_exclude_capture(&mut self, exclude: bool) -> windows::core::Result<()> {
@@ -927,9 +887,27 @@ impl UnifiedDCompHost {
             return Ok(false);
         }
 
+        let mut was_occluded = false;
+        if self.present_occluded {
+            match present_test(&self.swap_chain, &self.device) {
+                PresentOutcome::Occluded => {
+                    self.full_present_remaining = self.buffer_count as u8;
+                    self.prev_frame_dirty.clear();
+                    return Ok(false);
+                }
+                PresentOutcome::Presented => {
+                    self.present_occluded = false;
+                    was_occluded = true;
+                }
+                PresentOutcome::DeviceLost => return Err(true),
+                PresentOutcome::Failed | PresentOutcome::DirtyRejected => return Err(false),
+            }
+        }
+
         let bounds_changed = !self.visible || self.canvas != target_canvas;
         if bounds_changed {
             self.canvas = target_canvas;
+            self.hwnd_bounds_dirty = true;
             if self
                 .resize_swapchain(target_canvas.w as u32, target_canvas.h as u32)
                 .is_err()
@@ -956,6 +934,7 @@ impl UnifiedDCompHost {
         // If nothing changed and the window is already visible, do ZERO GPU/DWM work!
         // Both `full_present_remaining` (for buffer 1 priming) and `prev_frame_dirty` stay
         // preserved until the next real change arrives (0 Hz idle presents, zero VBlank stalls!).
+        let force_full = force_full || was_occluded;
         let needs_present = bounds_changed || force_full || !cur_local_dirty.is_empty();
         if !needs_present {
             return Ok(false);
@@ -975,16 +954,27 @@ impl UnifiedDCompHost {
             // - On that next real change (`full_present_remaining == 1`): draws buffer 1 cleanly; now
             //   buffer 0 (= new backbuffer) differs from buffer 1 ONLY in `cur_local_dirty`!
             self.draw_full_frame(layers, target_canvas, dcomp_ids)?;
-            self.present_full()?;
-            if !self.supports_dirty_present {
-                self.full_present_remaining = 0;
-                self.prev_frame_dirty.clear();
-            } else if bounds_changed || force_full {
-                self.full_present_remaining = self.buffer_count.saturating_sub(1) as u8;
-                self.prev_frame_dirty.clear();
-            } else {
-                self.full_present_remaining = self.full_present_remaining.saturating_sub(1);
-                self.prev_frame_dirty = cur_local_dirty;
+            match self.present_full()? {
+                PresentOutcome::Occluded => {
+                    // DXGI did NOT rotate flip buffers while occluded (UAC / Lock Screen / FSE):
+                    // defer visibility & re-arm full priming so un-occlusion immediately recovers.
+                    self.present_occluded = true;
+                    self.full_present_remaining = self.buffer_count as u8;
+                    self.prev_frame_dirty.clear();
+                    return Ok(false);
+                }
+                _ => {
+                    if !self.supports_dirty_present {
+                        self.full_present_remaining = 0;
+                        self.prev_frame_dirty.clear();
+                    } else if bounds_changed || force_full {
+                        self.full_present_remaining = self.buffer_count.saturating_sub(1) as u8;
+                        self.prev_frame_dirty.clear();
+                    } else {
+                        self.full_present_remaining = self.full_present_remaining.saturating_sub(1);
+                        self.prev_frame_dirty = cur_local_dirty;
+                    }
+                }
             }
         } else {
             // Combine current frame dirty rects with previous frame's dirty rects so the rotating
@@ -1007,22 +997,46 @@ impl UnifiedDCompHost {
             let total_area = (u64::from(self.swap_w) * u64::from(self.swap_h)).max(1);
             if draw_rects.len() > 8 || dirty_area.saturating_mul(100) > total_area.saturating_mul(65) {
                 self.draw_full_frame(layers, target_canvas, dcomp_ids)?;
-                self.present_full()?;
-                // After full present on FLIP_SEQUENTIAL, the new backbuffer is the previous frontbuffer,
-                // which only differs from the new state in `cur_local_dirty`.
-                self.prev_frame_dirty = cur_local_dirty;
+                match self.present_full()? {
+                    PresentOutcome::Occluded => {
+                        self.present_occluded = true;
+                        self.full_present_remaining = self.buffer_count as u8;
+                        self.prev_frame_dirty.clear();
+                        return Ok(false);
+                    }
+                    _ => {
+                        // After full present on FLIP_SEQUENTIAL, the new backbuffer is the previous
+                        // frontbuffer, which only differs from the new state in `cur_local_dirty`.
+                        self.prev_frame_dirty = cur_local_dirty;
+                    }
+                }
             } else {
                 self.draw_dirty_rects(layers, target_canvas, dcomp_ids, &draw_rects)?;
-                if self.try_present_dirty(&draw_rects)? {
-                    self.prev_frame_dirty = cur_local_dirty;
-                } else {
-                    // Present1 rejected dirty rects (non-device-lost): redraw a clean full frame
-                    // before Present(0, 0) so we NEVER show stale/partially-drawn backbuffer pixels!
-                    self.supports_dirty_present = false;
-                    self.draw_full_frame(layers, target_canvas, dcomp_ids)?;
-                    self.present_full()?;
-                    self.full_present_remaining = 0;
-                    self.prev_frame_dirty.clear();
+                match self.try_present_dirty(&draw_rects)? {
+                    PresentOutcome::Presented => {
+                        self.prev_frame_dirty = cur_local_dirty;
+                    }
+                    PresentOutcome::Occluded => {
+                        self.present_occluded = true;
+                        self.full_present_remaining = self.buffer_count as u8;
+                        self.prev_frame_dirty.clear();
+                        return Ok(false);
+                    }
+                    PresentOutcome::DirtyRejected => {
+                        // Present1 rejected dirty rects (non-device-lost): redraw a clean full frame
+                        // before Present(0, 0) so we NEVER show stale/partially-drawn backbuffer pixels!
+                        self.supports_dirty_present = false;
+                        self.draw_full_frame(layers, target_canvas, dcomp_ids)?;
+                        if matches!(self.present_full()?, PresentOutcome::Occluded) {
+                            self.present_occluded = true;
+                            self.full_present_remaining = self.buffer_count as u8;
+                            self.prev_frame_dirty.clear();
+                            return Ok(false);
+                        }
+                        self.full_present_remaining = 0;
+                        self.prev_frame_dirty.clear();
+                    }
+                    PresentOutcome::DeviceLost | PresentOutcome::Failed => unreachable!(),
                 }
             }
         }
@@ -1041,20 +1055,16 @@ impl UnifiedDCompHost {
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
                 let _ = self.dcomp.Commit();
-                // Re-apply WDA_EXCLUDEFROMCAPTURE after hidden->visible DComp commit so Windows 10
-                // (2004-22H2) never drops affinity on restored WS_EX_NOREDIRECTIONBITMAP targets!
-                // If re-apply fails, clear `self.exclude_capture` so OpticalHost never self-captures.
-                if self.exclude_capture
-                    && SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE).is_err()
-                {
-                    self.exclude_capture = false;
-                }
             }
+            // Re-apply WDA_EXCLUDEFROMCAPTURE after hidden->visible DComp commit so Windows 10
+            // (2004-22H2) never drops affinity on restored WS_EX_NOREDIRECTIONBITMAP targets!
+            reapply_exclude_capture_if_active(self.hwnd, &mut self.exclude_capture);
             self.visible = true;
+            self.hwnd_bounds_dirty = false;
             became_visible = true;
-        } else if bounds_changed || force_full {
+        } else if bounds_changed || self.hwnd_bounds_dirty || force_full {
             unsafe {
-                if bounds_changed {
+                if bounds_changed || self.hwnd_bounds_dirty {
                     let _ = SetWindowPos(
                         self.hwnd,
                         HWND::default(),
@@ -1066,12 +1076,9 @@ impl UnifiedDCompHost {
                     );
                 }
                 let _ = self.dcomp.Commit();
-                if self.exclude_capture
-                    && SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE).is_err()
-                {
-                    self.exclude_capture = false;
-                }
             }
+            self.hwnd_bounds_dirty = false;
+            reapply_exclude_capture_if_active(self.hwnd, &mut self.exclude_capture);
         }
         crate::perf_diag::record(crate::perf_diag::PerfMetric::GpuWait, gpu_t0);
         Ok(became_visible)
@@ -1142,6 +1149,9 @@ impl UnifiedDCompHost {
                     break;
                 }
                 if let Some(ls) = layers.get(&id) {
+                    if ls.opacity == 0 {
+                        continue;
+                    }
                     if let (Some(sr), Some(pm)) = (ls.screen_rect(), ls.pixmap.as_deref()) {
                         let lr = DirtyRect {
                             x: sr.x - canvas.x,
@@ -1174,7 +1184,7 @@ impl UnifiedDCompHost {
                         }
                     }
                     let needed = (dr.w as usize) * (dr.h as usize);
-            max_needed_px = max_needed_px.max(needed);
+                    max_needed_px = max_needed_px.max(needed);
                     if self.scratch_bgra.len() < needed {
                         self.scratch_bgra.resize(needed, 0);
                     }
@@ -1269,24 +1279,19 @@ impl UnifiedDCompHost {
         Ok(())
     }
 
-    fn present_full(&mut self) -> Result<(), bool> {
-        let present_start = crate::perf_diag::start();
-        let hr = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
-        crate::perf_diag::record(crate::perf_diag::PerfMetric::Present, present_start);
-        if hr.is_err() {
-            let lost = matches!(hr, DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET)
-                || self.is_device_lost();
-            return Err(lost);
+    fn present_full(&mut self) -> Result<PresentOutcome, bool> {
+        match present_full(&self.swap_chain, &self.device) {
+            PresentOutcome::Presented => Ok(PresentOutcome::Presented),
+            PresentOutcome::Occluded => Ok(PresentOutcome::Occluded),
+            PresentOutcome::DeviceLost => Err(true),
+            PresentOutcome::Failed | PresentOutcome::DirtyRejected => Err(false),
         }
-        Ok(())
     }
 
-    /// Attempts `Present1` with dirty rects.
-    /// Returns `Ok(true)` on success, `Ok(false)` if `Present1` rejected dirty rects for a
-    /// non-device-lost reason (caller must redraw full frame before `present_full()`), or
-    /// `Err(true)` on device loss.
-    fn try_present_dirty(&mut self, dirty_rects: &[DirtyRect]) -> Result<bool, bool> {
-        let mut win_rects: Vec<RECT> = dirty_rects
+    /// Attempts `Present1` with dirty rects, returning `Presented`, `Occluded`, or `DirtyRejected`
+    /// (caller redraws full frame before `present_full()`), or `Err(true)` on device loss.
+    fn try_present_dirty(&mut self, dirty_rects: &[DirtyRect]) -> Result<PresentOutcome, bool> {
+        let win_rects: Vec<RECT> = dirty_rects
             .iter()
             .map(|r| RECT {
                 left: r.x,
@@ -1295,24 +1300,13 @@ impl UnifiedDCompHost {
                 bottom: r.bottom(),
             })
             .collect();
-        let params = DXGI_PRESENT_PARAMETERS {
-            DirtyRectsCount: win_rects.len() as u32,
-            pDirtyRects: win_rects.as_mut_ptr(),
-            pScrollRect: std::ptr::null_mut(),
-            pScrollOffset: std::ptr::null_mut(),
-        };
-        let present_start = crate::perf_diag::start();
-        let hr = unsafe { self.swap_chain.Present1(0, DXGI_PRESENT(0), &params) };
-        crate::perf_diag::record(crate::perf_diag::PerfMetric::Present, present_start);
-        if hr.is_err() {
-            if matches!(hr, DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET)
-                || self.is_device_lost()
-            {
-                return Err(true);
-            }
-            return Ok(false);
+        match present_dirty(&self.swap_chain, &self.device, &win_rects) {
+            PresentOutcome::Presented => Ok(PresentOutcome::Presented),
+            PresentOutcome::Occluded => Ok(PresentOutcome::Occluded),
+            PresentOutcome::DirtyRejected => Ok(PresentOutcome::DirtyRejected),
+            PresentOutcome::DeviceLost => Err(true),
+            PresentOutcome::Failed => Err(false),
         }
-        Ok(true)
     }
 }
 
@@ -1335,6 +1329,7 @@ impl Drop for UnifiedDCompHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
     fn solid_premul_pixmap(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Arc<Pixmap> {
         let mut pm = Pixmap::new(w, h).expect("pixmap");
@@ -1363,6 +1358,27 @@ mod tests {
         assert_eq!(
             DirtyRect { x: 200, y: 200, w: 10, h: 10 }.clamp_to_canvas(100, 100),
             None
+        );
+        // Zero/negative canvas dimensions must return None cleanly instead of panicking in clamp().
+        assert_eq!(
+            DirtyRect { x: 0, y: 0, w: 10, h: 10 }.clamp_to_canvas(0, 100),
+            None
+        );
+        assert_eq!(
+            DirtyRect { x: 0, y: 0, w: 10, h: 10 }.clamp_to_canvas(-16, 100),
+            None
+        );
+    }
+
+    #[test]
+    fn blend_layer_over_bgra_opacity_zero_overwrite_clears_stale_scratch() {
+        let layer = solid_premul_pixmap(4, 4, 200, 100, 50, 255);
+        let mut stale_buf = vec![0xDEAD_BEEFu32; 16];
+        blend_layer_over_bgra(&mut stale_buf, 0, 0, 4, 4, 0, 0, &layer, 0, true);
+        assert!(
+            stale_buf.iter().all(|&px| px == 0),
+            "overwrite_dest with opacity=0 must zero stale scratch pixels, got {:08X}",
+            stale_buf[0]
         );
     }
 
@@ -1433,6 +1449,46 @@ mod tests {
         ];
         assert_eq!(partition_monitor_overlays(&tie, 0).unwrap().0, 1);
         assert_eq!(partition_monitor_overlays(&tie, 2).unwrap().0, 2);
+    }
+
+    #[test]
+    fn multi_monitor_overhang_rects_detects_real_seam_straddling_including_offset_monitors() {
+        let mon1 = DirtyRect { x: 0, y: 0, w: 1920, h: 1080 };
+        // Completely inside monitor -> zero overhang rects
+        let inside = DirtyRect { x: 100, y: 100, w: 300, h: 200 };
+        assert_eq!(multi_monitor_overhang_rects(inside, mon1, 8), [None; 4]);
+
+        // Small <=8px off-edge overhang -> stays inside monitor MPO plane (no overhang rects)
+        let tiny_overhang = DirtyRect { x: -4, y: 100, w: 300, h: 200 };
+        assert_eq!(multi_monitor_overhang_rects(tiny_overhang, mon1, 8), [None; 4]);
+
+        // Straddling 90px past right seam onto adjacent monitor -> emits exact right overhang rect
+        let straddle_right = DirtyRect { x: 1810, y: 100, w: 200, h: 120 };
+        let rects = multi_monitor_overhang_rects(straddle_right, mon1, 8);
+        assert_eq!(rects[0], None);
+        assert_eq!(rects[1], Some(DirtyRect { x: 1920, y: 100, w: 90, h: 120 }));
+        assert_eq!(rects[2], None);
+        assert_eq!(rects[3], None);
+
+        // Straddling onto a negative-coordinate left monitor -> emits exact left overhang rect
+        let straddle_left = DirtyRect { x: -60, y: 100, w: 200, h: 120 };
+        let rects_l = multi_monitor_overhang_rects(straddle_left, mon1, 8);
+        assert_eq!(rects_l[0], Some(DirtyRect { x: -60, y: 100, w: 60, h: 120 }));
+        assert_eq!(rects_l[1], None);
+
+        // Offset dual-monitor seam: Monitor 2 sits at [1920, 400, 1920, 1080] (shifted down 400px).
+        // Overlay [1820, 280, 200, 200] overlaps Monitor 2 over [1920..2020, 400..480], while its
+        // vertical midpoint y=380 sits in dead space above Monitor 2 -> exact overhang rect intersects!
+        let mon2_offset = DirtyRect { x: 1920, y: 400, w: 1920, h: 1080 };
+        let straddle_offset = DirtyRect { x: 1820, y: 280, w: 200, h: 200 };
+        let hits_mon2 = multi_monitor_overhang_rects(straddle_offset, mon1, 8)
+            .into_iter()
+            .flatten()
+            .any(|ov| ov.intersects(mon2_offset));
+        assert!(
+            hits_mon2,
+            "offset secondary monitor overlap [1920..2020, 400..480] must not be missed by seam detection"
+        );
     }
 
     #[test]
@@ -1768,6 +1824,44 @@ mod tests {
         host.sync_and_present(&layers, plan_back.rect, &plan_back.dcomp_ids, &[prev_rect], false)
             .expect("tab show dirty present");
         assert_eq!(host.full_present_remaining, 0, "Tab show on same monitor must NOT trigger full_present_remaining!");
+
+        // Setting opacity = 0 on an existing layer must clear its pixels cleanly without leaking scratch data.
+        layers.get_mut(&OverlayId::TeammatePerks).unwrap().opacity = 0;
+        host.sync_and_present(&layers, plan_back.rect, &plan_back.dcomp_ids, &[prev_rect], false)
+            .expect("opacity=0 dirty present");
+        // Advance one more dirty present on Map so the opacity=0 frame rotates to GetBuffer(0).
+        let map_rect = layers.get(&OverlayId::Map).unwrap().screen_rect().unwrap();
+        host.sync_and_present(&layers, plan_back.rect, &plan_back.dcomp_ids, &[map_rect], false)
+            .expect("rotate opacity=0 buffer");
+        if host.supports_dirty_present {
+            let lx = (prev_rect.x - plan_back.rect.x + 20) as u32;
+            let ly = (prev_rect.y - plan_back.rect.y + 20) as u32;
+            assert_eq!(
+                read_backbuffer_pixel(&host, lx, ly),
+                [0, 0, 0, 0],
+                "opacity=0 layer must clear to transparent on GPU backbuffer"
+            );
+        }
+        // Simulate post-UAC/Lock-Screen occlusion recovery with ZERO new dirty rects:
+        // `probe_occlusion_cleared` must detect active desktop and `sync_and_present` must recover cleanly.
+        host.present_occluded = true;
+        host.full_present_remaining = host.buffer_count as u8;
+        assert!(
+            host.probe_occlusion_cleared().expect("DXGI_PRESENT_TEST probe"),
+            "active desktop must clear occluded flag via DXGI_PRESENT_TEST"
+        );
+        assert!(!host.is_occluded());
+        host.sync_and_present(&layers, plan_back.rect, &plan_back.dcomp_ids, &[], true)
+            .expect("post-occlusion full recovery present");
+
         host.hide();
+    }
+
+    #[test]
+    fn dcomp_wnd_proc_treats_dwm_composition_changed_as_display_reset() {
+        assert!(is_display_or_dwm_reset_msg(WM_DISPLAYCHANGE));
+        assert!(is_display_or_dwm_reset_msg(WM_DWMCOMPOSITIONCHANGED));
+        assert!(!is_display_or_dwm_reset_msg(WM_NCHITTEST));
+        assert!(!is_display_or_dwm_reset_msg(WM_DPICHANGED));
     }
 }
