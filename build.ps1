@@ -1,4 +1,4 @@
-param([switch]$Test)
+param([switch]$Test, [switch]$Offline)
 
 $ErrorActionPreference = "Stop"
 Set-Location -LiteralPath $PSScriptRoot
@@ -9,13 +9,16 @@ if ((rustc -vV) -match '^host: x86_64-pc-windows-gnu$') {
     $env:PATH = "$(Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-gnu\bin\gcc-ld');$(Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-gnu\bin');$env:PATH"
 }
 
+$cargoFlags = @("--locked")
+if ($Offline) { $cargoFlags += "--offline" }
+
 if ($Test) {
     $prevAppData = $env:DBD_OVERLAY_TEST_APPDATA
     $testAppData = Join-Path ([IO.Path]::GetTempPath()) ("dbd-overlay-test-appdata-" + [guid]::NewGuid())
     New-Item -ItemType Directory -Force -Path $testAppData | Out-Null
     try {
         $env:DBD_OVERLAY_TEST_APPDATA = $testAppData
-        cargo test --locked --offline
+        & cargo test @cargoFlags
         $code = $LASTEXITCODE
     } finally {
         $env:DBD_OVERLAY_TEST_APPDATA = $prevAppData
@@ -24,7 +27,7 @@ if ($Test) {
     exit $code
 }
 
-cargo build --release --locked --offline
+& cargo build --release @cargoFlags
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $dest = Join-Path $PSScriptRoot "DBDOverlaySuite.exe"

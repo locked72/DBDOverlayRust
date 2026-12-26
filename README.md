@@ -3,8 +3,8 @@
 </h1>
 
 <p align="center">
-  <b>A native Windows companion &amp; GPU Liquid Glass overlay suite for Dead by Daylight, written in Rust.</b><br>
-  External pixel-based detection only — zero game injection, 0% idle CPU, built-in RU &amp; EN interface.
+  <b>A native Windows companion &amp; overlay suite for Dead by Daylight, written in Rust.</b><br>
+  External pixel-based detection only — zero game injection, ~0% idle CPU, built-in RU &amp; EN interface.
 </p>
 
 <p align="center">
@@ -25,27 +25,21 @@
 
 ## Showcase
 
-### Live Native GPU Liquid Glass in Dead by Daylight
-
-![Live GPU Liquid Glass refraction and map callouts in Dead by Daylight](docs/media/liquid-glass-ingame.gif)
-
-*Real-time D3D11 + DirectComposition + Zero-Copy WGC Liquid Glass refraction over Dead by Daylight (tracks VBlank up to 165 Hz at GPU priority `-1` with no added game input lag).*
-
-### In-Game HUD (Map Callouts · Liquid Glass Pablo · Teammate Perks)
-
-![Dead by Daylight match showing Disturbed Ward callouts, Liquid Glass Pablo timer, and Teammate Perks](docs/media/in-game.jpg)
-
-*Full match HUD: Disturbed Ward callout diagram, Liquid Glass chase timer, and compact 2×2 teammate perks beside survivor portraits.*
-
 ### Desktop Application (v5.0.0)
 
-| AutoBloodWeb & Priority Queue | Liquid Glass, Rollback & Settings |
+| Auto Bloodweb & Priority Queue | Liquid Glass, Rollback & Settings |
 | :---: | :---: |
-| ![DBD Overlay Suite v5.0.0 AutoBloodWeb and priority queue](docs/media/application.jpg) | ![DBD Overlay Suite v5.0.0 Liquid Glass theme, version rollback, desktop shortcut, and settings](docs/media/liquid-glass-settings.jpg) |
+| ![DBD Overlay Suite v5.0.0 Auto Bloodweb and priority queue](docs/media/application.jpg) | ![DBD Overlay Suite v5.0.0 Liquid Glass theme, version rollback, desktop shortcut, and settings](docs/media/liquid-glass-settings.jpg) |
 
-| SWF Party (E2EE Live Sync) | First-Run Interactive Tutorial |
+| SWF Party Room Setup | First-Run Interactive Tutorial |
 | :---: | :---: |
-| ![DBD Overlay Suite v5.0.0 SWF Party E2EE room sync](docs/media/swf-party.jpg) | ![DBD Overlay Suite v5.0.0 interactive first-run tutorial](docs/media/tutorial-onboarding.jpg) |
+| ![DBD Overlay Suite v5.0.0 SWF Party room setup](docs/media/swf-party.jpg) | ![DBD Overlay Suite v5.0.0 interactive first-run tutorial](docs/media/tutorial-onboarding.jpg) |
+
+### Smart Alignment Guides (HUD Editor & Move HUD)
+
+![Magnetic alignment guides showing screen center, edge alignment, equal spacing, and pixel distances](docs/media/smart-guides-en.jpg)
+
+*Figma/PowerPoint-style magnetic snapping to screen/game centers, neighboring overlay edges and centers, equal spacing gaps, taskbar bounds, and `16 px` safe margins. Hold **`Alt`** for free movement; zero overhead when not dragging.*
 
 ---
 
@@ -53,17 +47,17 @@
 
 | Module | What it does |
 | --- | --- |
-| **Native GPU Liquid Glass** | Built-in Rust Direct3D 11 + DirectComposition + Zero-Copy WGC optical refraction & Dual-Kawase blur across all widgets (1v1, Pablo, Winstreak, Hex, DS, Map, Teammate Perks, SWF) with customizable blur, IOR, bevel, and highlight sliders. Zero Electron/WebView2 runtime. |
-| **Map Callouts** | Auto-detects maps from match intro or Tab scoreboard via native WinRT `Windows.Media.Ocr` with local neural OCR fallback (4K & 32:9 safe). Supports LucaFontanot & Hens333 catalogs, animated multi-floor GIF maps, offline cache, `0°/90°/180°/270°` rotation, and corner presets. |
-| **Teammate Perks** | Reads perk diamonds from a quick Tab press, matches against the bundled icon library, and pins icons beside each survivor portrait (row or compact 2×2 diamond). Survives occluded portraits, colorblind/stretched screens, and duplicate characters via HUD name matching. |
-| **SWF Party (E2EE)** | Share a 6-character room code for end-to-end encrypted real-time sync of Map, revealed Hexes, Teammate Perks, and live chase status with a compact party mini-overlay and zero-OCR Guest Economy Mode. |
-| **Pablo & Hex Tracker** | Auto-times survivor chases from HUD cues (or manual controls), splits 1st-hit / down breakdown, keeps last 3 chases, and tracks revealed Hex perk notifications in multiple languages with 4 font styles. |
+| **Native GPU Liquid Glass (Optional)** | Default theme is lightweight **Google UI**; switching to **Liquid Glass** and enabling opt-in **Optical Glass (D3D11)** (OFF by default to avoid extra match GPU load) renders live Direct3D 11 + DirectComposition + Zero-Copy WGC refraction & Dual-Kawase blur (60 Hz paced in steady fullscreen) with 5 sliders (Blur, IOR, Bevel, Highlight, Edge Dispersion). Zero Electron/WebView2 runtime. |
+| **Map Callouts** | Auto-detects maps from match intro or Tab scoreboard via native WinRT `Windows.Media.Ocr` with a built-in offline RTen PaddleOCR fallback for RU/EN (4K & 32:9 safe). Supports LucaFontanot & Hens333 catalogs, animated GIF/WebP/APNG multi-floor maps, offline cache, `0°/90°/180°/270°` rotation, corner presets, and endgame auto-hide. |
+| **Teammate Perks** | Reads perk diamonds from a quick `Tab` press, matches against the 180-perk bundled library, and pins icons beside each survivor portrait (row or compact 2×2 diamond). Survives occluded portraits, colorblind filters, stretched screens, and duplicate characters via HUD name matching. |
+| **SWF Party** | Share a 6-character code for built-in end-to-end encrypted (E2EE) Cloud room sync of Map, revealed Hexes, Teammate Perks, and live chase status with a compact party mini-overlay and zero-OCR Guest Economy Mode. Also supports Direct TCP (LAN/VPN) and Custom WebSocket Relay (`wss://`). |
+| **Pablo & Hex Tracker** | Auto-times survivor chases from HUD cues (or manual controls), splits 1st-hit / down breakdown, keeps last 3 chases, and tracks 23 revealed Hex perks across 15 DBD languages with 4 font styles. |
 | **1v1 Timer** | Tracks two players' rounds & scores with auto-arming in matches, start on `Ctrl` / `LMB`, auto-stop on survivor down/carry/hook, and lobby protection (including 21:9/32:9 ultrawide). |
-| **Decisive Strike (60s)** | Post-unhook countdown in radial perk diamond or pill style. Automatically stops when DS triggers, survivor is dropped/saved, and locks out the second hook once spent. |
-| **Winstreak & Crosshair** | Portrait streak cards (Classic & Competitive portrait packs, PB/WR, session W/L%) plus a pixel-exact centered crosshair (6 shapes, outline, center dot, unmultiplied RGBA color). |
-| **AutoBloodWeb** | Visual scanner for 1,073 Killer & Survivor items/addons/offerings, drag-and-drop priority queue, weighted Dijkstra routing, center auto-buy, level-50 Auto-Prestige, level limit, scanner preview, and `F9` / mouse-move emergency stop. |
-| **Profiles, HUD Editor & Smart Guides** | Instant presets (**Pub Surv / Pub Killer / 1v1**), **HUD Editor** & **Move HUD** (`Ctrl+Shift+E`) with Figma/PowerPoint-style magnetic alignment guides (`Alt` disables snap), interactive 6-step first-run tutorial, toggleable automation recommendations, OBS hide (`WDA_EXCLUDEFROMCAPTURE`), and full **RU / EN** UI. |
-| **Performance, Rollback & Shortcut** | **0% CPU** when idle or behind DBD, unified single-HWND DirectComposition compositor, hardware DXGI Desktop Duplication with GDI fallback, auto-updating Desktop shortcut, and SHA-256 auto-updater with one-click **Roll Back** to previous releases. |
+| **Decisive Strike (60s)** | Post-unhook countdown in radial **Perk Diamond** or **Capsules** style. Automatically stops when DS triggers, survivor is dropped/saved, and locks out the second hook once spent. |
+| **Winstreak & Crosshair** | 4 streak card styles (**Flat Dark**, **Neon Border**, **Classic**, **Solo Q**) with separate persistent Killer & Survivor profiles, bundled Classic & Competitive (39 portraits) packs, PB/WR & W/L%, plus a pixel-exact centered crosshair (6 shapes, outline, center dot, custom RGBA color). |
+| **Auto Bloodweb** | Visual scanner for 1,073 Killer & Survivor items/addons/offerings, drag-and-drop priority queue, weighted Dijkstra routing, center auto-buy, level-50 Auto-Prestige, level limit, scanner overlay, and `F9` / mouse-move emergency stop. |
+| **Profiles, HUD Editor & Smart Guides** | Instant presets (**Public Surv / Public Killer / 1v1**), **HUD Editor** & **Move HUD** (`Ctrl+Shift+E`) with magnetic alignment guides (`Alt` disables snap), 6-step first-run tutorial, toggleable **Show Recommendations** labels, OBS capture exclusion (`WDA_EXCLUDEFROMCAPTURE`), and full **RU / EN** UI. |
+| **Performance, Viewport, Rollback & Shortcut** | **0 Hz** settings UI when idle or behind DBD (`~0%` CPU when DBD is closed), unified single-HWND DirectComposition compositor, DXGI Desktop Duplication + GDI fallback, **Game Resolution & Viewport** (`Auto / 16:9 Bars / Native Full / Stretched / Custom`) for 4:3/5:4/16:10/HDR/ReShade, auto-updating Desktop shortcut, and SHA-256 auto-updater with 2-step **Roll Back** to the previous compatible release (`>= v4.6.0`). |
 
 > Pablo and the 1v1 timer share the top chase timer slot; enabling one automatically pauses/disables the other.
 
@@ -75,19 +69,19 @@
 
 1. Download [**DBDOverlaySuite-Portable.zip**](https://github.com/locked72/DBDOverlayRust/releases/latest/download/DBDOverlaySuite-Portable.zip) from the [latest release](https://github.com/locked72/DBDOverlayRust/releases/latest).
 2. Right-click the ZIP → **Extract All…** into a writable folder (keep the `assets` folder right next to `DBDOverlaySuite.exe`).
-3. Run **`DBDOverlaySuite.exe`** (or **`run-admin.bat`** if Dead by Daylight runs elevated and you need AutoBloodWeb mouse clicks).
+3. Run **`DBDOverlaySuite.exe`** (or **`run-admin.bat`** if Dead by Daylight runs elevated and you need Auto Bloodweb mouse clicks).
 4. Open **Settings & Binds** (`Настройки и бинды`):
    - Pick your interface language (**English** / **Русский**) and theme (**Google UI** or **Liquid Glass**).
-   - Match **DBD HUD Scale** and **DBD UI Scale** to your in-game values (70%–100%).
-   - Optionally click **Create Shortcut** to add an auto-updating Desktop shortcut, or replay **Overlay Tutorial** anytime.
+   - Match **DBD HUD Scale** (`70%–100%`) and **DBD UI Scale** (`70%–105%`) to your in-game values.
+   - Optionally click **Create Shortcut** to add an auto-updating Desktop shortcut, toggle **Show Recommendations**, or click **Overlay Tutorial → Start Tutorial** to replay the guided tour anytime.
 5. Click **HUD Editor** (or press **`Ctrl+Shift+E`** for **Move HUD**) to drag overlays with magnetic alignment guides (hold **`Alt`** for free movement), then click **Done** to lock.
 
 #### Built-in Auto-Updater & Version Rollback
-Open **Settings & Binds → Updates → Check for Updates** (or accept the startup prompt) to update, or click **Roll Back** to switch back to the previous stable GitHub release. The app streams the ZIP to disk, verifies its SHA-256 digest via Windows `BCrypt`, replaces files safely with automatic recovery on error, and preserves all settings in `%APPDATA%\DBDOverlaySuite`.
+Open **Settings & Binds → Updates → Check for Updates** (or accept the startup prompt) to update, or click **Roll Back** → **Roll Back & Restart** to switch back to the immediately preceding compatible GitHub release (`>= v4.6.0`). The app streams the ZIP to disk, verifies its SHA-256 digest via Windows `BCrypt`, replaces files safely with automatic recovery on error, and preserves all settings in `%APPDATA%\DBDOverlaySuite`.
 
 ### Option 2: Build from Source
 
-Requirements: **Rust (stable, `x86_64-pc-windows-gnu` or `x86_64-pc-windows-msvc`)** on Windows 10/11 x64.
+Requirements: **Rust (stable, `x86_64-pc-windows-msvc` recommended)** on Windows 10/11 x64. *(Building with `x86_64-pc-windows-gnu` requires `ld.lld` and `llvm-dlltool` on `PATH`.)*
 
 ```powershell
 git clone https://github.com/locked72/DBDOverlayRust.git
@@ -95,14 +89,14 @@ cd DBDOverlayRust
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-This builds the optimized release binary `DBDOverlaySuite.exe` and packages `dist\DBDOverlaySuite-Portable.zip`.
+This builds the optimized release binary `DBDOverlaySuite.exe` and packages `dist\DBDOverlaySuite-Portable.zip` (pass `-Offline` if building from an existing local Cargo cache).
 
 ### System Requirements
 
-- **Windows 10 (1903+) or Windows 11, x64** with a Direct3D 11 graphics driver.
+- **Windows 10 (1903+) or Windows 11, x64** with a Direct3D 11 graphics driver (**Windows 10 2004+** required for OBS capture exclusion `WDA_EXCLUDEFROMCAPTURE`).
 - **Borderless Windowed** mode in Dead by Daylight is recommended (DX12 Fullscreen with Fullscreen Optimizations is also supported).
-- **Windows OCR language pack** installed for your DBD game language (e.g. English / Russian) for map & hex text detection.
-- Internet connection only for update checks and downloading uncached map schemes (cached maps work offline).
+- **OCR:** Native Windows OCR language pack is recommended for maximum speed and required for non-RU/EN game languages; for **RU/EN**, a built-in offline RTen PaddleOCR fallback (`~9.8 MB`, no admin required) is downloaded automatically if Windows OCR is missing.
+- **Internet:** Used only for update/rollback checks, map index refreshes and uncached map schemes, optional built-in SWF Cloud E2EE rooms, and one-time built-in OCR model download (cached maps and local features work offline).
 
 ---
 
@@ -111,43 +105,45 @@ This builds the optimized release binary `DBDOverlaySuite.exe` and packages `dis
 | Module | Default Shortcuts |
 | --- | --- |
 | **Mode Profiles** | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> cycle profile (active in DBD) |
-| **Overlay Layout** | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd> toggle drag / edit mode |
-| **AutoBloodWeb** | <kbd>F8</kbd> start/pause · <kbd>F9</kbd> emergency stop · <kbd>Ctrl</kbd>+<kbd>F10</kbd> scanner preview |
-| **Map Callouts** | <kbd>Ctrl</kbd>+<kbd>H</kbd> show/hide · <kbd>Ctrl</kbd>+<kbd>R</kbd> rotate · <kbd>Ctrl</kbd>+<kbd>F8</kbd> read now · <kbd>Ctrl</kbd>+<kbd>F1</kbd> next author |
-| **Teammate Perks** | <kbd>Tab</kbd> read in-game scoreboard · <kbd>Ctrl</kbd>+<kbd>F9</kbd> show/hide |
+| **Move HUD** | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd> unlock / lock overlay dragging |
+| **Auto Bloodweb** | <kbd>F8</kbd> start/pause · <kbd>F9</kbd> emergency stop · <kbd>Ctrl</kbd>+<kbd>F10</kbd> scanner overlay |
+| **Map Callouts** | <kbd>Ctrl</kbd>+<kbd>H</kbd> show/hide · <kbd>Ctrl</kbd>+<kbd>R</kbd> rotate · <kbd>Ctrl</kbd>+<kbd>F8</kbd> read now · <kbd>Ctrl</kbd>+<kbd>F1</kbd> next creator |
+| **Teammate Perks** | <kbd>Tab</kbd> read in-game scoreboard (fixed) · <kbd>Ctrl</kbd>+<kbd>F9</kbd> show/hide |
 | **1v1 Timer** | <kbd>F6</kbd> show/hide · <kbd>F5</kbd> start/stop · <kbd>Ctrl</kbd>+<kbd>F5</kbd> pause · <kbd>F2</kbd> reset round · <kbd>F3</kbd> undo · <kbd>F4</kbd> swap · <kbd>F11</kbd> reset match |
 | **Decisive Strike** | <kbd>Ctrl</kbd>+<kbd>F6</kbd> show/hide · <kbd>Alt</kbd>+<kbd>F6</kbd> demo/reset |
 | **Winstreak** | <kbd>Ctrl</kbd>+<kbd>F7</kbd> show/hide · <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>↑</kbd> win · <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>↓</kbd> loss · <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>←</kbd> undo |
 | **Crosshair** | <kbd>F10</kbd> show/hide |
 
-All hotkeys can be rebound in **Settings & Binds**.
+All hotkeys except `Tab` (tied to Dead by Daylight's in-game scoreboard) can be rebound in **Settings & Binds**.
 
 ---
 
 ## Custom Competitive Portraits
 
-Open **Winstreak & Crosshair → Card Theme → Classic (Portrait)** and switch **Portrait Pack** to **Competitive**.
-To add your own custom portraits, place transparent PNG/WebP files and a `manifest.json` in `portrait-packs/competitive` next to `DBDOverlaySuite.exe` (preserved across Portable updates), then click **Reload pack**.
+Open **Streak & Crosshair → Card Style → Classic** (or **Solo Q**) and switch **Portrait Pack** to **Competitive** (39 portraits are already bundled in `assets/portrait-packs/competitive/`).
+To replace the bundled pack with your own custom portraits, copy `assets/portrait-packs/competitive/manifest.json` (`schema_version: 1`) and your transparent PNG/WebP files into `portrait-packs/competitive` next to `DBDOverlaySuite.exe` (preserved across Portable updates), then click **Reload Pack**.
 
 ---
 
 ## FAQ
 
 **Is this safe with Easy Anti-Cheat (EAC)?**  
-DBD Overlay Suite never injects DLLs, hooks game APIs, or reads game memory. It only captures visible desktop pixels (standard Windows DXGI/WGC APIs) and renders separate topmost Windows overlays.
+DBD Overlay Suite never injects DLLs, hooks game APIs, or reads game memory. It only captures visible desktop pixels (standard Windows DXGI/WGC APIs), renders separate topmost Windows overlays, and (when you explicitly run Auto Bloodweb) sends standard Windows mouse input (`SendInput`).
 
 **What if the map intro is missed?**  
 Press **Tab** in-game (if Tab detection is enabled), press **Ctrl+F8** while the map name is visible, or pick the map manually in **Map & Callouts**.
 
 **Why is a perk slot empty or text not detected?**  
-Verify that **DBD HUD Scale** and **DBD UI Scale** match your in-game settings and that a Windows OCR language pack for your game language is installed.
+Verify that **DBD HUD Scale**, **DBD UI Scale**, and **Game Resolution & Viewport** (`Auto / 16:9 Bars / Stretched / Custom`) in **Settings & Binds** match your game setup, and that either a Windows OCR language pack or the built-in RU/EN OCR model is available.
 
 ---
 
 ## Credits & Licensing
 
 - [Azazel-no & AutoBloodWeb contributors](https://github.com/Azazel-no/AutoBloodWeb) — upstream Bloodweb & overlay algorithms ([MIT License](https://github.com/Azazel-no/AutoBloodWeb/blob/main/LICENSE)).
-- [LucaFontanot & map contributors](https://github.com/LucaFontanot/dbd-map-overlay) + **Hens333** — map callout diagrams & catalog ([Apache-2.0 License](https://github.com/LucaFontanot/dbd-map-overlay/blob/main/LICENSE)).
+- [LucaFontanot & map contributors](https://github.com/LucaFontanot/dbd-map-overlay) — map callout diagrams & catalog ([Apache-2.0 License](https://github.com/LucaFontanot/dbd-map-overlay/blob/main/LICENSE)).
+- [Hens333](https://hens333.com/callouts) — competitive map callout diagrams.
+- [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) & [RTen](https://github.com/robertknight/rten) — offline neural OCR models (`monkt/paddleocr-onnx`, Apache-2.0) and pure-Rust inference runtime.
 - [flexeykinDev & DBD Perk Randomizer contributors](https://github.com/flexeykinDev/dbd-perk-randomizer/tree/main/data) — bilingual RU/EN item & perk data.
 - [Dead by Daylight Wiki contributors](https://deadbydaylight.wiki.gg/) — perk artwork references.
 
