@@ -346,6 +346,7 @@ fn pablo_tab_displays_chase_breakdown_for_first_hit_and_down() {
         update_prompt_deferred: false,
         update_modal_downloading: false,
         confirm_profile_reset: None,
+        tutorial: TutorialState::inactive(),
     };
     let mut frame = eframe::Frame::_new_kittest();
 
@@ -874,14 +875,11 @@ fn mode_profile_runtime_switch_pauses_timers_clears_hex_and_cycles_via_hotkey() 
     assert!(!s.cfg.chase_timer.enabled && !s.cfg.tp_enabled && s.cfg.streak.enabled && s.cfg.crosshair.enabled);
     assert!(s.tp.generation() > tp_gen_before);
 
-    // Cycle through OneVOne -> Stream -> back to PublicSurvivor.
+    // Cycle through OneVOne -> back to PublicSurvivor.
     let next = s.cfg.next_mode_profile_id();
     assert_eq!(next, ModeProfileId::OneVOne);
     s.apply_mode_profile(next);
-    let next = s.cfg.next_mode_profile_id();
-    assert_eq!(next, ModeProfileId::Stream);
-    s.apply_mode_profile(next);
-    assert!(!s.cfg.map.enabled && s.cfg.streak.enabled && s.cfg.chase_timer.enabled && !s.cfg.exclude_from_capture);
+    assert!(s.cfg.timer.enabled && s.cfg.map.enabled && !s.cfg.chase_timer.enabled && !s.cfg.tp_enabled);
     assert_eq!(s.cfg.next_mode_profile_id(), ModeProfileId::PublicSurvivor);
 }
 

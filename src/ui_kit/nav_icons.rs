@@ -1,9 +1,19 @@
 use eframe::egui;
 use egui::{Color32, CornerRadius, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2};
 
-use super::surfaces::{glass_surface, lerp_color, step_spring, step_spring_unit};
+use super::surfaces::{glass_surface, lerp_color, recommended_badge_colors, step_spring, step_spring_unit};
 use super::theme::{font_medium, font_semibold, ui_palette, UiPalette};
 use super::*;
+
+#[derive(Clone, Copy)]
+pub struct SidebarNavItem<'a, T> {
+    pub section_header: Option<&'a str>,
+    pub id: T,
+    pub live_dot: bool,
+    pub label: &'a str,
+    pub recommended_label: Option<&'a str>,
+    pub icon: NavIcon,
+}
 
 /// Unified sidebar navigation list with optional uppercase section headers and:
 /// - In Liquid Glass: spring-sliding iOS 26 magnifying glass droplet strictly during clicks/motion/scrubbing,
@@ -12,20 +22,102 @@ use super::*;
 pub fn sidebar_nav_grouped<T: PartialEq + Copy>(
     ui: &mut Ui,
     current: T,
-    items: &[(Option<&str>, T, bool, &str, NavIcon)],
+    items: &[SidebarNavItem<'_, T>],
 ) -> Option<T> {
     let palette = ui_palette(ui);
     let use_gl_lens = palette.glass && crate::ui_lens_gl::is_available();
+    sidebar_nav_grouped_inner(ui, current, items, palette, use_gl_lens)
+}
+
+#[cfg(test)]
+pub(super) fn sidebar_nav_grouped_with_gl_lens<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    current: T,
+    items: &[SidebarNavItem<'_, T>],
+    use_gl_lens: bool,
+) -> Option<T> {
+    let palette = ui_palette(ui);
+    sidebar_nav_grouped_inner(ui, current, items, palette, use_gl_lens)
+}
+
+/// Keeps the active pill glued to the same tab when rows above expand/collapse or the active row
+/// gains/loses a recommended subtitle on a template switch (without disturbing tab-switch glides).
+fn sync_same_item_layout_shift(
+    ctx: &egui::Context,
+    group_id: Id,
+    active_idx: Option<usize>,
+    target_y: f32,
+    target_h: f32,
+    scrub_active: bool,
+) {
+    let state_id = group_id.with("layout_anchor");
+    let prev: Option<(Option<usize>, f32, f32)> = ctx.data(|d| d.get_temp(state_id));
+    if !scrub_active {
+        if let Some((prev_idx, prev_y, prev_h)) = prev {
+            if prev_idx.is_some() && prev_idx == active_idx {
+                let dy = target_y - prev_y;
+                let dh = target_h - prev_h;
+                if dy.abs() > 0.01 {
+                    ctx.data_mut(|d| {
+                        if let Some(mut s) = d.get_temp::<crate::ui_lens_gl::Spring1D>(group_id.with("sy")) {
+                            if s.initialized {
+                                s.pos += dy;
+                                d.insert_temp(group_id.with("sy"), s);
+                            }
+                        }
+                    });
+                }
+                if dh.abs() > 0.01 {
+                    ctx.data_mut(|d| {
+                        if let Some(mut s) = d.get_temp::<crate::ui_lens_gl::Spring1D>(group_id.with("sh")) {
+                            if s.initialized {
+                                s.pos = (s.pos + dh).max(20.0);
+                                d.insert_temp(group_id.with("sh"), s);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+    ctx.data_mut(|d| {
+        if scrub_active {
+            // Clear anchor while scrubbing so release smoothly springs back into `active_rect`.
+            d.remove::<(Option<usize>, f32, f32)>(state_id);
+        } else {
+            d.insert_temp(state_id, (active_idx, target_y, target_h));
+        }
+    });
+}
+
+fn sidebar_nav_grouped_inner<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    current: T,
+    items: &[SidebarNavItem<'_, T>],
+    palette: UiPalette,
+    use_gl_lens: bool,
+) -> Option<T> {
+    let (_, rec_col) = recommended_badge_colors(palette.glass);
 
     let group_id = Id::new(if palette.glass { "sidebar_nav_glass_lens" } else { "sidebar_nav_m3_pill" });
     let rest_layer = ui.painter().add(egui::Shape::Noop);
     let origin_y = ui.cursor().top();
     let mut clicked = None;
     let mut active_rect = None;
+    let mut active_idx = None;
     let mut item_rects: Vec<(T, Rect)> = Vec::with_capacity(items.len());
     let mut any_pressed = false;
 
-    for (idx, &(section_header, id, live_dot, label, icon)) in items.iter().enumerate() {
+    for (idx, item) in items.iter().enumerate() {
+        let SidebarNavItem {
+            section_header,
+            id,
+            live_dot,
+            label,
+            recommended_label,
+            icon,
+        } = *item;
+        let rec_sub = recommended_label.filter(|s| !s.trim().is_empty());
         if let Some(header) = section_header {
             if idx > 0 {
                 ui.add_space(10.0);
@@ -43,9 +135,16 @@ pub fn sidebar_nav_grouped<T: PartialEq + Copy>(
             ui.add_space(2.0);
         }
         let active = current == id;
-        let size = Vec2::new(ui.available_width(), 31.0);
+        let row_h = if rec_sub.is_some() { 41.0 } else { 31.0 };
+        let size = Vec2::new(ui.available_width(), row_h);
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, label));
+        resp.widget_info(|| {
+            let acc_label = match rec_sub {
+                Some(sub) => format!("{label}, {sub}"),
+                None => label.to_owned(),
+            };
+            egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), active, acc_label)
+        });
         if ui.is_rect_visible(rect) {
             let painter = ui.painter();
             let hover = ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered() && !active, 0.14);
@@ -85,13 +184,29 @@ pub fn sidebar_nav_grouped<T: PartialEq + Copy>(
                 Pos2::new(rect.left() + 35.0, rect.top()),
                 Pos2::new((rect.right() - right_reserve).max(rect.left() + 38.0), rect.bottom()),
             );
-            painter.with_clip_rect(text_rect).text(
-                Pos2::new(rect.left() + 35.0, rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                label,
-                text_font,
-                text_col,
-            );
+            let clipped = painter.with_clip_rect(text_rect);
+            if let Some(sub) = rec_sub {
+                let title_galley = painter.layout_no_wrap(label.to_owned(), text_font, text_col);
+                let sub_galley = painter.layout_no_wrap(sub.to_owned(), font_medium(10.4), rec_col);
+                let title_h = title_galley.size().y;
+                let line_gap = 0.0_f32;
+                let stack_h = title_h + line_gap + sub_galley.size().y;
+                let top_y = rect.center().y - stack_h * 0.5;
+                clipped.galley(Pos2::new(rect.left() + 35.0, top_y), title_galley, text_col);
+                clipped.galley(
+                    Pos2::new(rect.left() + 35.0, top_y + title_h + line_gap),
+                    sub_galley,
+                    rec_col,
+                );
+            } else {
+                clipped.text(
+                    Pos2::new(rect.left() + 35.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    label,
+                    text_font,
+                    text_col,
+                );
+            }
             if live_dot {
                 let dot_pos = Pos2::new(rect.right() - 12.0, rect.center().y);
                 painter.circle_filled(dot_pos, 5.0, Color32::from_rgba_unmultiplied(STATUS_OK.r(), STATUS_OK.g(), STATUS_OK.b(), 36));
@@ -101,6 +216,7 @@ pub fn sidebar_nav_grouped<T: PartialEq + Copy>(
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
         if active {
             active_rect = Some(rect);
+            active_idx = Some(idx);
         }
         if resp.is_pointer_button_down_on() {
             any_pressed = true;
@@ -115,10 +231,12 @@ pub fn sidebar_nav_grouped<T: PartialEq + Copy>(
         // Material 3 Expressive (or software glass fallback): smooth spring-gliding tonal stadium pill
         if let Some(mut rect) = active_rect {
             let target_y = rect.top() - origin_y;
+            let target_h = rect.height();
+            sync_same_item_layout_shift(ui.ctx(), group_id, active_idx, target_y, target_h, false);
             let (anim_y, _) = step_spring(ui.ctx(), group_id.with("sy"), target_y, 340.0, 28.0);
-            let h = rect.height();
+            let (anim_h, _) = step_spring(ui.ctx(), group_id.with("sh"), target_h, 340.0, 28.0);
             rect.min.y = origin_y + anim_y;
-            rect.max.y = rect.min.y + h;
+            rect.max.y = rect.min.y + anim_h.max(20.0);
             let fill = if palette.glass {
                 Color32::from_rgba_premultiplied(36, 64, 102, 204)
             } else {
@@ -145,10 +263,14 @@ pub fn sidebar_nav_grouped<T: PartialEq + Copy>(
     let mut target_rect = active_rect;
     if (scrubbing || was_scrubbing) && !item_rects.is_empty() {
         if let Some(pt) = pointer_pos {
+            // Interval distance guarantees pressing inside any edge of a 41px row never hits an adjacent 31px neighbor.
             let &(hover_id, hover_rect) = item_rects
                 .iter()
                 .min_by(|(_, a), (_, b)| {
-                    (pt.y - a.center().y).abs().total_cmp(&(pt.y - b.center().y).abs())
+                    let da = (pt.y - pt.y.clamp(a.top(), a.bottom())).abs();
+                    let db = (pt.y - pt.y.clamp(b.top(), b.bottom())).abs();
+                    da.total_cmp(&db)
+                        .then_with(|| (pt.y - a.center().y).abs().total_cmp(&(pt.y - b.center().y).abs()))
                 })
                 .unwrap();
             if scrubbing {
@@ -171,14 +293,23 @@ pub fn sidebar_nav_grouped<T: PartialEq + Copy>(
 
     if let Some(mut rect) = target_rect {
         let target_y = rect.top() - origin_y;
+        let target_h = rect.height();
+        sync_same_item_layout_shift(
+            ui.ctx(),
+            group_id,
+            active_idx,
+            target_y,
+            target_h,
+            scrubbing || was_scrubbing,
+        );
         let (stiff, damp) = if scrubbing { (620.0, 36.0) } else { (280.0, 22.0) };
         let (anim_y, vel_y) = step_spring(ui.ctx(), group_id.with("sy"), target_y, stiff, damp);
-        let h = rect.height();
+        let (anim_h, vel_h) = step_spring(ui.ctx(), group_id.with("sh"), target_h, stiff, damp);
         rect.min.y = origin_y + anim_y;
-        rect.max.y = rect.min.y + h;
+        rect.max.y = rect.min.y + anim_h.max(20.0);
 
-        let disp = (anim_y - target_y).abs();
-        let speed = (vel_y.abs() / 360.0).clamp(0.0, 1.0);
+        let disp = (anim_y - target_y).abs().max((anim_h - target_h).abs());
+        let speed = (vel_y.abs().max(vel_h.abs()) / 360.0).clamp(0.0, 1.0);
         let moving = speed > 0.03 || disp > 1.2;
         let lift_target = if scrubbing {
             1.0

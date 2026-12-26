@@ -102,9 +102,10 @@ impl DbdSuiteApp {
                     changed = true;
                 }
                 row_divider(ui);
-                changed |= setting_toggle_row(
+                changed |= setting_toggle_row_recommended(
                     ui,
                     lang.t("Авто-старт (Ctrl / ЛКМ) и авто-стоп по падению", "Auto-start (Ctrl / LMB) & auto-stop on down"),
+                    lang.t("Рекомендуется", "Recommended"),
                     Some(lang.t("Принимает Ctrl и ЛКМ только при видимом HUD матча. Останавливается при падении сурва.", "Accepts Ctrl and LMB only while match HUD is visible. Stops when survivor is downed.")),
                     None,
                     &mut s.cfg.timer_auto_mode,
@@ -141,9 +142,10 @@ impl DbdSuiteApp {
                 );
                 row_divider(ui);
                 let mut score_cfg_changed = false;
-                setting_row(
+                setting_row_recommended(
                     ui,
                     lang.t("Авто-подсчёт очков", "Auto Scoring"),
+                    lang.t("Рекомендуется", "Recommended"),
                     Some(lang.t("Засчитывать очко победителю пары, если оба раунда длиннее порога", "Award a point to the pair winner when both rounds exceed the threshold")),
                     None,
                     |ui| {

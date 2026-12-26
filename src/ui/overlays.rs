@@ -1224,6 +1224,10 @@ pub(in crate::ui) fn push_all_overlays(
             batch.push(OverlayUpdate { id: OverlayId::BloodwebPreview, visible: false, x: 0, y: 0, opacity: 255, edit_mode: false, exclude_from_capture: true, surfaces: Vec::new(), pixmap: None });
         }
         let bar_rects_upd = (bar_rects != s.bar_overlay_rects).then_some(bar_rects);
+        host.set_snap_context(
+            s.cfg.ui_lang,
+            active_game.map(|g| (g.x, g.y, g.width, g.height)),
+        );
         (ds_rects_upd, ds_expired_mask, tp_rects_upd, hex_rect_upd, swf_rect_upd, bar_rects_upd, cross_bounds_upd)
     };
     // Deliver all 10 overlay updates atomically in ONE mutex lock + ONE SetEvent so DirectComposition

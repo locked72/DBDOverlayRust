@@ -18,7 +18,7 @@ pub fn hotkey_title(id: &str, lang: UiLang) -> &'static str {
         return "";
     }
     match id {
-        "edit" => "Overlay Move Mode (Unlock / Lock)",
+        "edit" => "Move HUD Overlays (Unlock / Lock)",
         "profile_next" => "Profiles: Next Mode Profile",
         "bw_start_pause" => "Auto Bloodweb: Start / Pause",
         "bw_stop" => "Auto Bloodweb: Emergency STOP",
@@ -256,12 +256,16 @@ pub fn localize_status(msg: &str, lang: UiLang) -> String {
             return "Failed to capture DBD window for Tab scoreboard".into();
         }
         "Поток обновления завершился раньше времени." => return "Update thread exited unexpectedly.".into(),
+        "Поток отката завершился раньше времени." => return "Rollback thread exited unexpectedly.".into(),
         "Ответ GitHub превышает допустимый размер." => return "GitHub response exceeded size limit.".into(),
         "Тег релиза GitHub должен содержать номер версии, например v4.1.0." => {
             return "GitHub release tag must contain a version number, e.g. v4.1.0.".into();
         }
         "Используйте обычный номер версии без суффикса сборки." => {
             return "Use a plain release version without build metadata.".into();
+        }
+        "GitHub не опубликовал SHA-256 для архива." => {
+            return "GitHub did not publish a SHA-256 digest for the archive.".into();
         }
         "Размер архива обновления недопустим." => return "Update archive size is invalid.".into(),
         "Архив не прошёл проверку размера или SHA-256. Установка отменена." => {
@@ -270,13 +274,50 @@ pub fn localize_status(msg: &str, lang: UiLang) -> String {
         "Запустите DBDOverlaySuite.exe из распакованной папки Portable." => {
             return "Run DBDOverlaySuite.exe from an extracted Portable folder.".into();
         }
+        "Не найдена папка приложения." => return "Application folder not found.".into(),
+        "Не найдена папка Windows." => return "Windows folder not found.".into(),
         "Распаковка обновления превысила время ожидания." => return "Update extraction timed out.".into(),
+        "ZIP обновления не удалось распаковать. Проверьте архив в релизе." => {
+            return "Could not unpack the update ZIP. Check the release archive.".into();
+        }
         "Версия или состав Portable-архива не совпадают с релизом." => {
             return "Portable archive version or layout does not match the release.".into();
         }
         "В архиве отсутствует номер сборки." => return "Archive is missing build version metadata.".into(),
         "В архиве отсутствует EXE." => return "Archive is missing DBDOverlaySuite.exe.".into(),
+        "Некорректный EXE в архиве обновления." => {
+            return "Invalid EXE inside the update archive.".into();
+        }
+        "Оверлей не закрылся вовремя. Файлы не заменены." => {
+            return "Overlay did not close in time. No files were replaced.".into();
+        }
+        "Оверлей уже запущен. Повторите обновление после его закрытия." => {
+            return "Overlay is already running. Retry the update after closing it.".into();
+        }
+        "Оверлей уже запущен. Повторите откат после его закрытия." => {
+            return "Overlay is already running. Retry the rollback after closing it.".into();
+        }
+        "Предыдущая версия на GitHub не содержит подходящий Portable-архив или SHA-256." => {
+            return "The previous GitHub release does not contain a valid Portable archive or SHA-256.".into();
+        }
+        "Предыдущая версия не завершила запуск вовремя." => {
+            return "Previous version did not finish starting in time.".into();
+        }
+        "Новая версия не завершила запуск вовремя." => {
+            return "New version did not finish starting in time.".into();
+        }
         "Детектор погони готов" => return "Chase detector ready".into(),
+        "Ярлык создан на рабочем столе." => return "Desktop shortcut created.".into(),
+        "Ярлык на рабочем столе обновлён." => return "Desktop shortcut updated.".into(),
+        "Ярлык удалён с рабочего стола." => return "Desktop shortcut removed.".into(),
+        "Папка рабочего стола не найдена." => return "Desktop folder not found.".into(),
+        "Папка рабочего стола недоступна." => return "Desktop folder is unavailable.".into(),
+        "Ярлык на рабочем столе указывает на другую программу и не был удалён." => {
+            return "Desktop shortcut points to another program and was not removed.".into();
+        }
+        "Создание ярлыка отключено в изолированном тестовом режиме." => {
+            return "Shortcut creation is disabled in isolated test mode.".into();
+        }
         _ => {}
     }
 
@@ -325,16 +366,38 @@ pub fn localize_status(msg: &str, lang: UiLang) -> String {
         ("Переход на новый уровень...", "Advancing to next level…"),
         ("Автообновление недоступно", "Auto-update unavailable"),
         ("Обновление отложено до сохранения настроек (", "Update deferred until settings save ("),
-        ("Обновление отменено. Предыдущая версия восстановлена. ", "Update cancelled. Previous version restored. "),
+        ("Откат отложен до сохранения настроек (", "Rollback deferred until settings save ("),
+        ("Обновление отменено. Предыдущая версия восстановлена.", "Update cancelled. Previous version restored."),
+        ("Откат отменён. Текущая версия восстановлена.", "Rollback cancelled. Current version restored."),
         ("Предыдущая версия восстановлена, но не запустилась (", "Previous version restored, but failed to launch ("),
+        ("Текущая версия восстановлена, но не запустилась (", "Current version restored, but failed to launch ("),
         ("Не удалось проверить релизы GitHub (", "Failed to check GitHub releases ("),
         ("Неверный ответ GitHub (", "Invalid GitHub response ("),
+        ("Не удалось скачать предыдущую версию (", "Failed to download previous version ("),
         ("Не удалось скачать обновление (", "Failed to download update ("),
         ("Загрузка прервалась (", "Download interrupted ("),
         ("Не удалось создать папку обновления рядом с приложением (", "Failed to create staging folder next to app ("),
         ("Не удалось запустить распаковку обновления (", "Failed to start archive extraction ("),
         ("Не удалось дождаться распаковки обновления (", "Failed to wait for archive extraction ("),
+        ("Не удалось запустить установщик (", "Failed to launch update helper ("),
+        ("Не удалось заменить файлы (", "Failed to replace files ("),
+        ("Ссылка в папке установки: ", "Symbolic link found in install folder: "),
+        ("Не удалось дождаться закрытия оверлея (", "Failed to wait for overlay to close ("),
         ("Не удалось открыть новую версию (", "Failed to launch updated version ("),
+        ("Не удалось открыть предыдущую версию (", "Failed to launch previous version ("),
+        ("Новая версия завершилась при запуске (", "New version exited during startup ("),
+        ("Предыдущая версия завершилась при запуске (", "Previous version exited during startup ("),
+        ("Предыдущая версия не завершила запуск вовремя.", "Previous version did not finish starting in time."),
+        ("Новая версия не завершила запуск вовремя.", "New version did not finish starting in time."),
+        ("Ярлык на рабочем столе обновлён до ", "Desktop shortcut updated to "),
+        ("Не удалось определить папку рабочего стола (", "Failed to locate Desktop folder ("),
+        ("Не удалось сохранить ярлык на рабочий стол (", "Failed to save desktop shortcut ("),
+        ("Не удалось удалить ярлык (", "Failed to remove desktop shortcut ("),
+        ("Не удалось обновить файл иконки (", "Failed to update shortcut icon file ("),
+        ("Не удалось прочитать ярлык (", "Failed to read desktop shortcut ("),
+        ("Не удалось прочитать аргументы ярлыка (", "Failed to read shortcut arguments ("),
+        ("Не удалось инициализировать COM (", "Failed to initialize COM ("),
+        ("Не удалось определить путь к DBDOverlaySuite.exe", "Failed to locate DBDOverlaySuite.exe"),
         ("Не удалось инициализировать SHA-256.", "Failed to initialize SHA-256."),
         ("Ошибка расчёта SHA-256.", "SHA-256 hashing error."),
         ("Ошибка завершения SHA-256.", "SHA-256 finalize error."),
@@ -491,11 +554,34 @@ mod tests {
             ("Распаковка обновления превысила время ожидания.", "timed out"),
             ("Карта Midwich · схема среди выбранных авторов пока недоступна", "callout scheme not available"),
             ("Не удалось захватить окно DBD для чтения таблицы", "Tab scoreboard"),
+            ("Ярлык создан на рабочем столе.", "Desktop shortcut created."),
+            ("Ярлык на рабочем столе обновлён до v4.9.5.", "Desktop shortcut updated to v4.9.5."),
+            ("Ярлык удалён с рабочего стола.", "Desktop shortcut removed."),
+            ("Не удалось сохранить ярлык на рабочий стол (denied).", "Failed to save desktop shortcut (denied)."),
+            ("Откат отменён. Текущая версия восстановлена.", "Rollback cancelled. Current version restored."),
+            ("Откат отменён. Текущая версия восстановлена. Не удалось заменить файлы (Ссылка в папке установки: assets).", "Rollback cancelled. Current version restored. Failed to replace files (Symbolic link found in install folder: assets)."),
+            ("Откат отменён. Текущая версия восстановлена. Предыдущая версия не завершила запуск вовремя.", "Rollback cancelled. Current version restored. Previous version did not finish starting in time."),
+            ("Откат отложен до сохранения настроек (denied).", "Rollback deferred until settings save (denied)."),
+            ("Поток отката завершился раньше времени.", "Rollback thread exited unexpectedly."),
+            ("Не удалось скачать предыдущую версию (timeout).", "Failed to download previous version (timeout)."),
+            ("GitHub не опубликовал SHA-256 для архива.", "GitHub did not publish a SHA-256 digest for the archive."),
+            ("ZIP обновления не удалось распаковать. Проверьте архив в релизе.", "Could not unpack the update ZIP. Check the release archive."),
+            ("Некорректный EXE в архиве обновления.", "Invalid EXE inside the update archive."),
+            ("Не удалось запустить установщик (access denied).", "Failed to launch update helper (access denied)."),
+            ("Оверлей уже запущен. Повторите откат после его закрытия.", "Overlay is already running. Retry the rollback after closing it."),
+            ("Предыдущая версия на GitHub не содержит подходящий Portable-архив или SHA-256.", "The previous GitHub release does not contain a valid Portable archive or SHA-256."),
+            ("Не удалось открыть предыдущую версию (err).", "Failed to launch previous version (err)."),
+            ("Предыдущая версия завершилась при запуске (1).", "Previous version exited during startup (1)."),
+            ("Текущая версия восстановлена, но не запустилась (err).", "Current version restored, but failed to launch (err)."),
         ] {
             let en = localize_status(ru, UiLang::En);
             assert!(
                 en.contains(expected_en_sub),
                 "expected '{expected_en_sub}' in localized status for '{ru}', got '{en}'"
+            );
+            assert!(
+                !en.chars().any(|c| matches!(c, 'А'..='я' | 'Ё' | 'ё')),
+                "Cyrillic leaked into EN status for '{ru}' -> '{en}'"
             );
             assert_eq!(localize_status(ru, UiLang::Ru), ru);
         }

@@ -7,20 +7,55 @@ impl DbdSuiteApp {
 
         let mut check = false;
         let mut download = false;
+        let mut check_rollback = false;
+        let mut download_rollback = false;
+        let mut cancel_rollback = false;
         glass_section(ui, "updates");
         section_label(ui, lang.t("ОБНОВЛЕНИЯ", "UPDATES"));
         surface_card(ui, |ui| {
-            let busy = matches!(self.updater.status, Status::Checking | Status::Downloading(..) | Status::Restarting);
+            let busy = matches!(
+                self.updater.status,
+                Status::Checking | Status::CheckingRollback | Status::Downloading(..) | Status::Restarting
+            );
+            let is_rollback_op = self.updater.is_rollback();
+
             setting_row(ui, lang.t("Версия приложения", "App Version"), Some(&format!("v{VERSION}")), None, |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 if !busy {
-                    check = secondary_button(ui, lang.t("Проверить обновления", "Check for Updates"), Vec2::new(0.0, 26.0)).clicked();
+                    check = secondary_button(
+                        ui,
+                        lang.t("Проверить обновления", "Check for Updates"),
+                        Vec2::new(0.0, 26.0),
+                    )
+                    .clicked();
+                    if !matches!(self.updater.status, Status::RollbackAvailable(_)) {
+                        check_rollback = secondary_button(
+                            ui,
+                            lang.t("Откат версии", "Roll Back"),
+                            Vec2::new(0.0, 26.0),
+                        )
+                        .on_hover_text(lang.t(
+                            "Найти и установить предыдущий стабильный релиз с GitHub (настройки и профили сохранятся)",
+                            "Find and install the previous stable GitHub release (settings and profiles are preserved)",
+                        ))
+                        .clicked();
+                    }
                 }
             });
             match &self.updater.status {
                 Status::Idle => {}
                 Status::Checking => { ui.label(lang.t("Проверяю релизы на GitHub…", "Checking GitHub releases…")); }
+                Status::CheckingRollback => {
+                    ui.label(lang.t("Ищу предыдущую версию на GitHub…", "Looking for previous GitHub release…"));
+                }
                 Status::Current => { ui.label(lang.t("Установлена актуальная версия.", "You are on the latest version.")); }
                 Status::NoRelease => { ui.label(lang.t("На GitHub пока нет опубликованных релизов.", "No published releases found on GitHub yet.")); }
+                Status::NoPreviousRelease => {
+                    ui.label(lang.t(
+                        "Предыдущая совместимая версия на GitHub не найдена.",
+                        "No compatible previous release found on GitHub.",
+                    ));
+                }
                 Status::Available(release) => {
                     row_divider(ui);
                     let info = format!("{:.1} {}", release.size as f64 / (1024.0 * 1024.0), lang.t("МБ", "MB"));
@@ -36,24 +71,72 @@ impl DbdSuiteApp {
                         let palette = ui_palette(ui);
                         let filtered = select_update_notes_for_lang(&release.notes, lang);
                         if !filtered.is_empty() {
-                            ui.collapsing(lang.t("Что изменилось", "Release Notes"), |ui| {
-                                render_update_notes(ui, &filtered, palette);
-                            });
+                            egui::CollapsingHeader::new(lang.t("Что изменилось", "Release Notes"))
+                                .id_salt("update_release_notes")
+                                .show(ui, |ui| {
+                                    render_update_notes(ui, &filtered, palette);
+                                });
+                        }
+                    }
+                }
+                Status::RollbackAvailable(release) => {
+                    row_divider(ui);
+                    let info = format!("{:.1} {}", release.size as f64 / (1024.0 * 1024.0), lang.t("МБ", "MB"));
+                    let rb_title = if lang.is_en() {
+                        format!("Previous version v{}", release.version)
+                    } else {
+                        format!("Предыдущая версия v{}", release.version)
+                    };
+                    setting_row(ui, &rb_title, Some(&info), None, |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        download_rollback = primary_button(
+                            ui,
+                            lang.t("Откатиться и перезапустить", "Roll Back & Restart"),
+                            Vec2::new(0.0, 26.0),
+                        )
+                        .clicked();
+                        cancel_rollback = secondary_button(
+                            ui,
+                            lang.t("Отмена", "Cancel"),
+                            Vec2::new(0.0, 26.0),
+                        )
+                        .clicked();
+                    });
+                    if !release.notes.trim().is_empty() {
+                        let palette = ui_palette(ui);
+                        let filtered = select_update_notes_for_lang(&release.notes, lang);
+                        if !filtered.is_empty() {
+                            egui::CollapsingHeader::new(lang.t("Что изменилось", "Release Notes"))
+                                .id_salt("rollback_release_notes")
+                                .show(ui, |ui| {
+                                    render_update_notes(ui, &filtered, palette);
+                                });
                         }
                     }
                 }
                 Status::Downloading(progress, size) => {
                     let received = progress.load(Ordering::Relaxed);
                     let fraction = (received as f32 / (*size).max(1) as f32).min(1.0);
-                    let message = if received >= *size {
+                    let message = if received >= *size && *size > 0 {
                         lang.t("Проверяю и распаковываю архив", "Verifying and unpacking archive")
+                    } else if is_rollback_op {
+                        lang.t("Скачиваю предыдущую версию", "Downloading previous version")
                     } else {
                         lang.t("Скачиваю обновление", "Downloading update")
                     };
                     ui.add(egui::ProgressBar::new(fraction).text(message));
                 }
-                Status::Restarting => { ui.label(lang.t("Перезапускаю оверлей…", "Restarting overlay…")); }
+                Status::Restarting => {
+                    ui.label(if is_rollback_op {
+                        lang.t("Перезапускаю оверлей для отката…", "Restarting overlay to roll back…")
+                    } else {
+                        lang.t("Перезапускаю оверлей…", "Restarting overlay…")
+                    });
+                }
                 Status::Installed => { ui.label(lang.t("Обновление установлено.", "Update installed.")); }
+                Status::RolledBack => {
+                    ui.label(RichText::new(lang.t("Выполнен откат на предыдущую версию.", "Rolled back to the previous version.")).color(STATUS_OK));
+                }
                 Status::Error(message) => {
                     let msg = crate::i18n::localize_status(message, lang);
                     ui.label(RichText::new(msg).color(DANGER_TEXT));
@@ -69,15 +152,28 @@ impl DbdSuiteApp {
             self.update_prompt_deferred = true;
             self.update_modal_downloading = false;
             self.updater.download(ui.ctx().clone());
+        } else if check_rollback {
+            self.update_prompt_deferred = true;
+            self.update_modal_downloading = false;
+            self.updater.check_rollback(ui.ctx().clone());
+        } else if download_rollback {
+            self.update_prompt_deferred = true;
+            self.update_modal_downloading = false;
+            self.updater.download_rollback(ui.ctx().clone());
+        } else if cancel_rollback {
+            self.updater.cancel_rollback();
         }
     }
 
     pub(in crate::ui) fn should_show_update_modal(&self, dismissed_version: &str) -> bool {
-        if self.update_prompt_deferred {
+        if self.update_prompt_deferred || self.tutorial.is_open() {
             return false;
         }
         match &self.updater.status {
             crate::updater::Status::Available(release) => {
+                if self.shared.read_or_recover().layout_studio_mode {
+                    return false;
+                }
                 let dismissed = dismissed_version.trim().trim_start_matches(['v', 'V']);
                 dismissed.is_empty() || release.version.to_string() != dismissed
             }

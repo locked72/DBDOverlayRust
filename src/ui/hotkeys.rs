@@ -1,5 +1,30 @@
 use super::*;
 
+/// Decides whether a polled global hotkey should fire right now.
+/// Emergency Bloodweb stop (`bw_stop`) ALWAYS fires; other hotkeys are suppressed while
+/// editing keybinds or while the onboarding tutorial modal is open outside DBD so pressing
+/// keys displayed inside the tour cannot spawn topmost overlays or mutate config mid-tour.
+pub(in crate::ui) fn should_dispatch_hotkey(
+    hk: &str,
+    hk_editing: bool,
+    tutorial_open: bool,
+    only_when_dbd: bool,
+    dbd_fg: bool,
+    emergency_stop: bool,
+) -> bool {
+    if hk == "bw_stop" {
+        return true;
+    }
+    if hk_editing || (tutorial_open && !dbd_fg) || (emergency_stop && hk == "bw_start_pause") {
+        return false;
+    }
+    let always_allowed = matches!(hk, "edit" | "bw_start_pause");
+    // `profile_next` defaults to Ctrl+Shift+P (VS Code Command Palette / browser print/private window);
+    // require DBD focus so pressing Ctrl+Shift+P in another app NEVER silently swaps DBD profiles!
+    let require_dbd = hk == "profile_next";
+    (require_dbd && dbd_fg) || (!require_dbd && (always_allowed || !only_when_dbd || dbd_fg))
+}
+
 pub(in crate::ui) fn handle_hotkey(
     hk: &str,
     shared: &Arc<RwLock<SharedRuntime>>,

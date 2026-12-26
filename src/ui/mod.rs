@@ -62,12 +62,14 @@ use crate::teammate_perks::analyze_tab_scoreboard;
 use crate::ui_kit::{
     clean_slider, configure_theme, configured_theme,
     current_lang, danger_button, draw_brand_emblem, filter_chip, font_medium, kbd, list_box,
-    list_item_row, page_header, primary_button, row_divider, search_input, secondary_button,
-    section_label, segmented, segmented_str, set_lang, setting_row, setting_toggle_row,
-    sidebar_nav_grouped, status_dot, surface_card, sync_frame_font_weights,
+    list_item_row, page_header, primary_button, recommended_badge, row_divider, search_input,
+    secondary_button, section_label, segmented, segmented_str, set_lang, set_show_recommendations,
+    setting_row, setting_row_recommended, setting_toggle_row, setting_toggle_row_recommended,
+    show_recommendations, sidebar_nav_grouped, status_dot, styled_text_input, surface_card,
+    sync_frame_font_weights,
     text_medium, text_semibold, theme_palette, topbar_pill_button, ui_palette, NavIcon,
-    SidebarBtnTone, DANGER_TEXT, R_CARD, R_CONTAINER, R_CONTROL, R_MICRO, R_NAV, STATUS_IDLE,
-    STATUS_OK, STATUS_WARN, SUCCESS_BG, SUCCESS_BORDER, SUCCESS_TEXT, UiPalette,
+    SidebarBtnTone, SidebarNavItem, DANGER_TEXT, R_CARD, R_CONTAINER, R_CONTROL, R_MICRO, R_NAV,
+    STATUS_IDLE, STATUS_OK, STATUS_WARN, SUCCESS_BG, SUCCESS_BORDER, SUCCESS_TEXT, UiPalette,
 };
 #[cfg(test)]
 use crate::ui_kit::current_theme;
@@ -75,16 +77,16 @@ use crate::vision::WinOcr;
 
 
 pub(in crate::ui) use engine::run_engine_loop;
-pub(in crate::ui) use hotkeys::handle_hotkey;
+pub(in crate::ui) use hotkeys::{handle_hotkey, should_dispatch_hotkey};
 pub(in crate::ui) use overlays::{
     build_ds_overlay, build_teammate_perks_overlay, push_all_overlays, push_chase_timer_only,
     push_map_overlay, push_swf_party_only, push_timer_only, OverlayRenderCaches,
 };
 #[cfg(test)]
 pub(in crate::ui) use overlays::timer_position;
-pub(in crate::ui) use pages::catalog_thumbnail;
+pub(in crate::ui) use pages::{catalog_thumbnail, TutorialAnchors, TutorialState};
 #[cfg(test)]
-pub(in crate::ui) use pages::reorder_priority_item;
+pub(in crate::ui) use pages::{reorder_priority_item, TutorialStage, TUTORIAL_STEP_COUNT};
 pub(in crate::ui) use runtime::{
     refresh_map_index, reload_portrait_async, request_map, select_map_creator, BulkDownloadState,
     MapRenderKey, SharedRuntime,
@@ -112,6 +114,18 @@ pub enum Tab {
     StreakCrosshair,
     Pablo,
     Settings,
+}
+
+impl Tab {
+    pub(in crate::ui) fn is_recommended_for_profile(self, profile: ModeProfileId) -> bool {
+        match profile {
+            ModeProfileId::PublicSurvivor => {
+                matches!(self, Self::Pablo | Self::Map | Self::TeammatePerks | Self::Swf)
+            }
+            ModeProfileId::PublicKiller => matches!(self, Self::Ds | Self::StreakCrosshair),
+            ModeProfileId::OneVOne => matches!(self, Self::Timer1v1),
+        }
+    }
 }
 
 const NAV_TABS: &[(Option<(&str, &str)>, Tab, &str, &str, NavIcon)] = &[
@@ -210,6 +224,7 @@ pub struct DbdSuiteApp {
     update_prompt_deferred: bool,
     update_modal_downloading: bool,
     confirm_profile_reset: Option<(ModeProfileId, Instant)>,
+    tutorial: TutorialState,
 }
 
 // Registers the Win32 menu HWND before `glass_scene::caption(cfg.ui_theme)` applies the
@@ -253,7 +268,12 @@ impl DbdSuiteApp {
         });
         // Automatically purge any removed hex-hash / perk / event icon IDs from saved priority queues,
         // but ONLY when the catalog actually loaded (never wipe user queues on missing assets folder!).
-        let migration_error = if !bw_catalog.items.is_empty() && cfg.prune_unknown_priorities(|id| bw_catalog.by_id(id).is_some()) {
+        let pruned_priorities = !bw_catalog.items.is_empty()
+            && cfg.prune_unknown_priorities(|id| bw_catalog.by_id(id).is_some());
+        let after_update = update_startup.as_ref().is_some_and(|s| !s.is_rolled_back());
+        let (tutorial, tutorial_migrated) =
+            TutorialState::for_startup(&mut cfg, update_startup.is_some());
+        let migration_error = if pruned_priorities || tutorial_migrated {
             cfg.save().err()
         } else {
             None
@@ -265,6 +285,7 @@ impl DbdSuiteApp {
             .cloned();
 
         let mut runtime = SharedRuntime::new(cfg, &root, map_catalog, None);
+        runtime.tutorial_open = tutorial.is_open();
         runtime.config_saver.seed_error(migration_error.clone());
         runtime.config_save_error = migration_error;
         let shared = Arc::new(RwLock::new(runtime));
@@ -299,6 +320,29 @@ impl DbdSuiteApp {
         if update_startup.is_none() {
             updater.check_silent(cc.egui_ctx.clone());
         }
+        // Keep an existing desktop shortcut synchronized across both in-place auto-updates
+        // and manual portable folder upgrades without stalling cold startup.
+        {
+            shared.write_or_recover().desktop_shortcut_syncing = true;
+            let sh_sc = shared.clone();
+            let ctx_sc = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                crate::set_background_thread_priority(true);
+                let (status, synced) = crate::desktop_shortcut::sync_on_startup(after_update);
+                {
+                    let mut s = sh_sc.write_or_recover();
+                    s.desktop_shortcut_status = Some(status);
+                    s.desktop_shortcut_syncing = false;
+                    if synced {
+                        s.desktop_shortcut_note = Some((
+                            false,
+                            format!("Ярлык на рабочем столе обновлён до v{}.", crate::updater::VERSION),
+                        ));
+                    }
+                }
+                ctx_sc.request_repaint();
+            });
+        }
 
         Self {
             root,
@@ -308,6 +352,7 @@ impl DbdSuiteApp {
             update_prompt_deferred: false,
             update_modal_downloading: false,
             confirm_profile_reset: None,
+            tutorial,
             shared,
             bw_catalog,
             bw_detector,

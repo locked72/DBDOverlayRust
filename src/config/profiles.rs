@@ -134,23 +134,20 @@ pub enum ModeProfileId {
     PublicSurvivor,
     PublicKiller,
     OneVOne,
-    Stream,
 }
 
 impl ModeProfileId {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 3] = [
         Self::PublicSurvivor,
         Self::PublicKiller,
         Self::OneVOne,
-        Self::Stream,
     ];
 
     pub fn next(self) -> Self {
         match self {
             Self::PublicSurvivor => Self::PublicKiller,
             Self::PublicKiller => Self::OneVOne,
-            Self::OneVOne => Self::Stream,
-            Self::Stream => Self::PublicSurvivor,
+            Self::OneVOne => Self::PublicSurvivor,
         }
     }
 
@@ -159,7 +156,6 @@ impl ModeProfileId {
             Self::PublicSurvivor => lang.t("Сурв", "Surv"),
             Self::PublicKiller => lang.t("Киллер", "Killer"),
             Self::OneVOne => "1v1",
-            Self::Stream => lang.t("Стрим", "Stream"),
         }
     }
 
@@ -168,7 +164,6 @@ impl ModeProfileId {
             Self::PublicSurvivor => lang.t("Паблик Сурв", "Public Surv"),
             Self::PublicKiller => lang.t("Паблик Киллер", "Public Killer"),
             Self::OneVOne => "1v1",
-            Self::Stream => lang.t("Стрим", "Stream"),
         }
     }
 
@@ -185,10 +180,6 @@ impl ModeProfileId {
             Self::OneVOne => lang.t(
                 "1v1-таймер и карта коллаутов; лишние паблик-оверлеи выключены",
                 "1v1 Chase Timer & Map callouts; disables public match clutter",
-            ),
-            Self::Stream => lang.t(
-                "Винстрик, Pablo, Порчи и DS (видно в OBS); карта скрыта от стримснайперов",
-                "Winstreak, Pablo, Hex & DS (OBS-visible); Map hidden against stream sniping",
             ),
         }
     }
@@ -297,13 +288,6 @@ impl ModeProfileSnapshot {
             ModeProfileId::OneVOne => {
                 base.timer.enabled = true;
                 base.map.enabled = true;
-            }
-            ModeProfileId::Stream => {
-                base.streak.enabled = true;
-                base.chase_timer.enabled = true;
-                base.pablo_hex_tracker = true;
-                base.ds.enabled = true;
-                base.exclude_from_capture = false;
             }
         }
         base

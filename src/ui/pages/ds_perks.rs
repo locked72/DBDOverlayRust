@@ -28,9 +28,10 @@ impl DbdSuiteApp {
                     &mut s.cfg.ds.enabled,
                 );
                 row_divider(ui);
-                changed |= setting_toggle_row(
+                changed |= setting_toggle_row_recommended(
                     ui,
                     lang.t("Автодетект Осколка (HUD)", "Auto-detect DS (HUD)"),
+                    lang.t("Рекомендуется", "Recommended"),
                     Some(lang.t("Запуск при снятии с крюка, остановка при проке/сбросе/спасении и блок 2-го повеса после прока", "Starts on unhook, stops on DS proc/drop/save, and skips 2nd hook once DS is spent")),
                     None,
                     &mut s.cfg.ds_auto_detect,
@@ -39,7 +40,7 @@ impl DbdSuiteApp {
                 changed |= setting_toggle_row(
                     ui,
                     lang.t("Показывать слоты всегда", "Always Show All Slots"),
-                    None,
+                    Some(lang.t("Слоты появляются сами только во время отсчёта", "Slots appear automatically only while counting down")),
                     None,
                     &mut s.cfg.ds_always_show_slots,
                 );
@@ -52,25 +53,37 @@ impl DbdSuiteApp {
                     );
                 });
                 row_divider(ui);
-                setting_row(ui, lang.t("Позиция", "Position"), None, None, |ui| {
-                    changed |= segmented(
-                        ui,
-                        &mut s.cfg.ds_position_mode,
-                        &[
-                            (lang.t("Слева от портретов", "Left of Portraits"), 0),
-                            (lang.t("Справа от ников", "Right of Names"), 1),
-                            (lang.t("Свободно", "Free"), 2),
-                        ],
-                    );
-                });
+                setting_row(
+                    ui,
+                    lang.t("Позиция", "Position"),
+                    Some(lang.t("Не перекрывает перки справа", "Avoids perks on the right")),
+                    None,
+                    |ui| {
+                        changed |= segmented(
+                            ui,
+                            &mut s.cfg.ds_position_mode,
+                            &[
+                                (lang.t("Слева от портретов", "Left of Portraits"), 0),
+                                (lang.t("Справа от ников", "Right of Names"), 1),
+                                (lang.t("Свободно", "Free"), 2),
+                            ],
+                        );
+                    },
+                );
                 row_divider(ui);
-                setting_row(ui, lang.t("Длительность", "Duration"), None, None, |ui| {
-                    if clean_slider(ui, &mut s.cfg.ds_duration_sec, 30..=90, lang.t(" с", " s"), 160.0) {
-                        let next_dur = s.cfg.ds_duration_sec;
-                        s.ds.set_duration_sec(next_dur);
-                        changed = true;
-                    }
-                });
+                setting_row(
+                    ui,
+                    lang.t("Длительность", "Duration"),
+                    None,
+                    None,
+                    |ui| {
+                        if clean_slider(ui, &mut s.cfg.ds_duration_sec, 30..=90, lang.t(" с", " s"), 160.0) {
+                            let next_dur = s.cfg.ds_duration_sec;
+                            s.ds.set_duration_sec(next_dur);
+                            changed = true;
+                        }
+                    },
+                );
                 row_divider(ui);
                 setting_row(ui, lang.t("Масштаб", "Scale"), None, None, |ui| {
                     changed |= clean_slider(ui, &mut s.cfg.ds.scale, 60..=160, "%", 160.0);
@@ -174,17 +187,23 @@ impl DbdSuiteApp {
                     changed = true;
                 }
                 row_divider(ui);
-                setting_row(ui, lang.t("Раскладка", "Layout"), Some(lang.t("В ряд — крупнее и без наложения между слотами", "Horizontal row is larger and avoids overlap between slots")), None, |ui| {
-                    if segmented(
-                        ui,
-                        &mut s.cfg.tp_layout_mode,
-                        &[(lang.t("В ряд (4 перка)", "Row (4 Perks)"), 0), (lang.t("Ромбом 2×2", "2×2 Diamond"), 1)],
-                    ) {
-                        s.cfg.teammate_perks.x = -1;
-                        s.cfg.teammate_perks.y = -1;
-                        changed = true;
-                    }
-                });
+                setting_row(
+                    ui,
+                    lang.t("Раскладка", "Layout"),
+                    Some(lang.t("В ряд — крупнее и без наложения между слотами", "Horizontal row is larger and avoids overlap between slots")),
+                    None,
+                    |ui| {
+                        if segmented(
+                            ui,
+                            &mut s.cfg.tp_layout_mode,
+                            &[(lang.t("В ряд (4 перка)", "Row (4 Perks)"), 0), (lang.t("Ромбом 2×2", "2×2 Diamond"), 1)],
+                        ) {
+                            s.cfg.teammate_perks.x = -1;
+                            s.cfg.teammate_perks.y = -1;
+                            changed = true;
+                        }
+                    },
+                );
                 row_divider(ui);
                 setting_row(ui, lang.t("Размер иконок", "Icon Size"), Some(lang.t("В ряд помещаются самые крупные иконки", "Horizontal row fits the largest icons")), None, |ui| {
                     changed |= segmented(
@@ -194,17 +213,23 @@ impl DbdSuiteApp {
                     );
                 });
                 row_divider(ui);
-                setting_row(ui, lang.t("Расположение", "Placement"), Some(lang.t("Слева помещается раскладка 2×2", "Left placement works best with 2×2 layout")), None, |ui| {
-                    if segmented(
-                        ui,
-                        &mut s.cfg.tp_position_mode,
-                        &[(lang.t("Слева от портретов", "Left of Portraits"), 0), (lang.t("Справа от ников", "Right of Names"), 1)],
-                    ) {
-                        s.cfg.teammate_perks.x = -1;
-                        s.cfg.teammate_perks.y = -1;
-                        changed = true;
-                    }
-                });
+                setting_row(
+                    ui,
+                    lang.t("Расположение", "Placement"),
+                    Some(lang.t("Справа — для 4 в ряд; слева — для 2×2", "Right fits 4-in-a-row; left fits 2×2")),
+                    None,
+                    |ui| {
+                        if segmented(
+                            ui,
+                            &mut s.cfg.tp_position_mode,
+                            &[(lang.t("Слева от портретов", "Left of Portraits"), 0), (lang.t("Справа от ников", "Right of Names"), 1)],
+                        ) {
+                            s.cfg.teammate_perks.x = -1;
+                            s.cfg.teammate_perks.y = -1;
+                            changed = true;
+                        }
+                    },
+                );
                 row_divider(ui);
                 ui.horizontal(|ui| {
                     if secondary_button(ui, lang.t("Демо-тест 3 тиммейтов", "Demo 3 Teammates"), Vec2::new(0.0, 28.0)).clicked() {

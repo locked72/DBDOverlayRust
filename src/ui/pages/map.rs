@@ -115,9 +115,10 @@ impl DbdSuiteApp {
                     changed = true;
                 }
                 row_divider(ui);
-                changed |= setting_toggle_row(
+                changed |= setting_toggle_row_recommended(
                     ui,
                     lang.t("Автодетект карты (WinRT OCR)", "Map Auto-Detect (WinRT OCR)"),
+                    lang.t("Рекомендуется", "Recommended"),
                     Some(lang.t("Автоматически определяет карту при загрузке матча", "Automatically identifies the map during match loading")),
                     None,
                     &mut s.cfg.map_auto_detect,
@@ -134,14 +135,15 @@ impl DbdSuiteApp {
                 changed |= setting_toggle_row(
                     ui,
                     lang.t("Авто-показать при новой карте", "Auto-show on New Map"),
-                    None,
+                    Some(lang.t("Автоматически показывает оверлей при определении новой карты", "Automatically reveals the overlay when the next match map is detected")),
                     None,
                     &mut s.cfg.map_auto_show_on_detect,
                 );
                 row_divider(ui);
-                changed |= setting_toggle_row(
+                changed |= setting_toggle_row_recommended(
                     ui,
                     lang.t("Авто-скрыть в эндгейме", "Auto-hide on Endgame"),
+                    lang.t("Рекомендуется", "Recommended"),
                     Some(lang.t("Скрывает схему при появлении кнопки ПРОДОЛЖИТЬ / CONTINUE", "Hides the map when the CONTINUE endgame button appears")),
                     None,
                     &mut s.cfg.map_auto_hide_endgame,
@@ -155,13 +157,19 @@ impl DbdSuiteApp {
                     &mut s.cfg.map_show_title,
                 );
                 row_divider(ui);
-                setting_row(ui, lang.t("Языки OCR", "OCR Languages"), None, None, |ui| {
-                    changed |= segmented(
-                        ui,
-                        &mut s.cfg.map_ocr_lang_mode,
-                        &[(lang.t("Все", "All"), 0), ("RU + EN", 1), ("EN", 2), ("RU", 3)],
-                    );
-                });
+                setting_row(
+                    ui,
+                    lang.t("Языки OCR", "OCR Languages"),
+                    None,
+                    None,
+                    |ui| {
+                        changed |= segmented(
+                            ui,
+                            &mut s.cfg.map_ocr_lang_mode,
+                            &[(lang.t("Все", "All"), 0), ("RU + EN", 1), ("EN", 2), ("RU", 3)],
+                        );
+                    },
+                );
                 row_divider(ui);
                 setting_row(ui, lang.t("Поворот схемы", "Map Rotation"), None, s.cfg.hotkey("map_rotate").map(str::to_owned).as_deref(), |ui| {
                     changed |= segmented(

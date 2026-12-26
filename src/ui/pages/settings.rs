@@ -15,6 +15,17 @@ impl DbdSuiteApp {
         self.ui_updates(ui);
         let mut changed = false;
         let mut reload_portrait = false;
+        let mut launch_tutorial = false;
+        let updater_busy = matches!(
+            self.updater.status,
+            crate::updater::Status::Downloading(..) | crate::updater::Status::Restarting
+        );
+        enum ShortcutUiAction {
+            CreateOrUpdate,
+            Remove,
+            Inspect,
+        }
+        let mut shortcut_action: Option<ShortcutUiAction> = None;
         {
             let mut s = self.shared.write_or_recover();
             glass_section(ui, "appearance");
@@ -143,6 +154,201 @@ impl DbdSuiteApp {
             glass_section(ui, "general");
             section_label(ui, lang.t("ОБЩИЕ ПАРАМЕТРЫ", "GENERAL"));
             surface_card(ui, |ui| {
+                if s.desktop_shortcut_status.is_none() && !s.desktop_shortcut_syncing {
+                    if crate::desktop_shortcut::is_test_isolated() {
+                        s.desktop_shortcut_status =
+                            Some(crate::desktop_shortcut::ShortcutStatus::Missing);
+                    } else {
+                        s.desktop_shortcut_syncing = true;
+                        shortcut_action = Some(ShortcutUiAction::Inspect);
+                    }
+                }
+                let sc_syncing = s.desktop_shortcut_syncing;
+                let sc_status_opt = s.desktop_shortcut_status.clone();
+                let sc_hint_owned: String = if sc_syncing {
+                    if sc_status_opt.is_none() {
+                        lang.t(
+                            "Проверяем ярлык на рабочем столе…",
+                            "Checking desktop shortcut…",
+                        )
+                        .to_owned()
+                    } else {
+                        lang.t(
+                            "Обновляем ярлык на рабочем столе…",
+                            "Updating desktop shortcut…",
+                        )
+                        .to_owned()
+                    }
+                } else {
+                    match sc_status_opt
+                        .as_ref()
+                        .unwrap_or(&crate::desktop_shortcut::ShortcutStatus::Missing)
+                    {
+                        crate::desktop_shortcut::ShortcutStatus::Missing => lang
+                            .t(
+                                "Запуск с рабочего стола · автообновление",
+                                "Launch from Desktop · auto-updates",
+                            )
+                            .to_owned(),
+                        crate::desktop_shortcut::ShortcutStatus::UpToDate => lang
+                            .t(
+                                "Ярлык актуален · обновляется автоматически",
+                                "Up to date · syncs on updates",
+                            )
+                            .to_owned(),
+                        crate::desktop_shortcut::ShortcutStatus::Outdated => lang
+                            .t(
+                                "Устаревший ярлык — обновите для этой версии",
+                                "Outdated — update for this version",
+                            )
+                            .to_owned(),
+                        crate::desktop_shortcut::ShortcutStatus::Unrelated => lang
+                            .t(
+                                "DBD Overlay Suite.lnk занят другой программой",
+                                "DBD Overlay Suite.lnk points to another app",
+                            )
+                            .to_owned(),
+                        crate::desktop_shortcut::ShortcutStatus::Unavailable(err) => {
+                            crate::i18n::localize_status(err, lang)
+                        }
+                    }
+                };
+                setting_row(
+                    ui,
+                    lang.t("Ярлык на рабочем столе", "Desktop Shortcut"),
+                    Some(&sc_hint_owned),
+                    None,
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if sc_syncing {
+                            ui.add_enabled_ui(false, |ui| {
+                                let _ = secondary_button(
+                                    ui,
+                                    lang.t("Синхронизация…", "Syncing…"),
+                                    Vec2::new(0.0, 26.0),
+                                );
+                            });
+                        } else {
+                            let sc_status = sc_status_opt
+                                .unwrap_or(crate::desktop_shortcut::ShortcutStatus::Missing);
+                            match sc_status {
+                                crate::desktop_shortcut::ShortcutStatus::Missing => {
+                                    if primary_button(
+                                        ui,
+                                        lang.t("Создать ярлык", "Create Shortcut"),
+                                        Vec2::new(0.0, 26.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        s.desktop_shortcut_syncing = true;
+                                        shortcut_action = Some(ShortcutUiAction::CreateOrUpdate);
+                                    }
+                                }
+                                crate::desktop_shortcut::ShortcutStatus::UpToDate => {
+                                    if danger_button(
+                                        ui,
+                                        lang.t("Удалить", "Remove"),
+                                        Vec2::new(0.0, 26.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        s.desktop_shortcut_syncing = true;
+                                        shortcut_action = Some(ShortcutUiAction::Remove);
+                                    }
+                                    if secondary_button(
+                                        ui,
+                                        lang.t("Обновить", "Refresh"),
+                                        Vec2::new(0.0, 26.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        s.desktop_shortcut_syncing = true;
+                                        shortcut_action = Some(ShortcutUiAction::CreateOrUpdate);
+                                    }
+                                }
+                                crate::desktop_shortcut::ShortcutStatus::Outdated => {
+                                    if danger_button(
+                                        ui,
+                                        lang.t("Удалить", "Remove"),
+                                        Vec2::new(0.0, 26.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        s.desktop_shortcut_syncing = true;
+                                        shortcut_action = Some(ShortcutUiAction::Remove);
+                                    }
+                                    if primary_button(
+                                        ui,
+                                        lang.t("Обновить", "Update"),
+                                        Vec2::new(0.0, 26.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        s.desktop_shortcut_syncing = true;
+                                        shortcut_action = Some(ShortcutUiAction::CreateOrUpdate);
+                                    }
+                                }
+                                crate::desktop_shortcut::ShortcutStatus::Unrelated => {
+                                    if secondary_button(
+                                        ui,
+                                        lang.t("Заменить ярлык", "Replace Shortcut"),
+                                        Vec2::new(0.0, 26.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        s.desktop_shortcut_syncing = true;
+                                        shortcut_action = Some(ShortcutUiAction::CreateOrUpdate);
+                                    }
+                                }
+                                crate::desktop_shortcut::ShortcutStatus::Unavailable(_) => {
+                                    if secondary_button(
+                                        ui,
+                                        lang.t("Повторить", "Retry"),
+                                        Vec2::new(0.0, 26.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        s.desktop_shortcut_syncing = true;
+                                        shortcut_action = Some(ShortcutUiAction::Inspect);
+                                    }
+                                }
+                            }
+                        }
+                    },
+                );
+                if let Some((is_err, ref note)) = s.desktop_shortcut_note {
+                    ui.add_space(4.0);
+                    let localized = crate::i18n::localize_status(note, lang);
+                    ui.label(
+                        RichText::new(localized)
+                            .size(11.5)
+                            .color(if is_err { DANGER_TEXT } else { STATUS_OK }),
+                    );
+                }
+                row_divider(ui);
+                setting_row(
+                    ui,
+                    lang.t("Обучение по оверлею", "Overlay Tutorial"),
+                    Some(lang.t(
+                        "Интерактивный тур по профилям, редактору HUD и модулям",
+                        "Interactive tour of profiles, HUD editor, and modules",
+                    )),
+                    None,
+                    |ui| {
+                        ui.add_enabled_ui(!updater_busy, |ui| {
+                            if secondary_button(
+                                ui,
+                                lang.t("Запустить обучение", "Start Tutorial"),
+                                Vec2::new(0.0, 26.0),
+                            )
+                            .clicked()
+                            {
+                                launch_tutorial = true;
+                            }
+                        });
+                    },
+                );
+                row_divider(ui);
                 let prof_hk = s.cfg.hotkey("profile_next").map(str::to_owned);
                 setting_row(
                     ui,
@@ -158,6 +364,7 @@ impl DbdSuiteApp {
                             if secondary_button(ui, lang.t("Сбросить профиль", "Reset Profile"), Vec2::new(0.0, 26.0)).clicked() {
                                 s.reset_mode_profile(id);
                                 changed = true;
+                                ui.ctx().request_repaint();
                             }
                         }
                     },
@@ -192,6 +399,7 @@ impl DbdSuiteApp {
                         if resp.clicked() {
                             reload_portrait |= s.apply_mode_profile(id);
                             changed = true;
+                            ui.ctx().request_repaint();
                         }
                     }
                 });
@@ -206,10 +414,25 @@ impl DbdSuiteApp {
                     ui.label(RichText::new(line).size(11.5).color(palette.muted));
                 }
                 row_divider(ui);
+                if setting_toggle_row(
+                    ui,
+                    lang.t("Показывать рекомендации", "Show Recommendations"),
+                    Some(lang.t(
+                        "Подписи «Рекомендуется» у вкладок в меню и ключевых авто-настроек",
+                        "Show 'Recommended' labels on sidebar tabs and key auto-settings",
+                    )),
+                    None,
+                    &mut s.cfg.show_recommendations,
+                ) {
+                    set_show_recommendations(ui.ctx(), s.cfg.show_recommendations);
+                    changed = true;
+                    ui.ctx().request_repaint();
+                }
+                row_divider(ui);
                 setting_row(
                     ui,
                     lang.t("Масштаб HUD в DBD", "DBD HUD Scale"),
-                    Some(lang.t("Укажите значение из настроек игры (70–100%, также работает авто-калибровка)", "Match your in-game HUD scale (70–100%, auto-calibration also supported)")),
+                    Some(lang.t("Как в настройках DBD (70–100%, есть авто-калибровка)", "Match in-game DBD scale (70–100%, auto-calibration on)")),
                     None,
                     |ui| {
                         changed |= clean_slider(ui, &mut s.cfg.hud_scale_pct, 70..=100, "%", 160.0);
@@ -219,7 +442,7 @@ impl DbdSuiteApp {
                 setting_row(
                     ui,
                     lang.t("Масштаб UI в DBD", "DBD UI Scale"),
-                    Some(lang.t("Используется для Auto Bloodweb и таблицы Tab (70–105%)", "Used by Auto Bloodweb and Tab teammate perks (70–105%)")),
+                    Some(lang.t("Для Auto Bloodweb и таблицы Tab (70–105%)", "For Auto Bloodweb and Tab teammate perks (70–105%)")),
                     None,
                     |ui| {
                         changed |= clean_slider(ui, &mut s.cfg.ui_scale_pct, 70..=105, "%", 160.0);
@@ -581,11 +804,76 @@ impl DbdSuiteApp {
                 s.hotkey_editing = self.editing_hotkey.is_some();
             });
         }
+        if let Some(act) = shortcut_action {
+            let was_existing = matches!(
+                self.shared.read_or_recover().desktop_shortcut_status,
+                Some(
+                    crate::desktop_shortcut::ShortcutStatus::UpToDate
+                        | crate::desktop_shortcut::ShortcutStatus::Outdated
+                        | crate::desktop_shortcut::ShortcutStatus::Unrelated
+                )
+            );
+            let sh_sc = self.shared.clone();
+            let ctx_sc = ui.ctx().clone();
+            std::thread::spawn(move || {
+                crate::set_background_thread_priority(true);
+                match act {
+                    ShortcutUiAction::Inspect => {
+                        let status = crate::desktop_shortcut::inspect_desktop_shortcut();
+                        let mut s = sh_sc.write_or_recover();
+                        s.desktop_shortcut_status = Some(status);
+                        s.desktop_shortcut_syncing = false;
+                    }
+                    ShortcutUiAction::CreateOrUpdate => {
+                        match crate::desktop_shortcut::create_or_update_desktop_shortcut() {
+                            Ok(status) => {
+                                let mut s = sh_sc.write_or_recover();
+                                s.desktop_shortcut_status = Some(status);
+                                s.desktop_shortcut_syncing = false;
+                                s.desktop_shortcut_note = Some((
+                                    false,
+                                    if was_existing {
+                                        "Ярлык на рабочем столе обновлён.".into()
+                                    } else {
+                                        "Ярлык создан на рабочем столе.".into()
+                                    },
+                                ));
+                            }
+                            Err(err) => {
+                                let mut s = sh_sc.write_or_recover();
+                                s.desktop_shortcut_syncing = false;
+                                s.desktop_shortcut_note = Some((true, err));
+                            }
+                        }
+                    }
+                    ShortcutUiAction::Remove => {
+                        match crate::desktop_shortcut::remove_desktop_shortcut() {
+                            Ok(status) => {
+                                let mut s = sh_sc.write_or_recover();
+                                s.desktop_shortcut_status = Some(status);
+                                s.desktop_shortcut_syncing = false;
+                                s.desktop_shortcut_note =
+                                    Some((false, "Ярлык удалён с рабочего стола.".into()));
+                            }
+                            Err(err) => {
+                                let mut s = sh_sc.write_or_recover();
+                                s.desktop_shortcut_syncing = false;
+                                s.desktop_shortcut_note = Some((true, err));
+                            }
+                        }
+                    }
+                }
+                ctx_sc.request_repaint();
+            });
+        }
         if reload_portrait {
             reload_portrait_async(&self.shared, self.root.clone());
         }
         if changed {
             self.mark_dirty();
+        }
+        if launch_tutorial {
+            self.start_tutorial_from_settings(ui.ctx());
         }
     }
 }

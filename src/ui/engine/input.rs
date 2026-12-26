@@ -144,26 +144,31 @@ impl EngineState {
 
         // 2. Poll global hotkeys OUTSIDE `shared` lock with deduplicated `GetAsyncKeyState` calls
         //    so hotkey polling never stalls the UI thread or background workers.
-        let (hk_editing, only_when_dbd, any_edit_mode) = {
+        let (hk_editing, tutorial_open, only_when_dbd, any_edit_mode) = {
             let s = self.shared.read_or_recover();
             if self.cached_hotkeys != s.cfg.hotkeys {
                 self.cached_hotkeys.clone_from(&s.cfg.hotkeys);
                 self.hotkeys.sync_bindings(&self.cached_hotkeys);
             }
-            (s.hotkey_editing, s.cfg.only_when_dbd_active, s.any_edit_mode())
+            (
+                s.hotkey_editing,
+                s.tutorial_open,
+                s.cfg.only_when_dbd_active,
+                s.any_edit_mode(),
+            )
         };
         let fired = self.hotkeys.poll_synced();
         let emergency_stop = fired.iter().any(|key| key == "bw_stop");
         let mut any_hotkey_fired = emergency_stop;
         for hk in fired.iter().filter(|key| key.as_str() != "bw_stop") {
-            let always_allowed = matches!(hk.as_str(), "edit" | "bw_start_pause");
-            // `profile_next` defaults to Ctrl+Shift+P (VS Code Command Palette / browser print/private window);
-            // require DBD focus so pressing Ctrl+Shift+P in another app NEVER silently swaps DBD profiles!
-            let require_dbd = hk == "profile_next";
-            if !hk_editing
-                && ((require_dbd && dbd_fg) || (!require_dbd && (always_allowed || !only_when_dbd || dbd_fg)))
-                && !(emergency_stop && hk == "bw_start_pause")
-            {
+            if should_dispatch_hotkey(
+                hk,
+                hk_editing,
+                tutorial_open,
+                only_when_dbd,
+                dbd_fg,
+                emergency_stop,
+            ) {
                 handle_hotkey(hk, &self.shared, &self.bw_catalog, &self.bw_detector, &self.bw_ctrl);
                 any_hotkey_fired = true;
             }

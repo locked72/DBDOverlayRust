@@ -252,28 +252,54 @@ impl DbdSuiteApp {
 
                 row_divider(ui);
 
-                // Row 2: Compact inline toggles (explicit wrap on narrow windows so nested horizontal groups never stretch the card!)
-                let split_toggles = ui.available_width() < 830.0;
+                // Row 2: Compact inline toggles — put the 2 recommended core automation toggles on line 1
+                // and optional/debug toggles on line 2 below ~1120px card width so nothing clips at 860px
+                // or strands a single orphan toggle at ~1280px window widths.
+                let show_rec = s.cfg.show_recommendations;
+                let split_toggles = ui.available_width() < 1120.0;
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         changed |= crate::ui_kit::toggle_switch(ui, &mut s.cfg.bw_use_center_node).changed();
-                        ui.label(RichText::new(lang.t("Авто-покупка через центр", "Center Auto-Buy")).size(12.0).color(palette.text))
-                            .on_hover_text(lang.t(
+                        let tip = if show_rec {
+                            lang.t(
+                                "Рекомендуется: когда приоритетных предметов на паутине больше нет, нажимает встроенную кнопку автозакупки DBD в центре",
+                                "Recommended: clicks DBD's center auto-purchase button once no priority items remain on the web",
+                            )
+                        } else {
+                            lang.t(
                                 "Когда приоритетных предметов на паутине больше нет, нажимает встроенную кнопку автозакупки DBD в центре",
                                 "Clicks DBD's center auto-purchase button once no priority items remain on the web",
-                            ));
+                            )
+                        };
+                        ui.label(RichText::new(lang.t("Авто-покупка через центр", "Center Auto-Buy")).size(12.0).color(palette.text))
+                            .on_hover_text(tip);
+                        if show_rec {
+                            recommended_badge(ui, lang.t("Рекомендуется", "Recommended")).on_hover_text(tip);
+                        }
                     });
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         changed |= crate::ui_kit::toggle_switch(ui, &mut s.cfg.bw_auto_prestige).changed();
+                        let tip = if show_rec {
+                            lang.t(
+                                "Рекомендуется: автоматически зажимает кнопку престижа на 50-м уровне для непрерывной прокачки",
+                                "Recommended: automatically holds the Prestige button at level 50 for uninterrupted AFK leveling",
+                            )
+                        } else {
+                            lang.t(
+                                "Автоматически зажимает кнопку престижа на 50-м уровне для непрерывной прокачки",
+                                "Automatically holds the Prestige button at level 50 for uninterrupted AFK leveling",
+                            )
+                        };
                         ui.label(RichText::new(lang.t("Авто-Престиж (ур. 50)", "Auto-Prestige (Lv 50)")).size(12.0).color(palette.text))
-                            .on_hover_text(lang.t(
-                                "Автоматически зажимает кнопку престижа на 50-м уровне",
-                                "Automatically holds the Prestige button when reaching level 50",
-                            ));
+                            .on_hover_text(tip);
+                        if show_rec {
+                            recommended_badge(ui, lang.t("Рекомендуется", "Recommended")).on_hover_text(tip);
+                        }
                     });
+                    if split_toggles { ui.end_row(); }
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         changed |= crate::ui_kit::toggle_switch(ui, &mut s.cfg.bw_preview_enabled).changed();
@@ -284,7 +310,6 @@ impl DbdSuiteApp {
                             ));
                         if let Some(key) = s.cfg.hotkey("bw_preview") { kbd(ui, key); }
                     });
-                    if split_toggles { ui.end_row(); }
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         changed |= crate::ui_kit::toggle_switch(ui, &mut s.cfg.bw_prefer_any_perk).changed();
@@ -323,6 +348,7 @@ impl DbdSuiteApp {
                 row_divider(ui);
 
                 // Row 3: Level limit + Click hold slider on one compact line
+                let hold_track_w = if ui.available_width() < 620.0 { 110.0 } else { 150.0 };
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(lang.t("Лимит уровней (0 = без лимита):", "Level limit (0 = unlimited):")).size(12.0).color(palette.secondary))
                         .on_hover_text(lang.t(
@@ -333,14 +359,14 @@ impl DbdSuiteApp {
                     if ui.add_sized([54.0, 24.0], dv).changed() {
                         changed = true;
                     }
-                    ui.add_space(18.0);
+                    ui.add_space(10.0);
                     ui.label(RichText::new(lang.t("Удержание клика:", "Click hold:")).size(12.0).color(palette.secondary))
                         .on_hover_text(lang.t(
-                            "Длительность зажатия ЛКМ при покупке узла (меньше = быстрее, увеличьте если игра не успевает засчитать клик)",
-                            "How long LMB is held to buy a node (lower = faster; raise if DBD misses purchases)",
+                            "Длительность зажатия ЛКМ при покупке узла (рекомендуется ~420 мс; увеличьте, если игра не успевает засчитать клик)",
+                            "How long LMB is held to buy a node (recommended: ~420 ms; raise if DBD misses purchases)",
                         ));
                     let mut h = s.cfg.bw_hold_ms as i32;
-                    if clean_slider(ui, &mut h, 180..=750, lang.t(" мс", " ms"), 150.0) {
+                    if clean_slider(ui, &mut h, 180..=750, lang.t(" мс", " ms"), hold_track_w) {
                         s.cfg.bw_hold_ms = h as u64;
                         changed = true;
                     }

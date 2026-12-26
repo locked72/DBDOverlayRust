@@ -96,70 +96,111 @@ impl DbdSuiteApp {
         // join/create form immediately alongside the error banner instead of trapping the user!
         let active = snap.mode != SwfMode::Disconnected && snap.state != SwfConnState::Error;
 
-        // ── Card 1: 1-Click Room Code (dbd-map-overlay style!) ──
+        // ── Card 1: Room Connection (Balanced Status + Nickname Header + Side-by-Side Pods) ──
+        let pod_fill = if palette.glass {
+            Color32::from_rgba_premultiplied(8, 11, 17, 138)
+        } else {
+            Color32::from_rgb(19, 23, 31)
+        };
+        let pod_stroke = Stroke::new(1.0_f32, palette.border);
+
         surface_card(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (dot_col, badge_text) = match snap.state {
-                    SwfConnState::Connected => {
-                        let lbl = match snap.mode {
-                            SwfMode::Cloud => lang.t("Комната активна", "Room Active"),
-                            SwfMode::Relay => lang.t("Комната активна (Свой Relay)", "Room Active (Custom Relay)"),
-                            SwfMode::DirectHost => lang.t("Локальный хост (LAN / VPN)", "Direct Host (LAN / VPN)"),
-                            SwfMode::DirectClient => lang.t("Подключено (LAN / VPN)", "Connected (LAN / VPN)"),
-                            SwfMode::Disconnected => lang.t("Не в комнате", "Not in a room"),
-                        };
-                        (STATUS_OK, lbl)
-                    }
-                    SwfConnState::Connecting => (STATUS_WARN, lang.t("Подключение к комнате…", "Connecting to room…")),
-                    SwfConnState::Reconnecting => (STATUS_WARN, lang.t("Переподключение…", "Reconnecting…")),
-                    SwfConnState::Error => (DANGER_TEXT, lang.t("Ошибка подключения", "Connection Error")),
-                    SwfConnState::Disconnected => (STATUS_IDLE, lang.t("Не в комнате", "Not in a room")),
-                };
-                status_dot(ui, dot_col);
-                ui.label(text_semibold(badge_text, 13.5, palette.text));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if snap.state == SwfConnState::Connected {
-                        let is_local_host = snap.mode == SwfMode::DirectHost
-                            || snap.members.iter().any(|m| m.is_local && m.is_host);
-                        let rtt_txt = match snap.rtt_ms {
-                            Some(0) if is_local_host => "HOST".to_string(),
-                            Some(0) => "<1 ms".to_string(),
-                            Some(ms) => format!("{ms} ms"),
-                            None => "…".to_string(),
-                        };
-                        egui::Frame::new()
-                            .fill(palette.track)
-                            .stroke(Stroke::new(1.0_f32, palette.border))
-                            .corner_radius(CornerRadius::same(R_MICRO))
-                            .inner_margin(egui::Margin::symmetric(7, 2))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!("{}/4 · {}", snap.members.len(), rtt_txt))
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(STATUS_OK),
-                                );
-                            });
-                    }
-                });
-            });
+            let (dot_col, badge_text) = match snap.state {
+                SwfConnState::Connected => {
+                    let lbl = match snap.mode {
+                        SwfMode::Cloud => lang.t("Комната активна", "Room Active"),
+                        SwfMode::Relay => {
+                            lang.t("Комната активна (Свой Relay)", "Room Active (Custom Relay)")
+                        }
+                        SwfMode::DirectHost => {
+                            lang.t("Локальный хост (LAN / VPN)", "Direct Host (LAN / VPN)")
+                        }
+                        SwfMode::DirectClient => {
+                            lang.t("Подключено (LAN / VPN)", "Connected (LAN / VPN)")
+                        }
+                        SwfMode::Disconnected => lang.t("Не в комнате", "Not in a room"),
+                    };
+                    (STATUS_OK, lbl)
+                }
+                SwfConnState::Connecting => {
+                    (STATUS_WARN, lang.t("Подключение к комнате…", "Connecting to room…"))
+                }
+                SwfConnState::Reconnecting => {
+                    (STATUS_WARN, lang.t("Переподключение…", "Reconnecting…"))
+                }
+                SwfConnState::Error => {
+                    (DANGER_TEXT, lang.t("Ошибка подключения", "Connection Error"))
+                }
+                SwfConnState::Disconnected => (STATUS_IDLE, lang.t("Не в комнате", "Not in a room")),
+            };
+
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 30.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    status_dot(ui, dot_col);
+                    ui.label(text_semibold(badge_text, 14.0, palette.text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if snap.state == SwfConnState::Connected {
+                            let is_local_host = snap.mode == SwfMode::DirectHost
+                                || snap.members.iter().any(|m| m.is_local && m.is_host);
+                            let rtt_txt = match snap.rtt_ms {
+                                Some(0) if is_local_host => "HOST".to_string(),
+                                Some(0) => "<1 ms".to_string(),
+                                Some(ms) => format!("{ms} ms"),
+                                None => "…".to_string(),
+                            };
+                            egui::Frame::new()
+                                .fill(palette.track)
+                                .stroke(Stroke::new(1.0_f32, palette.border))
+                                .corner_radius(CornerRadius::same(R_MICRO))
+                                .inner_margin(egui::Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{}/4 · {}", snap.members.len(), rtt_txt))
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(STATUS_OK),
+                                    );
+                                });
+                        } else if !active {
+                            let nick_resp = styled_text_input(
+                                ui,
+                                &mut swf_nick,
+                                "Survivor",
+                                192.0,
+                                30.0,
+                                false,
+                                Some(24),
+                            );
+                            if nick_resp.changed() {
+                                changed_cfg = true;
+                            }
+                            ui.add_space(2.0);
+                            ui.label(text_medium(
+                                lang.t("Ваш ник", "Nickname"),
+                                12.0,
+                                palette.secondary,
+                            ));
+                        }
+                    });
+                },
+            );
 
             if let Some(err) = action_err.as_deref().or(snap.error.as_deref()) {
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 18))
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        Color32::from_rgba_unmultiplied(239, 68, 68, 96),
-                    ))
+                    .fill(crate::ui_kit::DANGER_BG)
+                    .stroke(Stroke::new(1.0_f32, crate::ui_kit::DANGER_BORDER))
                     .corner_radius(CornerRadius::same(R_CONTROL))
-                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .inner_margin(egui::Margin::symmetric(12, 8))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(err).size(11.5).color(DANGER_TEXT));
+                        ui.set_min_width(ui.available_width());
+                        ui.label(RichText::new(err).size(11.8).color(DANGER_TEXT));
                     });
             }
 
-            ui.add_space(10.0);
+            row_divider(ui);
 
             if active {
                 // If primary broker failed over to backup (`H-...`), auto-update clipboard so user
@@ -182,70 +223,125 @@ impl DbdSuiteApp {
                             Color32::from_rgba_unmultiplied(245, 158, 11, 96),
                         ))
                         .corner_radius(CornerRadius::same(R_CONTROL))
-                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .inner_margin(egui::Margin::symmetric(12, 7))
                         .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
                             ui.label(
                                 RichText::new(lang.t(
                                     "Основной сервер недоступен — комната открыта на резервном сервере (обновлённый код скопирован в буфер).",
                                     "Primary server unavailable — room opened on backup server (updated code copied to clipboard).",
                                 ))
-                                .size(11.0)
+                                .size(11.2)
                                 .color(STATUS_WARN),
                             );
                         });
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                 }
 
                 let is_direct = matches!(snap.mode, SwfMode::DirectHost | SwfMode::DirectClient);
-                ui.label(
-                    RichText::new(if is_direct {
-                        lang.t("Приглашение для прямого подключения (VPN / LAN):", "Direct VPN / LAN invite:")
-                    } else {
-                        lang.t(
-                            "Код комнаты — отправьте этот код друзьям (например, в Discord):",
-                            "Room Code — send this short code to your friends:",
-                        )
-                    })
-                    .size(11.5)
-                    .color(palette.secondary),
-                );
-                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(pod_fill)
+                    .stroke(pod_stroke)
+                    .corner_radius(CornerRadius::same(R_CONTAINER))
+                    .inner_margin(egui::Margin::symmetric(14, 11))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(
+                            RichText::new(if is_direct {
+                                lang.t(
+                                    "Приглашение для прямого подключения (VPN / LAN)",
+                                    "Direct VPN / LAN invite",
+                                )
+                            } else {
+                                lang.t(
+                                    "Код комнаты — отправьте этот код друзьям (например, в Discord)",
+                                    "Room Code — send this short code to your friends",
+                                )
+                            })
+                            .size(11.8)
+                            .color(palette.secondary),
+                        );
+                        ui.add_space(8.0);
 
-                ui.horizontal(|ui| {
-                    // Clean prominent code pill (no links!)
-                    egui::Frame::new()
-                        .fill(palette.track)
-                        .stroke(Stroke::new(1.0_f32, palette.accent))
-                        .corner_radius(CornerRadius::same(R_CONTROL))
-                        .inner_margin(egui::Margin::symmetric(14, 5))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(&snap.invite_text)
-                                    .monospace()
-                                    .strong()
-                                    .size(if is_direct { 13.5 } else { 18.0 })
-                                    .color(palette.text),
-                            );
-                        });
-                    ui.add_space(6.0);
-                    let copy_lbl = if copied_recently {
-                        lang.t("Скопировано!", "Copied!")
-                    } else if is_direct {
-                        lang.t("Копировать", "Copy")
-                    } else {
-                        lang.t("Копировать код", "Copy Code")
-                    };
-                    if primary_button(ui, copy_lbl, Vec2::new(128.0, 32.0)).clicked() {
-                        ctx.copy_text(snap.invite_text.clone());
-                        ctx.data_mut(|d| {
-                            d.insert_temp(last_copied_code_id, snap.invite_text.clone());
-                            d.insert_temp(copied_id, Instant::now());
-                        });
-                    }
-                    if danger_button(ui, lang.t("Выйти", "Leave"), Vec2::new(92.0, 32.0)).clicked() {
-                        pending_action = Some(SwfUiAction::Leave);
-                    }
-                });
+                        let row_w = ui.available_width();
+                        let copy_w = if is_direct {
+                            if lang.is_en() { 86.0 } else { 104.0 }
+                        } else if lang.is_en() {
+                            112.0
+                        } else {
+                            132.0
+                        };
+                        let leave_w = if lang.is_en() { 80.0 } else { 86.0 };
+                        let max_pill_inner_w = (row_w - copy_w - leave_w - 48.0).max(110.0);
+                        let direct_font_size = if row_w < 580.0 { 12.2 } else { 13.5 };
+                        let pill_pad_x: i8 = if is_direct && row_w < 580.0 { 10 } else { 14 };
+
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(row_w, 34.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                egui::Frame::new()
+                                    .fill(palette.track)
+                                    .stroke(Stroke::new(1.0_f32, palette.accent))
+                                    .corner_radius(CornerRadius::same(R_CONTROL))
+                                    .inner_margin(egui::Margin::symmetric(pill_pad_x, 0))
+                                    .show(ui, |ui| {
+                                        ui.set_max_width(max_pill_inner_w);
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(0.0, 32.0),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.set_max_width(max_pill_inner_w);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&snap.invite_text)
+                                                            .monospace()
+                                                            .strong()
+                                                            .size(if is_direct {
+                                                                direct_font_size
+                                                            } else {
+                                                                17.5
+                                                            })
+                                                            .color(palette.text),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(&snap.invite_text);
+                                            },
+                                        );
+                                    });
+                                let copy_lbl = if copied_recently {
+                                    lang.t("Скопировано!", "Copied!")
+                                } else if is_direct {
+                                    lang.t("Копировать", "Copy")
+                                } else {
+                                    lang.t("Копировать код", "Copy Code")
+                                };
+                                if primary_button(ui, copy_lbl, Vec2::new(copy_w, 34.0)).clicked() {
+                                    ctx.copy_text(snap.invite_text.clone());
+                                    ctx.data_mut(|d| {
+                                        d.insert_temp(last_copied_code_id, snap.invite_text.clone());
+                                        d.insert_temp(copied_id, Instant::now());
+                                    });
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if danger_button(
+                                            ui,
+                                            lang.t("Выйти", "Leave"),
+                                            Vec2::new(leave_w, 34.0),
+                                        )
+                                        .clicked()
+                                        {
+                                            pending_action = Some(SwfUiAction::Leave);
+                                        }
+                                    },
+                                );
+                            },
+                        );
+                    });
 
                 if !last_event_note.is_empty() || snap.tx_count > 0 || snap.rx_count > 0 {
                     ui.add_space(8.0);
@@ -272,74 +368,136 @@ impl DbdSuiteApp {
                     });
                 }
             } else {
-                // Disconnected state: super clean 1-click Create Room + Join by Code!
-                ui.horizontal(|ui| {
-                    ui.label(text_medium(lang.t("Ваш ник:", "Your nickname:"), 12.5, palette.text));
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut swf_nick)
-                                .desired_width(210.0)
-                                .char_limit(24)
-                                .hint_text("Survivor"),
-                        )
-                        .changed()
-                    {
-                        changed_cfg = true;
-                    }
-                    ui.add_space(8.0);
-                    if primary_button(
-                        ui,
-                        lang.t("Создать комнату", "Create Room"),
-                        Vec2::new(165.0, 30.0),
-                    )
-                    .clicked()
-                    {
-                        pending_action = Some(SwfUiAction::CreateRoom);
-                    }
-                });
+                // Disconnected state: two balanced equal-height action pods (Create Room | Join by Code)
+                // Account for 1px Frame stroke on each side (+2px per pod) so pods align flush with the header input.
+                let avail_w = ui.available_width().max(480.0);
+                let gap = 12.0;
+                let left_w = ((avail_w - gap) * 0.43).floor().clamp(210.0, 420.0);
+                let right_w = (avail_w - gap - left_w).max(240.0);
+                let pod_margin = egui::Margin::symmetric(14, 12);
+                let left_inner_w = (left_w - 30.0).max(160.0);
+                let right_inner_w = (right_w - 30.0).max(200.0);
+                let join_w = if lang.is_en() { 84.0 } else { 116.0 };
+                let field_w = (right_inner_w - join_w - 8.0).max(108.0);
+                let has_code = !swf_last_invite.trim().is_empty();
 
-                ui.add_space(10.0);
-                row_divider(ui);
-                ui.add_space(10.0);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
 
-                ui.label(text_medium(
-                    lang.t("Подключиться к другу по коду комнаты", "Join a Friend by Room Code"),
-                    12.5,
-                    palette.text,
-                ));
-                ui.add_space(5.0);
-                ui.horizontal(|ui| {
-                    let field_w = (ui.available_width() - 135.0).max(180.0);
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut swf_last_invite)
-                            .desired_width(field_w)
-                            .font(egui::FontId::monospace(14.0))
-                            .hint_text(lang.t(
-                                "Введите 6-значный код (например, K7M9P2)",
-                                "Enter 6-char room code (e.g. K7M9P2)",
-                            )),
-                    );
-                    if resp.changed() {
-                        changed_cfg = true;
-                    }
-                    let enter_pressed =
-                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if primary_button(ui, lang.t("Подключиться", "Join"), Vec2::new(122.0, 28.0))
-                        .clicked()
-                        || enter_pressed
-                    {
-                        pending_action = Some(SwfUiAction::JoinAuto);
-                    }
+                    egui::Frame::new()
+                        .fill(pod_fill)
+                        .stroke(pod_stroke)
+                        .corner_radius(CornerRadius::same(R_CONTAINER))
+                        .inner_margin(pod_margin)
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(left_inner_w);
+                                ui.set_max_width(left_inner_w);
+                                ui.label(text_semibold(
+                                    lang.t("Новая комната", "New Room"),
+                                    13.0,
+                                    palette.text,
+                                ));
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new(lang.t(
+                                        "Код скопируется в буфер сразу",
+                                        "Code copies to clipboard right away",
+                                    ))
+                                    .size(11.5)
+                                    .color(palette.muted),
+                                );
+                                ui.add_space(10.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(left_inner_w, 32.0),
+                                    egui::Layout::centered_and_justified(
+                                        egui::Direction::LeftToRight,
+                                    ),
+                                    |ui| {
+                                        if primary_button(
+                                            ui,
+                                            lang.t("Создать комнату", "Create Room"),
+                                            Vec2::new(left_inner_w, 32.0),
+                                        )
+                                        .clicked()
+                                        {
+                                            pending_action = Some(SwfUiAction::CreateRoom);
+                                        }
+                                    },
+                                );
+                            });
+                        });
+
+                    egui::Frame::new()
+                        .fill(pod_fill)
+                        .stroke(pod_stroke)
+                        .corner_radius(CornerRadius::same(R_CONTAINER))
+                        .inner_margin(pod_margin)
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(right_inner_w);
+                                ui.set_max_width(right_inner_w);
+                                ui.label(text_semibold(
+                                    lang.t("Подключиться к другу", "Join a Friend"),
+                                    13.0,
+                                    palette.text,
+                                ));
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new(lang.t(
+                                        "Введите 6-значный код комнаты",
+                                        "Enter the 6-char room code",
+                                    ))
+                                    .size(11.5)
+                                    .color(palette.muted),
+                                );
+                                ui.add_space(10.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let resp = styled_text_input(
+                                        ui,
+                                        &mut swf_last_invite,
+                                        lang.t("Например, K7M9P2", "e.g. K7M9P2"),
+                                        field_w,
+                                        32.0,
+                                        true,
+                                        None,
+                                    );
+                                    if resp.changed() {
+                                        changed_cfg = true;
+                                    }
+                                    let enter_pressed = resp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    let join_clicked = if has_code {
+                                        primary_button(
+                                            ui,
+                                            lang.t("Подключиться", "Join"),
+                                            Vec2::new(join_w, 32.0),
+                                        )
+                                        .clicked()
+                                    } else {
+                                        secondary_button(
+                                            ui,
+                                            lang.t("Подключиться", "Join"),
+                                            Vec2::new(join_w, 32.0),
+                                        )
+                                        .clicked()
+                                    };
+                                    if join_clicked || enter_pressed {
+                                        pending_action = Some(SwfUiAction::JoinAuto);
+                                    }
+                                });
+                            });
+                        });
                 });
             }
         });
 
         // ── Card 2: Live Party Roster (when connected) ──
         if snap.state == SwfConnState::Connected {
-            ui.add_space(12.0);
+            ui.add_space(14.0);
+            section_label(ui, lang.t("УЧАСТНИКИ ПАТИ", "PARTY MEMBERS"));
             surface_card(ui, |ui| {
-                section_label(ui, lang.t("УЧАСТНИКИ ПАТИ", "PARTY MEMBERS"));
-                ui.add_space(6.0);
                 let now = Instant::now();
                 for (i, m) in snap.members.iter().enumerate() {
                     if i > 0 {
@@ -399,13 +557,12 @@ impl DbdSuiteApp {
         }
 
         // ── Card 3: Sync Subsystems & Performance (Economy Mode) ──
-        ui.add_space(12.0);
+        ui.add_space(14.0);
+        section_label(
+            ui,
+            lang.t("СИНХРОНИЗАЦИЯ И ПРОИЗВОДИТЕЛЬНОСТЬ", "SYNC & PERFORMANCE"),
+        );
         surface_card(ui, |ui| {
-            section_label(
-                ui,
-                lang.t("СИНХРОНИЗАЦИЯ И ПРОИЗВОДИТЕЛЬНОСТЬ", "SYNC & PERFORMANCE"),
-            );
-            ui.add_space(6.0);
 
             if setting_toggle_row(
                 ui,
@@ -466,8 +623,8 @@ impl DbdSuiteApp {
                     "Guest Economy Mode (0% Map & Hex OCR)",
                 ),
                 Some(lang.t(
-                    "Пока в пати есть другой игрок со сканером, ваш ПК отключает локальный OCR интро карты и полосы порч — экономит CPU/GPU",
-                    "While another party member has scanning enabled, skips local Map Intro OCR & Hex strip capture — saves CPU/GPU",
+                    "Пропускает локальный OCR карты и порч, пока сканирует тиммейт — экономит CPU/GPU",
+                    "Skips local Map & Hex OCR while another teammate scans — saves CPU/GPU",
                 )),
                 None,
                 &mut swf_economy_mode,
@@ -501,10 +658,9 @@ impl DbdSuiteApp {
         });
 
         // ── Card 4: Party Mini-Overlay Settings ──
-        ui.add_space(12.0);
+        ui.add_space(14.0);
+        section_label(ui, lang.t("МИНИ-ОВЕРЛЕЙ ПАТИ", "PARTY MINI-OVERLAY"));
         surface_card(ui, |ui| {
-            section_label(ui, lang.t("МИНИ-ОВЕРЛЕЙ ПАТИ", "PARTY MINI-OVERLAY"));
-            ui.add_space(6.0);
             if setting_toggle_row(
                 ui,
                 lang.t(
@@ -512,8 +668,8 @@ impl DbdSuiteApp {
                     "Show Party mini-overlay over game",
                 ),
                 Some(lang.t(
-                    "Компактная плашка с активными погонями тиммейтов (перетаскивается в режиме «Перемещение»)",
-                    "Compact live teammate chase pill (draggable in Move Mode / HUD Layout)",
+                    "Компактная плашка с активными погонями тиммейтов (перетаскивается в «Позиции» и «Редактор HUD»)",
+                    "Compact live teammate chase pill (draggable in Move HUD / HUD Editor)",
                 )),
                 None,
                 &mut swf_party_enabled,
@@ -522,9 +678,10 @@ impl DbdSuiteApp {
                 changed_cfg = true;
             }
             row_divider(ui);
-            if setting_toggle_row(
+            if setting_toggle_row_recommended(
                 ui,
                 lang.t("Показывать только во время погони", "Show only during active chase"),
+                lang.t("Рекомендуется", "Recommended"),
                 Some(lang.t(
                     "Скрывает плашку, когда никто из пати не в погоне — ноль лишнего на экране",
                     "Hides the pill when nobody is in chase — zero screen clutter",
@@ -536,24 +693,26 @@ impl DbdSuiteApp {
                 changed_cfg = true;
             }
             row_divider(ui);
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(text_medium(lang.t("Масштаб:", "Scale:"), 12.0, palette.secondary));
-                if clean_slider(ui, &mut swf_party_scale, 70..=160, "%", 130.0) {
+            setting_row(ui, lang.t("Масштаб", "Scale"), None, None, |ui| {
+                if clean_slider(ui, &mut swf_party_scale, 70..=160, "%", 160.0) {
                     overlays_dirty = true;
                     changed_cfg = true;
                 }
-                ui.add_space(14.0);
-                ui.label(text_medium(
-                    lang.t("Прозрачность:", "Opacity:"),
-                    12.0,
-                    palette.secondary,
-                ));
-                if clean_slider(ui, &mut swf_party_opacity, 35..=100, "%", 130.0) {
+            });
+            row_divider(ui);
+            setting_row(ui, lang.t("Прозрачность", "Opacity"), None, None, |ui| {
+                if clean_slider(ui, &mut swf_party_opacity, 35..=100, "%", 160.0) {
                     overlays_dirty = true;
                     changed_cfg = true;
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            });
+            row_divider(ui);
+            setting_row(
+                ui,
+                lang.t("Позиция мини-оверлея", "Mini-Overlay Position"),
+                None,
+                None,
+                |ui| {
                     if secondary_button(
                         ui,
                         lang.t("Сбросить позицию", "Reset Pos"),
@@ -565,34 +724,44 @@ impl DbdSuiteApp {
                         overlays_dirty = true;
                         changed_cfg = true;
                     }
-                });
-            });
+                },
+            );
         });
 
         // ── Card 5: Optional Advanced Settings (Custom Relay / Direct LAN Host) ──
-        ui.add_space(12.0);
+        ui.add_space(14.0);
         surface_card(ui, |ui| {
-            ui.horizontal(|ui| {
-                section_label(
-                    ui,
-                    lang.t(
-                        "ДОПОЛНИТЕЛЬНО (СВОЙ RELAY ИЛИ ПРЯМОЙ ХОСТ)",
-                        "ADVANCED (CUSTOM RELAY OR DIRECT HOST)",
-                    ),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let toggle_lbl = if show_advanced {
-                        lang.t("Свернуть", "Hide")
-                    } else {
-                        lang.t("Развернуть", "Expand")
-                    };
-                    if secondary_button(ui, toggle_lbl, Vec2::new(0.0, 24.0)).clicked() {
-                        show_advanced = !show_advanced;
-                    }
-                });
-            });
+            let adv_cap_col = if palette.glass {
+                Color32::from_rgb(196, 212, 236)
+            } else {
+                Color32::from_rgb(176, 196, 224)
+            };
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 24.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(text_medium(
+                        lang.t(
+                            "ДОПОЛНИТЕЛЬНО (СВОЙ RELAY ИЛИ ПРЯМОЙ ХОСТ)",
+                            "ADVANCED (CUSTOM RELAY OR DIRECT HOST)",
+                        ),
+                        11.4,
+                        adv_cap_col,
+                    ));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let toggle_lbl = if show_advanced {
+                            lang.t("Свернуть", "Hide")
+                        } else {
+                            lang.t("Развернуть", "Expand")
+                        };
+                        if secondary_button(ui, toggle_lbl, Vec2::new(0.0, 24.0)).clicked() {
+                            show_advanced = !show_advanced;
+                        }
+                    });
+                },
+            );
             if show_advanced {
-                ui.add_space(8.0);
+                row_divider(ui);
                 ui.label(
                     RichText::new(lang.t(
                         "По умолчанию комнаты работают автоматически через встроенный зашифрованный облачный канал (E2EE) по 6-значному коду — ничего настраивать не нужно.",
@@ -601,26 +770,32 @@ impl DbdSuiteApp {
                     .size(11.0)
                     .color(palette.muted),
                 );
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(text_medium(
-                        lang.t("Свой Relay URL (опционально):", "Custom Relay URL (optional):"),
-                        12.0,
-                        palette.secondary,
-                    ));
-                    let field_w = (ui.available_width() - 20.0).max(160.0);
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut swf_relay_url)
-                                .desired_width(field_w)
-                                .font(egui::FontId::monospace(12.0))
-                                .hint_text("wss://dbd-swf-relay.your-name.workers.dev"),
+                ui.add_space(8.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 30.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(text_medium(
+                            lang.t("Свой Relay URL (опционально):", "Custom Relay URL (optional):"),
+                            12.0,
+                            palette.secondary,
+                        ));
+                        let field_w = ui.available_width().max(160.0);
+                        if styled_text_input(
+                            ui,
+                            &mut swf_relay_url,
+                            "wss://dbd-swf-relay.your-name.workers.dev",
+                            field_w,
+                            30.0,
+                            true,
+                            None,
                         )
                         .changed()
-                    {
-                        changed_cfg = true;
-                    }
-                });
+                        {
+                            changed_cfg = true;
+                        }
+                    },
+                );
                 ui.add_space(8.0);
                 let mut local_ips: Vec<LocalIpCandidate> = ctx
                     .data(|d| d.get_temp::<Vec<LocalIpCandidate>>(ips_id))

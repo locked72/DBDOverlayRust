@@ -33,7 +33,7 @@ impl DbdSuiteApp {
                 changed |= setting_toggle_row(
                     ui,
                     lang.t("Прижать к правому краю", "Anchor to Right Edge"),
-                    None,
+                    Some(lang.t("Автоматически удерживает карточку у правого края при любом разрешении", "Automatically keeps the card anchored to the right edge at any resolution")),
                     None,
                     &mut s.cfg.streak_anchor_right,
                 );

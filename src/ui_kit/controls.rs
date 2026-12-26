@@ -90,6 +90,54 @@ pub(super) fn glass_switch_colors(enabled: bool, hover: bool, pressed: bool, t: 
     (lerp_color(rgb(off), rgb(on), t), lerp_color(rgb(edge_off), rgb(edge_on), t), rgb(knob))
 }
 
+fn setting_row_inner(
+    ui: &mut Ui,
+    label: &str,
+    recommended: Option<&str>,
+    hint: Option<&str>,
+    hotkey: Option<&str>,
+    right_reserve: f32,
+    add_right: impl FnOnce(&mut Ui),
+) {
+    let palette = ui_palette(ui);
+    let avail_w = ui.available_width();
+    // Remember measured right-control width per row so hints & long titles wrap cleanly before any custom control.
+    let row_id = ui.id().with(("setting_row_rw", label, hint.unwrap_or("")));
+    let cached_rw: f32 = ui.ctx().data(|d| d.get_temp(row_id)).unwrap_or(0.0);
+    let effective_reserve = right_reserve.max(if cached_rw > 0.5 { cached_rw + 16.0 } else { 0.0 });
+    let mut measured_rw = 0.0_f32;
+    ui.horizontal(|ui| {
+        ui.set_min_height(28.0);
+        ui.vertical(|ui| {
+            if effective_reserve > 0.0 {
+                ui.set_max_width((avail_w - effective_reserve).max(120.0));
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(text_medium(label, 13.5, palette.text));
+                if let Some(badge) = recommended.filter(|_| show_recommendations(ui.ctx())) {
+                    recommended_badge(ui, badge);
+                }
+                if let Some(hk) = hotkey {
+                    kbd(ui, hk);
+                }
+            });
+            if let Some(h) = hint {
+                ui.add(egui::Label::new(RichText::new(h).size(12.0).color(palette.muted)).wrap());
+            }
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let start_right = ui.cursor().right();
+            add_right(ui);
+            measured_rw = (start_right - ui.min_rect().left()).max(0.0);
+        });
+    });
+    if (measured_rw - cached_rw).abs() > 1.0 {
+        ui.ctx().data_mut(|d| d.insert_temp(row_id, measured_rw));
+        ui.ctx().request_repaint();
+    }
+}
+
 /// Clean two-column setting row: label + optional hotkey badge + optional hint on left, custom control on right
 pub fn setting_row(
     ui: &mut Ui,
@@ -98,24 +146,19 @@ pub fn setting_row(
     hotkey: Option<&str>,
     add_right: impl FnOnce(&mut Ui),
 ) {
-    let palette = ui_palette(ui);
-    ui.horizontal(|ui| {
-        ui.set_min_height(28.0);
-        ui.vertical(|ui| {
-            ui.horizontal(|ui| {
-                ui.label(text_medium(label, 13.5, palette.text));
-                if let Some(hk) = hotkey {
-                    kbd(ui, hk);
-                }
-            });
-            if let Some(h) = hint {
-                ui.label(RichText::new(h).size(12.0).color(palette.muted));
-            }
-        });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            add_right(ui);
-        });
-    });
+    setting_row_inner(ui, label, None, hint, hotkey, 0.0, add_right);
+}
+
+/// Setting row annotated with a compact recommended-value badge right beside the label.
+pub fn setting_row_recommended(
+    ui: &mut Ui,
+    label: &str,
+    recommended: &str,
+    hint: Option<&str>,
+    hotkey: Option<&str>,
+    add_right: impl FnOnce(&mut Ui),
+) {
+    setting_row_inner(ui, label, Some(recommended), hint, hotkey, 0.0, add_right);
 }
 
 /// Setting row with right-aligned smooth toggle switch
@@ -127,7 +170,26 @@ pub fn setting_toggle_row(
     val: &mut bool,
 ) -> bool {
     let mut changed = false;
-    setting_row(ui, label, hint, hotkey, |ui| {
+    // Reserve space for the 38px right-aligned toggle switch so long hints wrap cleanly before it.
+    setting_row_inner(ui, label, None, hint, hotkey, 54.0, |ui| {
+        if toggle_switch(ui, val).changed() {
+            changed = true;
+        }
+    });
+    changed
+}
+
+/// Toggle setting row annotated with a compact recommended badge right beside the label.
+pub fn setting_toggle_row_recommended(
+    ui: &mut Ui,
+    label: &str,
+    recommended: &str,
+    hint: Option<&str>,
+    hotkey: Option<&str>,
+    val: &mut bool,
+) -> bool {
+    let mut changed = false;
+    setting_row_inner(ui, label, Some(recommended), hint, hotkey, 54.0, |ui| {
         if toggle_switch(ui, val).changed() {
             changed = true;
         }

@@ -231,7 +231,7 @@ fn resolve_saved_window_geometry_for_monitor(
     if let Some((work, target_dpi)) = target_work {
         let t_scale = target_dpi.clamp(0.5, 4.0);
         let max_w = ((work.right - work.left) as f32 / t_scale - 16.0).max(860.0);
-        let max_h = ((work.bottom - work.top) as f32 / t_scale - 40.0).max(580.0);
+        let max_h = ((work.bottom - work.top) as f32 / t_scale - 44.0).max(580.0);
         w = w.clamp(860.0, max_w);
         h = h.clamp(580.0, max_h);
     }
@@ -246,9 +246,14 @@ fn resolve_saved_window_geometry_for_monitor(
     vb.position = if let Some(s) = valid.filter(|_| on_active_monitor) {
         let (mut px, mut py) = s.effective_phys_origin();
         let target_dpi = if let Some((work, tdpi)) = target_work {
-            px = px.clamp(work.left - 8, (work.right - 160).max(work.left));
-            py = py.clamp(work.top - 4, (work.bottom - 48).max(work.top));
-            tdpi.clamp(0.5, 4.0)
+            let t_scale = tdpi.clamp(0.5, 4.0);
+            let outer_w_phys = ((w + 16.0) * t_scale).ceil() as i32;
+            let outer_h_phys = ((h + 44.0) * t_scale).ceil() as i32;
+            let max_px = (work.right - outer_w_phys).max(work.left);
+            let max_py = (work.bottom - outer_h_phys).max(work.top);
+            px = px.clamp(work.left, max_px);
+            py = py.clamp(work.top, max_py);
+            t_scale
         } else {
             primary_scale
         };
@@ -705,6 +710,96 @@ unsafe fn ensure_menu_subclass(hwnd: HWND) {
     }
 }
 
+/// Computes an adjusted outer `(x, y, w, h)` so the window's visible DWM frame stays inside
+/// the monitor work area (never overlapping the Windows taskbar on startup/restore).
+fn clamp_outer_rect_to_work_area(
+    outer: RECT,
+    visible: RECT,
+    work: RECT,
+) -> Option<(i32, i32, i32, i32)> {
+    let outer_w = outer.right - outer.left;
+    let outer_h = outer.bottom - outer.top;
+    let work_w = work.right - work.left;
+    let work_h = work.bottom - work.top;
+    if outer_w <= 0 || outer_h <= 0 || work_w <= 0 || work_h <= 0 {
+        return None;
+    }
+    let pad_l = (visible.left - outer.left).clamp(0, 32);
+    let pad_t = (visible.top - outer.top).clamp(0, 32);
+    let pad_r = (outer.right - visible.right).clamp(0, 32);
+    let pad_b = (outer.bottom - visible.bottom).clamp(0, 32);
+
+    let vis_w = (outer_w - pad_l - pad_r).max(1);
+    let vis_h = (outer_h - pad_t - pad_b).max(1);
+    let new_vis_w = vis_w.min(work_w);
+    let new_vis_h = vis_h.min(work_h);
+
+    let mut new_vis_l = visible.left;
+    let mut new_vis_t = visible.top;
+    if new_vis_l + new_vis_w > work.right {
+        new_vis_l = work.right - new_vis_w;
+    }
+    if new_vis_l < work.left {
+        new_vis_l = work.left;
+    }
+    if new_vis_t + new_vis_h > work.bottom {
+        new_vis_t = work.bottom - new_vis_h;
+    }
+    if new_vis_t < work.top {
+        new_vis_t = work.top;
+    }
+
+    let new_x = new_vis_l - pad_l;
+    let new_y = new_vis_t - pad_t;
+    let new_w = new_vis_w + pad_l + pad_r;
+    let new_h = new_vis_h + pad_t + pad_b;
+    ((new_x, new_y, new_w, new_h) != (outer.left, outer.top, outer_w, outer_h))
+        .then_some((new_x, new_y, new_w, new_h))
+}
+
+unsafe fn clamp_menu_window_to_work_area(hwnd: HWND) {
+    if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        return;
+    }
+    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if mon.is_invalid() || !GetMonitorInfoW(mon, &mut mi).as_bool() {
+        return;
+    }
+    let mut outer = RECT::default();
+    if GetWindowRect(hwnd, &mut outer).is_err() {
+        return;
+    }
+    let mut visible = RECT::default();
+    let visible = if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        (&mut visible as *mut RECT).cast(),
+        std::mem::size_of::<RECT>() as u32,
+    )
+    .is_ok()
+        && visible.right > visible.left
+        && visible.bottom > visible.top
+    {
+        visible
+    } else {
+        outer
+    };
+    if let Some((nx, ny, nw, nh)) = clamp_outer_rect_to_work_area(outer, visible, mi.rcWork) {
+        let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        if nw == outer.right - outer.left && nh == outer.bottom - outer.top {
+            flags |= SWP_NOSIZE;
+        }
+        let _ = SetWindowPos(hwnd, None, nx, ny, nw, nh, flags);
+        if let Ok(mut cache) = MENU_RECT_CACHE.lock() {
+            *cache = None;
+        }
+    }
+}
+
 pub fn menu_window(hwnd: isize) {
     if MENU_HWND.swap(hwnd, Ordering::AcqRel) != hwnd {
         MENU_AFFINITY.store(-1, Ordering::Relaxed);
@@ -729,6 +824,7 @@ pub fn menu_window(hwnd: isize) {
                     );
                 }
             }
+            clamp_menu_window_to_work_area(hwnd_win);
         }
     }
 }
@@ -1508,7 +1604,8 @@ mod tests {
         assert_eq!(clean_default.maximized, Some(false));
 
         // DPI increase (100% -> 150% on 1920x1080 work area 1920x1032) + oversized 1600x950 window:
-        // must convert physical (1350, 750) using live 1.5x scale (never off-screen!) and clamp size!
+        // must clamp size AND pull position back inside the work area so it never hangs off-screen
+        // or over the taskbar!
         let big_100 = WindowPlacementState {
             x: 1350.0,
             y: 750.0,
@@ -1528,9 +1625,27 @@ mod tests {
             true,
         );
         assert_eq!(pending_same_dpi, None);
-        assert_eq!(vb_hi_dpi.position, Some(egui::pos2(900.0, 500.0)));
+        assert_eq!(vb_hi_dpi.position, Some(egui::pos2(0.0, 0.0)));
         let sz_hi = vb_hi_dpi.inner_size.unwrap();
-        assert!(sz_hi.x <= 1264.1 && sz_hi.y <= 648.1, "oversized window must clamp to 150% work area: {sz_hi:?}");
+        assert!(sz_hi.x <= 1264.1 && sz_hi.y <= 644.1, "oversized window must clamp to 150% work area: {sz_hi:?}");
+
+        // Exact Win32 post-create clamp: visible bottom 1166px > work.bottom 1140px shifts up by 26px
+        // while preserving invisible 7px Win11 side/bottom shadow borders.
+        let clamped = clamp_outer_rect_to_work_area(
+            RECT { left: 195, top: 112, right: 1703, bottom: 1173 },
+            RECT { left: 202, top: 112, right: 1696, bottom: 1166 },
+            RECT { left: 0, top: 0, right: 1920, bottom: 1140 },
+        );
+        assert_eq!(clamped, Some((195, 86, 1508, 1061)));
+        // Already inside work area -> no-op (None).
+        assert_eq!(
+            clamp_outer_rect_to_work_area(
+                RECT { left: 195, top: 60, right: 1703, bottom: 1121 },
+                RECT { left: 202, top: 60, right: 1696, bottom: 1114 },
+                RECT { left: 0, top: 0, right: 1920, bottom: 1140 },
+            ),
+            None
+        );
 
         // Mixed-DPI dual monitors: Primary 100% [0..1920], Secondary 150% [1920..4480].
         // Saved physical (2100, 150) must target Secondary via primary_dpi AND queue exact SetWindowPos!
@@ -1546,7 +1661,7 @@ mod tests {
         };
         let work_sec = RECT { left: 1920, top: 0, right: 4480, bottom: 1392 };
         let (vb_mixed, pending_mixed) = resolve_saved_window_geometry_for_monitor(
-            poisoned,
+            poisoned.clone(),
             Some(sec_150),
             Some((work_sec, 1.5)),
             1.0,
@@ -1555,6 +1670,37 @@ mod tests {
         assert_eq!(vb_mixed.position, Some(egui::pos2(2100.0, 150.0)));
         assert_eq!(pending_mixed, Some((2100, 150)));
         assert_eq!(vb_mixed.inner_size, Some(egui::vec2(1120.0, 740.0)));
+
+        // Repro: 1920x1200 @ 125% DPI (work area 1920x1140, 60px bottom taskbar) with saved
+        // y=112px + height=812 logical (1015px inner + ~50px Win11 frame = 1065px outer -> bottom 1177px).
+        // Must shift `y` up so the restored window never overlaps the Windows taskbar!
+        let taskbar_repro = WindowPlacementState {
+            x: 161.6,
+            y: 89.6,
+            width: 1195.2,
+            height: 812.0,
+            maximized: false,
+            dpi_scale: 1.25,
+            phys_x: Some(202),
+            phys_y: Some(112),
+        };
+        let work_1200 = RECT { left: 0, top: 0, right: 1920, bottom: 1140 };
+        let (vb_tb, _) = resolve_saved_window_geometry_for_monitor(
+            poisoned,
+            Some(taskbar_repro),
+            Some((work_1200, 1.25)),
+            1.25,
+            true,
+        );
+        let pos_tb = vb_tb.position.unwrap();
+        let sz_tb = vb_tb.inner_size.unwrap();
+        let bottom_phys = ((pos_tb.y + sz_tb.y + 42.0) * 1.25).round() as i32;
+        assert!(
+            bottom_phys <= work_1200.bottom,
+            "restored window bottom ({bottom_phys}px) must stay strictly above taskbar ({}px), pos={pos_tb:?}, size={sz_tb:?}",
+            work_1200.bottom
+        );
+        assert!(pos_tb.y >= 0.0, "clamped window top must stay >= work.top: {pos_tb:?}");
     }
 
     #[test]

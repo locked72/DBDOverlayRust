@@ -57,7 +57,7 @@
 | **Decisive Strike (60s)** | Post-unhook countdown in radial perk diamond or pill style. Automatically stops when DS triggers, survivor is dropped/saved, and locks out the second hook once spent. |
 | **Winstreak & Crosshair** | Portrait streak cards (Classic & Competitive portrait packs, PB/WR, session W/L%) plus a pixel-exact centered crosshair (6 shapes, outline, center dot, unmultiplied RGBA color). |
 | **AutoBloodWeb** | Visual scanner for 1,073 Killer & Survivor items/addons/offerings, drag-and-drop priority queue, weighted Dijkstra routing, center auto-buy, level-50 Auto-Prestige, level limit, scanner preview, and `F9` / mouse-move emergency stop. |
-| **1-Click Mode Profiles & Layout Studio** | Instant presets (**Pub Surv / Pub Killer / 1v1 / Stream**) with independent per-profile settings, free HUD drag-and-drop Layout Studio (`Ctrl+Shift+E`), OBS capture exclusion (`WDA_EXCLUDEFROMCAPTURE`), and full **RU / EN** UI. |
+| **1-Click Mode Profiles & Layout Studio** | Instant presets (**Pub Surv / Pub Killer / 1v1**) with independent per-profile settings, free HUD drag-and-drop Layout Studio (`Ctrl+Shift+E`), OBS capture exclusion (`WDA_EXCLUDEFROMCAPTURE`), and full **RU / EN** UI. |
 | **Performance & Reliability** | **0% CPU** when idle or behind DBD (event-driven UI + kernel sleep), hardware DXGI Desktop Duplication with GDI fallback, automatic Alt-Tab recovery, and streaming SHA-256 auto-updater with rollback. |
 
 > Pablo and the 1v1 timer share the top chase timer slot; enabling one automatically pauses/disables the other.

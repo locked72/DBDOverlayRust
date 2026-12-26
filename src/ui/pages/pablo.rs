@@ -92,9 +92,10 @@ impl DbdSuiteApp {
                     changed = true;
                 }
                 row_divider(ui);
-                if setting_toggle_row(
+                if setting_toggle_row_recommended(
                     ui,
                     lang.t("Авто-старт и авто-стоп при твоей погоне", "Auto-start & auto-stop on your chase"),
+                    lang.t("Рекомендуется", "Recommended"),
                     Some(lang.t("Для лучшей точности укажи масштаб HUD из игры в «Настройках»", "Set your in-game HUD scale in Settings for best accuracy")),
                     None,
                     &mut s.cfg.pablo_auto_timer,
@@ -115,9 +116,10 @@ impl DbdSuiteApp {
                     changed |= clean_slider(ui, &mut s.cfg.chase_timer.opacity, 35..=100, "%", 160.0);
                 });
                 row_divider(ui);
-                if setting_toggle_row(
+                if setting_toggle_row_recommended(
                     ui,
                     lang.t("Показывать раскрытые порчи", "Show Revealed Hexes"),
+                    lang.t("Рекомендуется", "Recommended"),
                     Some(lang.t("Запоминает названия из уведомлений на всех языках и скрывает список после снятия проклятия", "Tracks revealed Hex names across all DBD languages and hides when Cursed disappears")),
                     None,
                     &mut s.cfg.pablo_hex_tracker,

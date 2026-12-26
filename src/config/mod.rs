@@ -60,6 +60,7 @@ pub struct Config {
     pub use_square_font: bool,
     pub ui_theme: UiTheme,
     pub ui_lang: UiLang,
+    pub show_recommendations: bool,
     pub optical_streak: bool,
     pub optical_blur_pct: i32,         // 0..100 (default 78)
     pub optical_ior_x100: i32,         // 100..200 (default 152 => 1.52)
@@ -178,6 +179,9 @@ pub struct Config {
     // Startup update prompt suppression (skips prompt only for this exact version; newer releases reappear)
     pub dismissed_update_version: String,
 
+    // First-run onboarding tutorial prompt state (persists permanently across restarts & updates)
+    pub tutorial_prompt_seen: bool,
+
     // One-click mode profiles (auto-saves per-mode overlay states & positions)
     pub active_profile: Option<ModeProfileId>,
     pub mode_profiles: HashMap<ModeProfileId, ModeProfileSnapshot>,
@@ -205,6 +209,7 @@ impl Default for Config {
             use_square_font: false,
             ui_theme: UiTheme::Graphite,
             ui_lang: UiLang::Ru,
+            show_recommendations: true,
             optical_streak: false,
             optical_blur_pct: 78,
             optical_ior_x100: 154,
@@ -318,6 +323,7 @@ impl Default for Config {
             swf_party_only_in_chase: true,
 
             dismissed_update_version: String::new(),
+            tutorial_prompt_seen: false,
 
             active_profile: None,
             mode_profiles: HashMap::new(),
@@ -330,7 +336,7 @@ impl Default for Config {
 }
 
 pub const HOTKEY_LIST: &[(&str, &str, &str)] = &[
-    ("edit", "Режим перемещения оверлеев (Unlock / Lock)", "Ctrl+Shift+E"),
+    ("edit", "Позиции оверлеев (вкл / выкл)", "Ctrl+Shift+E"),
     ("profile_next", "Профили: Следующий режим", "Ctrl+Shift+P"),
     ("bw_start_pause", "Auto Bloodweb: Старт / Пауза", "F8"),
     ("bw_stop", "Auto Bloodweb: Экстренный СТОП", "F9"),
@@ -434,6 +440,14 @@ impl Config {
                     obj.insert("pablo_auto_timer".to_string(), v);
                 }
             }
+            // Existing pre-tutorial settings files (or files with a corrupt non-boolean value)
+            // migrate/recover to `true` so existing users are never re-prompted after an update.
+            if !obj
+                .get("tutorial_prompt_seen")
+                .is_some_and(serde_json::Value::is_boolean)
+            {
+                obj.insert("tutorial_prompt_seen".to_string(), serde_json::json!(true));
+            }
             // Match default `streak_solo_heading` to the saved character's role when migrating
             // older settings files that predated Solo Q.
             if !obj.contains_key("streak_solo_heading") {
@@ -446,9 +460,9 @@ impl Config {
                     }
                 }
             }
-            // Sanitize unknown `active_profile` enum string (e.g. rollback from newer version).
+            // Sanitize unknown or removed `active_profile` enum string (e.g. legacy "stream" or rollback).
             if let Some(ap) = obj.get("active_profile").and_then(|v| v.as_str()) {
-                if !matches!(ap, "public_survivor" | "public_killer" | "one_v_one" | "stream") {
+                if !matches!(ap, "public_survivor" | "public_killer" | "one_v_one") {
                     obj.remove("active_profile");
                 }
             }
@@ -477,9 +491,9 @@ impl Config {
             let top_map_auto_hidden = obj.get("map_auto_hidden").cloned();
 
             if let Some(profiles) = obj.get_mut("mode_profiles").and_then(|v| v.as_object_mut()) {
-                // Drop unknown ModeProfileId keys (e.g. rollback from a newer version) instead of failing entire load!
+                // Drop unknown/removed ModeProfileId keys (e.g. legacy "stream" or rollback) instead of failing load!
                 profiles.retain(|k, _| {
-                    matches!(k.as_str(), "public_survivor" | "public_killer" | "one_v_one" | "stream")
+                    matches!(k.as_str(), "public_survivor" | "public_killer" | "one_v_one")
                 });
                 for (pkey, pval) in profiles.iter_mut() {
                     if let Some(pobj) = pval.as_object_mut() {
@@ -506,6 +520,9 @@ impl Config {
             // Field-by-field recovery: keep every valid key from the user's JSON and only drop broken keys!
             let mut merged = serde_json::to_value(Config::default()).map_err(|e| e.to_string())?;
             if let Some(base) = merged.as_object_mut() {
+                // `parse_resilient` only runs on an already-existing settings file, so fallback must
+                // default `tutorial_prompt_seen` to `true` unless an explicit boolean `false` is merged below.
+                base.insert("tutorial_prompt_seen".to_string(), serde_json::json!(true));
                 for (k, v) in obj.iter() {
                     if !base.contains_key(k) {
                         continue;
@@ -513,7 +530,7 @@ impl Config {
                     let prev = base.insert(k.clone(), v.clone());
                     if serde_json::from_value::<Config>(serde_json::Value::Object(base.clone())).is_err() {
                         if k == "mode_profiles" {
-                            // Recover valid profile snapshots individually so 1 bad field never wipes all 4 profiles!
+                            // Recover valid profile snapshots individually so 1 bad field never wipes all profiles!
                             let mut recovered = serde_json::Map::new();
                             if let Some(pmap) = v.as_object() {
                                 for (pk, pv) in pmap {
@@ -581,7 +598,9 @@ impl Config {
                 }
             }
             crate::log_step("CONFIG LOAD RECOVERY: backup unavailable, falling back to defaults");
-            Config::default()
+            let mut fallback = Config::default();
+            fallback.tutorial_prompt_seen = true;
+            fallback
         };
 
         let mut cfg = match Self::read_with_retry(path) {
@@ -678,7 +697,7 @@ impl Config {
         match target {
             ModeProfileId::PublicSurvivor => self.switch_streak_role(StreakRole::Survivor),
             ModeProfileId::PublicKiller => self.switch_streak_role(StreakRole::Killer),
-            ModeProfileId::OneVOne | ModeProfileId::Stream => {}
+            ModeProfileId::OneVOne => {}
         }
         if let Some(current) = self.active_profile {
             self.mode_profiles.insert(current, ModeProfileSnapshot::from_config(self));

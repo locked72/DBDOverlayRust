@@ -2,6 +2,7 @@ mod dcomp;
 mod draw;
 pub(crate) mod gpu;
 mod host;
+mod snap;
 
 pub(crate) use dcomp::{display_change_generation, note_display_changed};
 pub use dcomp::supports_exclude_from_capture_os;

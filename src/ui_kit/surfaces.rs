@@ -150,6 +150,45 @@ pub fn kbd(ui: &mut Ui, text: &str) {
         });
 }
 
+pub(super) fn recommended_badge_colors(glass: bool) -> (Color32, Color32) {
+    if glass {
+        (
+            Color32::from_rgba_premultiplied(112, 176, 141, 185),
+            Color32::from_rgb(154, 242, 194),
+        )
+    } else {
+        (
+            Color32::from_rgba_premultiplied(86, 154, 119, 175),
+            SUCCESS_TEXT,
+        )
+    }
+}
+
+/// Subtle frameless inline metadata label highlighting core hands-free automation settings.
+/// Intentionally avoids box fills or borders so it never mimics clickable buttons or `kbd` keycaps.
+pub fn recommended_badge(ui: &mut Ui, text: &str) -> Response {
+    if text.trim().is_empty() {
+        return ui.allocate_exact_size(Vec2::ZERO, Sense::hover()).1;
+    }
+    let palette = ui_palette(ui);
+    let (dot_col, fg) = recommended_badge_colors(palette.glass);
+    let font = font_medium(11.4);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
+    let dot_r = 1.65_f32;
+    let dot_gap = 5.0_f32;
+    let total_w = (dot_r * 2.0 + dot_gap + galley.size().x).ceil();
+    let total_h = galley.size().y.max(16.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let text_y = rect.center().y - galley.size().y * 0.5 + 0.5;
+        let dot_center = Pos2::new(rect.left() + dot_r, rect.center().y + 0.5);
+        painter.circle_filled(dot_center, dot_r, dot_col);
+        painter.galley(Pos2::new(rect.left() + dot_r * 2.0 + dot_gap, text_y), galley, fg);
+    }
+    resp
+}
+
 
 pub(super) fn step_spring(ctx: &egui::Context, id: Id, target: f32, stiffness: f32, damping: f32) -> (f32, f32) {
     let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.05);
@@ -248,6 +287,105 @@ pub(super) fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
+
+/// Crisp single-line framed text input matching `primary_button` / `secondary_button` height
+/// with zero-lag hover/focus border, vertically centered text, proportional hint, and Liquid Glass registration.
+pub fn styled_text_input(
+    ui: &mut Ui,
+    text: &mut String,
+    hint: &str,
+    width: f32,
+    height: f32,
+    monospace_value: bool,
+    char_limit: Option<usize>,
+) -> Response {
+    let palette = ui_palette(ui);
+    let total_w = width.max(72.0);
+    let h = height.max(24.0);
+    let bg_slot = ui.painter().add(egui::Shape::Noop);
+    let pad_x = 10.0;
+    let inner_w = (total_w - pad_x * 2.0).max(40.0);
+
+    let alloc = ui.allocate_ui_with_layout(
+        Vec2::new(total_w, h),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_min_size(Vec2::new(total_w, h));
+            ui.set_max_size(Vec2::new(total_w, h));
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(pad_x);
+            let font = if monospace_value && !text.is_empty() {
+                egui::FontId::monospace(13.5)
+            } else {
+                egui::FontId::proportional(13.0)
+            };
+            let mut te = egui::TextEdit::singleline(text)
+                .frame(false)
+                .margin(Margin::ZERO)
+                .desired_width(inner_w)
+                .clip_text(true)
+                .font(font)
+                .hint_text(
+                    RichText::new(hint)
+                        .font(egui::FontId::proportional(12.2))
+                        .color(palette.muted),
+                )
+                .vertical_align(Align::Center);
+            if let Some(limit) = char_limit {
+                te = te.char_limit(limit);
+            }
+            let r = ui.add_sized([inner_w, (h - 4.0).max(16.0)], te);
+            ui.add_space(pad_x);
+            r
+        },
+    );
+
+    let frame_rect = alloc.response.rect;
+    let resp = alloc.inner;
+    let frame_hovered = ui.rect_contains_pointer(frame_rect);
+    if frame_hovered && ui.is_enabled() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        if !resp.has_focus() && ui.input(|i| i.pointer.primary_clicked()) {
+            resp.request_focus();
+        }
+    }
+
+    if ui.is_rect_visible(frame_rect) {
+        let stroke = if resp.has_focus() {
+            Stroke::new(1.5_f32, palette.accent)
+        } else if frame_hovered || resp.hovered() {
+            Stroke::new(1.0_f32, palette.strong_border)
+        } else {
+            Stroke::new(1.0_f32, palette.border)
+        };
+        let shape = egui::Shape::Rect(egui::epaint::RectShape::new(
+            frame_rect,
+            CornerRadius::same(R_CONTROL),
+            palette.track,
+            stroke,
+            egui::StrokeKind::Inside,
+        ));
+        ui.painter().set(bg_slot, shape);
+        if resp.has_focus() {
+            let halo_col = Color32::from_rgba_unmultiplied(
+                palette.accent.r(),
+                palette.accent.g(),
+                palette.accent.b(),
+                56,
+            );
+            ui.painter().rect_stroke(
+                frame_rect.expand(1.5),
+                CornerRadius::same(R_CONTROL + 1),
+                Stroke::new(1.0_f32, halo_col),
+                egui::StrokeKind::Outside,
+            );
+        }
+        if palette.glass {
+            crate::glass_scene::control(ui, frame_rect, f32::from(R_CONTROL));
+        }
+    }
+    resp
+}
 
 /// Crisp desktop search input (6px radius matching buttons & dropdowns) with inline magnifying glass and clear (`×`).
 pub fn search_input(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {

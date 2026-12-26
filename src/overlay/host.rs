@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     UpdateLayeredWindow, GWL_EXSTYLE, GW_HWNDNEXT, HTCAPTION, HWND_TOPMOST, IDC_ARROW, MSG,
     MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOWPOS, WM_DPICHANGED, WM_EXITSIZEMOVE,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOWPOS, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
     WM_LBUTTONDOWN, WM_MOVING, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCRBUTTONUP, WM_RBUTTONUP,
     WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -89,6 +89,7 @@ impl Drop for OverlayWake {
 pub struct OverlayHost {
     pub optical: Arc<crate::optical_host::OpticalHost>,
     pending: Arc<Mutex<HashMap<OverlayId, OverlayUpdate>>>,
+    snap_ctx: Arc<Mutex<(crate::config::UiLang, Option<super::snap::SnapRect>)>>,
     moved: Arc<Mutex<HashMap<OverlayId, (i32, i32)>>>,
     toggled: Arc<Mutex<Vec<OverlayId>>>,
     error: Arc<Mutex<Option<String>>>,
@@ -106,6 +107,7 @@ static OVERLAY_TOGGLED_CB: OnceLock<Mutex<Option<Arc<Mutex<Vec<OverlayId>>>>>> =
 impl OverlayHost {
     pub fn spawn() -> Self {
         let pending = Arc::new(Mutex::new(HashMap::new()));
+        let snap_ctx = Arc::new(Mutex::new((crate::config::UiLang::Ru, None)));
         let moved = Arc::new(Mutex::new(HashMap::new()));
         let toggled = Arc::new(Mutex::new(Vec::new()));
         if let Ok(mut cb) = OVERLAY_MOVED_CB.get_or_init(|| Mutex::new(None)).lock() {
@@ -115,6 +117,7 @@ impl OverlayHost {
             *cb = Some(toggled.clone());
         }
         let pending_bg = pending.clone();
+        let snap_ctx_bg = snap_ctx.clone();
         let error = Arc::new(Mutex::new(None));
         let error_bg = error.clone();
         let wake = OverlayWake::create().map(Arc::new);
@@ -130,6 +133,7 @@ impl OverlayHost {
         let worker = thread::spawn(move || {
             run_overlay_thread(
                 pending_bg,
+                snap_ctx_bg,
                 moved_bg,
                 toggled_bg,
                 error_bg,
@@ -141,6 +145,7 @@ impl OverlayHost {
 
         Self {
             pending,
+            snap_ctx,
             moved,
             toggled,
             error,
@@ -155,6 +160,18 @@ impl OverlayHost {
     /// or monitor topology change) so the engine can re-layout overlays & re-center Crosshair.
     pub fn display_change_generation(&self) -> u64 {
         display_change_generation()
+    }
+
+    /// Updates language and active DBD game viewport for Edit-Mode / HUD-Editor smart guides.
+    pub fn set_snap_context(
+        &self,
+        lang: crate::config::UiLang,
+        game_viewport: Option<(i32, i32, i32, i32)>,
+    ) {
+        let vp = game_viewport.map(|(x, y, w, h)| super::snap::SnapRect::new(x, y, w, h));
+        if let Ok(mut guard) = self.snap_ctx.lock() {
+            *guard = (lang, vp);
+        }
     }
 
     pub fn push(&self, update: OverlayUpdate) {
@@ -397,6 +414,7 @@ unsafe fn ensure_legacy_slot<'a>(
             )
             .ok()?;
             optical.register_hwnd(id, hwnd.0 as isize);
+            super::snap::register_slot_hwnd(id, hwnd, false);
             if let Some(flags) = OVERLAY_EDIT_FLAGS.get() {
                 if let Ok(mut f) = flags.lock() {
                     f.insert(hwnd.0 as isize, (id, false));
@@ -454,6 +472,7 @@ unsafe fn apply_legacy_slot_update(
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
+        super::snap::register_slot_hwnd(id, slot.hwnd, edit_mode);
         if let Some(flags) = OVERLAY_EDIT_FLAGS.get() {
             if let Ok(mut f) = flags.lock() {
                 f.insert(slot.hwnd.0 as isize, (id, edit_mode));
@@ -644,7 +663,29 @@ unsafe extern "system" fn overlay_wnd_proc(
             // across heterogeneous-DPI monitors so crosshairs stay pixel-exact.
             LRESULT(0)
         }
+        WM_ENTERSIZEMOVE => {
+            let editable = OVERLAY_EDIT_FLAGS
+                .get()
+                .and_then(|m| m.lock().ok())
+                .and_then(|m| m.get(&(hwnd.0 as isize)).map(|x| x.1))
+                .unwrap_or(false);
+            if editable {
+                super::snap::on_enter_size_move(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_MOVING => {
+            let editable = OVERLAY_EDIT_FLAGS
+                .get()
+                .and_then(|m| m.lock().ok())
+                .and_then(|m| m.get(&(hwnd.0 as isize)).map(|x| x.1))
+                .unwrap_or(false);
+            if editable && lparam.0 != 0 {
+                let rc = &mut *(lparam.0 as *mut windows::Win32::Foundation::RECT);
+                super::snap::on_moving(hwnd, rc);
+                crate::glass_scene::signal_optical_wake();
+                return LRESULT(1);
+            }
             crate::glass_scene::signal_optical_wake();
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -670,6 +711,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_EXITSIZEMOVE => {
+            super::snap::on_exit_size_move(hwnd);
             let mut rc = windows::Win32::Foundation::RECT::default();
             if windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rc).is_ok() {
                 if let Some(id) = OVERLAY_EDIT_FLAGS
@@ -698,8 +740,10 @@ unsafe extern "system" fn overlay_wnd_proc(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_overlay_thread(
     pending: Arc<Mutex<HashMap<OverlayId, OverlayUpdate>>>,
+    snap_ctx: Arc<Mutex<(crate::config::UiLang, Option<super::snap::SnapRect>)>>,
     moved_cb: Arc<Mutex<HashMap<OverlayId, (i32, i32)>>>,
     toggled_cb: Arc<Mutex<Vec<OverlayId>>>,
     last_error: Arc<Mutex<Option<String>>>,
@@ -771,6 +815,9 @@ fn run_overlay_thread(
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            // Modal Win32 drag loops execute entirely inside DispatchMessageW; once we return here,
+            // no drag can be active, so clear any orphaned guide window (e.g. aborted drag without WM_EXITSIZEMOVE).
+            super::snap::hide_guides_if_idle();
 
             let updates: Vec<OverlayUpdate> = {
                 if let Ok(mut map) = pending.lock() {
@@ -898,6 +945,16 @@ fn run_overlay_thread(
             let any_gameplay_edit = GAMEPLAY_Z_ORDER
                 .iter()
                 .any(|id| layers.get(id).is_some_and(|l| l.edit_mode));
+            if let Ok(guard) = snap_ctx.lock() {
+                super::snap::update_snap_context(super::snap::SnapContext {
+                    lang: guard.0,
+                    game_viewport: guard.1,
+                    exclude_from_capture: gameplay_excl,
+                });
+            }
+            if !any_gameplay_edit {
+                super::snap::hide_guides_if_idle();
+            }
             let display_changed = take_display_changed();
             if display_changed {
                 plan_dirty = true;
@@ -1408,6 +1465,7 @@ fn run_overlay_thread(
                 }
             }
         }
+        super::snap::destroy_guides_on_shutdown();
         for slot in windows_map.values_mut() {
             slot.free_dib();
             let _ = DestroyWindow(slot.hwnd);

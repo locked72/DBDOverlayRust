@@ -4,6 +4,7 @@ mod bloodweb;
 mod capture;
 mod config;
 mod cv_util;
+mod desktop_shortcut;
 mod desktop_wallpaper;
 mod diag_log;
 mod ds_tracker;

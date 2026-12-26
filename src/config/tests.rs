@@ -51,10 +51,6 @@ fn mode_profiles_switch_autosave_reset_and_preserve_global_settings() {
     assert!(cfg.map.enabled && cfg.ds.enabled && cfg.streak.enabled && cfg.crosshair.enabled);
     assert!(!cfg.tp_enabled && !cfg.chase_timer.enabled && !cfg.timer.enabled && !cfg.pablo_hex_tracker);
 
-    cfg.switch_mode_profile(ModeProfileId::Stream);
-    assert!(cfg.streak.enabled && cfg.chase_timer.enabled && cfg.pablo_hex_tracker && cfg.ds.enabled);
-    assert!(!cfg.map.enabled && !cfg.timer.enabled && !cfg.tp_enabled && !cfg.exclude_from_capture);
-
     // Return to 1v1 -> custom map position and crosshair toggle must survive!
     cfg.switch_mode_profile(ModeProfileId::OneVOne);
     assert_eq!(cfg.map.x, 320);
@@ -281,7 +277,6 @@ fn streak_roles_follow_portraits_and_leave_neutral_profiles_on_the_last_role() {
     assert_eq!(cfg.streak_solo_heading, "SURVIVOR STREAK");
     cfg.select_streak_character("Surv: Dwight Fairfield (Дуайт)");
     assert_eq!(cfg.session_win_rate(), 75);
-    cfg.switch_mode_profile(ModeProfileId::Stream);
     cfg.switch_mode_profile(ModeProfileId::OneVOne);
     assert_eq!(cfg.streak_role(), StreakRole::Survivor);
     cfg.select_streak_character("All Killers (Общий)");
@@ -301,4 +296,116 @@ fn streak_roles_follow_portraits_and_leave_neutral_profiles_on_the_last_role() {
     restored.switch_mode_profile(ModeProfileId::PublicKiller);
     assert_eq!(restored.streak_character, "The Oni (Они)");
     assert_eq!((restored.streak_current, restored.session_win_rate()), (1, 100));
+}
+
+#[test]
+fn tutorial_prompt_seen_only_triggers_on_true_first_run_and_survives_upgrades_and_profiles() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+
+    // 1. Brand-new install (no settings.json, no .bak): tutorial must be offered (`false`).
+    let fresh = Config::load_from(&path);
+    assert!(
+        !fresh.tutorial_prompt_seen,
+        "fresh install with no settings file must leave tutorial_prompt_seen = false"
+    );
+
+    // 2. Once user sees/dismisses/starts the tutorial, saving persists `true` across reloads
+    //    and across mode profile switches/resets.
+    let mut seen = fresh;
+    seen.tutorial_prompt_seen = true;
+    seen.switch_mode_profile(ModeProfileId::PublicSurvivor);
+    seen.reset_mode_profile(ModeProfileId::PublicSurvivor);
+    assert!(seen.tutorial_prompt_seen, "profile reset must never clear tutorial_prompt_seen");
+    seen.save_to(&path).unwrap();
+    let reloaded = Config::load_from(&path);
+    assert!(reloaded.tutorial_prompt_seen, "saved tutorial_prompt_seen=true must persist across reloads");
+
+    // 3. Existing user upgrading from an older version (settings.json exists without the key):
+    //    must migrate to `true` so existing users are NEVER re-prompted after an update!
+    let legacy_path = dir.path().join("legacy.json");
+    fs::write(&legacy_path, r#"{"hud_scale_pct":90,"ui_theme":"liquid_glass"}"#).unwrap();
+    let upgraded = Config::load_from(&legacy_path);
+    assert!(
+        upgraded.tutorial_prompt_seen,
+        "existing pre-tutorial settings.json must migrate tutorial_prompt_seen to true"
+    );
+    assert_eq!(upgraded.hud_scale_pct, 90);
+    assert_eq!(upgraded.ui_theme, UiTheme::LiquidGlass);
+
+    // 4. Explicit `"tutorial_prompt_seen": false` in JSON must be respected (e.g. saved mid-offer).
+    let explicit_false_path = dir.path().join("explicit_false.json");
+    fs::write(&explicit_false_path, r#"{"tutorial_prompt_seen":false,"ui_lang":"en"}"#).unwrap();
+    let explicit_false = Config::load_from(&explicit_false_path);
+    assert!(!explicit_false.tutorial_prompt_seen);
+    assert_eq!(explicit_false.ui_lang, UiLang::En);
+
+    // 5. Corrupt settings.json with no .bak (user already ran app before): fallback must NOT nag tutorial.
+    let corrupt_path = dir.path().join("corrupt.json");
+    fs::write(&corrupt_path, "{broken json").unwrap();
+    let corrupt_recovered = Config::load_from(&corrupt_path);
+    assert!(
+        corrupt_recovered.tutorial_prompt_seen,
+        "corrupt existing settings.json fallback must not treat existing user as first-run"
+    );
+
+    // 6. Field-by-field recovery on an existing config with one bad field preserves tutorial_prompt_seen=true.
+    let partial_bad = r#"{"hud_scale_pct":"oops","ui_lang":"en"}"#;
+    let recovered = Config::parse_resilient(partial_bad).unwrap();
+    assert!(recovered.tutorial_prompt_seen);
+    assert_eq!(recovered.ui_lang, UiLang::En);
+
+    // 7. Corrupt non-boolean `tutorial_prompt_seen` in an existing settings file must still recover to true.
+    let bad_flag = r#"{"tutorial_prompt_seen":"not_a_bool","hud_scale_pct":88}"#;
+    let recovered_flag = Config::parse_resilient(bad_flag).unwrap();
+    assert!(
+        recovered_flag.tutorial_prompt_seen,
+        "corrupt tutorial_prompt_seen in existing settings must recover to true"
+    );
+    assert_eq!(recovered_flag.hud_scale_pct, 88);
+}
+
+#[test]
+fn legacy_stream_profile_and_show_recommendations_migrate_and_persist_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+
+    // 1. Existing user settings with removed `"stream"` active_profile & snapshot and no `show_recommendations`
+    //    must load cleanly without losing top-level overlay toggles, other profiles, or defaults.
+    let legacy_stream = r#"{
+        "hud_scale_pct": 85,
+        "streak": { "enabled": true, "x": 120, "y": 40, "scale": 110, "opacity": 95 },
+        "active_profile": "stream",
+        "mode_profiles": {
+            "stream": { "streak": { "enabled": true }, "exclude_from_capture": false },
+            "public_survivor": { "map": { "x": 210, "y": 15, "scale": 100, "opacity": 92, "enabled": true } }
+        }
+    }"#;
+    fs::write(&path, legacy_stream).unwrap();
+    let mut migrated = Config::load_from(&path);
+    assert_eq!(migrated.active_profile, None, "removed Stream active_profile must migrate to None");
+    assert_eq!(migrated.hud_scale_pct, 85);
+    assert!(migrated.streak.enabled && migrated.streak.x == 120);
+    assert_eq!(
+        migrated.mode_profiles.get(&ModeProfileId::PublicSurvivor).map(|p| p.map.x),
+        Some(210),
+        "remaining valid profiles must be preserved when dropping removed Stream profile"
+    );
+    assert_eq!(migrated.mode_profiles.len(), 1);
+    assert!(migrated.show_recommendations, "missing show_recommendations must default to true");
+
+    // 2. Disabling recommendations persists across save/load and survives profile switches/resets.
+    migrated.show_recommendations = false;
+    migrated.switch_mode_profile(ModeProfileId::PublicSurvivor);
+    migrated.reset_mode_profile(ModeProfileId::PublicSurvivor);
+    assert!(!migrated.show_recommendations, "profile reset must never re-enable show_recommendations");
+    migrated.save_to(&path).unwrap();
+    let reloaded = Config::load_from(&path);
+    assert!(!reloaded.show_recommendations, "show_recommendations=false must persist across reloads");
+
+    // 3. Corrupt non-boolean show_recommendations recovers to true without losing other fields.
+    let bad_rec = r#"{"show_recommendations":"nope","hud_scale_pct":92}"#;
+    let recovered = Config::parse_resilient(bad_rec).unwrap();
+    assert!(recovered.show_recommendations);
+    assert_eq!(recovered.hud_scale_pct, 92);
 }

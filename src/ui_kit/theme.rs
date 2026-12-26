@@ -130,6 +130,14 @@ pub fn set_lang(ctx: &egui::Context, lang: crate::config::UiLang) {
     ctx.data_mut(|data| data.insert_temp(Id::new("dbd-ui-lang"), lang));
 }
 
+pub fn show_recommendations(ctx: &egui::Context) -> bool {
+    ctx.data(|data| data.get_temp(Id::new("dbd-ui-show-recommendations")).unwrap_or(true))
+}
+
+pub fn set_show_recommendations(ctx: &egui::Context, show: bool) {
+    ctx.data_mut(|data| data.insert_temp(Id::new("dbd-ui-show-recommendations"), show));
+}
+
 pub fn ui_palette(ui: &Ui) -> UiPalette {
     theme_palette(current_theme(ui.ctx()))
 }

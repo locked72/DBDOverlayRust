@@ -44,10 +44,18 @@ impl eframe::App for DbdSuiteApp {
             .swf
             .shutdown_graceful(Duration::from_millis(180));
         let (saver, cfg, needs_flush) = {
-            let s = self.shared.read_or_recover();
+            let mut s = self.shared.write_or_recover();
+            s.tutorial_open = false;
+            let marked_tutorial = if self.tutorial.was_shown && !s.cfg.tutorial_prompt_seen {
+                s.cfg.tutorial_prompt_seen = true;
+                true
+            } else {
+                false
+            };
             let pending = s.config_saver.has_pending_or_inflight();
             let (saver, cfg) = s.clone_saver_and_cfg();
-            let needs_flush = self.dirty_cfg
+            let needs_flush = marked_tutorial
+                || self.dirty_cfg
                 || pending
                 || s.config_save_error.is_some()
                 || s.config_saver.last_error().is_some();
@@ -72,23 +80,45 @@ impl eframe::App for DbdSuiteApp {
         if let Some(bg_err) = bg_err_update {
             self.shared.write_or_recover().config_save_error = bg_err;
         }
-        if self.updater.poll(|| {
-            let (saver, cfg, needs_flush) = {
+        if self.updater.poll(|op| {
+            let is_rollback = op == crate::updater::OperationKind::Rollback;
+            let (saver, mut cfg, next_dismissed, needs_flush) = {
                 let s = self.shared.read_or_recover();
+                let next_dismissed = is_rollback
+                    .then(|| {
+                        crate::updater::rollback_dismissed_version(
+                            &s.cfg.dismissed_update_version,
+                            crate::updater::VERSION,
+                        )
+                    })
+                    .flatten();
                 let pending = s.config_saver.has_pending_or_inflight();
                 let (saver, cfg) = s.clone_saver_and_cfg();
-                let needs_flush = self.dirty_cfg
+                let needs_flush = next_dismissed.is_some()
+                    || self.dirty_cfg
                     || pending
                     || s.config_save_error.is_some()
                     || s.config_saver.last_error().is_some();
-                (saver, cfg, needs_flush)
+                (saver, cfg, next_dismissed, needs_flush)
             };
+            if let Some(ref ver) = next_dismissed {
+                // Suppress the startup update modal for the version we rolled back from without clobbering newer dismissals.
+                cfg.dismissed_update_version = ver.clone();
+            }
             if needs_flush {
                 if let Err(error) = saver.flush_sync(cfg, false) {
                     self.shared.write_or_recover().config_save_error = Some(error.clone());
-                    return Err(format!("Обновление отложено до сохранения настроек ({error})."));
+                    return Err(if is_rollback {
+                        format!("Откат отложен до сохранения настроек ({error}).")
+                    } else {
+                        format!("Обновление отложено до сохранения настроек ({error}).")
+                    });
                 }
-                self.shared.write_or_recover().config_save_error = None;
+                let mut s = self.shared.write_or_recover();
+                if let Some(ver) = next_dismissed {
+                    s.cfg.dismissed_update_version = ver;
+                }
+                s.config_save_error = None;
                 self.dirty_cfg = false;
                 self.save_err_retries = 0;
             } else {
@@ -108,7 +138,7 @@ impl eframe::App for DbdSuiteApp {
         // smooth live ticks only while active timers, downloads, Auto Bloodweb, or debounced saves run!
         let bw_on = self.bw_ctrl.lock().map(|c| c.is_running()).unwrap_or(false);
         let dl_update = matches!(self.updater.status, crate::updater::Status::Downloading(..));
-        let (fast_ui, dbd_fg_now, theme, lang, has_save_err) = {
+        let (fast_ui, dbd_fg_now, theme, lang, show_rec, has_save_err) = {
             let s = self.shared.read_or_recover();
             let live_1v1 = s.cfg.timer.enabled && s.timer.state == OneVOneState::Running && self.tab == Tab::Timer1v1;
             let live_pablo = s.cfg.chase_timer.enabled && s.chase_timer.running && self.tab == Tab::Pablo;
@@ -126,6 +156,7 @@ impl eframe::App for DbdSuiteApp {
                 s.dbd_foreground,
                 s.cfg.ui_theme,
                 s.cfg.ui_lang,
+                s.cfg.show_recommendations,
                 s.config_save_error.is_some(),
             )
         };
@@ -139,6 +170,9 @@ impl eframe::App for DbdSuiteApp {
         sync_frame_font_weights(ctx);
         if current_lang(ctx) != lang {
             set_lang(ctx, lang);
+        }
+        if show_recommendations(ctx) != show_rec {
+            set_show_recommendations(ctx, show_rec);
         }
         let palette = theme_palette(theme);
         let ui_visible = UI_VISIBLE_FOR_REPAINT.load(Ordering::Relaxed);
@@ -200,6 +234,7 @@ impl eframe::App for DbdSuiteApp {
 
         // Unified Top Command Bar (Brand + 1-click Mode Profiles + Quick Utility Pills)
         let mut topbar_changed = false;
+        let mut tutorial_anchors = TutorialAnchors::default();
         let topbar_resp = egui::TopBottomPanel::top("top_command_bar")
             .resizable(false)
             .exact_height(46.0)
@@ -237,10 +272,10 @@ impl eframe::App for DbdSuiteApp {
                         let center_gap = ((full_w - 860.0) * 0.25).clamp(12.0, 56.0);
                         ui.add_space(center_gap);
 
-                        // Center: 1-click Mode Profile Switcher pill (Public Surv / Public Killer / 1v1 / Stream)
+                        // Center: 1-click Mode Profile Switcher pill (Public Surv / Public Killer / 1v1)
                         let (active_prof, prof_hk, summaries) = {
                             let s = self.shared.read_or_recover();
-                            let summaries: [String; 4] = ModeProfileId::ALL.map(|id| {
+                            let summaries = ModeProfileId::ALL.map(|id| {
                                 let snap = if s.cfg.active_profile == Some(id) {
                                     ModeProfileSnapshot::from_config(&s.cfg)
                                 } else {
@@ -256,7 +291,7 @@ impl eframe::App for DbdSuiteApp {
                         }
                         let mut switch_to: Option<ModeProfileId> = None;
                         let mut reset_id: Option<ModeProfileId> = None;
-                        egui::Frame::new()
+                        let profiles_frame = egui::Frame::new()
                             .fill(palette.track)
                             .stroke(Stroke::new(1.0_f32, palette.border))
                             .corner_radius(CornerRadius::same(R_CONTAINER))
@@ -335,6 +370,7 @@ impl eframe::App for DbdSuiteApp {
                                     }
                                 });
                             });
+                        tutorial_anchors.top_profiles = Some(profiles_frame.response.rect);
                         if let Some(id) = switch_to {
                             let reload = self.shared.write_or_recover().apply_mode_profile(id);
                             if reload {
@@ -371,13 +407,12 @@ impl eframe::App for DbdSuiteApp {
 
                             // 1. Language toggle pill (RU / EN)
                             let lang_code = if cur_lang_en { "EN" } else { "RU" };
-                            if topbar_pill_button(ui, lang_code, SidebarBtnTone::Neutral, 26.0, true)
+                            let lang_resp = topbar_pill_button(ui, lang_code, SidebarBtnTone::Neutral, 26.0, true)
                                 .on_hover_text(lang.t(
                                     "Переключить язык интерфейса (RU / EN)",
                                     "Switch interface language (RU / EN)",
-                                ))
-                                .clicked()
-                            {
+                                ));
+                            if lang_resp.clicked() {
                                 toggle_lang = true;
                             }
 
@@ -387,14 +422,13 @@ impl eframe::App for DbdSuiteApp {
                             } else {
                                 SidebarBtnTone::Neutral
                             };
-                            if topbar_pill_button(ui, "OBS", obs_tone, 26.0, false)
+                            let obs_resp = topbar_pill_button(ui, "OBS", obs_tone, 26.0, false)
                                 .on_hover_text(if cur_excl {
                                     lang.t("Скрытие от OBS / Discord: ВКЛ (нажмите, чтобы показать)", "Hide from OBS / Discord: ON (click to disable)")
                                 } else {
                                     lang.t("Скрыть оверлеи от OBS / Discord (сейчас видны)", "Hide overlays from OBS / Discord (currently visible)")
-                                })
-                                .clicked()
-                            {
+                                });
+                            if obs_resp.clicked() {
                                 toggle_obs = true;
                             }
 
@@ -409,22 +443,27 @@ impl eframe::App for DbdSuiteApp {
                             } else {
                                 SidebarBtnTone::Neutral
                             };
-                            if topbar_pill_button(ui, dbd_only_lbl, dbd_only_tone, 26.0, false)
+                            let dbd_resp = topbar_pill_button(ui, dbd_only_lbl, dbd_only_tone, 26.0, false)
                                 .on_hover_text(if cur_dbd_only {
-                                    lang.t("Показывать оверлеи только в DBD: ВКЛ", "Show overlays only while DBD is focused: ON")
+                                    if show_rec {
+                                        lang.t("Показывать оверлеи только в DBD: ВКЛ (рекомендуется для игры)", "Show overlays only while DBD is focused: ON (recommended for gameplay)")
+                                    } else {
+                                        lang.t("Показывать оверлеи только в DBD: ВКЛ", "Show overlays only while DBD is focused: ON")
+                                    }
+                                } else if show_rec {
+                                    lang.t("Показывать оверлеи только в DBD: ВЫКЛ · рекомендуем включить, чтобы оверлеи скрывались вне игры автоматически", "Show overlays only while DBD is focused: OFF · recommended ON to auto-hide overlays outside DBD")
                                 } else {
-                                    lang.t("Показывать оверлеи только в DBD: ВЫКЛ (видны поверх рабочего стола)", "Show overlays only while DBD is focused: OFF")
-                                })
-                                .clicked()
-                            {
+                                    lang.t("Показывать оверлеи только в DBD: ВЫКЛ (нажмите, чтобы скрывать оверлеи вне игры)", "Show overlays only while DBD is focused: OFF (click to hide overlays outside DBD)")
+                                });
+                            if dbd_resp.clicked() {
                                 toggle_dbd_only = true;
                             }
 
-                            // 4. Move Overlays toggle pill
+                            // 4. Move active overlays toggle pill
                             let edit_lbl = if compact {
-                                lang.t("Двигать", "Move")
+                                lang.t("Позиции", "Move")
                             } else {
-                                lang.t("Перемещение", "Move")
+                                lang.t("Позиции", "Move HUD")
                             };
                             let edit_tone = if cur_edit {
                                 SidebarBtnTone::ActiveWarn
@@ -434,41 +473,48 @@ impl eframe::App for DbdSuiteApp {
                             let edit_tip = format!(
                                 "{}{}",
                                 lang.t(
-                                    "Разрешить перетаскивание включённых оверлеев прямо поверх игры",
-                                    "Allow dragging currently active overlays directly over the game",
+                                    "Разблокировать активные оверлеи поверх игры — перетаскивание с автовыравниванием (Alt — без привязки)",
+                                    "Unlock active overlays over DBD — drag with smart alignment guides (hold Alt to disable snap)",
                                 ),
                                 edit_hk
                                     .as_deref()
                                     .map(|k| format!(" ({k})"))
                                     .unwrap_or_default(),
                             );
-                            if topbar_pill_button(ui, edit_lbl, edit_tone, 26.0, false)
-                                .on_hover_text(edit_tip)
-                                .clicked()
-                            {
+                            let edit_resp = topbar_pill_button(ui, edit_lbl, edit_tone, 26.0, false)
+                                .on_hover_text(edit_tip);
+                            if edit_resp.clicked() {
                                 toggle_edit = true;
                             }
 
-                            // 5. Layout Studio (Макет HUD) toggle pill
+                            // 5. Visual HUD Editor (Редактор HUD) toggle pill
                             let studio_lbl = if compact {
-                                lang.t("Макет", "Layout")
+                                lang.t("Редактор", "Editor")
                             } else {
-                                lang.t("Макет HUD", "HUD Layout")
+                                lang.t("Редактор HUD", "HUD Editor")
                             };
                             let studio_tone = if cur_studio {
                                 SidebarBtnTone::ActiveOk
                             } else {
                                 SidebarBtnTone::Neutral
                             };
-                            if topbar_pill_button(ui, studio_lbl, studio_tone, 26.0, false)
+                            let studio_resp = topbar_pill_button(ui, studio_lbl, studio_tone, 26.0, false)
                                 .on_hover_text(lang.t(
-                                    "Показать все оверлеи на экране сразу — двигайте ЛКМ и включайте/выключайте ПКМ",
-                                    "Preview all overlays on screen at once — LMB to drag, RMB to toggle ON/OFF",
-                                ))
-                                .clicked()
-                            {
+                                    "Показать все оверлеи сразу — ЛКМ двигает с автовыравниванием (Alt — без привязки), ПКМ включает/выключает",
+                                    "Preview all overlays at once — LMB drags with smart guides (hold Alt for free move), RMB toggles ON/OFF",
+                                ));
+                            if studio_resp.clicked() {
                                 toggle_studio = true;
                             }
+
+                            tutorial_anchors.top_utilities = Some(
+                                lang_resp
+                                    .rect
+                                    .union(obs_resp.rect)
+                                    .union(dbd_resp.rect)
+                                    .union(edit_resp.rect)
+                                    .union(studio_resp.rect),
+                            );
                         });
                         if toggle_lang || toggle_obs || toggle_dbd_only || toggle_edit || toggle_studio {
                             let mut s = self.shared.write_or_recover();
@@ -522,8 +568,11 @@ impl eframe::App for DbdSuiteApp {
             );
         }
 
-        // Contextual Layout Studio bar (only shown while Layout Studio is active)
-        let layout_studio_active = self.shared.read_or_recover().layout_studio_mode;
+        // Contextual HUD Editor / Positions bar (shown while either drag mode is active)
+        let (layout_studio_active, edit_mode_active) = {
+            let s = self.shared.read_or_recover();
+            (s.layout_studio_mode, s.cfg.edit_mode)
+        };
         if layout_studio_active {
             egui::TopBottomPanel::top("layout_studio_banner")
                 .resizable(false)
@@ -540,8 +589,8 @@ impl eframe::App for DbdSuiteApp {
                         status_dot(ui, STATUS_OK);
                         ui.label(text_medium(
                             lang.t(
-                                "Свободный макет активен · ЛКМ — перетаскивать оверлеи · ПКМ — вкл/выкл",
-                                "Layout Studio active · LMB to drag overlays · RMB to toggle ON/OFF",
+                                "Редактор HUD · ЛКМ — двигать с выравниванием · Alt — без привязки · ПКМ — вкл/выкл",
+                                "HUD Editor · LMB drags with smart guides · Hold Alt to disable snap · RMB toggles ON/OFF",
                             ),
                             12.0,
                             SUCCESS_TEXT,
@@ -556,6 +605,39 @@ impl eframe::App for DbdSuiteApp {
                             if topbar_pill_button(ui, lang.t("По умолчанию", "Reset Positions"), SidebarBtnTone::Neutral, 22.0, false).clicked() {
                                 let mut s = self.shared.write_or_recover();
                                 s.cfg.reset_overlay_positions();
+                                s.overlays_dirty = true;
+                                topbar_changed = true;
+                            }
+                        });
+                    });
+                });
+        } else if edit_mode_active {
+            egui::TopBottomPanel::top("edit_mode_banner")
+                .resizable(false)
+                .exact_height(34.0)
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(38, 30, 16))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(112, 82, 28)))
+                        .inner_margin(egui::Margin::symmetric(14, 5)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        status_dot(ui, STATUS_WARN);
+                        ui.label(text_medium(
+                            lang.t(
+                                "Позиции · перетаскивайте активные оверлеи с автовыравниванием · Alt — свободный сдвиг",
+                                "Move HUD · drag active overlays with smart guides · Hold Alt to disable snap",
+                            ),
+                            12.0,
+                            STATUS_WARN,
+                        ));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if topbar_pill_button(ui, lang.t("Готово", "Done"), SidebarBtnTone::ActiveWarn, 22.0, false).clicked() {
+                                let mut s = self.shared.write_or_recover();
+                                s.cfg.edit_mode = false;
                                 s.overlays_dirty = true;
                                 topbar_changed = true;
                             }
@@ -644,13 +726,15 @@ impl eframe::App for DbdSuiteApp {
                                 ui.painter().set(slot, crate::ui_kit::glass_surface(ui, card.response.rect, f32::from(R_CONTAINER)));
                             }
                         }
+                        tutorial_anchors.sidebar_status = Some(card.response.rect);
                     });
 
                 // Live status dots per module so users immediately see which overlays/tools are ON
                 let bw_running = self.bw_ctrl.lock().is_ok_and(|c| c.is_running());
-                let (timer_on, map_on, ds_on, tp_on, swf_on, streak_on, pablo_on) = {
+                let (active_profile, timer_on, map_on, ds_on, tp_on, swf_on, streak_on, pablo_on) = {
                     let s = self.shared.read_or_recover();
                     (
+                        s.cfg.active_profile,
                         s.cfg.timer.enabled,
                         s.cfg.map.enabled,
                         s.cfg.ds.enabled,
@@ -662,13 +746,14 @@ impl eframe::App for DbdSuiteApp {
                 };
 
                 // Clean grouped icon + label navigation (works identically in Google UI & Liquid Glass!)
-                egui::ScrollArea::vertical()
+                let rec_label = lang.t("Рекомендуется", "Recommended");
+                let nav_scroll = egui::ScrollArea::vertical()
                     .id_salt("sidebar_nav_scroll")
                     .auto_shrink([false; 2])
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
-                        let nav_items: Vec<(Option<&str>, Tab, bool, &str, NavIcon)> = NAV_TABS
+                        let nav_items: Vec<SidebarNavItem<'_, Tab>> = NAV_TABS
                             .iter()
                             .map(|&(section, tab, label_ru, label_en, icon)| {
                                 let live = match tab {
@@ -682,18 +767,36 @@ impl eframe::App for DbdSuiteApp {
                                     Tab::Pablo => pablo_on,
                                     Tab::Settings => false,
                                 };
-                                let hdr = section.map(|(ru, en)| lang.t(ru, en));
-                                (hdr, tab, live, lang.t(label_ru, label_en), icon)
+                                SidebarNavItem {
+                                    section_header: section.map(|(ru, en)| lang.t(ru, en)),
+                                    id: tab,
+                                    live_dot: live,
+                                    label: lang.t(label_ru, label_en),
+                                    recommended_label: show_rec
+                                        .then_some(active_profile)
+                                        .flatten()
+                                        .filter(|&profile| tab.is_recommended_for_profile(profile))
+                                        .map(|_| rec_label),
+                                    icon,
+                                }
                             })
                             .collect();
-                        if let Some(next_tab) = sidebar_nav_grouped(ui, self.tab, &nav_items) {
-                            self.select_tab(ctx, next_tab, palette.glass);
-                        }
+                        let nav_resp = ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            if let Some(next_tab) = sidebar_nav_grouped(ui, self.tab, &nav_items) {
+                                self.select_tab(ctx, next_tab, palette.glass);
+                            }
+                        });
+                        nav_resp.response.rect
                     });
+                let clipped_nav = nav_scroll.inner.intersect(nav_scroll.inner_rect);
+                if clipped_nav.is_positive() {
+                    tutorial_anchors.sidebar_nav = Some(clipped_nav);
+                }
             });
 
         // Main Content Canvas
-        egui::CentralPanel::default()
+        let central_resp = egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(palette.canvas)
@@ -730,7 +833,10 @@ impl eframe::App for DbdSuiteApp {
                         });
                 }
             });
-        self.ui_update_prompt_modal(ctx, palette, lang);
+        tutorial_anchors.central_canvas = Some(central_resp.response.rect);
+        if !self.ui_tutorial_overlay(ctx, palette, lang, &tutorial_anchors) {
+            self.ui_update_prompt_modal(ctx, palette, lang);
+        }
         // Re-check post-interaction state (clicks on switches, sliders, or profile reset buttons
         // set `dirty_cfg` / `confirm_profile_reset` during this frame AFTER the top-of-frame check).
         if self.dirty_cfg {

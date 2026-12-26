@@ -32,6 +32,7 @@ fn all_eight_pages_render_at_minimum_window_size_with_rebound_keys() {
         update_prompt_deferred: false,
         update_modal_downloading: false,
         confirm_profile_reset: None,
+        tutorial: TutorialState::inactive(),
     };
     {
         let mut s = app.shared.write_or_recover();
@@ -159,6 +160,7 @@ fn all_eight_pages_render_in_english_for_both_themes() {
         update_prompt_deferred: false,
         update_modal_downloading: false,
         confirm_profile_reset: None,
+        tutorial: TutorialState::inactive(),
     };
     let mut frame = eframe::Frame::_new_kittest();
     let size = egui::vec2(960.0, 640.0);
@@ -210,6 +212,7 @@ fn sidebar_footer_layout_has_clean_spacing_alignment_and_bottom_margin() {
         update_prompt_deferred: false,
         update_modal_downloading: false,
         confirm_profile_reset: None,
+        tutorial: TutorialState::inactive(),
     };
     let mut frame = eframe::Frame::_new_kittest();
     for theme in [UiTheme::LiquidGlass, UiTheme::Graphite] {
@@ -239,17 +242,22 @@ fn sidebar_footer_layout_has_clean_spacing_alignment_and_bottom_margin() {
                 let compact = (size.x - 28.0) < 980.0;
                 let brand = find_rect("DBD Overlay");
                 let prof_surv = find_rect(if compact { lang.t("Сурв", "Surv") } else { lang.t("Паблик Сурв", "Public Surv") });
-                let prof_stream = find_rect(lang.t("Стрим", "Stream"));
-                let studio = find_rect(if compact { lang.t("Макет", "Layout") } else { lang.t("Макет HUD", "HUD Layout") });
-                let move_btn = find_rect(if compact { lang.t("Двигать", "Move") } else { lang.t("Перемещение", "Move") });
+                let prof_1v1 = find_rect("1v1");
+                let has_stream = output.shapes.iter().any(|s| match &s.shape {
+                    egui::Shape::Text(t) => matches!(t.galley.job.text.as_str(), "Стрим" | "Stream"),
+                    _ => false,
+                });
+                assert!(!has_stream, "removed Stream profile must not appear in topbar ({theme:?}/{lang:?})");
+                let studio = find_rect(if compact { lang.t("Редактор", "Editor") } else { lang.t("Редактор HUD", "HUD Editor") });
+                let move_btn = find_rect(if compact { lang.t("Позиции", "Move") } else { lang.t("Позиции", "Move HUD") });
                 let dbd_only = find_rect(if compact { "DBD" } else { lang.t("Только DBD", "DBD Only") });
                 let hide_obs = find_rect("OBS");
                 let lang_btn = find_rect(if lang.is_en() { "EN" } else { "RU" });
 
                 // Strict left-to-right non-overlapping order across the Top Command Bar
                 assert!(brand.right() < prof_surv.left() - 6.0, "Brand overlaps profiles ({size:?}): {brand:?} vs {prof_surv:?}");
-                assert!(prof_surv.right() < prof_stream.left(), "Profiles misordered: {prof_surv:?} vs {prof_stream:?}");
-                assert!(prof_stream.right() < studio.left() - 6.0, "Profiles overlap utility buttons ({size:?}): {prof_stream:?} vs {studio:?}");
+                assert!(prof_surv.right() < prof_1v1.left(), "Profiles misordered: {prof_surv:?} vs {prof_1v1:?}");
+                assert!(prof_1v1.right() < studio.left() - 6.0, "Profiles overlap utility buttons ({size:?}): {prof_1v1:?} vs {studio:?}");
                 assert!(studio.right() < move_btn.left() - 4.0, "Layout overlaps Move: {studio:?} vs {move_btn:?}");
                 assert!(move_btn.right() < dbd_only.left() - 4.0, "Move overlaps DBD-Only: {move_btn:?} vs {dbd_only:?}");
                 assert!(dbd_only.right() < hide_obs.left() - 4.0, "DBD-Only overlaps OBS: {dbd_only:?} vs {hide_obs:?}");
@@ -339,6 +347,7 @@ fn bloodweb_priority_drag_reorder_handles_all_positions() {
         update_prompt_deferred: false,
         update_modal_downloading: false,
         confirm_profile_reset: None,
+        tutorial: TutorialState::inactive(),
     };
     let mut frame = eframe::Frame::_new_kittest();
     let size = egui::vec2(1060.0, 710.0);
@@ -536,6 +545,7 @@ fn startup_update_modal_supports_download_later_and_dismiss_per_version() {
             update_prompt_deferred: false,
             update_modal_downloading: false,
         confirm_profile_reset: None,
+        tutorial: TutorialState::inactive(),
         }
     };
 
@@ -805,6 +815,7 @@ fn settings_viewport_section_renders_cleanly_in_ru_and_en_across_modes() {
         update_prompt_deferred: false,
         update_modal_downloading: false,
         confirm_profile_reset: None,
+        tutorial: TutorialState::inactive(),
     };
     let mut frame = eframe::Frame::_new_kittest();
     let size = egui::vec2(860.0, 580.0);
@@ -1615,6 +1626,7 @@ fn render_visual_redesign_previews() {
         updater: crate::updater::Updater::new(crate::updater::Status::Idle),
         update_startup: None, update_prompt_deferred: false, update_modal_downloading: false,
         confirm_profile_reset: None,
+        tutorial: TutorialState::inactive(),
     };
     let mut frame = eframe::Frame::_new_kittest();
     let mut store = TexStore(HashMap::new());
@@ -1628,8 +1640,11 @@ fn render_visual_redesign_previews() {
         ("preview_google_settings.png", UiTheme::Graphite, Tab::Settings, 0u8),
         ("preview_glass_settings.png", UiTheme::LiquidGlass, Tab::Settings, 1u8),
         ("preview_glass_bright_bg.png", UiTheme::LiquidGlass, Tab::Settings, 2u8),
+        ("preview_google_swf.png", UiTheme::Graphite, Tab::Swf, 0u8),
+        ("preview_glass_swf.png", UiTheme::LiquidGlass, Tab::Swf, 1u8),
     ] {
         app.shared.write_or_recover().cfg.ui_theme = theme;
+        app.shared.write_or_recover().cfg.swf_nick = "Professional".into();
         app.tab = tab;
         let mut last_prims = Vec::new();
         // Run 6 warmup frames so springs settle onto the active tab cleanly
@@ -1646,6 +1661,284 @@ fn render_visual_redesign_previews() {
         }
         let img = rasterize(&last_prims, &store, w, h, bg_mode);
         img.save(out_dir.join(file)).unwrap();
+    }
+
+    // Also render SWF at minimum 860x580 width & in Connected state, plus Settings UpToDate shortcut state
+    {
+        app.shared.write_or_recover().cfg.ui_theme = UiTheme::Graphite;
+        app.shared.write_or_recover().cfg.swf_nick = "Professional".into();
+        app.shared.write_or_recover().cfg.swf_last_invite = "K7M9P2".into();
+        app.tab = Tab::Swf;
+        let min_w = 860u32;
+        let min_h = 580u32;
+        let min_size = egui::vec2(min_w as f32, min_h as f32);
+        let mut last_prims = Vec::new();
+        for step in 0..6 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, min_size)),
+                time: Some(step as f64 * 0.12),
+                ..Default::default()
+            };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+            let out = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+            store.apply(&out.textures_delta);
+            last_prims = ctx.tessellate(out.shapes, 1.0);
+        }
+        rasterize(&last_prims, &store, min_w, min_h, 0).save(out_dir.join("preview_google_swf_min860.png")).unwrap();
+
+        // Connected SWF state
+        let _ = app.shared.write_or_recover().swf.start_direct_host(
+            "127.0.0.1",
+            "127.0.0.1",
+            0,
+            "Professional".into(),
+            Some("K7M9P2".into()),
+        );
+        for step in 0..4 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(step as f64 * 0.12),
+                ..Default::default()
+            };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+            let out = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+            store.apply(&out.textures_delta);
+            last_prims = ctx.tessellate(out.shapes, 1.0);
+        }
+        rasterize(&last_prims, &store, w, h, 0).save(out_dir.join("preview_google_swf_connected.png")).unwrap();
+        app.shared.write_or_recover().swf.leave();
+
+        // Settings tab with ShortcutStatus::UpToDate + synced note
+        {
+            let mut s = app.shared.write_or_recover();
+            s.cfg.ui_theme = UiTheme::Graphite;
+            s.desktop_shortcut_status = Some(crate::desktop_shortcut::ShortcutStatus::UpToDate);
+            s.desktop_shortcut_note = Some((false, "Ярлык на рабочем столе обновлён до v4.9.4.".into()));
+        }
+        app.tab = Tab::Settings;
+        for step in 0..4 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(step as f64 * 0.12),
+                ..Default::default()
+            };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+            let out = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+            store.apply(&out.textures_delta);
+            last_prims = ctx.tessellate(out.shapes, 1.0);
+        }
+        rasterize(&last_prims, &store, w, h, 0).save(out_dir.join("preview_google_settings_shortcut_uptodate.png")).unwrap();
+
+        // Also render Liquid Glass SWF over bright background + Connected Direct Host at 860x580 + Settings Outdated at 860x580
+        app.shared.write_or_recover().cfg.ui_theme = UiTheme::LiquidGlass;
+        app.shared.write_or_recover().cfg.swf_nick = "Professional".into();
+        app.shared.write_or_recover().cfg.swf_last_invite.clear();
+        app.tab = Tab::Swf;
+        for step in 0..4 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(step as f64 * 0.12),
+                ..Default::default()
+            };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+            let out = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+            store.apply(&out.textures_delta);
+            last_prims = ctx.tessellate(out.shapes, 1.0);
+        }
+        rasterize(&last_prims, &store, w, h, 2).save(out_dir.join("preview_glass_swf_bright_bg.png")).unwrap();
+
+        app.shared.write_or_recover().cfg.ui_theme = UiTheme::Graphite;
+        let _ = app.shared.write_or_recover().swf.start_direct_host(
+            "127.0.0.1",
+            "192.168.100.123",
+            0,
+            "Professional".into(),
+            Some("K7M9P2".into()),
+        );
+        for step in 0..4 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, min_size)),
+                time: Some(step as f64 * 0.12),
+                ..Default::default()
+            };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+            let out = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+            store.apply(&out.textures_delta);
+            last_prims = ctx.tessellate(out.shapes, 1.0);
+        }
+        rasterize(&last_prims, &store, min_w, min_h, 0).save(out_dir.join("preview_google_swf_connected_min860.png")).unwrap();
+        app.shared.write_or_recover().swf.leave();
+
+        {
+            let mut s = app.shared.write_or_recover();
+            s.cfg.ui_theme = UiTheme::Graphite;
+            s.desktop_shortcut_status = Some(crate::desktop_shortcut::ShortcutStatus::Outdated);
+            s.desktop_shortcut_syncing = false;
+            s.desktop_shortcut_note = None;
+        }
+        app.tab = Tab::Settings;
+        for step in 0..4 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, min_size)),
+                time: Some(step as f64 * 0.12),
+                ..Default::default()
+            };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+            let out = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+            store.apply(&out.textures_delta);
+            last_prims = ctx.tessellate(out.shapes, 1.0);
+        }
+        rasterize(&last_prims, &store, min_w, min_h, 0).save(out_dir.join("preview_google_settings_min860_outdated.png")).unwrap();
+
+        // Extract 256px PNG frame from generated desktop shortcut ICO for visual check
+        let ico = crate::desktop_shortcut::render_app_icon_ico().unwrap();
+        if ico.len() > 6 + 5 * 16 {
+            let entry_off = 6 + 4 * 16; // 5th frame = 256px
+            let len = u32::from_le_bytes(ico[entry_off + 8..entry_off + 12].try_into().unwrap()) as usize;
+            let off = u32::from_le_bytes(ico[entry_off + 12..entry_off + 16].try_into().unwrap()) as usize;
+            std::fs::write(out_dir.join("preview_app_icon_256.png"), &ico[off..off + len]).unwrap();
+        }
+
+        // Visual previews for Tutorial Offer & interactive Spotlight steps (Graphite + Liquid Glass + min 860x580)
+        for (file, theme, lang, bg_mode, sz_w, sz_h, stage_opt) in [
+            ("preview_tutorial_offer_graphite.png", UiTheme::Graphite, UiLang::Ru, 0u8, w, h, None),
+            ("preview_tutorial_offer_glass.png", UiTheme::LiquidGlass, UiLang::Ru, 1u8, w, h, None),
+            ("preview_tutorial_offer_glass_bright.png", UiTheme::LiquidGlass, UiLang::En, 2u8, w, h, None),
+            ("preview_tutorial_step0_profiles.png", UiTheme::Graphite, UiLang::Ru, 0u8, w, h, Some(0usize)),
+            ("preview_tutorial_step1_topbar_min860.png", UiTheme::Graphite, UiLang::Ru, 0u8, min_w, min_h, Some(1usize)),
+            ("preview_tutorial_step2_sidebar_glass.png", UiTheme::LiquidGlass, UiLang::Ru, 1u8, w, h, Some(2usize)),
+            ("preview_tutorial_step3_bloodweb.png", UiTheme::Graphite, UiLang::Ru, 0u8, w, h, Some(3usize)),
+            ("preview_tutorial_step4_status_min860.png", UiTheme::LiquidGlass, UiLang::Ru, 1u8, min_w, min_h, Some(4usize)),
+            ("preview_tutorial_step5_done.png", UiTheme::Graphite, UiLang::Ru, 0u8, w, h, Some(5usize)),
+        ] {
+            {
+                let mut s = app.shared.write_or_recover();
+                s.cfg.ui_theme = theme;
+                s.cfg.ui_lang = lang;
+            }
+            app.tab = Tab::Bloodweb;
+            if let Some(target_step) = stage_opt {
+                app.start_tutorial_from_settings(&ctx);
+                for _ in 0..target_step {
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(sz_w as f32, sz_h as f32))),
+                        events: vec![egui::Event::Key {
+                            key: egui::Key::ArrowRight,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        }],
+                        ..Default::default()
+                    };
+                    let out = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+                    store.apply(&out.textures_delta);
+                }
+            } else {
+                let mut fresh_cfg = Config::default();
+                app.tutorial = TutorialState::for_startup(&mut fresh_cfg, false).0;
+            }
+            let sz = egui::vec2(sz_w as f32, sz_h as f32);
+            for pass in 0..5 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+                    time: Some(10.0 + pass as f64 * 0.15),
+                    ..Default::default()
+                };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+                let out = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+                store.apply(&out.textures_delta);
+                last_prims = ctx.tessellate(out.shapes, 1.0);
+            }
+            rasterize(&last_prims, &store, sz_w, sz_h, bg_mode)
+                .save(out_dir.join(file))
+                .unwrap();
+        }
+        app.tutorial = TutorialState::inactive();
+
+        // Visual previews for recommended-setting badges & sidebar profile recommendations across all templates at 860px
+        for (file, theme, lang, tab, profile, bg_mode, sz_w, sz_h) in [
+            ("preview_rec_bloodweb_min860_ru.png", UiTheme::Graphite, UiLang::Ru, Tab::Bloodweb, Some(ModeProfileId::PublicSurvivor), 0u8, min_w, min_h),
+            ("preview_rec_bloodweb_min860_en.png", UiTheme::Graphite, UiLang::En, Tab::Bloodweb, Some(ModeProfileId::PublicSurvivor), 0u8, min_w, min_h),
+            ("preview_rec_map_min860.png", UiTheme::Graphite, UiLang::Ru, Tab::Map, Some(ModeProfileId::PublicSurvivor), 0u8, min_w, 920u32),
+            ("preview_rec_ds_min860_ru.png", UiTheme::Graphite, UiLang::Ru, Tab::Ds, Some(ModeProfileId::PublicKiller), 0u8, min_w, 660u32),
+            ("preview_rec_ds_min860_en.png", UiTheme::Graphite, UiLang::En, Tab::Ds, Some(ModeProfileId::PublicKiller), 0u8, min_w, 660u32),
+            ("preview_rec_perks_min860_en.png", UiTheme::LiquidGlass, UiLang::En, Tab::TeammatePerks, Some(ModeProfileId::PublicSurvivor), 1u8, min_w, min_h),
+            ("preview_rec_pablo_min860_glass.png", UiTheme::LiquidGlass, UiLang::Ru, Tab::Pablo, Some(ModeProfileId::PublicSurvivor), 2u8, min_w, 720u32),
+            ("preview_rec_1v1_min860_ru.png", UiTheme::Graphite, UiLang::Ru, Tab::Timer1v1, Some(ModeProfileId::OneVOne), 0u8, min_w, 940u32),
+            ("preview_rec_1v1_min860_en.png", UiTheme::Graphite, UiLang::En, Tab::Timer1v1, Some(ModeProfileId::OneVOne), 0u8, min_w, 940u32),
+            ("preview_rec_swf_min860_ru.png", UiTheme::Graphite, UiLang::Ru, Tab::Swf, Some(ModeProfileId::PublicSurvivor), 0u8, min_w, 1280u32),
+            ("preview_rec_swf_min860_glass.png", UiTheme::LiquidGlass, UiLang::Ru, Tab::Swf, Some(ModeProfileId::PublicKiller), 1u8, min_w, 1280u32),
+            ("preview_rec_streak_min860.png", UiTheme::Graphite, UiLang::Ru, Tab::StreakCrosshair, Some(ModeProfileId::PublicKiller), 0u8, min_w, 960u32),
+            ("preview_rec_settings_min860_glass.png", UiTheme::LiquidGlass, UiLang::Ru, Tab::Settings, None, 1u8, min_w, 1360u32),
+        ] {
+            {
+                let mut s = app.shared.write_or_recover();
+                s.cfg.ui_theme = theme;
+                s.cfg.ui_lang = lang;
+                if let Some(id) = profile {
+                    let _ = s.apply_mode_profile(id);
+                } else {
+                    s.cfg.active_profile = None;
+                }
+                s.cfg.auto_score_enabled = true;
+            }
+            app.tab = tab;
+            let sz = egui::vec2(sz_w as f32, sz_h as f32);
+            for pass in 0..8 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+                    time: Some(20.0 + pass as f64 * 0.12),
+                    ..Default::default()
+                };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+                let out = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+                store.apply(&out.textures_delta);
+                last_prims = ctx.tessellate(out.shapes, 1.0);
+            }
+            rasterize(&last_prims, &store, sz_w, sz_h, bg_mode)
+                .save(out_dir.join(file))
+                .unwrap();
+        }
+
+        // Visual previews for Version Rollback card, Show Recommendations OFF, and 3-profile top bar at 860px
+        let rb_notes = "## 🇷🇺 Что нового в v4.9.3\n- **Стабильность** — проверенный релиз.\n---\n## 🇬🇧 What's New in v4.9.3\n- **Stability** — verified release.";
+        for (file, theme, lang, tab, show_rec, show_rb, bg_mode, sz_w, sz_h) in [
+            ("preview_settings_rollback_min860_ru.png", UiTheme::Graphite, UiLang::Ru, Tab::Settings, true, true, 0u8, min_w, 920u32),
+            ("preview_settings_rollback_min860_en_glass.png", UiTheme::LiquidGlass, UiLang::En, Tab::Settings, false, true, 1u8, min_w, 920u32),
+            ("preview_bloodweb_rec_off_min860_ru.png", UiTheme::Graphite, UiLang::Ru, Tab::Bloodweb, false, false, 0u8, min_w, min_h),
+        ] {
+            {
+                let mut s = app.shared.write_or_recover();
+                s.cfg.ui_theme = theme;
+                s.cfg.ui_lang = lang;
+                s.cfg.show_recommendations = show_rec;
+                let _ = s.apply_mode_profile(ModeProfileId::PublicSurvivor);
+            }
+            app.tab = tab;
+            app.updater = if show_rb {
+                crate::updater::Updater::new(crate::updater::Status::RollbackAvailable(
+                    crate::updater::test_release("4.9.3", rb_notes, 41_500_000),
+                ))
+            } else {
+                crate::updater::Updater::new(crate::updater::Status::Idle)
+            };
+            let sz = egui::vec2(sz_w as f32, sz_h as f32);
+            for pass in 0..8 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+                    time: Some(30.0 + pass as f64 * 0.12),
+                    ..Default::default()
+                };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+                let out = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+                store.apply(&out.textures_delta);
+                last_prims = ctx.tessellate(out.shapes, 1.0);
+            }
+            rasterize(&last_prims, &store, sz_w, sz_h, bg_mode)
+                .save(out_dir.join(file))
+                .unwrap();
+        }
     }
 }
 
@@ -1715,4 +2008,3286 @@ fn tab_hide_show_preserves_tp_render_cache_and_ds_cache_hits_zero_copy() {
         Arc::ptr_eq(&pm_ds_1, pm_ds_2),
         "unchanged DS render must hit DsRenderKey cache via ptr_eq"
     );
+}
+
+fn new_test_ui_app(cfg: Config, tab: Tab) -> DbdSuiteApp {
+    static SHARED_BW: std::sync::OnceLock<(Arc<IconCatalog>, Arc<BloodwebDetector>)> =
+        std::sync::OnceLock::new();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let (bw_catalog, bw_detector) = SHARED_BW.get_or_init(|| {
+        (
+            Arc::new(IconCatalog::load(&root)),
+            Arc::new(BloodwebDetector::load(&root)),
+        )
+    });
+    let shared = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+    DbdSuiteApp {
+        bw_catalog: bw_catalog.clone(),
+        bw_detector: bw_detector.clone(),
+        bw_ctrl: Arc::new(Mutex::new(BloodwebController::new())),
+        root,
+        tab,
+        shared: Arc::new(RwLock::new(shared)),
+        bw_search: String::new(),
+        bw_killer_search: String::new(),
+        bw_cat_filter: "all".into(),
+        bw_drag_idx: None,
+        map_search: String::new(),
+        streak_char_search: String::new(),
+        icon_textures: HashMap::new(),
+        icon_decodes_this_frame: 0,
+        map_preview_tex: None,
+        editing_hotkey: None,
+        hotkey_buf: String::new(),
+        hotkey_just_opened: false,
+        last_save: Instant::now(),
+        dirty_cfg: false,
+        save_err_retries: 0,
+        updater: crate::updater::Updater::new(crate::updater::Status::Idle),
+        update_startup: None,
+        update_prompt_deferred: false,
+        update_modal_downloading: false,
+        confirm_profile_reset: None,
+        tutorial: TutorialState::inactive(),
+    }
+}
+
+#[test]
+fn swf_room_card_and_settings_shortcut_layout_aligned_and_within_bounds() {
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let mut app = new_test_ui_app(Config::default(), Tab::Swf);
+    let mut frame = eframe::Frame::_new_kittest();
+
+    for theme in [UiTheme::Graphite, UiTheme::LiquidGlass] {
+        for lang in [UiLang::Ru, UiLang::En] {
+            for size in [egui::vec2(860.0, 960.0), egui::vec2(1040.0, 960.0)] {
+                {
+                    let mut s = app.shared.write_or_recover();
+                    s.cfg.ui_theme = theme;
+                    s.cfg.ui_lang = lang;
+                    s.cfg.swf_nick = "Professional".into();
+                    s.cfg.swf_last_invite.clear();
+                }
+                app.tab = Tab::Swf;
+                let mut output = egui::FullOutput::default();
+                for _ in 0..2 {
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        ..Default::default()
+                    };
+                    input
+                        .viewports
+                        .get_mut(&egui::ViewportId::ROOT)
+                        .unwrap()
+                        .native_pixels_per_point = Some(1.0);
+                    output = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+                }
+
+                // Every non-empty painted label inside the content area must stay strictly within window width.
+                for shape in &output.shapes {
+                    if let egui::Shape::Text(t) = &shape.shape {
+                        if t.galley.job.text.trim().is_empty() {
+                            continue;
+                        }
+                        let r = t.visual_bounding_rect();
+                        if !r.is_finite() {
+                            continue;
+                        }
+                        assert!(
+                            r.right() <= size.x - 4.0,
+                            "SWF text {:?} overflows right edge ({:.1} > {:.1}) at {size:?}/{theme:?}/{lang:?}",
+                            t.galley.job.text,
+                            r.right(),
+                            size.x - 4.0
+                        );
+                    }
+                }
+
+                let create_lbl = lang.t("Создать комнату", "Create Room");
+                let join_lbl = lang.t("Подключиться", "Join");
+                let create_rects: Vec<egui::Rect> = output
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.job.text == create_lbl => {
+                            Some(t.visual_bounding_rect())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let join_rect = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.job.text == join_lbl => {
+                            Some(t.visual_bounding_rect())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing join button {join_lbl:?}"));
+
+                // Create CTA button & Join CTA button must align horizontally on the same baseline
+                // (side-by-side balanced pods instead of jagged mismatched rows).
+                let create_btn_rect = create_rects
+                    .iter()
+                    .copied()
+                    .max_by(|a, b| a.center().y.total_cmp(&b.center().y))
+                    .unwrap_or_else(|| panic!("missing create button {create_lbl:?}"));
+                assert!(
+                    (create_btn_rect.center().y - join_rect.center().y).abs() <= 2.5,
+                    "Create button (y={:.1}) and Join button (y={:.1}) should share the same horizontal baseline ({theme:?}/{lang:?}/{size:?})",
+                    create_btn_rect.center().y,
+                    join_rect.center().y
+                );
+                assert!(
+                    create_btn_rect.right() < join_rect.left() - 24.0,
+                    "Create button ({create_btn_rect:?}) and Join button ({join_rect:?}) should sit in separate side-by-side pods"
+                );
+                // Create button text must be horizontally centered inside the left pod (not left-aligned against pod edge).
+                let pod_title_rect = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t)
+                            if t.galley.job.text == lang.t("Новая комната", "New Room") =>
+                        {
+                            Some(t.visual_bounding_rect())
+                        }
+                        _ => None,
+                    })
+                    .expect("missing left pod title");
+                assert!(
+                    create_btn_rect.left() > pod_title_rect.left() + 24.0,
+                    "Create button text ({create_btn_rect:?}) must be centered inside button, not flush-left with title ({pod_title_rect:?})"
+                );
+
+                // Settings tab must expose the Desktop Shortcut section within bounds.
+                app.tab = Tab::Settings;
+                for _ in 0..2 {
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        ..Default::default()
+                    };
+                    input
+                        .viewports
+                        .get_mut(&egui::ViewportId::ROOT)
+                        .unwrap()
+                        .native_pixels_per_point = Some(1.0);
+                    output = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+                }
+                let shortcut_lbl = lang.t("Ярлык на рабочем столе", "Desktop Shortcut");
+                let shortcut_rect = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.job.text == shortcut_lbl => {
+                            Some(t.visual_bounding_rect())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("missing desktop shortcut row {shortcut_lbl:?} on Settings ({theme:?}/{lang:?})")
+                    });
+                assert!(shortcut_rect.right() <= size.x - 4.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn swf_connected_direct_invite_and_long_join_input_stay_within_bounds_at_min_860x580() {
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let mut app = new_test_ui_app(Config::default(), Tab::Swf);
+    let mut frame = eframe::Frame::_new_kittest();
+    let min_size = egui::vec2(860.0, 580.0);
+
+    let find_text = |shapes: &[egui::epaint::ClippedShape], needle: &str| -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, needle: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.job.text == needle => Some(t.visual_bounding_rect()),
+                egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+    };
+
+    for theme in [UiTheme::Graphite, UiTheme::LiquidGlass] {
+        for lang in [UiLang::Ru, UiLang::En] {
+            // 1. Disconnected with a long Direct VPN invite pasted into the Join input at 860x580 (with scrollbar!)
+            {
+                let mut s = app.shared.write_or_recover();
+                s.cfg.ui_theme = theme;
+                s.cfg.ui_lang = lang;
+                s.cfg.swf_nick = "Professional".into();
+                s.cfg.swf_last_invite = "dbdswf://192.168.100.123:47717/K7M9P2".into();
+                s.swf.leave();
+            }
+            app.tab = Tab::Swf;
+            let mut output = egui::FullOutput::default();
+            for _ in 0..3 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, min_size)),
+                    ..Default::default()
+                };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+                output = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+            }
+            let create_lbl = lang.t("Создать комнату", "Create Room");
+            let join_lbl = lang.t("Подключиться", "Join");
+            let create_rect = find_text(&output.shapes, create_lbl).expect("create button");
+            let join_rect = find_text(&output.shapes, join_lbl).expect("join button");
+            assert!(
+                (create_rect.center().y - join_rect.center().y).abs() <= 2.5,
+                "Create (y={:.1}) and Join (y={:.1}) misaligned at 860x580 with long invite ({theme:?}/{lang:?})",
+                create_rect.center().y,
+                join_rect.center().y
+            );
+            assert!(
+                join_rect.right() <= min_size.x - 16.0,
+                "Join button {:?} overflows card/window right edge at 860x580 ({theme:?}/{lang:?})",
+                join_rect
+            );
+
+            // 2. Connected Direct Host with a long LAN/VPN IP invite at 860x580
+            let invite = app
+                .shared
+                .write_or_recover()
+                .swf
+                .start_direct_host(
+                    "127.0.0.1",
+                    "192.168.100.123",
+                    0,
+                    "Professional".into(),
+                    Some("K7M9P2".into()),
+                )
+                .unwrap();
+            for _ in 0..3 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, min_size)),
+                    ..Default::default()
+                };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+                output = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+            }
+            let copy_lbl = lang.t("Копировать", "Copy");
+            let leave_lbl = lang.t("Выйти", "Leave");
+            let invite_rect = find_text(&output.shapes, &invite).expect("direct invite pill");
+            let copy_rect = find_text(&output.shapes, copy_lbl).expect("copy button");
+            let leave_rect = find_text(&output.shapes, leave_lbl).expect("leave button");
+            let copy_half_w = if lang.is_en() { 43.0 } else { 52.0 };
+            let leave_half_w = if lang.is_en() { 40.0 } else { 43.0 };
+            let copy_btn_left = copy_rect.center().x - copy_half_w;
+            let copy_btn_right = copy_rect.center().x + copy_half_w;
+            let leave_btn_left = leave_rect.center().x - leave_half_w;
+            let leave_btn_right = leave_rect.center().x + leave_half_w;
+            assert!(
+                leave_btn_right <= min_size.x - 16.0,
+                "Leave button outer right ({leave_btn_right:.1}) overflows right edge at 860x580 ({theme:?}/{lang:?})"
+            );
+            assert!(
+                copy_btn_right <= leave_btn_left - 4.0,
+                "Copy button outer right ({copy_btn_right:.1}) overlaps Leave button outer left ({leave_btn_left:.1}) at 860x580 ({theme:?}/{lang:?})"
+            );
+            assert!(
+                invite_rect.right() <= copy_btn_left - 6.0,
+                "Invite ({invite_rect:?}) overlaps Copy button outer left ({copy_btn_left:.1}) at 860x580 ({theme:?}/{lang:?})"
+            );
+            app.shared.write_or_recover().swf.leave();
+        }
+    }
+}
+
+#[test]
+fn styled_text_input_does_not_steal_focus_behind_foreground_modal() {
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let mut cfg = Config::default();
+    cfg.swf_nick = "Nick".into();
+    let mut app = new_test_ui_app(cfg, Tab::Swf);
+    let mut frame = eframe::Frame::_new_kittest();
+    let size = egui::vec2(1040.0, 680.0);
+
+    // Warmup frame without modal to locate the exact Nickname input rect
+    let mut out = egui::FullOutput::default();
+    for _ in 0..2 {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        out = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    }
+    let nick_rect = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "Nick" => Some(t.visual_bounding_rect()),
+            _ => None,
+        })
+        .expect("locate Nick text inside styled_text_input");
+    // Click on the right-side padding area of the Nickname frame while a foreground Update Modal is open
+    let click_pos = egui::pos2(nick_rect.right() + 40.0, nick_rect.center().y);
+
+    // Open foreground Update Modal (scrim covers the entire window, blocking background input!)
+    app.updater.status = crate::updater::Status::Available(crate::updater::test_release(
+        "5.0.0",
+        "Release notes",
+        1024 * 1024,
+    ));
+    let render_events = |ctx: &egui::Context, app: &mut DbdSuiteApp, frame: &mut eframe::Frame, events: Vec<egui::Event>| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| eframe::App::update(app, ctx, frame));
+    };
+    render_events(&ctx, &mut app, &mut frame, vec![]);
+    render_events(
+        &ctx,
+        &mut app,
+        &mut frame,
+        vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    render_events(
+        &ctx,
+        &mut app,
+        &mut frame,
+        vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    render_events(
+        &ctx,
+        &mut app,
+        &mut frame,
+        vec![egui::Event::Text("Z".into())],
+    );
+    assert_eq!(
+        app.shared.read_or_recover().cfg.swf_nick,
+        "Nick",
+        "styled_text_input behind foreground modal scrim must NOT steal focus on click"
+    );
+}
+
+#[test]
+fn settings_shortcut_row_handles_syncing_state_and_two_button_width_at_860x580() {
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let mut app = new_test_ui_app(Config::default(), Tab::Settings);
+    let mut frame = eframe::Frame::_new_kittest();
+    let min_size = egui::vec2(860.0, 580.0);
+
+    let find_text = |shapes: &[egui::epaint::ClippedShape], needle: &str| -> Option<egui::Rect> {
+        shapes.iter().find_map(|cs| match &cs.shape {
+            egui::Shape::Text(t) if t.galley.job.text == needle => Some(t.visual_bounding_rect()),
+            _ => None,
+        })
+    };
+
+    // 1. Outdated & UpToDate states with 2 buttons at 860x580 must not collide with hint or overflow!
+    for (status, left_ru, left_en) in [
+        (crate::desktop_shortcut::ShortcutStatus::Outdated, "Обновить", "Update"),
+        (crate::desktop_shortcut::ShortcutStatus::UpToDate, "Обновить", "Refresh"),
+    ] {
+        for lang in [UiLang::Ru, UiLang::En] {
+            {
+                let mut s = app.shared.write_or_recover();
+                s.cfg.ui_lang = lang;
+                s.desktop_shortcut_syncing = false;
+                s.desktop_shortcut_status = Some(status.clone());
+            }
+            let mut out = egui::FullOutput::default();
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, min_size)),
+                    ..Default::default()
+                };
+                out = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+            }
+            let update_lbl = lang.t(left_ru, left_en);
+            let remove_lbl = lang.t("Удалить", "Remove");
+            let update_rect = find_text(&out.shapes, update_lbl).expect("left shortcut button");
+            let remove_rect = find_text(&out.shapes, remove_lbl).expect("remove shortcut button");
+            let update_btn_left = update_rect.left() - 12.0;
+            let remove_btn_right = remove_rect.right() + 12.0;
+            assert!(
+                remove_btn_right <= min_size.x - 16.0,
+                "Remove button ({remove_btn_right:.1}) overflows right edge at 860x580 ({status:?}/{lang:?})"
+            );
+            assert!(
+                update_rect.right() + 12.0 < remove_rect.left() - 12.0,
+                "Left btn ({update_rect:?}) and Remove ({remove_rect:?}) overlap at 860x580 ({status:?}/{lang:?})"
+            );
+            for cs in &out.shapes {
+                if let egui::Shape::Text(t) = &cs.shape {
+                    let txt = t.galley.job.text.as_str();
+                    if txt == update_lbl || txt == remove_lbl {
+                        continue;
+                    }
+                    let r = t.visual_bounding_rect();
+                    if r.is_finite()
+                        && (r.center().y - update_rect.center().y).abs() < 22.0
+                        && r.left() < update_rect.left()
+                    {
+                        assert!(
+                            r.right() <= update_btn_left - 6.0,
+                            "Shortcut row text {:?} (right={:.1}) collides with left button outer left ({:.1}) at 860x580 ({status:?}/{lang:?})",
+                            txt,
+                            r.right(),
+                            update_btn_left
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. While startup/background sync is running (`desktop_shortcut_syncing == true`, status == None),
+    //    Settings MUST NOT falsely display "Создать ярлык" / "Create Shortcut" and must show syncing state!
+    for lang in [UiLang::Ru, UiLang::En] {
+        {
+            let mut s = app.shared.write_or_recover();
+            s.cfg.ui_lang = lang;
+            s.desktop_shortcut_status = None;
+            s.desktop_shortcut_syncing = true;
+        }
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, min_size)),
+                ..Default::default()
+            };
+            out = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+        }
+        assert!(
+            find_text(&out.shapes, lang.t("Создать ярлык", "Create Shortcut")).is_none(),
+            "Settings must not falsely show Create Shortcut while startup sync is still in progress ({lang:?})"
+        );
+        assert!(
+            find_text(&out.shapes, lang.t("Синхронизация…", "Syncing…")).is_some(),
+            "Settings must display Syncing indicator while startup sync is in progress ({lang:?})"
+        );
+    }
+}
+
+#[test]
+fn tutorial_first_run_offer_only_triggers_once_and_never_after_updates() {
+    let mut fresh_cfg = Config::default();
+    let (fresh_state, fresh_migrated) = TutorialState::for_startup(&mut fresh_cfg, false);
+    assert_eq!(
+        fresh_state.stage(),
+        TutorialStage::Offer,
+        "fresh install must offer tutorial on first launch"
+    );
+    assert!(!fresh_migrated);
+    assert!(!fresh_cfg.tutorial_prompt_seen);
+
+    // Post-update startup even WITHOUT a prior settings.json must suppress the Offer AND
+    // permanently migrate `tutorial_prompt_seen = true` so the NEXT normal launch never prompts!
+    let mut post_update_cfg = Config::default();
+    let (post_update_state, post_update_migrated) =
+        TutorialState::for_startup(&mut post_update_cfg, true);
+    assert_eq!(
+        post_update_state.stage(),
+        TutorialStage::Inactive,
+        "post-update startup must never offer the first-run tutorial"
+    );
+    assert!(
+        post_update_migrated && post_update_cfg.tutorial_prompt_seen,
+        "post-update startup with unset flag must persist tutorial_prompt_seen=true for future launches"
+    );
+    let next_launch_state = TutorialState::for_startup(&mut post_update_cfg, false).0;
+    assert_eq!(
+        next_launch_state.stage(),
+        TutorialStage::Inactive,
+        "subsequent normal launch after an update must never offer the tutorial"
+    );
+
+    let mut seen_cfg = Config {
+        tutorial_prompt_seen: true,
+        ..Config::default()
+    };
+    let (seen_state, seen_migrated) = TutorialState::for_startup(&mut seen_cfg, false);
+    assert_eq!(
+        seen_state.stage(),
+        TutorialStage::Inactive,
+        "already-seen config must never re-offer the tutorial on startup"
+    );
+    assert!(!seen_migrated);
+
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let mut app = new_test_ui_app(Config::default(), Tab::Bloodweb);
+    app.tutorial = TutorialState::for_startup(&mut Config::default(), false).0;
+    let mut frame = eframe::Frame::_new_kittest();
+
+    let run = |ctx: &egui::Context,
+               app: &mut DbdSuiteApp,
+               frame: &mut eframe::Frame,
+               size: egui::Vec2,
+               events: Vec<egui::Event>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+    };
+
+    let collect_labels = |shapes: &[egui::epaint::ClippedShape]| -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) if !t.galley.job.text.trim().is_empty() => {
+                    out.push((t.galley.job.text.clone(), t.visual_bounding_rect()));
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    };
+
+    // 1. Offer card renders cleanly within bounds in both themes, languages, and window sizes.
+    for theme in [UiTheme::Graphite, UiTheme::LiquidGlass] {
+        for (lang, welcome, skip_lbl, start_lbl) in [
+            (UiLang::Ru, "Добро пожаловать в DBD Overlay", "Пропустить", "Начать обучение"),
+            (UiLang::En, "Welcome to DBD Overlay", "Skip", "Start Tutorial"),
+        ] {
+            for size in [egui::vec2(860.0, 580.0), egui::vec2(1060.0, 710.0)] {
+                {
+                    let mut s = app.shared.write_or_recover();
+                    s.cfg.ui_theme = theme;
+                    s.cfg.ui_lang = lang;
+                }
+                let _ = run(&ctx, &mut app, &mut frame, size, vec![]);
+                let out = run(&ctx, &mut app, &mut frame, size, vec![]);
+                let labels = collect_labels(&out.shapes);
+                for needle in [welcome, skip_lbl, start_lbl] {
+                    let r = labels
+                        .iter()
+                        .find(|(t, _)| t == needle)
+                        .unwrap_or_else(|| panic!("missing offer label {needle:?} ({theme:?}/{lang:?}/{size:?})"))
+                        .1;
+                    assert!(
+                        r.left() >= 0.0 && r.right() <= size.x - 4.0 && r.bottom() <= size.y - 4.0,
+                        "offer label {needle:?} out of bounds: {r:?} in {size:?}"
+                    );
+                }
+                let skip_r = labels.iter().find(|(t, _)| t == skip_lbl).unwrap().1;
+                let start_r = labels.iter().find(|(t, _)| t == start_lbl).unwrap().1;
+                assert!(
+                    skip_r.right() + 24.0 < start_r.left(),
+                    "offer footer buttons overlapped ({theme:?}/{lang:?}): skip={skip_r:?}, start={start_r:?}"
+                );
+                // Feature pod titles must stack vertically ABOVE their descriptions (never side-by-side narrow ribbons!).
+                let pod_title = lang.t("Редактор HUD", "HUD Editor");
+                let pod_desc_snip = lang.t("Позиции", "Drag");
+                let pod_title_r = labels
+                    .iter()
+                    .find(|(t, r)| t == pod_title && r.top() > 120.0)
+                    .expect("offer middle feature pod title")
+                    .1;
+                let pod_desc_r = labels
+                    .iter()
+                    .find(|(t, r)| t.contains(pod_desc_snip) && r.top() > 120.0)
+                    .expect("offer middle feature pod description")
+                    .1;
+                assert!(
+                    pod_desc_r.top() >= pod_title_r.bottom() + 2.0 && pod_desc_r.width() >= 90.0,
+                    "offer feature pod description must stack below title across full pod width ({theme:?}/{lang:?}): title={pod_title_r:?}, desc={pod_desc_r:?}"
+                );
+            }
+        }
+    }
+
+    // 2. Switching RU -> EN inside the Offer keeps the offer open and updates UI language live.
+    {
+        let mut s = app.shared.write_or_recover();
+        s.cfg.ui_theme = UiTheme::Graphite;
+        s.cfg.ui_lang = UiLang::Ru;
+    }
+    let size = egui::vec2(960.0, 640.0);
+    let _ = run(&ctx, &mut app, &mut frame, size, vec![]);
+    let out = run(&ctx, &mut app, &mut frame, size, vec![]);
+    // Pick the RU pill inside the foreground Offer dialog (y > 46, below top command bar).
+    let offer_ru_pos = collect_labels(&out.shapes)
+        .into_iter()
+        .find_map(|(t, r)| (t == "RU" && r.top() > 46.0).then_some(r.center()))
+        .expect("RU language pill inside welcome offer");
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        size,
+        vec![
+            egui::Event::PointerMoved(offer_ru_pos),
+            egui::Event::PointerButton {
+                pos: offer_ru_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: offer_ru_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert_eq!(app.shared.read_or_recover().cfg.ui_lang, UiLang::En);
+    assert_eq!(app.tutorial.stage(), TutorialStage::Offer);
+
+    // 3. Clicking "Skip" marks tutorial_prompt_seen = true, closes offer, and persists to isolated test config!
+    let _ = run(&ctx, &mut app, &mut frame, size, vec![]);
+    let out = run(&ctx, &mut app, &mut frame, size, vec![]);
+    let skip_pos = collect_labels(&out.shapes)
+        .into_iter()
+        .find_map(|(t, r)| (t == "Skip").then_some(r.center()))
+        .expect("Skip button in welcome offer");
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        size,
+        vec![
+            egui::Event::PointerMoved(skip_pos),
+            egui::Event::PointerButton {
+                pos: skip_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: skip_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert_eq!(app.tutorial.stage(), TutorialStage::Inactive);
+    assert!(app.shared.read_or_recover().cfg.tutorial_prompt_seen);
+    let persisted = Config::load();
+    assert!(
+        persisted.tutorial_prompt_seen,
+        "skipping tutorial must immediately persist tutorial_prompt_seen=true"
+    );
+
+    // 4. Closing app via on_exit while Offer was visible also persists tutorial_prompt_seen=true.
+    let mut exit_app = new_test_ui_app(Config::default(), Tab::Bloodweb);
+    exit_app.tutorial = TutorialState::for_startup(&mut Config::default(), false).0;
+    let _ = run(&ctx, &mut exit_app, &mut frame, size, vec![]);
+    assert!(exit_app.tutorial.was_shown);
+    assert!(!exit_app.shared.read_or_recover().cfg.tutorial_prompt_seen);
+    eframe::App::on_exit(&mut exit_app, None);
+    assert!(
+        exit_app.shared.read_or_recover().cfg.tutorial_prompt_seen,
+        "closing window after seeing welcome offer must mark tutorial_prompt_seen=true"
+    );
+
+    // 5. Clicking "Start Tutorial" on fresh Offer persists tutorial_prompt_seen=true immediately
+    //    and enters Step(0), plus Liquid Glass registers the modal plate geometry.
+    let mut start_app = new_test_ui_app(
+        Config {
+            ui_theme: UiTheme::LiquidGlass,
+            ui_lang: UiLang::Ru,
+            ..Config::default()
+        },
+        Tab::Bloodweb,
+    );
+    start_app.tutorial = TutorialState::for_startup(&mut Config::default(), false).0;
+    let _ = run(&ctx, &mut start_app, &mut frame, size, vec![]);
+    let (out, surfaces) = crate::glass_scene::collect(|| run(&ctx, &mut start_app, &mut frame, size, vec![]));
+    assert!(
+        surfaces.iter().any(|s| s.w >= 400 && s.h >= 250),
+        "Liquid Glass Offer dialog must register its glass plate surface: {surfaces:?}"
+    );
+    let start_pos = collect_labels(&out.shapes)
+        .into_iter()
+        .find_map(|(t, r)| (t == "Начать обучение").then_some(r.center()))
+        .expect("Start Tutorial button in Offer");
+    let _ = run(
+        &ctx,
+        &mut start_app,
+        &mut frame,
+        size,
+        vec![
+            egui::Event::PointerMoved(start_pos),
+            egui::Event::PointerButton {
+                pos: start_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: start_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert_eq!(start_app.tutorial.stage(), TutorialStage::Step(0));
+    assert!(
+        start_app.shared.read_or_recover().cfg.tutorial_prompt_seen,
+        "starting tutorial from Offer must immediately mark tutorial_prompt_seen=true"
+    );
+}
+
+#[test]
+fn tutorial_interactive_tour_steps_spotlight_hotkeys_keyboard_and_settings_replay() {
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let mut cfg = Config::default();
+    cfg.tutorial_prompt_seen = true;
+    cfg.hotkeys.insert("profile_next".into(), "Alt+P".into());
+    cfg.hotkeys.insert("bw_start_pause".into(), "F7".into());
+    cfg.hotkeys.insert("bw_stop".into(), String::new());
+    let mut app = new_test_ui_app(cfg, Tab::Settings);
+    {
+        let mut s = app.shared.write_or_recover();
+        s.layout_studio_mode = true;
+        s.cfg.edit_mode = true;
+        s.hotkey_editing = true;
+    }
+    app.editing_hotkey = Some("edit".into());
+    app.confirm_profile_reset = Some((ModeProfileId::OneVOne, Instant::now()));
+    let mut frame = eframe::Frame::_new_kittest();
+    let min_size = egui::vec2(860.0, 580.0);
+
+    let run = |ctx: &egui::Context,
+               app: &mut DbdSuiteApp,
+               frame: &mut eframe::Frame,
+               size: egui::Vec2,
+               events: Vec<egui::Event>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+    };
+
+    let collect_labels = |shapes: &[egui::epaint::ClippedShape]| -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) if !t.galley.job.text.trim().is_empty() => {
+                    out.push((t.galley.job.text.clone(), t.visual_bounding_rect()));
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    };
+
+    // 1. Settings row (title + hint) renders cleanly at minimum 860px width in RU & EN without colliding with its action button.
+    let settings_size = egui::vec2(860.0, 710.0);
+    for (lang, row_title, row_hint, btn_lbl) in [
+        (
+            UiLang::Ru,
+            "Обучение по оверлею",
+            "Интерактивный тур по профилям, редактору HUD и модулям",
+            "Запустить обучение",
+        ),
+        (
+            UiLang::En,
+            "Overlay Tutorial",
+            "Interactive tour of profiles, HUD editor, and modules",
+            "Start Tutorial",
+        ),
+    ] {
+        app.shared.write_or_recover().cfg.ui_lang = lang;
+        let _ = run(&ctx, &mut app, &mut frame, settings_size, vec![]);
+        let out = run(&ctx, &mut app, &mut frame, settings_size, vec![]);
+        let labels = collect_labels(&out.shapes);
+        let title_r = labels
+            .iter()
+            .find(|(t, _)| t == row_title)
+            .unwrap_or_else(|| panic!("missing Settings row {row_title:?}"))
+            .1;
+        let hint_r = labels
+            .iter()
+            .find(|(t, _)| t == row_hint)
+            .unwrap_or_else(|| panic!("missing Settings hint {row_hint:?}"))
+            .1;
+        let btn_r = labels
+            .iter()
+            .find(|(t, _)| t == btn_lbl)
+            .unwrap_or_else(|| panic!("missing Settings button {btn_lbl:?}"))
+            .1;
+        let btn_outer_left = btn_r.left() - 12.0;
+        let btn_outer_right = btn_r.right() + 12.0;
+        assert!(
+            title_r.right() < btn_outer_left - 8.0
+                && hint_r.right() < btn_outer_left - 8.0
+                && btn_outer_right <= settings_size.x - 16.0,
+            "Settings tutorial row layout broken at 860w ({lang:?}): title={title_r:?}, hint={hint_r:?}, btn={btn_r:?}"
+        );
+    }
+
+    // 2. Clicking "Запустить обучение" jumps directly to Step 0 and clears conflicting overlay/edit states.
+    app.shared.write_or_recover().cfg.ui_lang = UiLang::Ru;
+    let _ = run(&ctx, &mut app, &mut frame, settings_size, vec![]);
+    let out = run(&ctx, &mut app, &mut frame, settings_size, vec![]);
+    let start_pos = collect_labels(&out.shapes)
+        .into_iter()
+        .find_map(|(t, r)| (t == "Запустить обучение").then_some(r.center()))
+        .expect("Start Tutorial button in Settings");
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        settings_size,
+        vec![
+            egui::Event::PointerMoved(start_pos),
+            egui::Event::PointerButton {
+                pos: start_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: start_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert_eq!(app.tutorial.stage(), TutorialStage::Step(0));
+    assert!(app.editing_hotkey.is_none(), "opening tutorial must cancel active hotkey editing");
+    assert!(app.confirm_profile_reset.is_none(), "opening tutorial must clear armed profile reset");
+    {
+        let s = app.shared.read_or_recover();
+        assert!(!s.layout_studio_mode, "opening tutorial must deactivate Layout Studio");
+        assert!(!s.cfg.edit_mode, "opening tutorial must deactivate overlay Edit Mode");
+        assert!(!s.hotkey_editing);
+        assert!(s.cfg.tutorial_prompt_seen);
+    }
+
+    // 3. Walk all 6 steps across both themes & both languages at minimum 860x580,
+    //    checking zero off-screen overflow, rebound hotkeys, and tab synchronization.
+    for theme in [UiTheme::Graphite, UiTheme::LiquidGlass] {
+        for lang in [UiLang::Ru, UiLang::En] {
+            app.shared.write_or_recover().cfg.ui_theme = theme;
+            app.shared.write_or_recover().cfg.ui_lang = lang;
+            app.start_tutorial_from_settings(&ctx);
+            for step in 0..TUTORIAL_STEP_COUNT {
+                assert_eq!(app.tutorial.stage(), TutorialStage::Step(step));
+                let _ = run(&ctx, &mut app, &mut frame, min_size, vec![]);
+                let out = run(&ctx, &mut app, &mut frame, min_size, vec![]);
+                let labels = collect_labels(&out.shapes);
+                let step_badge = if lang.is_en() {
+                    format!("STEP {} OF {}", step + 1, TUTORIAL_STEP_COUNT)
+                } else {
+                    format!("ШАГ {} ИЗ {}", step + 1, TUTORIAL_STEP_COUNT)
+                };
+                let badge_r = labels
+                    .iter()
+                    .find(|(t, _)| t == &step_badge)
+                    .unwrap_or_else(|| panic!("missing badge {step_badge:?} on step {step} ({theme:?}/{lang:?})"))
+                    .1;
+                // Spotlight non-overlap check: steps highlighting the top bar must sit below y=46,
+                // and steps highlighting the left sidebar must sit to the right of x=214!
+                if matches!(step, 0 | 1) {
+                    assert!(
+                        badge_r.top() - 18.0 >= 46.0,
+                        "Step {step} card overlaps top command bar ({theme:?}/{lang:?}): badge={badge_r:?}"
+                    );
+                }
+                if matches!(step, 2 | 4) {
+                    assert!(
+                        badge_r.left() - 18.0 >= 204.0,
+                        "Step {step} card overlaps left sidebar spotlight ({theme:?}/{lang:?}): badge={badge_r:?}"
+                    );
+                }
+                if step == 0 {
+                    assert!(
+                        labels.iter().any(|(t, _)| t == "Alt+P"),
+                        "Step 0 must display rebound profile_next hotkey Alt+P"
+                    );
+                }
+                if step == 2 {
+                    assert_eq!(app.tab, Tab::Map);
+                }
+                if step == 3 {
+                    assert_eq!(app.tab, Tab::Bloodweb);
+                    assert!(
+                        labels.iter().any(|(t, _)| t == "F7"),
+                        "Step 3 must display rebound bw_start_pause hotkey F7"
+                    );
+                }
+                if step == 4 {
+                    assert_eq!(app.tab, Tab::Settings);
+                }
+                // Check footer buttons stay within bounds and never overlap
+                let left_lbl = if step == 0 {
+                    lang.t("Пропустить", "Skip")
+                } else {
+                    lang.t("Назад", "Back")
+                };
+                let right_lbl = if step + 1 < TUTORIAL_STEP_COUNT {
+                    lang.t("Далее", "Next")
+                } else {
+                    lang.t("Готово", "Finish")
+                };
+                let left_r = labels
+                    .iter()
+                    .find(|(t, r)| t == left_lbl && r.top() > 80.0)
+                    .unwrap_or_else(|| panic!("missing footer {left_lbl:?} on step {step}"))
+                    .1;
+                let right_r = labels
+                    .iter()
+                    .find(|(t, r)| t == right_lbl && r.top() > 80.0)
+                    .unwrap_or_else(|| panic!("missing footer {right_lbl:?} on step {step}"))
+                    .1;
+                assert!(
+                    left_r.left() >= 0.0
+                        && right_r.right() <= min_size.x - 10.0
+                        && right_r.bottom() <= min_size.y - 10.0,
+                    "step {step} footer out of 860x580 bounds ({theme:?}/{lang:?}): left={left_r:?}, right={right_r:?}"
+                );
+                assert!(
+                    left_r.right() + 16.0 < right_r.left(),
+                    "step {step} footer buttons overlap ({theme:?}/{lang:?}): left={left_r:?}, right={right_r:?}"
+                );
+                if step + 1 == TUTORIAL_STEP_COUNT {
+                    let studio_lbl = lang.t("Открыть Редактор HUD", "Open HUD Editor");
+                    let studio_r = labels
+                        .iter()
+                        .find(|(t, _)| t == studio_lbl)
+                        .expect("final step Open HUD Layout button")
+                        .1;
+                    assert!(
+                        left_r.right() + 12.0 < studio_r.left()
+                            && studio_r.right() + 12.0 < right_r.left(),
+                        "final step 3-button footer overlapped ({theme:?}/{lang:?}): back={left_r:?}, studio={studio_r:?}, finish={right_r:?}"
+                    );
+                }
+                // Advance via ArrowRight key (verifying keyboard nav through entire tour)
+                if step + 1 < TUTORIAL_STEP_COUNT {
+                    let _ = run(
+                        &ctx,
+                        &mut app,
+                        &mut frame,
+                        min_size,
+                        vec![egui::Event::Key {
+                            key: egui::Key::ArrowRight,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        }],
+                    );
+                }
+            }
+        }
+    }
+
+    // 4. Modifier-guarded keyboard check: Ctrl+ArrowLeft must NOT navigate back; bare ArrowLeft MUST.
+    assert_eq!(app.tutorial.stage(), TutorialStage::Step(TUTORIAL_STEP_COUNT - 1));
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        min_size,
+        vec![egui::Event::Key {
+            key: egui::Key::ArrowLeft,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        }],
+    );
+    assert_eq!(
+        app.tutorial.stage(),
+        TutorialStage::Step(TUTORIAL_STEP_COUNT - 1),
+        "Ctrl+ArrowLeft must not hijack tutorial navigation"
+    );
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        min_size,
+        vec![egui::Event::Key {
+            key: egui::Key::ArrowLeft,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert_eq!(app.tutorial.stage(), TutorialStage::Step(TUTORIAL_STEP_COUNT - 2));
+
+    // 5. Esc closes tutorial and restores the original Settings tab.
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        min_size,
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert_eq!(app.tutorial.stage(), TutorialStage::Inactive);
+    assert_eq!(app.tab, Tab::Settings);
+
+    // 6. Clicking "Open HUD Layout" on the final step closes tutorial and enables layout_studio_mode!
+    app.shared.write_or_recover().cfg.ui_lang = UiLang::Ru;
+    app.start_tutorial_from_settings(&ctx);
+    for _ in 0..(TUTORIAL_STEP_COUNT - 1) {
+        let _ = run(
+            &ctx,
+            &mut app,
+            &mut frame,
+            min_size,
+            vec![egui::Event::Key {
+                key: egui::Key::ArrowRight,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+    let _ = run(&ctx, &mut app, &mut frame, min_size, vec![]);
+    let out = run(&ctx, &mut app, &mut frame, min_size, vec![]);
+    let open_studio_pos = collect_labels(&out.shapes)
+        .into_iter()
+        .find_map(|(t, r)| (t == "Открыть Редактор HUD").then_some(r.center()))
+        .expect("Open HUD Editor button");
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        min_size,
+        vec![
+            egui::Event::PointerMoved(open_studio_pos),
+            egui::Event::PointerButton {
+                pos: open_studio_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: open_studio_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert_eq!(app.tutorial.stage(), TutorialStage::Inactive);
+    assert!(app.shared.read_or_recover().layout_studio_mode);
+}
+
+#[test]
+fn tutorial_never_conflicts_with_update_modal_or_steals_background_input() {
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let mut cfg = Config::default();
+    cfg.swf_nick = "Nick".into();
+    let mut app = new_test_ui_app(cfg, Tab::Swf);
+    let mut frame = eframe::Frame::_new_kittest();
+    let size = egui::vec2(1040.0, 680.0);
+
+    let run = |ctx: &egui::Context,
+               app: &mut DbdSuiteApp,
+               frame: &mut eframe::Frame,
+               events: Vec<egui::Event>| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+    };
+
+    // Locate SWF nickname input before opening tutorial
+    let _ = run(&ctx, &mut app, &mut frame, vec![]);
+    let out = run(&ctx, &mut app, &mut frame, vec![]);
+    let nick_rect = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "Nick" => Some(t.visual_bounding_rect()),
+            _ => None,
+        })
+        .expect("locate Nick input");
+
+    // 1. Both first-run tutorial AND an available update exist simultaneously:
+    //    Update modal MUST wait until the tutorial closes (no double scrim / Esc conflict).
+    app.tutorial = TutorialState::for_startup(&mut Config::default(), false).0;
+    app.updater.status = crate::updater::Status::Available(crate::updater::test_release(
+        "5.0.0",
+        "New release",
+        1024 * 1024,
+    ));
+    assert!(
+        !app.should_show_update_modal(""),
+        "update modal must stay suppressed while tutorial is open"
+    );
+    let out = run(&ctx, &mut app, &mut frame, vec![]);
+    assert!(
+        !out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.job.text.contains("Доступно обновление"),
+            _ => false,
+        }),
+        "update modal must not render on top of tutorial"
+    );
+
+    // 2. Clicking over SWF Nickname input while tutorial spotlight scrim is open must NOT steal focus!
+    let click_pos = egui::pos2(nick_rect.right() + 24.0, nick_rect.center().y);
+    app.start_tutorial_from_settings(&ctx);
+    let _ = run(&ctx, &mut app, &mut frame, vec![]);
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::Text("Z".into()),
+        ],
+    );
+    assert_eq!(
+        app.shared.read_or_recover().cfg.swf_nick,
+        "Nick",
+        "background SWF input must not steal focus behind tutorial spotlight scrim"
+    );
+
+    // 3. Closing tutorial via Esc unblocks the deferred startup update modal cleanly.
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(!app.tutorial.is_open());
+    assert!(
+        app.should_show_update_modal(""),
+        "update modal should resume cleanly once tutorial is closed"
+    );
+
+    // 4. While an update is actively downloading, start_tutorial_from_settings must be a no-op.
+    app.updater.status = crate::updater::Status::Downloading(
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        1024,
+    );
+    app.start_tutorial_from_settings(&ctx);
+    assert!(
+        !app.tutorial.is_open(),
+        "tutorial must not open over an active update download"
+    );
+}
+
+#[test]
+fn tutorial_focus_trap_keyboard_nav_hotkeys_progress_pills_and_layout_studio_isolation() {
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let mut cfg = Config::default();
+    cfg.active_profile = None;
+    cfg.swf_nick = "Nick".into();
+    let mut app = new_test_ui_app(cfg, Tab::Swf);
+    app.tutorial = TutorialState::for_startup(&mut Config::default(), false).0;
+    let mut frame = eframe::Frame::_new_kittest();
+    let size = egui::vec2(1040.0, 680.0);
+
+    let run = |ctx: &egui::Context,
+               app: &mut DbdSuiteApp,
+               frame: &mut eframe::Frame,
+               sz: egui::Vec2,
+               events: Vec<egui::Event>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+    };
+
+    // Warmup frames so modal layer settles
+    let _ = run(&ctx, &mut app, &mut frame, size, vec![]);
+    let _ = run(&ctx, &mut app, &mut frame, size, vec![]);
+    assert!(
+        app.shared.read_or_recover().tutorial_open,
+        "SharedRuntime::tutorial_open must reflect active Offer"
+    );
+
+    // 1. Pressing Tab + Enter while Offer is open MUST NOT activate background topbar controls
+    //    (e.g., switching active_profile to PublicSurvivor behind the scrim!).
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        size,
+        vec![egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        size,
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert_eq!(
+        app.shared.read_or_recover().cfg.active_profile,
+        None,
+        "Tab + Enter behind tutorial Offer must NEVER activate hidden background topbar profile buttons!"
+    );
+
+    // 2. While in Step(0) with a tutorial button focused via Tab, ArrowRight MUST still advance to Step(1)
+    //    and Escape MUST still close the tutorial (egui wants_keyboard_input() is true for focused buttons!).
+    app.start_tutorial_from_settings(&ctx);
+    let _ = run(&ctx, &mut app, &mut frame, size, vec![]);
+    let _ = run(&ctx, &mut app, &mut frame, size, vec![]);
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        size,
+        vec![egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(
+        ctx.memory(|m| m.focused().is_some()),
+        "Tab inside tutorial step card should focus a tutorial control"
+    );
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        size,
+        vec![egui::Event::Key {
+            key: egui::Key::ArrowRight,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert_eq!(
+        app.tutorial.stage(),
+        TutorialStage::Step(1),
+        "ArrowRight must still advance tutorial step even when a tutorial button has keyboard focus!"
+    );
+
+    // 3. Clicking a progress pill directly jumps to that step and switches to its tab.
+    let _ = run(&ctx, &mut app, &mut frame, size, vec![]);
+    let out_step1 = run(&ctx, &mut app, &mut frame, size, vec![]);
+    let badge_rect = out_step1
+        .shapes
+        .iter()
+        .find_map(|cs| match &cs.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "ШАГ 2 ИЗ 6" => {
+                Some(t.visual_bounding_rect())
+            }
+            _ => None,
+        })
+        .expect("step 2 badge");
+    // Locate the 6 rendered progress indicator pills (5.5px tall) to the right of the step badge.
+    let mut pills: Vec<egui::Rect> = out_step1
+        .shapes
+        .iter()
+        .filter_map(|cs| match &cs.shape {
+            egui::Shape::Rect(r)
+                if (r.rect.height() - 5.5).abs() < 0.6
+                    && r.rect.left() > badge_rect.right()
+                    && (r.rect.center().y - badge_rect.center().y).abs() < 8.0 =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .collect();
+    pills.sort_by(|a, b| a.left().total_cmp(&b.left()));
+    assert_eq!(
+        pills.len(),
+        TUTORIAL_STEP_COUNT,
+        "expected {TUTORIAL_STEP_COUNT} rendered progress pills next to step badge, got {pills:?}"
+    );
+    let pill3_pos = pills[3].center();
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        size,
+        vec![
+            egui::Event::PointerMoved(pill3_pos),
+            egui::Event::PointerButton {
+                pos: pill3_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: pill3_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert_eq!(
+        app.tutorial.stage(),
+        TutorialStage::Step(3),
+        "clicking progress pill #4 must jump directly to Step(3)"
+    );
+    assert_eq!(app.tab, Tab::Bloodweb);
+
+    // 4. Escape closes tutorial even when a tutorial control has keyboard focus, clears `tutorial_open`,
+    //    and leaves ZERO dead-click frame on the very next frame!
+    let _ = run(&ctx, &mut app, &mut frame, size, vec![]);
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        size,
+        vec![egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(ctx.memory(|m| m.focused().is_some()));
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        size,
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert_eq!(app.tutorial.stage(), TutorialStage::Inactive);
+    assert!(!app.shared.read_or_recover().tutorial_open);
+    let out_open_ui = run(&ctx, &mut app, &mut frame, size, vec![]);
+    let surv_btn_pos = out_open_ui
+        .shapes
+        .iter()
+        .find_map(|cs| match &cs.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "Паблик Сурв" => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .expect("Public Surv button immediately clickable after tutorial closes");
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        size,
+        vec![
+            egui::Event::PointerMoved(surv_btn_pos),
+            egui::Event::PointerButton {
+                pos: surv_btn_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: surv_btn_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert_eq!(
+        app.shared.read_or_recover().cfg.active_profile,
+        Some(ModeProfileId::PublicSurvivor),
+        "first click on background UI after closing tutorial must work immediately (no stale modal_layer)"
+    );
+
+    // 5. Global hotkey dispatch guard: while tutorial is open outside DBD, non-emergency hotkeys
+    //    must NOT spawn edit overlays or start Auto Bloodweb, while bw_stop ALWAYS fires.
+    assert!(
+        !should_dispatch_hotkey("edit", false, true, false, false, false),
+        "Ctrl+Shift+E must not open Edit Mode over the tutorial outside DBD"
+    );
+    assert!(
+        !should_dispatch_hotkey("bw_start_pause", false, true, false, false, false),
+        "F8 must not start Auto Bloodweb during tutorial outside DBD"
+    );
+    assert!(
+        !should_dispatch_hotkey("map_toggle", false, true, false, false, false),
+        "Ctrl+H must not toggle map during tutorial outside DBD"
+    );
+    assert!(
+        should_dispatch_hotkey("bw_stop", false, true, false, false, true),
+        "F9 emergency stop must ALWAYS fire even while tutorial is open"
+    );
+    assert!(
+        should_dispatch_hotkey("edit", false, true, false, true, false),
+        "hotkeys remain available if user explicitly alt-tabs into focused DBD"
+    );
+    assert!(
+        should_dispatch_hotkey("edit", false, false, false, false, false),
+        "hotkeys work normally once tutorial is closed"
+    );
+
+    // 6. Finishing Step 5 via "Открыть Макет HUD" while an update is Available must NOT immediately pop up
+    //    the Update Modal under HWND_TOPMOST Layout Studio overlays; closing Layout Studio resumes it.
+    app.start_tutorial_from_settings(&ctx);
+    app.updater.status = crate::updater::Status::Available(crate::updater::test_release(
+        "5.0.0",
+        "Release notes",
+        1024 * 1024,
+    ));
+    for _ in 0..(TUTORIAL_STEP_COUNT - 1) {
+        let _ = run(
+            &ctx,
+            &mut app,
+            &mut frame,
+            size,
+            vec![egui::Event::Key {
+                key: egui::Key::ArrowRight,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+    let _ = run(&ctx, &mut app, &mut frame, size, vec![]);
+    let out = run(&ctx, &mut app, &mut frame, size, vec![]);
+    let open_studio_pos = out
+        .shapes
+        .iter()
+        .find_map(|cs| match &cs.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "Открыть Редактор HUD" => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .expect("Open HUD Layout button");
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        size,
+        vec![
+            egui::Event::PointerMoved(open_studio_pos),
+            egui::Event::PointerButton {
+                pos: open_studio_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: open_studio_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(app.shared.read_or_recover().layout_studio_mode);
+    let out_after = run(&ctx, &mut app, &mut frame, size, vec![]);
+    assert!(
+        !out_after.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.job.text.contains("Доступно обновление"),
+            _ => false,
+        }),
+        "Update modal must NOT stack underneath active Layout Studio HWND_TOPMOST overlays!"
+    );
+    app.shared.write_or_recover().layout_studio_mode = false;
+    assert!(
+        app.should_show_update_modal(""),
+        "Update modal should resume cleanly once Layout Studio is closed"
+    );
+
+    // 7. At 860x580 with a tall sidebar status error banner, Step 2 sidebar_nav spotlight must
+    //    remain clipped above sidebar_status_footer (never bleeding over the DBD status card).
+    app.updater.status = crate::updater::Status::Idle;
+    app.shared.write_or_recover().overlay_error =
+        Some("Ошибка захвата: проверьте права администратора и режим окна DBD.".into());
+    app.start_tutorial_from_settings(&ctx);
+    for _ in 0..2 {
+        let _ = run(
+            &ctx,
+            &mut app,
+            &mut frame,
+            egui::vec2(860.0, 580.0),
+            vec![egui::Event::Key {
+                key: egui::Key::ArrowRight,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+    let _ = run(&ctx, &mut app, &mut frame, egui::vec2(860.0, 580.0), vec![]);
+    let out_step2 = run(&ctx, &mut app, &mut frame, egui::vec2(860.0, 580.0), vec![]);
+    let dbd_status_top = out_step2
+        .shapes
+        .iter()
+        .find_map(|cs| match &cs.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "Ожидание DBD" => {
+                Some(t.visual_bounding_rect().top())
+            }
+            _ => None,
+        })
+        .expect("DBD status card label");
+    // Find the spotlight accent ring (`Stroke` width 1.6) drawn around sidebar_nav on Step 2.
+    let spotlight_ring_bottom = out_step2
+        .shapes
+        .iter()
+        .filter_map(|cs| match &cs.shape {
+            egui::Shape::Rect(r) if (r.stroke.width - 1.6).abs() < 0.05 && r.rect.left() < 30.0 => {
+                Some(r.rect.bottom())
+            }
+            _ => None,
+        })
+        .next()
+        .expect("Step 2 spotlight accent ring");
+    assert!(
+        spotlight_ring_bottom <= dbd_status_top,
+        "Step 2 sidebar_nav spotlight (bottom={spotlight_ring_bottom:.1}) must stay clipped above DBD status card (top={dbd_status_top:.1})"
+    );
+}
+
+#[test]
+fn recommended_setting_badges_render_cleanly_across_all_tabs_at_860w_in_ru_and_en() {
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let mut cfg = Config::default();
+    cfg.tutorial_prompt_seen = true;
+    let mut app = new_test_ui_app(cfg, Tab::Bloodweb);
+    let mut frame = eframe::Frame::_new_kittest();
+
+    let run = |ctx: &egui::Context,
+               app: &mut DbdSuiteApp,
+               frame: &mut eframe::Frame,
+               size: egui::Vec2,
+               events: Vec<egui::Event>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+    };
+
+    let collect_labels = |shapes: &[egui::epaint::ClippedShape]| -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) if !t.galley.job.text.trim().is_empty() => {
+                    out.push((t.galley.job.text.clone(), t.visual_bounding_rect()));
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    };
+
+    // Use minimum supported width (860px) with tall viewport (1600px) so every section/row renders unclipped vertically.
+    let tall_min_w = egui::vec2(860.0, 1600.0);
+    let min_size = egui::vec2(860.0, 580.0);
+
+    for theme in [UiTheme::Graphite, UiTheme::LiquidGlass] {
+        for lang in [UiLang::Ru, UiLang::En] {
+            {
+                let mut s = app.shared.write_or_recover();
+                s.cfg.ui_theme = theme;
+                s.cfg.ui_lang = lang;
+            }
+            let rec = lang.t("Рекомендуется", "Recommended");
+
+            // Exact restrained counts: only core hands-free automation toggles carry the full badge,
+            // never abbreviated "Рек."/"Rec." and never on layout/calibration/cosmetic tabs.
+            let expectations: &[(Tab, usize)] = &[
+                (Tab::Bloodweb, 2),
+                (Tab::Pablo, 2),
+                (Tab::Map, 2),
+                (Tab::Ds, 1),
+                (Tab::TeammatePerks, 0),
+                (Tab::Swf, 1),
+                (Tab::Timer1v1, 2),
+                (Tab::StreakCrosshair, 0),
+                (Tab::Settings, 0),
+            ];
+
+            for &(tab, expected_count) in expectations {
+                app.tab = tab;
+                let sz = if tab == Tab::Bloodweb { min_size } else { tall_min_w };
+                let _ = run(&ctx, &mut app, &mut frame, sz, vec![]);
+                let out = run(&ctx, &mut app, &mut frame, sz, vec![]);
+                let labels = collect_labels(&out.shapes);
+
+                // Never render abbreviated "Рек." / "Рек.:" / "Rec." / "Rec:" badges anywhere!
+                for (txt, _) in &labels {
+                    assert!(
+                        !txt.starts_with("Рек.") && !txt.starts_with("Rec.") && !txt.starts_with("Rec:"),
+                        "unexpected abbreviated recommended badge {txt:?} on {tab:?} ({theme:?}/{lang:?})"
+                    );
+                }
+
+                let matches: Vec<egui::Rect> = labels
+                    .iter()
+                    .filter(|(t, _)| t == rec)
+                    .map(|(_, r)| *r)
+                    .collect();
+                assert_eq!(
+                    matches.len(),
+                    expected_count,
+                    "unexpected recommended badge count on {tab:?} ({theme:?}/{lang:?}): got {}, expected {expected_count}",
+                    matches.len()
+                );
+                for r in matches {
+                    assert!(
+                        r.left() >= 214.0 && r.right() <= sz.x - 12.0,
+                        "badge {rec:?} clipped horizontally on {tab:?} ({theme:?}/{lang:?}): {r:?}"
+                    );
+                    // Every inline recommended label must sit optically aligned beside its row title on the same line.
+                    let aligned_to_title = labels.iter().any(|(t, tr)| {
+                        t != rec
+                            && tr.right() <= r.left() + 1.0
+                            && (r.center().y - tr.center().y).abs() <= 2.0
+                    });
+                    assert!(
+                        aligned_to_title,
+                        "badge {rec:?} vertically misaligned or orphaned on {tab:?} ({theme:?}/{lang:?}): {r:?}"
+                    );
+                }
+
+                match tab {
+                    Tab::Ds => {
+                        // Long toggle hints must wrap cleanly BEFORE the 38px right-aligned toggle switch!
+                        let ds_hint = labels
+                            .iter()
+                            .find(|(t, _)| t.contains(lang.t("Запуск при снятии", "Starts on unhook")))
+                            .expect("DS auto-detect hint")
+                            .1;
+                        assert!(
+                            ds_hint.right() <= sz.x - 90.0,
+                            "DS auto-detect hint runs into toggle switch at 860w ({theme:?}/{lang:?}): {ds_hint:?}"
+                        );
+                    }
+                    Tab::Settings => {
+                        // HUD Scale hint must stay cleanly left of the 160px slider track + 58px value box!
+                        let hud_hint = labels
+                            .iter()
+                            .find(|(t, _)| t.contains(lang.t("Как в настройках DBD", "Match in-game DBD scale")))
+                            .expect("HUD scale hint")
+                            .1;
+                        let slider_val = labels
+                            .iter()
+                            .find(|(t, r)| t == "100%" && (r.center().y - hud_hint.center().y).abs() < 28.0)
+                            .expect("HUD scale slider value")
+                            .1;
+                        let slider_track_left = slider_val.left() - 178.0;
+                        assert!(
+                            hud_hint.right() + 6.0 < slider_track_left,
+                            "HUD scale hint overlaps slider track at 860w ({theme:?}/{lang:?}): hint={hud_hint:?}, track_left={slider_track_left:.1}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+
+            // Tutorial Step 5 must display the live recommended badge legend and stay within 860x580.
+            app.tab = Tab::Settings;
+            app.start_tutorial_from_settings(&ctx);
+            for _ in 0..(TUTORIAL_STEP_COUNT - 1) {
+                let _ = run(
+                    &ctx,
+                    &mut app,
+                    &mut frame,
+                    min_size,
+                    vec![egui::Event::Key {
+                        key: egui::Key::ArrowRight,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+            let _ = run(&ctx, &mut app, &mut frame, min_size, vec![]);
+            let out = run(&ctx, &mut app, &mut frame, min_size, vec![]);
+            let labels = collect_labels(&out.shapes);
+            assert!(
+                labels.iter().any(|(t, r)| t == rec && r.left() > 140.0 && r.right() < min_size.x - 20.0),
+                "Tutorial Step 5 must display live recommended badge {rec:?} ({theme:?}/{lang:?})"
+            );
+            let _ = run(
+                &ctx,
+                &mut app,
+                &mut frame,
+                min_size,
+                vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+    }
+}
+
+#[test]
+fn recommended_and_setting_rows_never_overlap_or_bloat_at_min_860w() {
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let mut cfg = Config::default();
+    cfg.tutorial_prompt_seen = true;
+    cfg.auto_score_enabled = true;
+    cfg.active_profile = Some(ModeProfileId::PublicSurvivor);
+    cfg.hex_x = 120;
+    cfg.hex_y = 220;
+    cfg.optical_streak = true;
+    let mut app = new_test_ui_app(cfg, Tab::Bloodweb);
+    let mut frame = eframe::Frame::_new_kittest();
+
+    let run = |ctx: &egui::Context,
+               app: &mut DbdSuiteApp,
+               frame: &mut eframe::Frame,
+               size: egui::Vec2| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+    };
+
+    let collect_labels = |shapes: &[egui::epaint::ClippedShape]| -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) if !t.galley.job.text.trim().is_empty() => {
+                    out.push((t.galley.job.text.clone(), t.visual_bounding_rect()));
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    };
+
+    let mut failures: Vec<String> = Vec::new();
+    let tall_min_w = egui::vec2(860.0, 1900.0);
+    let min_size = egui::vec2(860.0, 580.0);
+
+    for theme in [UiTheme::Graphite, UiTheme::LiquidGlass] {
+        for lang in [UiLang::Ru, UiLang::En] {
+            {
+                let mut s = app.shared.write_or_recover();
+                s.cfg.ui_theme = theme;
+                s.cfg.ui_lang = lang;
+            }
+
+            // 1. Bloodweb Row 2 must stay within 2 lines at 860x580 across 100%/125%/150% DPI
+            // and never create a 4+1 orphan row at intermediate 1280px width!
+            for role in ["killer", "survivor"] {
+                {
+                    let mut s = app.shared.write_or_recover();
+                    s.cfg.bw_role = role.into();
+                    if role == "killer" {
+                        s.cfg.bw_character = "executioner".into();
+                    }
+                }
+                app.tab = Tab::Bloodweb;
+                for (win_sz, ppp) in [
+                    (min_size, 1.0_f32),
+                    (min_size, 1.25_f32),
+                    (min_size, 1.5_f32),
+                    (egui::vec2(1280.0, 720.0), 1.0_f32),
+                ] {
+                    let run_dpi = |ctx: &egui::Context, app: &mut DbdSuiteApp, frame: &mut eframe::Frame| {
+                        let mut input = egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, win_sz)),
+                            ..Default::default()
+                        };
+                        input
+                            .viewports
+                            .get_mut(&egui::ViewportId::ROOT)
+                            .unwrap()
+                            .native_pixels_per_point = Some(ppp);
+                        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+                    };
+                    let _ = run_dpi(&ctx, &mut app, &mut frame);
+                    let out = run_dpi(&ctx, &mut app, &mut frame);
+                    let labels = collect_labels(&out.shapes);
+                    let toggle_names = [
+                        lang.t("Авто-покупка через центр", "Center Auto-Buy"),
+                        lang.t("Авто-Престиж (ур. 50)", "Auto-Prestige (Lv 50)"),
+                        lang.t("Подсветка сканера", "Scanner Overlay"),
+                        lang.t("Любые перки", "Any Perks"),
+                        lang.t("Ивент-предметы", "Event Items"),
+                    ];
+                    let mut row_counts: Vec<(f32, usize)> = Vec::new();
+                    for name in toggle_names {
+                        if let Some((_, r)) = labels.iter().find(|(t, _)| t == name) {
+                            if let Some((_, cnt)) =
+                                row_counts.iter_mut().find(|(y, _)| (*y - r.center().y).abs() < 10.0)
+                            {
+                                *cnt += 1;
+                            } else {
+                                row_counts.push((r.center().y, 1));
+                            }
+                            if r.right() > win_sz.x - 16.0 {
+                                failures.push(format!(
+                                    "Bloodweb({role}/{theme:?}/{lang:?} {}w@{ppp}x) label {name:?} overflows right edge: {r:?}",
+                                    win_sz.x as i32
+                                ));
+                            }
+                        } else {
+                            failures.push(format!(
+                                "Bloodweb({role}/{theme:?}/{lang:?} {}w@{ppp}x) missing toggle label {name:?}",
+                                win_sz.x as i32
+                            ));
+                        }
+                    }
+                    if row_counts.len() > 2 || row_counts.iter().any(|&(_, cnt)| cnt == 1) {
+                        failures.push(format!(
+                            "Bloodweb({role}/{theme:?}/{lang:?} {}w@{ppp}x) Row 2 bad line balance (expected <=2 lines, no 1-item orphan): {row_counts:?}",
+                            win_sz.x as i32
+                        ));
+                    }
+                    if win_sz == min_size && (ppp - 1.0).abs() < 0.01 {
+                        if let Some((_, hk_r)) = labels.iter().find(|(t, _)| t == "Ctrl+F10") {
+                            if hk_r.right() > min_size.x - 32.0 {
+                                failures.push(format!(
+                                    "Bloodweb({role}/{theme:?}/{lang:?}) Ctrl+F10 badge overflows 860w card: {hk_r:?}"
+                                ));
+                            }
+                        } else {
+                            failures.push(format!(
+                                "Bloodweb({role}/{theme:?}/{lang:?}) missing Ctrl+F10 kbd badge"
+                            ));
+                        }
+                        if let Some((_, ms_r)) = labels.iter().find(|(t, _)| t.contains("420")) {
+                            if ms_r.right() > min_size.x - 32.0 {
+                                failures.push(format!(
+                                    "Bloodweb({role}/{theme:?}/{lang:?}) Row 3 click hold overflows 860w card: {ms_r:?}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Helper: check a hint text does not overlap a right-side control's outer frame on the same row.
+            let check_hint_vs_right = |failures: &mut Vec<String>,
+                                       tab: Tab,
+                                       labels: &[(String, egui::Rect)],
+                                       hint_sub: &str,
+                                       right_exact: &str,
+                                       min_gap: f32| {
+                let Some((_, h)) = labels.iter().find(|(t, _)| t.contains(hint_sub)) else {
+                    failures.push(format!("{tab:?}({theme:?}/{lang:?}) missing hint {hint_sub:?}"));
+                    return;
+                };
+                let Some((_, r)) = labels
+                    .iter()
+                    .find(|(t, rr)| t == right_exact && (rr.center().y - h.center().y).abs() < 36.0)
+                else {
+                    failures.push(format!(
+                        "{tab:?}({theme:?}/{lang:?}) missing right control {right_exact:?} near hint {hint_sub:?}"
+                    ));
+                    return;
+                };
+                if h.right() + min_gap > r.left() {
+                    failures.push(format!(
+                        "{tab:?}({theme:?}/{lang:?}) COLLISION hint {hint_sub:?} (right={:.1}) vs {right_exact:?} (left={:.1}, need gap>={min_gap:.0})",
+                        h.right(),
+                        r.left()
+                    ));
+                }
+                if r.right() > tall_min_w.x - 16.0 {
+                    failures.push(format!(
+                        "{tab:?}({theme:?}/{lang:?}) OVERFLOW right control {right_exact:?} (right={:.1} > {:.1})",
+                        r.right(),
+                        tall_min_w.x - 16.0
+                    ));
+                }
+            };
+
+            // 2. Timer1v1: Auto Scoring hint vs Min:/Порог: when auto_score_enabled = true
+            app.tab = Tab::Timer1v1;
+            let _ = run(&ctx, &mut app, &mut frame, tall_min_w);
+            let out = run(&ctx, &mut app, &mut frame, tall_min_w);
+            let labels = collect_labels(&out.shapes);
+            check_hint_vs_right(
+                &mut failures,
+                Tab::Timer1v1,
+                &labels,
+                lang.t("Засчитывать очко", "Award a point"),
+                lang.t("Порог:", "Min:"),
+                10.0,
+            );
+
+            // 3. Pablo: Hex Name Font hint vs Gothic segmented (+16px frame pad), Hex Panel Position hint vs Reset
+            app.tab = Tab::Pablo;
+            let _ = run(&ctx, &mut app, &mut frame, tall_min_w);
+            let out = run(&ctx, &mut app, &mut frame, tall_min_w);
+            let labels = collect_labels(&out.shapes);
+            check_hint_vs_right(
+                &mut failures,
+                Tab::Pablo,
+                &labels,
+                lang.t("Стиль текста", "Font style"),
+                lang.t("Готика", "Gothic"),
+                16.0,
+            );
+            check_hint_vs_right(
+                &mut failures,
+                Tab::Pablo,
+                &labels,
+                lang.t("Перемещено вручную", "Moved manually"),
+                lang.t("Сбросить", "Reset"),
+                14.0,
+            );
+
+            // 4. TeammatePerks: Layout, Icon Size, Placement hints vs segmented controls (+16px frame pad)
+            app.tab = Tab::TeammatePerks;
+            let _ = run(&ctx, &mut app, &mut frame, tall_min_w);
+            let out = run(&ctx, &mut app, &mut frame, tall_min_w);
+            let labels = collect_labels(&out.shapes);
+            check_hint_vs_right(
+                &mut failures,
+                Tab::TeammatePerks,
+                &labels,
+                lang.t("В ряд — крупнее", "Horizontal row is larger"),
+                lang.t("В ряд (4 перка)", "Row (4 Perks)"),
+                16.0,
+            );
+            check_hint_vs_right(
+                &mut failures,
+                Tab::TeammatePerks,
+                &labels,
+                lang.t("В ряд помещаются", "Horizontal row fits"),
+                lang.t("Средний", "Medium"),
+                16.0,
+            );
+            check_hint_vs_right(
+                &mut failures,
+                Tab::TeammatePerks,
+                &labels,
+                lang.t("Справа — для 4", "Right fits 4-in-a-row"),
+                lang.t("Слева от портретов", "Left of Portraits"),
+                16.0,
+            );
+
+            // 5. DS: Position hint vs Left of Portraits (+16px segmented frame pad)
+            app.tab = Tab::Ds;
+            let _ = run(&ctx, &mut app, &mut frame, tall_min_w);
+            let out = run(&ctx, &mut app, &mut frame, tall_min_w);
+            let labels = collect_labels(&out.shapes);
+            check_hint_vs_right(
+                &mut failures,
+                Tab::Ds,
+                &labels,
+                lang.t("Не перекрывает перки", "Avoids perks"),
+                lang.t("Слева от портретов", "Left of Portraits"),
+                16.0,
+            );
+
+            // 6. Settings: Language, Mode Profiles (with active_profile = Some!), Overlay Positions, Optical sliders
+            app.tab = Tab::Settings;
+            let _ = run(&ctx, &mut app, &mut frame, tall_min_w);
+            let out = run(&ctx, &mut app, &mut frame, tall_min_w);
+            let labels = collect_labels(&out.shapes);
+            check_hint_vs_right(
+                &mut failures,
+                Tab::Settings,
+                &labels,
+                lang.t("Независим от темы", "Independent of UI theme"),
+                "Русский",
+                16.0,
+            );
+            check_hint_vs_right(
+                &mut failures,
+                Tab::Settings,
+                &labels,
+                lang.t("Переключают активные", "Switch active overlays"),
+                lang.t("Сбросить профиль", "Reset Profile"),
+                14.0,
+            );
+            check_hint_vs_right(
+                &mut failures,
+                Tab::Settings,
+                &labels,
+                lang.t("Вернуть все оверлеи", "Reset all overlays"),
+                lang.t("Сбросить позиции", "Reset Positions"),
+                14.0,
+            );
+            if theme == UiTheme::LiquidGlass {
+                for (hint_sub, val_txt) in [
+                    (lang.t("Интенсивность Kawase", "Kawase blur intensity"), "78%"),
+                    (lang.t("Искажение граней", "Edge refraction index"), "154"),
+                    (lang.t("Лёгкое цветовое", "Subtle chromatic light"), "6"),
+                ] {
+                    if let (Some((_, h)), Some((_, v))) = (
+                        labels.iter().find(|(t, _)| t.contains(hint_sub)),
+                        labels.iter().find(|(t, rr)| {
+                            t == val_txt
+                                && labels
+                                    .iter()
+                                    .find(|(ht, _)| ht.contains(hint_sub))
+                                    .is_some_and(|(_, hr)| (rr.center().y - hr.center().y).abs() < 36.0)
+                        }),
+                    ) {
+                        let track_left = v.left() - 178.0;
+                        if h.right() + 6.0 > track_left {
+                            failures.push(format!(
+                                "Settings Optical({theme:?}/{lang:?}) COLLISION hint {hint_sub:?} (right={:.1}) vs slider track (left={:.1})",
+                                h.right(),
+                                track_left
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // 7. StreakCrosshair: Portrait Pack & Streak Counters (both Classic and Solo Q)
+            app.tab = Tab::StreakCrosshair;
+            app.shared.write_or_recover().cfg.streak_theme = 2;
+            let _ = run(&ctx, &mut app, &mut frame, tall_min_w);
+            let out = run(&ctx, &mut app, &mut frame, tall_min_w);
+            let labels = collect_labels(&out.shapes);
+            check_hint_vs_right(
+                &mut failures,
+                Tab::StreakCrosshair,
+                &labels,
+                lang.t("Портрет виден", "Portraits appear"),
+                lang.t("Перечитать пакет", "Reload Pack"),
+                14.0,
+            );
+            check_hint_vs_right(
+                &mut failures,
+                Tab::StreakCrosshair,
+                &labels,
+                lang.t("Текущий · Рекорд", "Current · Personal Best"),
+                lang.t("Тек. 0", "Cur 0"),
+                12.0,
+            );
+
+            // 8. Map: Screen Corner 5-option segmented must not overflow 860w OR collide with its label
+            app.tab = Tab::Map;
+            let _ = run(&ctx, &mut app, &mut frame, tall_min_w);
+            let out = run(&ctx, &mut app, &mut frame, tall_min_w);
+            let labels = collect_labels(&out.shapes);
+            if let (Some((_, lbl)), Some((_, free)), Some((_, br))) = (
+                labels.iter().find(|(t, _)| t == lang.t("Угол экрана", "Screen Corner")),
+                labels.iter().find(|(t, _)| t == lang.t("Свободно", "Free")),
+                labels.iter().find(|(t, _)| t == lang.t("Прав. низ", "Bottom-Right")),
+            ) {
+                if lbl.right() + 14.0 > free.left() {
+                    failures.push(format!(
+                        "Map({theme:?}/{lang:?}) Screen Corner label collides with segmented: lbl={lbl:?}, free={free:?}"
+                    ));
+                }
+                if br.right() > tall_min_w.x - 16.0 {
+                    failures.push(format!(
+                        "Map({theme:?}/{lang:?}) Screen Corner overflows 860w: right={:.1}",
+                        br.right()
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "Found {} layout collisions/overflows at 860w:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn hud_editor_and_positions_banners_render_cleanly_and_dismiss() {
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let shared = SharedRuntime::new(Config::default(), &root, MapCatalog::load(&root), None);
+    let mut app = DbdSuiteApp {
+        bw_catalog: Arc::new(IconCatalog::load(&root)),
+        bw_detector: Arc::new(BloodwebDetector::load(&root)),
+        bw_ctrl: Arc::new(Mutex::new(BloodwebController::new())),
+        root,
+        tab: Tab::Settings,
+        shared: Arc::new(RwLock::new(shared)),
+        bw_search: String::new(),
+        bw_killer_search: String::new(),
+        bw_cat_filter: "all".into(),
+        bw_drag_idx: None,
+        map_search: String::new(),
+        streak_char_search: String::new(),
+        icon_textures: HashMap::new(),
+        icon_decodes_this_frame: 0,
+        map_preview_tex: None,
+        editing_hotkey: None,
+        hotkey_buf: String::new(),
+        hotkey_just_opened: false,
+        last_save: Instant::now(),
+        dirty_cfg: false,
+        save_err_retries: 0,
+        updater: crate::updater::Updater::new(crate::updater::Status::Idle),
+        update_startup: None,
+        update_prompt_deferred: false,
+        update_modal_downloading: false,
+        confirm_profile_reset: None,
+        tutorial: TutorialState::inactive(),
+    };
+    let mut frame = eframe::Frame::_new_kittest();
+    let size = egui::vec2(860.0, 580.0);
+    let run = |ctx: &egui::Context, app: &mut DbdSuiteApp, frame: &mut eframe::Frame, events| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+    };
+
+    for lang in [UiLang::Ru, UiLang::En] {
+        // 1. HUD Editor banner fits inside 860w without overlapping its Reset / Done buttons.
+        {
+            let mut s = app.shared.write_or_recover();
+            s.cfg.ui_lang = lang;
+            s.layout_studio_mode = true;
+            s.cfg.edit_mode = false;
+        }
+        let _ = run(&ctx, &mut app, &mut frame, vec![]);
+        let out = run(&ctx, &mut app, &mut frame, vec![]);
+        let labels: Vec<(&str, egui::Rect)> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((t.galley.job.text.as_str(), t.visual_bounding_rect())),
+                _ => None,
+            })
+            .collect();
+        let banner_r = labels
+            .iter()
+            .find(|(t, _)| t.contains("Alt"))
+            .expect("HUD Editor banner mentions Alt bypass")
+            .1;
+        let reset_r = labels
+            .iter()
+            .find(|(t, _)| *t == lang.t("По умолчанию", "Reset Positions"))
+            .expect("HUD Editor Reset button")
+            .1;
+        let done_r = labels
+            .iter()
+            .find(|(t, _)| *t == lang.t("Готово", "Done"))
+            .expect("HUD Editor Done button")
+            .1;
+        assert!(
+            banner_r.right() + 6.0 < reset_r.left() && reset_r.right() + 4.0 < done_r.left() && done_r.right() <= size.x - 10.0,
+            "HUD Editor banner collided at 860w ({lang:?}): banner={banner_r:?}, reset={reset_r:?}, done={done_r:?}"
+        );
+
+        // 2. Positions (Move HUD) banner fits inside 860w and clicking Done turns off edit_mode!
+        {
+            let mut s = app.shared.write_or_recover();
+            s.layout_studio_mode = false;
+            s.cfg.edit_mode = true;
+        }
+        let _ = run(&ctx, &mut app, &mut frame, vec![]);
+        let out = run(&ctx, &mut app, &mut frame, vec![]);
+        let labels: Vec<(&str, egui::Rect)> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((t.galley.job.text.as_str(), t.visual_bounding_rect())),
+                _ => None,
+            })
+            .collect();
+        let pos_banner_r = labels
+            .iter()
+            .find(|(t, _)| t.contains("Alt"))
+            .expect("Positions banner mentions Alt bypass")
+            .1;
+        let pos_done_r = labels
+            .iter()
+            .find(|(t, _)| *t == lang.t("Готово", "Done"))
+            .expect("Positions Done button")
+            .1;
+        assert!(
+            pos_banner_r.right() + 6.0 < pos_done_r.left() && pos_done_r.right() <= size.x - 10.0,
+            "Positions banner collided at 860w ({lang:?}): banner={pos_banner_r:?}, done={pos_done_r:?}"
+        );
+        let click_pt = pos_done_r.center();
+        let _ = run(
+            &ctx,
+            &mut app,
+            &mut frame,
+            vec![
+                egui::Event::PointerMoved(click_pt),
+                egui::Event::PointerButton {
+                    pos: click_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: click_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            !app.shared.read_or_recover().cfg.edit_mode,
+            "clicking Done on Positions banner must exit edit_mode ({lang:?})"
+        );
+    }
+    app.dirty_cfg = false;
+}
+
+#[test]
+fn sidebar_recommended_labels_follow_active_mode_profile_in_ru_and_en_at_860x580() {
+    // 1. Canonical profile-to-tab recommendation mapping for every template.
+    let expected_for = |profile: ModeProfileId| -> &'static [Tab] {
+        match profile {
+            ModeProfileId::PublicSurvivor => &[Tab::Pablo, Tab::Map, Tab::TeammatePerks, Tab::Swf],
+            ModeProfileId::PublicKiller => &[Tab::Ds, Tab::StreakCrosshair],
+            ModeProfileId::OneVOne => &[Tab::Timer1v1],
+        }
+    };
+    let all_tabs = [
+        Tab::Bloodweb,
+        Tab::Pablo,
+        Tab::Map,
+        Tab::Ds,
+        Tab::TeammatePerks,
+        Tab::Swf,
+        Tab::Timer1v1,
+        Tab::StreakCrosshair,
+        Tab::Settings,
+    ];
+    for profile in ModeProfileId::ALL {
+        let expected = expected_for(profile);
+        let actual: Vec<Tab> = all_tabs
+            .into_iter()
+            .filter(|t| t.is_recommended_for_profile(profile))
+            .collect();
+        assert_eq!(actual, expected, "Tab::is_recommended_for_profile mismatch for {profile:?}");
+    }
+
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let mut cfg = Config::default();
+    cfg.tutorial_prompt_seen = true;
+    let mut app = new_test_ui_app(cfg, Tab::Pablo);
+    let mut frame = eframe::Frame::_new_kittest();
+    let min_size = egui::vec2(860.0, 580.0);
+
+    let run = |ctx: &egui::Context,
+               app: &mut DbdSuiteApp,
+               frame: &mut eframe::Frame,
+               events: Vec<egui::Event>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, min_size)),
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+    };
+
+    let collect_sidebar_labels = |shapes: &[egui::epaint::ClippedShape]| -> Vec<(String, egui::Rect)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) if !t.galley.job.text.trim().is_empty() => {
+                    let r = t.visual_bounding_rect();
+                    if r.right() <= 214.0 && r.top() >= 46.0 {
+                        out.push((t.galley.job.text.clone(), r));
+                    }
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    };
+
+    let tab_title = |tab: Tab, lang: UiLang| -> &'static str {
+        match tab {
+            Tab::Bloodweb => "Auto Bloodweb",
+            Tab::Pablo => "Pablo",
+            Tab::Map => lang.t("Карта и коллауты", "Map & Callouts"),
+            Tab::Ds => "Decisive Strike",
+            Tab::TeammatePerks => lang.t("Перки тиммейтов", "Teammate Perks"),
+            Tab::Swf => lang.t("SWF Пати", "SWF Party"),
+            Tab::Timer1v1 => lang.t("1v1 Таймер", "1v1 Timer"),
+            Tab::StreakCrosshair => lang.t("Винстрик и прицел", "Streak & Crosshair"),
+            Tab::Settings => lang.t("Настройки и бинды", "Settings & Binds"),
+        }
+    };
+
+    // 2. Verify all 4 profile states (None + 3 templates) across both themes and both languages at 860x580.
+    for theme in [UiTheme::Graphite, UiTheme::LiquidGlass] {
+        for lang in [UiLang::Ru, UiLang::En] {
+            let rec = lang.t("Рекомендуется", "Recommended");
+            let states: [Option<ModeProfileId>; 4] = [
+                None,
+                Some(ModeProfileId::PublicSurvivor),
+                Some(ModeProfileId::PublicKiller),
+                Some(ModeProfileId::OneVOne),
+            ];
+            for profile in states {
+                {
+                    let mut s = app.shared.write_or_recover();
+                    s.cfg.ui_theme = theme;
+                    s.cfg.ui_lang = lang;
+                    if let Some(id) = profile {
+                        let _ = s.apply_mode_profile(id);
+                        // Manually turn off Map in PublicSurvivor to prove template recommendation stays
+                        // decoupled from whether the user currently toggled the overlay on/off.
+                        if id == ModeProfileId::PublicSurvivor {
+                            s.cfg.map.enabled = false;
+                        }
+                    } else {
+                        s.cfg.active_profile = None;
+                    }
+                }
+                let _ = run(&ctx, &mut app, &mut frame, vec![]);
+                let out = run(&ctx, &mut app, &mut frame, vec![]);
+                let labels = collect_sidebar_labels(&out.shapes);
+
+                let expected_tabs: &[Tab] = profile.map_or(&[], expected_for);
+                let rec_rects: Vec<egui::Rect> = labels
+                    .iter()
+                    .filter(|(t, _)| t == rec)
+                    .map(|(_, r)| *r)
+                    .collect();
+                assert_eq!(
+                    rec_rects.len(),
+                    expected_tabs.len(),
+                    "sidebar recommended count mismatch for {profile:?} ({theme:?}/{lang:?}): got {}, expected {}",
+                    rec_rects.len(),
+                    expected_tabs.len()
+                );
+
+                for &tab in expected_tabs {
+                    let title = tab_title(tab, lang);
+                    let title_r = labels
+                        .iter()
+                        .find(|(t, _)| t == title)
+                        .unwrap_or_else(|| panic!("missing sidebar tab {title:?} ({theme:?}/{lang:?})"))
+                        .1;
+                    let paired = rec_rects.iter().any(|r| {
+                        (r.left() - title_r.left()).abs() <= 1.0
+                            && r.top() >= title_r.bottom() - 2.0
+                            && r.top() <= title_r.bottom() + 8.0
+                            && r.right() <= 182.0
+                    });
+                    assert!(
+                        paired,
+                        "expected {rec:?} flush-left beneath {title:?} for {profile:?} ({theme:?}/{lang:?}): title={title_r:?}, recs={rec_rects:?}"
+                    );
+                }
+
+                // Every nav item (down to Settings & Binds) must fit cleanly above the DBD status card at 860x580!
+                let settings_r = labels
+                    .iter()
+                    .find(|(t, _)| t == tab_title(Tab::Settings, lang))
+                    .expect("Settings nav item")
+                    .1;
+                let dbd_r = labels
+                    .iter()
+                    .find(|(t, _)| t == lang.t("Ожидание DBD", "Waiting DBD"))
+                    .expect("DBD status card")
+                    .1;
+                assert!(
+                    settings_r.bottom() + 12.0 < dbd_r.top(),
+                    "sidebar overflowed into DBD status card for {profile:?} at 860x580 ({theme:?}/{lang:?}): settings={settings_r:?}, dbd={dbd_r:?}"
+                );
+            }
+        }
+    }
+
+    // 3. Clicking a template button in the top command bar immediately updates sidebar recommendations.
+    {
+        let mut s = app.shared.write_or_recover();
+        s.cfg.ui_theme = UiTheme::Graphite;
+        s.cfg.ui_lang = UiLang::Ru;
+        s.cfg.active_profile = None;
+    }
+    let _ = run(&ctx, &mut app, &mut frame, vec![]);
+    let out_before = run(&ctx, &mut app, &mut frame, vec![]);
+    let killer_btn_r = out_before
+        .shapes
+        .iter()
+        .find_map(|cs| match &cs.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "Киллер" && t.visual_bounding_rect().bottom() <= 46.0 => {
+                Some(t.visual_bounding_rect())
+            }
+            _ => None,
+        })
+        .expect("top-bar Killer template button at 860w");
+    let pt = killer_btn_r.center();
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        vec![
+            egui::Event::PointerMoved(pt),
+            egui::Event::PointerButton {
+                pos: pt,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: pt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let out_after = run(&ctx, &mut app, &mut frame, vec![]);
+    assert_eq!(
+        app.shared.read_or_recover().cfg.active_profile,
+        Some(ModeProfileId::PublicKiller)
+    );
+    let sidebar_recs: Vec<_> = collect_sidebar_labels(&out_after.shapes)
+        .into_iter()
+        .filter(|(t, _)| t == "Рекомендуется")
+        .collect();
+    assert_eq!(
+        sidebar_recs.len(),
+        2,
+        "clicking Killer template must immediately show 2 sidebar recommendations"
+    );
+    app.dirty_cfg = false;
+}
+
+#[test]
+fn sidebar_recommended_active_pill_settings_sync_and_banner_fit_at_860x580() {
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let mut cfg = Config::default();
+    cfg.tutorial_prompt_seen = true;
+    let mut app = new_test_ui_app(cfg, Tab::Settings);
+    let mut frame = eframe::Frame::_new_kittest();
+    let min_size = egui::vec2(860.0, 580.0);
+    let tall_size = egui::vec2(860.0, 1200.0);
+
+    let run = |ctx: &egui::Context,
+               app: &mut DbdSuiteApp,
+               frame: &mut eframe::Frame,
+               size: egui::Vec2,
+               ppp: f32,
+               events: Vec<egui::Event>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            time: Some(ctx.input(|i| i.time) + 1.0 / 60.0),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(ppp);
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+    };
+
+    let find_sidebar_active_pill = |out: &egui::FullOutput, theme: UiTheme| -> Option<egui::Rect> {
+        let want_fill = if theme.is_glass() {
+            egui::Color32::from_rgba_premultiplied(36, 64, 102, 204)
+        } else {
+            crate::ui_kit::BG_CONTROL_ACTIVE
+        };
+        fn walk(shape: &egui::Shape, want_fill: egui::Color32) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Rect(rs)
+                    if rs.rect.right() <= 214.0
+                        && rs.rect.top() >= 46.0
+                        && rs.rect.bottom() <= 525.0
+                        && rs.rect.width() >= 180.0
+                        && rs.fill == want_fill =>
+                {
+                    Some(rs.rect)
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, want_fill)),
+                _ => None,
+            }
+        }
+        out.shapes.iter().find_map(|cs| walk(&cs.shape, want_fill))
+    };
+
+    // 1. Same-tab layout shift: switching profile while staying on Settings (+40px shift)
+    //    or Pablo (31px -> 41px -> 31px) must keep the active pill glued to the tab on Frame 0!
+    for theme in [UiTheme::Graphite, UiTheme::LiquidGlass] {
+        {
+            let mut s = app.shared.write_or_recover();
+            s.cfg.ui_lang = UiLang::Ru;
+            s.cfg.ui_theme = theme;
+            s.cfg.active_profile = None;
+        }
+        app.tab = Tab::Settings;
+        for _ in 0..50 {
+            let _ = run(&ctx, &mut app, &mut frame, min_size, 1.0, vec![]);
+        }
+        {
+            let mut s = app.shared.write_or_recover();
+            let _ = s.apply_mode_profile(ModeProfileId::PublicSurvivor);
+        }
+        let out_settings = run(&ctx, &mut app, &mut frame, min_size, 1.0, vec![]);
+        let settings_txt = out_settings
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "Настройки и бинды" => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+            .expect("Settings text");
+        let pill = find_sidebar_active_pill(&out_settings, theme).expect("Settings active pill");
+        assert!(
+            pill.contains_rect(settings_txt),
+            "active pill detached from Settings on profile switch ({theme:?}): txt={settings_txt:?}, pill={pill:?}"
+        );
+
+        // Stay on Pablo: 31px -> 41px (must cover Рекомендуется on Frame 0) -> 31px (must not bleed into Map below)
+        {
+            let mut s = app.shared.write_or_recover();
+            s.cfg.active_profile = None;
+        }
+        app.tab = Tab::Pablo;
+        for _ in 0..50 {
+            let _ = run(&ctx, &mut app, &mut frame, min_size, 1.0, vec![]);
+        }
+        {
+            let mut s = app.shared.write_or_recover();
+            let _ = s.apply_mode_profile(ModeProfileId::PublicSurvivor);
+        }
+        let out_grow = run(&ctx, &mut app, &mut frame, min_size, 1.0, vec![]);
+        let pablo_rec = out_grow
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t)
+                    if t.galley.job.text == "Рекомендуется"
+                        && t.visual_bounding_rect().right() <= 214.0
+                        && t.visual_bounding_rect().top() < 160.0 =>
+                {
+                    Some(t.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .expect("Pablo recommended subtitle");
+        let grow_pill = find_sidebar_active_pill(&out_grow, theme).expect("Pablo grown pill");
+        assert!(
+            (grow_pill.height() - 41.0).abs() < 0.5 && grow_pill.bottom() >= pablo_rec.bottom() + 2.0,
+            "Pablo pill sliced through subtitle on Frame 0 ({theme:?}): rec={pablo_rec:?}, pill={grow_pill:?}"
+        );
+
+        {
+            let mut s = app.shared.write_or_recover();
+            let _ = s.apply_mode_profile(ModeProfileId::OneVOne);
+        }
+        let out_shrink = run(&ctx, &mut app, &mut frame, min_size, 1.0, vec![]);
+        let shrink_pill = find_sidebar_active_pill(&out_shrink, theme).expect("Pablo shrunk pill");
+        assert!(
+            (shrink_pill.height() - 31.0).abs() < 0.5,
+            "Pablo pill bled below 31px row on Frame 0 shrink ({theme:?}): pill={shrink_pill:?}"
+        );
+    }
+
+    // 2. Switching a profile inside Settings -> Mode Profiles requests an immediate repaint
+    //    and updates the sidebar recommended count on the very next frame.
+    {
+        let mut s = app.shared.write_or_recover();
+        s.cfg.ui_theme = UiTheme::Graphite;
+        s.cfg.ui_lang = UiLang::Ru;
+        let _ = s.apply_mode_profile(ModeProfileId::PublicSurvivor);
+    }
+    app.tab = Tab::Settings;
+    app.dirty_cfg = false;
+    for _ in 0..4 {
+        let _ = run(&ctx, &mut app, &mut frame, tall_size, 1.0, vec![]);
+    }
+    let out_settings = run(&ctx, &mut app, &mut frame, tall_size, 1.0, vec![]);
+    let killer_btn = out_settings
+        .shapes
+        .iter()
+        .find_map(|cs| match &cs.shape {
+            egui::Shape::Text(t)
+                if t.galley.job.text == "Паблик Киллер" && t.visual_bounding_rect().left() > 214.0 =>
+            {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .expect("Settings Public Killer button");
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        tall_size,
+        1.0,
+        vec![
+            egui::Event::PointerMoved(killer_btn),
+            egui::Event::PointerButton {
+                pos: killer_btn,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let out_click = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        tall_size,
+        1.0,
+        vec![egui::Event::PointerButton {
+            pos: killer_btn,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert_eq!(
+        app.shared.read_or_recover().cfg.active_profile,
+        Some(ModeProfileId::PublicKiller)
+    );
+    assert_eq!(
+        out_click.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        Duration::ZERO,
+        "Settings profile click must schedule an immediate repaint for sidebar/topbar sync"
+    );
+    let out_next = run(&ctx, &mut app, &mut frame, tall_size, 1.0, vec![]);
+    let sidebar_recs = out_next
+        .shapes
+        .iter()
+        .filter(|cs| match &cs.shape {
+            egui::Shape::Text(t) => {
+                t.galley.job.text == "Рекомендуется" && t.visual_bounding_rect().right() <= 214.0
+            }
+            _ => false,
+        })
+        .count();
+    assert_eq!(sidebar_recs, 2, "sidebar must show 2 Killer recommendations on next frame");
+
+    // 3. All 9 sidebar tab titles must stay unclipped horizontally when active + live_dot across RU/EN & 100-150% DPI.
+    for lang in [UiLang::Ru, UiLang::En] {
+        for ppp in [1.0_f32, 1.25, 1.5] {
+            for tab in [
+                Tab::Bloodweb,
+                Tab::Pablo,
+                Tab::Map,
+                Tab::Ds,
+                Tab::TeammatePerks,
+                Tab::Swf,
+                Tab::Timer1v1,
+                Tab::StreakCrosshair,
+                Tab::Settings,
+            ] {
+                {
+                    let mut s = app.shared.write_or_recover();
+                    s.cfg.ui_lang = lang;
+                    s.cfg.ui_theme = UiTheme::Graphite;
+                    s.cfg.active_profile = Some(ModeProfileId::PublicKiller);
+                    s.cfg.map.enabled = true;
+                    s.cfg.ds.enabled = true;
+                    s.cfg.tp_enabled = true;
+                    s.cfg.timer.enabled = true;
+                    s.cfg.streak.enabled = true;
+                    s.cfg.chase_timer.enabled = true;
+                }
+                app.tab = tab;
+                let _ = run(&ctx, &mut app, &mut frame, min_size, ppp, vec![]);
+                let out = run(&ctx, &mut app, &mut frame, min_size, ppp, vec![]);
+                let want_title = match tab {
+                    Tab::Bloodweb => "Auto Bloodweb",
+                    Tab::Pablo => "Pablo",
+                    Tab::Map => lang.t("Карта и коллауты", "Map & Callouts"),
+                    Tab::Ds => "Decisive Strike",
+                    Tab::TeammatePerks => lang.t("Перки тиммейтов", "Teammate Perks"),
+                    Tab::Swf => lang.t("SWF Пати", "SWF Party"),
+                    Tab::Timer1v1 => lang.t("1v1 Таймер", "1v1 Timer"),
+                    Tab::StreakCrosshair => lang.t("Винстрик и прицел", "Streak & Crosshair"),
+                    Tab::Settings => lang.t("Настройки и бинды", "Settings & Binds"),
+                };
+                let (r, clip) = out
+                    .shapes
+                    .iter()
+                    .find_map(|cs| match &cs.shape {
+                        egui::Shape::Text(t)
+                            if t.galley.job.text == want_title && t.visual_bounding_rect().right() <= 214.0 =>
+                        {
+                            Some((t.visual_bounding_rect(), cs.clip_rect))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing active sidebar tab {want_title:?} ({lang:?} @{ppp}x)"));
+                assert!(
+                    r.right() <= clip.right() - 4.0,
+                    "sidebar tab {want_title:?} clipped or tight against live dot ({lang:?} @{ppp}x): text={r:?}, clip={clip:?}"
+                );
+            }
+        }
+    }
+
+    // 4. Tallest template (PublicSurvivor, 4 two-line rows) fits cleanly at 860x580 even with
+    //    HUD Editor banner, Move HUD banner, overlay error, and Tutorial Step 2 across 100%-150% DPI.
+    for (label, studio, edit, err) in [
+        ("normal", false, false, None),
+        ("hud_editor_banner", true, false, None),
+        ("move_hud_banner", false, true, None),
+        ("overlay_err", false, false, Some("DXGI fallback: using GDI capture")),
+    ] {
+        for ppp in [1.0_f32, 1.25, 1.5] {
+            {
+                let mut s = app.shared.write_or_recover();
+                s.cfg.ui_lang = UiLang::Ru;
+                s.cfg.ui_theme = UiTheme::Graphite;
+                let _ = s.apply_mode_profile(ModeProfileId::PublicSurvivor);
+                s.layout_studio_mode = studio;
+                s.cfg.edit_mode = edit;
+                s.overlay_error = err.map(str::to_owned);
+            }
+            app.tab = Tab::Pablo;
+            let _ = run(&ctx, &mut app, &mut frame, min_size, ppp, vec![]);
+            let out = run(&ctx, &mut app, &mut frame, min_size, ppp, vec![]);
+            let (settings_r, settings_clip) = out
+                .shapes
+                .iter()
+                .find_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == "Настройки и бинды" => {
+                        Some((t.visual_bounding_rect(), cs.clip_rect))
+                    }
+                    _ => None,
+                })
+                .expect("Settings nav item");
+            let dbd_r = out
+                .shapes
+                .iter()
+                .find_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == "Ожидание DBD" => {
+                        Some(t.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .expect("DBD status card");
+            assert!(
+                settings_r.bottom() <= settings_clip.bottom() && settings_clip.bottom() + 8.0 < dbd_r.top(),
+                "sidebar overflowed or clipped at 860x580 ({label} @{ppp}x): settings={settings_r:?}, clip={settings_clip:?}, dbd={dbd_r:?}"
+            );
+        }
+    }
+
+    // Tutorial Step 2 (sidebar spotlight) stays completely inside 860x580 with PublicSurvivor active.
+    {
+        let mut s = app.shared.write_or_recover();
+        s.cfg.ui_lang = UiLang::Ru;
+        s.cfg.ui_theme = UiTheme::LiquidGlass;
+        let _ = s.apply_mode_profile(ModeProfileId::PublicSurvivor);
+        s.layout_studio_mode = false;
+        s.cfg.edit_mode = false;
+        s.overlay_error = None;
+    }
+    app.start_tutorial_from_settings(&ctx);
+    for _ in 0..2 {
+        let _ = run(
+            &ctx,
+            &mut app,
+            &mut frame,
+            min_size,
+            1.0,
+            vec![egui::Event::Key {
+                key: egui::Key::ArrowRight,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+    let _ = run(&ctx, &mut app, &mut frame, min_size, 1.0, vec![]);
+    let out_tut = run(&ctx, &mut app, &mut frame, min_size, 1.0, vec![]);
+    let tut_next = out_tut
+        .shapes
+        .iter()
+        .find_map(|cs| match &cs.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "Далее" => Some(t.visual_bounding_rect()),
+            _ => None,
+        })
+        .expect("Tutorial Step 2 Next button");
+    assert!(
+        tut_next.bottom() <= min_size.y - 16.0 && tut_next.right() <= min_size.x - 16.0,
+        "Tutorial Step 2 overflowed 860x580 under PublicSurvivor: {tut_next:?}"
+    );
+    app.dirty_cfg = false;
+}
+
+#[test]
+fn disabling_recommendations_hides_sidebar_and_page_badges_in_both_themes_and_languages() {
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let mut cfg = Config::default();
+    cfg.tutorial_prompt_seen = true;
+    let mut app = new_test_ui_app(cfg, Tab::Settings);
+    let mut frame = eframe::Frame::_new_kittest();
+    let run = |ctx: &egui::Context, app: &mut DbdSuiteApp, frame: &mut eframe::Frame, size: egui::Vec2, events: Vec<egui::Event>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            time: Some(ctx.input(|i| i.time) + 1.0 / 60.0),
+            ..Default::default()
+        };
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+    };
+
+    let count_rec = |out: &egui::FullOutput, needle: &str| -> (usize, usize) {
+        let mut sidebar = 0usize;
+        let mut page = 0usize;
+        fn walk(shape: &egui::Shape, needle: &str, sidebar: &mut usize, page: &mut usize) {
+            match shape {
+                egui::Shape::Text(t) if t.galley.job.text == needle => {
+                    if t.visual_bounding_rect().right() <= 214.0 {
+                        *sidebar += 1;
+                    } else {
+                        *page += 1;
+                    }
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, needle, sidebar, page);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            walk(&cs.shape, needle, &mut sidebar, &mut page);
+        }
+        (sidebar, page)
+    };
+
+    // 1. Toggle "Показывать рекомендации" off inside Settings -> immediately hides 4 sidebar labels
+    //    and keeps the Settings active pill glued on Frame 0!
+    {
+        let mut s = app.shared.write_or_recover();
+        s.cfg.ui_theme = UiTheme::Graphite;
+        s.cfg.ui_lang = UiLang::Ru;
+        s.cfg.show_recommendations = true;
+        let _ = s.apply_mode_profile(ModeProfileId::PublicSurvivor);
+    }
+    app.tab = Tab::Settings;
+    let tall = egui::vec2(860.0, 1200.0);
+    for _ in 0..4 {
+        let _ = run(&ctx, &mut app, &mut frame, tall, vec![]);
+    }
+    let out_before = run(&ctx, &mut app, &mut frame, tall, vec![]);
+    assert_eq!(count_rec(&out_before, "Рекомендуется").0, 4);
+    let rec_row_r = out_before
+        .shapes
+        .iter()
+        .find_map(|cs| match &cs.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "Показывать рекомендации" => {
+                Some(t.visual_bounding_rect())
+            }
+            _ => None,
+        })
+        .expect("Show Recommendations toggle row in Settings");
+    // Toggle switch is right-aligned inside the card (right edge ~860 - 20 - 16 = 824 -> center ~805).
+    let toggle_pt = egui::Pos2::new(805.0, rec_row_r.center().y + 6.0);
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        tall,
+        vec![
+            egui::Event::PointerMoved(toggle_pt),
+            egui::Event::PointerButton {
+                pos: toggle_pt,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        tall,
+        vec![egui::Event::PointerButton {
+            pos: toggle_pt,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(
+        !app.shared.read_or_recover().cfg.show_recommendations,
+        "clicking Show Recommendations toggle must turn show_recommendations off"
+    );
+    let out_after = run(&ctx, &mut app, &mut frame, tall, vec![]);
+    assert_eq!(count_rec(&out_after, "Рекомендуется").0, 0, "sidebar recommendations must disappear when disabled");
+
+    // 2. Across every tab with recommended badges, BOTH themes, BOTH languages:
+    //    disabled => 0 sidebar + 0 page badges; enabled => badges reappear!
+    let tabs_with_badges = [
+        (Tab::Bloodweb, 2usize, egui::vec2(860.0, 620.0)),
+        (Tab::Map, 2usize, egui::vec2(860.0, 900.0)),
+        (Tab::Ds, 1usize, egui::vec2(860.0, 660.0)),
+        (Tab::Pablo, 2usize, egui::vec2(860.0, 720.0)),
+        (Tab::Timer1v1, 2usize, egui::vec2(860.0, 940.0)),
+        (Tab::Swf, 1usize, egui::vec2(860.0, 1280.0)),
+    ];
+    for theme in [UiTheme::Graphite, UiTheme::LiquidGlass] {
+        for lang in [UiLang::Ru, UiLang::En] {
+            let needle = lang.t("Рекомендуется", "Recommended");
+            for (tab, expected_page_badges, sz) in tabs_with_badges {
+                {
+                    let mut s = app.shared.write_or_recover();
+                    s.cfg.ui_theme = theme;
+                    s.cfg.ui_lang = lang;
+                    let _ = s.apply_mode_profile(ModeProfileId::PublicSurvivor);
+                    s.cfg.show_recommendations = false;
+                }
+                app.tab = tab;
+                let _ = run(&ctx, &mut app, &mut frame, sz, vec![]);
+                let out_off = run(&ctx, &mut app, &mut frame, sz, vec![]);
+                let (sb_off, pg_off) = count_rec(&out_off, needle);
+                assert_eq!(
+                    (sb_off, pg_off),
+                    (0, 0),
+                    "expected zero recommendations when disabled on {tab:?} ({theme:?}/{lang:?}), got sidebar={sb_off}, page={pg_off}"
+                );
+
+                app.shared.write_or_recover().cfg.show_recommendations = true;
+                let _ = run(&ctx, &mut app, &mut frame, sz, vec![]);
+                let out_on = run(&ctx, &mut app, &mut frame, sz, vec![]);
+                let (sb_on, pg_on) = count_rec(&out_on, needle);
+                assert_eq!(sb_on, 4, "sidebar recommendations must restore on {tab:?} ({theme:?}/{lang:?})");
+                assert_eq!(
+                    pg_on, expected_page_badges,
+                    "page recommendation count mismatch when enabled on {tab:?} ({theme:?}/{lang:?})"
+                );
+            }
+        }
+    }
+    app.dirty_cfg = false;
+}
+
+#[test]
+fn settings_version_rollback_ui_fits_860x580_and_never_triggers_update_modal() {
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let mut cfg = Config::default();
+    cfg.tutorial_prompt_seen = true;
+    let mut app = new_test_ui_app(cfg, Tab::Settings);
+    let mut frame = eframe::Frame::_new_kittest();
+    let min_size = egui::vec2(860.0, 580.0);
+
+    let run = |ctx: &egui::Context, app: &mut DbdSuiteApp, frame: &mut eframe::Frame, events: Vec<egui::Event>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, min_size)),
+            events,
+            time: Some(ctx.input(|i| i.time) + 1.0 / 60.0),
+            ..Default::default()
+        };
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+    };
+
+    let find_text = |out: &egui::FullOutput, needle: &str| -> Option<egui::Rect> {
+        out.shapes.iter().find_map(|cs| match &cs.shape {
+            egui::Shape::Text(t) if t.galley.job.text == needle => Some(t.visual_bounding_rect()),
+            _ => None,
+        })
+    };
+
+    let rb_notes = "## 🇷🇺 Что нового в v4.9.3\n- **Фикс** — стабильный релиз.\n---\n## 🇬🇧 What's New in v4.9.3\n- **Fix** — stable release.";
+
+    // 1. Rollback statuses must NEVER trigger the startup update modal.
+    app.update_prompt_deferred = false;
+    app.update_modal_downloading = false;
+    for st in [
+        crate::updater::Status::CheckingRollback,
+        crate::updater::Status::NoPreviousRelease,
+        crate::updater::Status::RollbackAvailable(crate::updater::test_release("4.9.3", rb_notes, 41_500_000)),
+        crate::updater::Status::RolledBack,
+    ] {
+        app.updater = crate::updater::Updater::new(st);
+        assert!(
+            !app.should_show_update_modal(""),
+            "rollback updater status must never trigger the startup update modal"
+        );
+    }
+
+    // 2. Across RU/EN and Google UI / Liquid Glass at 860x580:
+    //    Rollback section and RollbackAvailable controls fit cleanly with zero horizontal overlap or clipping!
+    for theme in [UiTheme::Graphite, UiTheme::LiquidGlass] {
+        for lang in [UiLang::Ru, UiLang::En] {
+            {
+                let mut s = app.shared.write_or_recover();
+                s.cfg.ui_theme = theme;
+                s.cfg.ui_lang = lang;
+            }
+            app.updater = crate::updater::Updater::new(crate::updater::Status::Idle);
+            let _ = run(&ctx, &mut app, &mut frame, vec![]);
+            let out_idle = run(&ctx, &mut app, &mut frame, vec![]);
+            let ver_title = find_text(&out_idle, lang.t("Версия приложения", "App Version"))
+                .expect("App Version row title");
+            let rb_btn = find_text(&out_idle, lang.t("Откат версии", "Roll Back"))
+                .expect("Roll Back button");
+            let chk_btn = find_text(&out_idle, lang.t("Проверить обновления", "Check for Updates"))
+                .expect("Check for Updates button");
+            assert!(
+                ver_title.right() + 12.0 < rb_btn.left()
+                    && rb_btn.right() + 10.0 < chk_btn.left()
+                    && chk_btn.right() <= min_size.x - 24.0,
+                "App Version + Roll Back + Check for Updates overlapped/clipped ({theme:?}/{lang:?}): title={ver_title:?}, rb={rb_btn:?}, chk={chk_btn:?}"
+            );
+
+            // RollbackAvailable state: shows target version, Cancel, Roll Back & Restart, and Release Notes cleanly!
+            app.updater = crate::updater::Updater::new(crate::updater::Status::RollbackAvailable(
+                crate::updater::test_release("4.9.3", rb_notes, 41_500_000),
+            ));
+            let _ = run(&ctx, &mut app, &mut frame, vec![]);
+            let out_avail = run(&ctx, &mut app, &mut frame, vec![]);
+            let target_lbl = if lang.is_en() { "Previous version v4.9.3" } else { "Предыдущая версия v4.9.3" };
+            let target_r = find_text(&out_avail, target_lbl).expect("previous version heading");
+            let cancel_r = find_text(&out_avail, lang.t("Отмена", "Cancel")).expect("Cancel button");
+            let apply_r = find_text(
+                &out_avail,
+                lang.t("Откатиться и перезапустить", "Roll Back & Restart"),
+            )
+            .expect("Roll Back & Restart button");
+            assert!(
+                target_r.right() + 10.0 < cancel_r.left()
+                    && cancel_r.right() + 10.0 < apply_r.left()
+                    && apply_r.right() <= min_size.x - 24.0,
+                "RollbackAvailable row overlapped or clipped at 860x580 ({theme:?}/{lang:?}): target={target_r:?}, cancel={cancel_r:?}, apply={apply_r:?}"
+            );
+            assert!(
+                find_text(&out_avail, lang.t("Что изменилось", "Release Notes")).is_some(),
+                "expected Release Notes collapsing header for rollback candidate ({theme:?}/{lang:?})"
+            );
+
+            // Clicking Cancel returns updater to Idle cleanly.
+            let pt = cancel_r.center();
+            let _ = run(
+                &ctx,
+                &mut app,
+                &mut frame,
+                vec![
+                    egui::Event::PointerMoved(pt),
+                    egui::Event::PointerButton {
+                        pos: pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            let _ = run(
+                &ctx,
+                &mut app,
+                &mut frame,
+                vec![egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            assert!(
+                matches!(app.updater.status, crate::updater::Status::Idle),
+                "clicking Cancel must reset RollbackAvailable to Idle ({theme:?}/{lang:?})"
+            );
+
+            // NoPreviousRelease and RolledBack states render localized messages cleanly.
+            app.updater = crate::updater::Updater::new(crate::updater::Status::NoPreviousRelease);
+            let _ = run(&ctx, &mut app, &mut frame, vec![]);
+            let out_none = run(&ctx, &mut app, &mut frame, vec![]);
+            assert!(
+                find_text(
+                    &out_none,
+                    lang.t(
+                        "Предыдущая совместимая версия на GitHub не найдена.",
+                        "No compatible previous release found on GitHub.",
+                    ),
+                )
+                .is_some(),
+                "NoPreviousRelease text missing ({theme:?}/{lang:?})"
+            );
+
+            app.updater = crate::updater::Updater::new(crate::updater::Status::RolledBack);
+            let _ = run(&ctx, &mut app, &mut frame, vec![]);
+            let out_done = run(&ctx, &mut app, &mut frame, vec![]);
+            assert!(
+                find_text(
+                    &out_done,
+                    lang.t("Выполнен откат на предыдущую версию.", "Rolled back to the previous version."),
+                )
+                .is_some(),
+                "RolledBack confirmation text missing ({theme:?}/{lang:?})"
+            );
+
+            // Long rollback error must localize cleanly (zero Cyrillic in EN) and stay inside card bounds at 860w.
+            app.updater = crate::updater::Updater::new(crate::updater::Status::Error(
+                "Откат отменён. Текущая версия восстановлена. Не удалось заменить файлы (access denied).".into(),
+            ));
+            let _ = run(&ctx, &mut app, &mut frame, vec![]);
+            let out_err = run(&ctx, &mut app, &mut frame, vec![]);
+            let err_needle = lang.t(
+                "Откат отменён. Текущая версия восстановлена. Не удалось заменить файлы (access denied).",
+                "Rollback cancelled. Current version restored. Failed to replace files (access denied).",
+            );
+            let err_r = find_text(&out_err, err_needle)
+                .expect("localized rollback error message in Settings");
+            assert!(
+                err_r.right() <= min_size.x - 24.0,
+                "rollback error text clipped past card right edge ({theme:?}/{lang:?}): {err_r:?}"
+            );
+        }
+    }
+    app.dirty_cfg = false;
 }

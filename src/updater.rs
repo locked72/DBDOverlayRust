@@ -27,6 +27,8 @@ use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCES
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const REPO: &str = "https://github.com/locked72/DBDOverlayRust";
 const LATEST: &str = "https://api.github.com/repos/locked72/DBDOverlayRust/releases/latest";
+const RELEASES: &str = "https://api.github.com/repos/locked72/DBDOverlayRust/releases?per_page=100";
+const MAX_RELEASES_JSON: usize = 4 * 1024 * 1024;
 const ASSET: &str = "DBDOverlaySuite-Portable.zip";
 const MAX_ZIP: u64 = 128 * 1024 * 1024;
 const STAGE_PREFIX: &str = ".dbd-overlay-update-";
@@ -35,6 +37,13 @@ const HELPER: &str = "update-helper.exe";
 const VERSION_FILE: &str = "portable-version.txt";
 const MANAGED: &[&str] = &["assets", "README.md", "run-admin.bat", VERSION_FILE];
 const TRANSACTION: &str = "transaction.json";
+const ROLLBACK_MARKER: &str = "rollback";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperationKind {
+    Update,
+    Rollback,
+}
 
 #[derive(Deserialize)]
 struct GitHubRelease {
@@ -64,12 +73,16 @@ pub struct Release {
 pub enum Status {
     Idle,
     Checking,
+    CheckingRollback,
     Current,
     NoRelease,
+    NoPreviousRelease,
     Available(Release),
+    RollbackAvailable(Release),
     Downloading(Arc<AtomicU64>, u64),
     Restarting,
     Installed,
+    RolledBack,
     Error(String),
 }
 
@@ -82,25 +95,45 @@ enum Check {
     NoRelease,
     Current,
     Available(Release),
+    NoPreviousRelease,
+    RollbackAvailable(Release),
 }
 
 pub struct Updater {
     pub status: Status,
     receiver: Option<mpsc::Receiver<Event>>,
     silent_check: bool,
+    active_op: OperationKind,
 }
 
 impl Updater {
     pub fn new(status: Status) -> Self {
+        let active_op = match &status {
+            Status::CheckingRollback
+            | Status::NoPreviousRelease
+            | Status::RollbackAvailable(_)
+            | Status::RolledBack => OperationKind::Rollback,
+            Status::Error(msg) if msg.starts_with("Откат") => OperationKind::Rollback,
+            _ => OperationKind::Update,
+        };
         Self {
             status,
             receiver: None,
             silent_check: false,
+            active_op,
         }
     }
 
+    pub fn is_rollback(&self) -> bool {
+        self.active_op == OperationKind::Rollback
+    }
+
     pub fn check(&mut self, context: egui::Context) {
+        if matches!(self.status, Status::Downloading(..) | Status::Restarting) {
+            return;
+        }
         self.silent_check = false;
+        self.active_op = OperationKind::Update;
         self.status = Status::Checking;
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
@@ -119,6 +152,7 @@ impl Updater {
             return;
         }
         self.silent_check = true;
+        self.active_op = OperationKind::Update;
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
         std::thread::spawn(move || {
@@ -128,24 +162,62 @@ impl Updater {
         });
     }
 
+    /// Looks up the latest compatible stable release strictly older than `VERSION` on GitHub.
+    pub fn check_rollback(&mut self, context: egui::Context) {
+        if matches!(self.status, Status::Downloading(..) | Status::Restarting) {
+            return;
+        }
+        self.silent_check = false;
+        self.active_op = OperationKind::Rollback;
+        self.status = Status::CheckingRollback;
+        let (tx, rx) = mpsc::channel();
+        self.receiver = Some(rx);
+        std::thread::spawn(move || {
+            crate::set_background_thread_priority(true);
+            let _ = tx.send(Event::Checked(check_previous_release()));
+            context.request_repaint();
+        });
+    }
+
+    pub fn cancel_rollback(&mut self) {
+        if matches!(self.status, Status::RollbackAvailable(_)) {
+            self.status = Status::Idle;
+            self.active_op = OperationKind::Update;
+        }
+    }
+
     pub fn download(&mut self, context: egui::Context) {
         self.silent_check = false;
         let Status::Available(release) = std::mem::replace(&mut self.status, Status::Idle) else {
             return;
         };
+        self.start_download(release, OperationKind::Update, context);
+    }
+
+    pub fn download_rollback(&mut self, context: egui::Context) {
+        self.silent_check = false;
+        let Status::RollbackAvailable(release) = std::mem::replace(&mut self.status, Status::Idle) else {
+            return;
+        };
+        self.start_download(release, OperationKind::Rollback, context);
+    }
+
+    fn start_download(&mut self, release: Release, op: OperationKind, context: egui::Context) {
+        self.active_op = op;
         let bytes_read = Arc::new(AtomicU64::new(0));
         self.status = Status::Downloading(bytes_read.clone(), release.size);
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
+        let is_rollback = op == OperationKind::Rollback;
         std::thread::spawn(move || {
             crate::set_background_thread_priority(true);
-            let _ = tx.send(Event::Prepared(prepare(&release, &bytes_read)));
+            let _ = tx.send(Event::Prepared(prepare(&release, &bytes_read, is_rollback)));
             context.request_repaint();
         });
     }
 
     /// Returns true once the helper has started and is waiting for the GUI to exit.
-    pub fn poll(&mut self, before_install: impl FnOnce() -> Result<(), String>) -> bool {
+    pub fn poll(&mut self, before_install: impl FnOnce(OperationKind) -> Result<(), String>) -> bool {
         let Some(rx) = &self.receiver else {
             return false;
         };
@@ -157,6 +229,8 @@ impl Updater {
                 self.receiver = None;
                 self.status = if silent {
                     Status::Idle
+                } else if self.active_op == OperationKind::Rollback {
+                    Status::Error("Поток отката завершился раньше времени.".into())
                 } else {
                     Status::Error("Поток обновления завершился раньше времени.".into())
                 };
@@ -173,6 +247,8 @@ impl Updater {
                 if silent { Status::Idle } else { Status::Current }
             }
             Event::Checked(Ok(Check::Available(release))) => Status::Available(release),
+            Event::Checked(Ok(Check::NoPreviousRelease)) => Status::NoPreviousRelease,
+            Event::Checked(Ok(Check::RollbackAvailable(release))) => Status::RollbackAvailable(release),
             Event::Checked(Err(error)) => {
                 if silent {
                     crate::log_step(&format!("AUTO-UPDATE CHECK: {error}"));
@@ -182,7 +258,7 @@ impl Updater {
                 }
             }
             Event::Prepared(Err(error)) => Status::Error(error),
-            Event::Prepared(Ok(stage)) => match before_install().and_then(|()| start_helper(stage)) {
+            Event::Prepared(Ok(stage)) => match before_install(self.active_op).and_then(|()| start_helper(stage)) {
                 Ok(()) => {
                     self.status = Status::Restarting;
                     return true;
@@ -192,6 +268,21 @@ impl Updater {
         };
         false
     }
+}
+
+/// Returns the `dismissed_update_version` to persist before rolling back from `current`,
+/// or `None` if `existing` already suppresses `current` or a newer release.
+pub fn rollback_dismissed_version(existing: &str, current: &str) -> Option<String> {
+    let cur_clean = current.trim().trim_start_matches(['v', 'V']);
+    let ext_clean = existing.trim().trim_start_matches(['v', 'V']);
+    if let (Ok(ext_v), Ok(cur_v)) = (Version::parse(ext_clean), Version::parse(cur_clean)) {
+        if ext_v >= cur_v {
+            return None;
+        }
+    } else if !ext_clean.is_empty() && ext_clean == cur_clean {
+        return None;
+    }
+    Some(cur_clean.to_owned())
 }
 
 #[cfg(test)]
@@ -252,14 +343,36 @@ fn check_release() -> Result<Check, String> {
     Ok(candidate.map_or(Check::Current, Check::Available))
 }
 
-fn parse_release(release: GitHubRelease, current: &Version) -> Result<Option<Release>, String> {
-    let tag = &release.tag_name;
-    let version = Version::parse(tag.strip_prefix(['v', 'V']).unwrap_or(tag)).map_err(|_| {
-        "Тег релиза GitHub должен содержать номер версии, например v4.1.0.".to_owned()
-    })?;
-    if release.draft || release.prerelease || !version.pre.is_empty() || &version <= current {
-        return Ok(None);
+fn check_previous_release() -> Result<Check, String> {
+    let response = client(Duration::from_secs(15))?
+        .get(RELEASES)
+        .set("Accept", "application/vnd.github+json")
+        .call();
+    let response = match response {
+        Ok(response) => response,
+        Err(ureq::Error::Status(404, _)) => return Ok(Check::NoPreviousRelease),
+        Err(error) => return Err(format!("Не удалось проверить релизы GitHub ({error}).")),
+    };
+    let mut data = Vec::new();
+    response
+        .into_reader()
+        .take(MAX_RELEASES_JSON as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|err| err.to_string())?;
+    if data.len() > MAX_RELEASES_JSON {
+        return Err("Ответ GitHub превышает допустимый размер.".into());
     }
+    let releases: Vec<GitHubRelease> =
+        serde_json::from_slice(&data).map_err(|err| format!("Неверный ответ GitHub ({err})."))?;
+    let candidate = parse_previous_release(
+        releases,
+        &Version::parse(VERSION).expect("Cargo package version"),
+    )?;
+    Ok(candidate.map_or(Check::NoPreviousRelease, Check::RollbackAvailable))
+}
+
+fn build_release(release: GitHubRelease, version: Version) -> Result<Release, String> {
+    let tag = &release.tag_name;
     if !version.build.is_empty() {
         return Err("Используйте обычный номер версии без суффикса сборки.".into());
     }
@@ -278,7 +391,7 @@ fn parse_release(release: GitHubRelease, current: &Version) -> Result<Option<Rel
     if asset.size == 0 || asset.size > MAX_ZIP {
         return Err("Размер архива обновления недопустим.".into());
     }
-    Ok(Some(Release {
+    Ok(Release {
         version,
         // Keep enough raw characters for full bilingual RU+EN release notes before UI language filtering.
         notes: release
@@ -290,7 +403,61 @@ fn parse_release(release: GitHubRelease, current: &Version) -> Result<Option<Rel
         size: asset.size,
         url: format!("{REPO}/releases/download/{tag}/{ASSET}"),
         digest,
-    }))
+    })
+}
+
+fn parse_release(release: GitHubRelease, current: &Version) -> Result<Option<Release>, String> {
+    let tag = &release.tag_name;
+    let version = Version::parse(tag.strip_prefix(['v', 'V']).unwrap_or(tag)).map_err(|_| {
+        "Тег релиза GitHub должен содержать номер версии, например v4.1.0.".to_owned()
+    })?;
+    if release.draft || release.prerelease || !version.pre.is_empty() || &version <= current {
+        return Ok(None);
+    }
+    build_release(release, version).map(Some)
+}
+
+fn parse_previous_release(
+    releases: Vec<GitHubRelease>,
+    current: &Version,
+) -> Result<Option<Release>, String> {
+    // Portable updater protocol (`portable-version.txt` + `--updated` readiness handshake) starts at v4.6.0.
+    let min_compatible = Version::new(4, 6, 0);
+    let mut best: Option<Release> = None;
+    let mut saw_invalid_candidate = false;
+    for release in releases {
+        if release.draft || release.prerelease {
+            continue;
+        }
+        let tag = release.tag_name.as_str();
+        let Ok(version) = Version::parse(tag.strip_prefix(['v', 'V']).unwrap_or(tag)) else {
+            continue;
+        };
+        if !version.pre.is_empty()
+            || !version.build.is_empty()
+            || &version >= current
+            || version < min_compatible
+        {
+            continue;
+        }
+        match build_release(release, version) {
+            Ok(candidate) => {
+                if best.as_ref().is_none_or(|prev| candidate.version > prev.version) {
+                    best = Some(candidate);
+                }
+            }
+            Err(_) => {
+                saw_invalid_candidate = true;
+            }
+        }
+    }
+    if best.is_some() {
+        Ok(best)
+    } else if saw_invalid_candidate {
+        Err("Предыдущая версия на GitHub не содержит подходящий Portable-архив или SHA-256.".into())
+    } else {
+        Ok(None)
+    }
 }
 
 struct Sha256Hasher(BCRYPT_HASH_HANDLE);
@@ -336,18 +503,27 @@ impl Drop for Sha256Hasher {
     }
 }
 
-fn download_to_file(release: &Release, dest: &Path, progress: &AtomicU64) -> Result<(), String> {
+fn download_to_file(
+    release: &Release,
+    dest: &Path,
+    progress: &AtomicU64,
+    is_rollback: bool,
+) -> Result<(), String> {
+    let dl_err = |err: ureq::Error| {
+        if is_rollback {
+            format!("Не удалось скачать предыдущую версию ({err}).")
+        } else {
+            format!("Не удалось скачать обновление ({err}).")
+        }
+    };
     let agent = download_client()?;
     let response = match agent.get(&release.url).call() {
         Ok(resp) => resp,
         Err(ureq::Error::Transport(_)) | Err(ureq::Error::Status(500..=599, _)) => {
             std::thread::sleep(Duration::from_millis(800));
-            agent
-                .get(&release.url)
-                .call()
-                .map_err(|err| format!("Не удалось скачать обновление ({err})."))?
+            agent.get(&release.url).call().map_err(dl_err)?
         }
-        Err(err) => return Err(format!("Не удалось скачать обновление ({err}).")),
+        Err(err) => return Err(dl_err(err)),
     };
     let mut reader = response.into_reader().take(release.size + 1);
     let mut file = io::BufWriter::with_capacity(
@@ -397,7 +573,7 @@ fn verify_digest(data: &[u8], expected: &str) -> bool {
     digest.iter().map(|b| format!("{b:02x}")).collect::<String>() == expected
 }
 
-fn prepare(release: &Release, progress: &AtomicU64) -> Result<tempfile::TempDir, String> {
+fn prepare(release: &Release, progress: &AtomicU64, is_rollback: bool) -> Result<tempfile::TempDir, String> {
     let exe = std::env::current_exe().map_err(|err| err.to_string())?;
     let root = portable_root(&exe)?;
     let stage = tempfile::Builder::new()
@@ -407,13 +583,20 @@ fn prepare(release: &Release, progress: &AtomicU64) -> Result<tempfile::TempDir,
             format!("Не удалось создать папку обновления рядом с приложением ({err}).")
         })?;
     let archive = stage.path().join(ASSET);
-    download_to_file(release, &archive, progress)?;
+    download_to_file(release, &archive, progress, is_rollback)?;
     let incoming = stage.path().join("incoming");
     fs::create_dir(&incoming).map_err(|err| err.to_string())?;
     unpack(&archive, &incoming)?;
     validate_bundle(&incoming, &release.version.to_string())?;
     fs::remove_file(&archive).map_err(|err| err.to_string())?;
     fs::copy(exe, stage.path().join(HELPER)).map_err(|err| err.to_string())?;
+    if is_rollback {
+        create_marker(
+            &stage.path().join(ROLLBACK_MARKER),
+            release.version.to_string().as_bytes(),
+        )
+        .map_err(|err| err.to_string())?;
+    }
     Ok(stage)
 }
 
@@ -772,17 +955,25 @@ fn launch(root: &Path, mode: &str, stage: &Path) -> io::Result<Child> {
         .spawn()
 }
 
-fn wait_ready(child: &mut Child, stage: &Path) -> Result<(), String> {
+fn wait_ready(child: &mut Child, stage: &Path, is_rollback: bool) -> Result<(), String> {
     let until = Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(status) = child.try_wait().map_err(|err| err.to_string())? {
-            return Err(format!("Новая версия завершилась при запуске ({status})."));
+            return Err(if is_rollback {
+                format!("Предыдущая версия завершилась при запуске ({status}).")
+            } else {
+                format!("Новая версия завершилась при запуске ({status}).")
+            });
         }
         if stage.join("ready").is_file() {
             return Ok(());
         }
         if Instant::now() >= until {
-            return Err("Новая версия не завершила запуск вовремя.".into());
+            return Err(if is_rollback {
+                "Предыдущая версия не завершила запуск вовремя.".into()
+            } else {
+                "Новая версия не завершила запуск вовремя.".into()
+            });
         }
         std::thread::sleep(Duration::from_millis(120));
     }
@@ -795,11 +986,17 @@ pub fn maybe_run_helper() -> bool {
     }
     if let Err(err) = apply_from_helper(args.next().and_then(|pid| pid.to_str()?.parse().ok())) {
         crate::log_step(&format!("UPDATE: {err}"));
+        let is_rollback = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|d| d.join(ROLLBACK_MARKER).is_file()))
+            .unwrap_or(false);
         let text: Vec<u16> = err.encode_utf16().chain([0]).collect();
-        let title: Vec<u16> = "DBD Overlay — обновление"
-            .encode_utf16()
-            .chain([0])
-            .collect();
+        let title_str = if is_rollback {
+            "DBD Overlay — откат версии"
+        } else {
+            "DBD Overlay — обновление"
+        };
+        let title: Vec<u16> = title_str.encode_utf16().chain([0]).collect();
         unsafe {
             use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
             MessageBoxW(
@@ -820,14 +1017,16 @@ fn apply_from_helper(pid: Option<u32>) -> Result<(), String> {
     if exe.file_name().and_then(|name| name.to_str()) != Some(HELPER) || !stage_near(root, stage) {
         return Err("Недопустимое расположение установщика.".into());
     }
+    let is_rollback = stage.join(ROLLBACK_MARKER).is_file();
     wait_parent(
         pid.filter(|&pid| pid != 0)
             .ok_or("Не указан процесс оверлея.")?,
     )?;
-    let mut lock = Some(
-        crate::acquire_single_instance()
-            .ok_or("Оверлей уже запущен. Повторите обновление после его закрытия.")?,
-    );
+    let mut lock = Some(crate::acquire_single_instance().ok_or(if is_rollback {
+        "Оверлей уже запущен. Повторите откат после его закрытия."
+    } else {
+        "Оверлей уже запущен. Повторите обновление после его закрытия."
+    })?);
     let mut install = Install::new(root, stage);
     let result = install.commit();
     let result = match result {
@@ -836,14 +1035,18 @@ fn apply_from_helper(pid: Option<u32>) -> Result<(), String> {
             drop(lock.take());
             match launch(root, "--updated", stage) {
                 Ok(mut child) => {
-                    let ready = wait_ready(&mut child, stage);
+                    let ready = wait_ready(&mut child, stage, is_rollback);
                     if ready.is_err() {
                         let _ = child.kill();
                         let _ = child.wait();
                     }
                     ready
                 }
-                Err(err) => Err(format!("Не удалось открыть новую версию ({err}).")),
+                Err(err) => Err(if is_rollback {
+                    format!("Не удалось открыть предыдущую версию ({err}).")
+                } else {
+                    format!("Не удалось открыть новую версию ({err}).")
+                }),
             }
         }
     };
@@ -865,7 +1068,11 @@ fn apply_from_helper(pid: Option<u32>) -> Result<(), String> {
         let _ = fs::write(stage.join("issue.txt"), &err);
         drop(lock);
         launch(root, "--update-rolled-back", stage).map_err(|err| {
-            format!("Предыдущая версия восстановлена, но не запустилась ({err}).")
+            if is_rollback {
+                format!("Текущая версия восстановлена, но не запустилась ({err}).")
+            } else {
+                format!("Предыдущая версия восстановлена, но не запустилась ({err}).")
+            }
         })?;
     }
     let _ = fs::write(stage.join("finished"), "");
@@ -875,27 +1082,56 @@ fn apply_from_helper(pid: Option<u32>) -> Result<(), String> {
 pub struct Startup {
     stage: PathBuf,
     rolled_back: bool,
+    is_rollback_install: bool,
 }
 
 impl Startup {
     pub fn from_args(root: &Path) -> Option<Self> {
-        let mut args = std::env::args_os().skip(1);
+        Self::from_args_iter(root, std::env::args_os().skip(1))
+    }
+
+    fn from_args_iter(
+        root: &Path,
+        args: impl IntoIterator<Item = std::ffi::OsString>,
+    ) -> Option<Self> {
+        let mut args = args.into_iter();
         let rolled_back = match args.next()?.to_str()? {
             "--updated" => false,
             "--update-rolled-back" => true,
             _ => return None,
         };
         let stage = PathBuf::from(args.next()?);
-        (stage_near(root, &stage) && stage.join(HELPER).is_file())
-            .then_some(Self { stage, rolled_back })
+        if !(stage_near(root, &stage) && stage.join(HELPER).is_file()) {
+            return None;
+        }
+        let is_rollback_install = stage.join(ROLLBACK_MARKER).is_file();
+        Some(Self {
+            stage,
+            rolled_back,
+            is_rollback_install,
+        })
+    }
+
+    pub fn is_rolled_back(&self) -> bool {
+        self.rolled_back
     }
 
     pub fn status(&self) -> Status {
         if self.rolled_back {
-            let detail = fs::read_to_string(self.stage.join("issue.txt")).unwrap_or_default();
-            Status::Error(format!(
-                "Обновление отменено. Предыдущая версия восстановлена. {detail}"
-            ))
+            let detail_raw = fs::read_to_string(self.stage.join("issue.txt")).unwrap_or_default();
+            let detail = detail_raw.trim();
+            let prefix = if self.is_rollback_install {
+                "Откат отменён. Текущая версия восстановлена."
+            } else {
+                "Обновление отменено. Предыдущая версия восстановлена."
+            };
+            Status::Error(if detail.is_empty() {
+                prefix.to_owned()
+            } else {
+                format!("{prefix} {detail}")
+            })
+        } else if self.is_rollback_install {
+            Status::RolledBack
         } else {
             Status::Installed
         }
@@ -1066,5 +1302,329 @@ mod tests {
                 b"mine"
             );
         }
+    }
+
+    #[test]
+    fn previous_release_selection_picks_highest_valid_compatible_version_and_skips_invalid() {
+        let current = Version::new(4, 9, 4);
+
+        // Unsorted list with newer, current, drafts, prereleases, bad tags, broken assets, and valid older versions.
+        let mut draft_493 = release("v4.9.3");
+        draft_493.draft = true;
+        let mut pre_493 = release("v4.9.3-beta.1");
+        pre_493.prerelease = true;
+        let mut broken_493 = release("v4.9.3");
+        broken_493.assets[0].digest = None;
+        let mut unuploaded_493 = release("v4.9.3");
+        unuploaded_493.assets[0].state = "starter".into();
+        let mut oversized_493 = release("v4.9.3");
+        oversized_493.assets[0].size = MAX_ZIP + 1;
+
+        let mut v492 = release("V4.9.2");
+        v492.body = Some(format!(
+            "## 🇷🇺 Что нового в v4.9.2\n{}\n---\n## 🇬🇧 What's New in v4.9.2\n- **English rollback note** — preserved.",
+            "- **Пункт** — подробное описание изменения в русском блоке.\n".repeat(32)
+        ));
+
+        let picked = parse_previous_release(
+            vec![
+                release("v4.9.1"),
+                release("v4.9.5"),
+                release("v4.9.4"),
+                draft_493,
+                pre_493,
+                release("../evil"),
+                release("v4.9.3+build1"),
+                broken_493,
+                unuploaded_493,
+                oversized_493,
+                v492,
+                release("v4.5.3"),
+            ],
+            &current,
+        )
+        .unwrap()
+        .expect("should select highest valid older release");
+        assert_eq!(picked.version, Version::new(4, 9, 2));
+        assert_eq!(picked.url, format!("{REPO}/releases/download/V4.9.2/{ASSET}"));
+        assert!(picked.notes.contains("English rollback note"));
+
+        // Picks strictly max semver < current regardless of GitHub array order.
+        let picked_order = parse_previous_release(
+            vec![release("v4.9.0"), release("v4.9.3"), release("v4.9.2")],
+            &current,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(picked_order.version, Version::new(4, 9, 3));
+
+        // Enforces minimum compatible protocol version v4.6.0 (v4.5.3 had no portable updater).
+        assert!(parse_previous_release(vec![release("v4.6.0"), release("v4.5.3")], &Version::new(4, 6, 0))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            parse_previous_release(vec![release("v4.6.0"), release("v4.5.3")], &Version::new(4, 6, 1))
+                .unwrap()
+                .unwrap()
+                .version,
+            Version::new(4, 6, 0)
+        );
+
+        // Empty list or only >= current -> Ok(None).
+        assert!(parse_previous_release(vec![], &current).unwrap().is_none());
+        assert!(parse_previous_release(vec![release("v4.9.4"), release("v4.9.5")], &current)
+            .unwrap()
+            .is_none());
+
+        // Candidate < current (>= 4.6.0) exists but lacks valid SHA-256 and no fallback exists -> Err.
+        let mut missing_sha = release("v4.9.3");
+        missing_sha.assets[0].digest = None;
+        assert!(parse_previous_release(vec![release("v4.9.4"), missing_sha], &current).is_err());
+    }
+
+    #[test]
+    fn rollback_startup_status_cancel_and_poll_behavior_match_contract() {
+        let root = tempfile::tempdir().unwrap();
+        let stage = root.path().join(".dbd-overlay-update-rb-test");
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join(HELPER), b"helper").unwrap();
+        create_marker(&stage.join(ROLLBACK_MARKER), b"4.9.3").unwrap();
+        fs::write(stage.join("issue.txt"), "crash").unwrap();
+
+        // Successful rollback launch (`--updated` + rollback marker) -> Status::RolledBack, is_rolled_back() == false.
+        let ok_startup = Startup {
+            stage: stage.clone(),
+            rolled_back: false,
+            is_rollback_install: true,
+        };
+        assert!(!ok_startup.is_rolled_back());
+        assert!(matches!(ok_startup.status(), Status::RolledBack));
+        let u_ok = Updater::new(ok_startup.status());
+        assert!(u_ok.is_rollback());
+
+        // Failed rollback auto-reverted (`--update-rolled-back` + rollback marker) -> clear rollback error.
+        let err_startup = Startup {
+            stage: stage.clone(),
+            rolled_back: true,
+            is_rollback_install: true,
+        };
+        assert!(err_startup.is_rolled_back());
+        let st = err_startup.status();
+        match &st {
+            Status::Error(msg) => {
+                assert!(msg.starts_with("Откат отменён. Текущая версия восстановлена."));
+                assert!(msg.contains("crash"));
+            }
+            _ => panic!("expected Status::Error for failed rollback"),
+        }
+        assert!(Updater::new(st).is_rollback());
+
+        // Forward update failure keeps the existing forward-update error copy untouched.
+        let fwd_err = Startup {
+            stage: stage.clone(),
+            rolled_back: true,
+            is_rollback_install: false,
+        };
+        match fwd_err.status() {
+            Status::Error(msg) => assert!(msg.starts_with("Обновление отменено. Предыдущая версия восстановлена.")),
+            _ => panic!("expected Status::Error for failed update"),
+        }
+
+        // cancel_rollback resets RollbackAvailable -> Idle, but never touches Available.
+        let mut rb_updater = Updater::new(Status::RollbackAvailable(test_release("4.9.3", "", 1024)));
+        assert!(rb_updater.is_rollback());
+        rb_updater.cancel_rollback();
+        assert!(matches!(rb_updater.status, Status::Idle));
+        assert!(!rb_updater.is_rollback());
+
+        let mut fwd_updater = Updater::new(Status::Available(test_release("4.9.5", "", 1024)));
+        fwd_updater.cancel_rollback();
+        assert!(matches!(fwd_updater.status, Status::Available(_)));
+
+        // poll passes OperationKind::Rollback to before_install and surfaces errors without spawning helper.
+        let (tx, rx) = mpsc::channel();
+        let stage_td = tempfile::Builder::new().prefix(STAGE_PREFIX).tempdir_in(root.path()).unwrap();
+        tx.send(Event::Prepared(Ok(stage_td))).unwrap();
+        let mut poll_updater = Updater {
+            status: Status::Downloading(Arc::new(AtomicU64::new(10)), 10),
+            receiver: Some(rx),
+            silent_check: false,
+            active_op: OperationKind::Rollback,
+        };
+        let mut seen_op = None;
+        let exiting = poll_updater.poll(|op| {
+            seen_op = Some(op);
+            Err("Откат отложен до сохранения настроек (disk full).".into())
+        });
+        assert!(!exiting);
+        assert_eq!(seen_op, Some(OperationKind::Rollback));
+        assert!(matches!(poll_updater.status, Status::Error(ref m) if m.contains("disk full")));
+    }
+
+    #[test]
+    fn rollback_dismissed_version_preserves_newer_dismissals_and_sets_current() {
+        assert_eq!(rollback_dismissed_version("", "4.9.4"), Some("4.9.4".into()));
+        assert_eq!(rollback_dismissed_version("4.9.3", "4.9.4"), Some("4.9.4".into()));
+        assert_eq!(rollback_dismissed_version("v4.9.4", "4.9.4"), None);
+        assert_eq!(rollback_dismissed_version("4.9.4", "4.9.4"), None);
+        assert_eq!(
+            rollback_dismissed_version("4.9.5", "4.9.4"),
+            None,
+            "rolling back from 4.9.4 must not clobber a previously dismissed newer release 4.9.5"
+        );
+        assert_eq!(rollback_dismissed_version("v5.0.0", "4.9.4"), None);
+        assert_eq!(rollback_dismissed_version("not-a-semver", "4.9.4"), Some("4.9.4".into()));
+    }
+
+    #[test]
+    fn startup_from_args_validates_stage_near_and_handles_empty_issue() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_stage = outside.path().join(".dbd-overlay-update-evil");
+        fs::create_dir(&outside_stage).unwrap();
+        fs::write(outside_stage.join(HELPER), b"helper").unwrap();
+        create_marker(&outside_stage.join(ROLLBACK_MARKER), b"4.9.3").unwrap();
+
+        // Untrusted stage outside `root` must be rejected cleanly.
+        assert!(Startup::from_args_iter(
+            root.path(),
+            ["--updated".into(), outside_stage.as_os_str().to_os_string()],
+        )
+        .is_none());
+
+        // Valid stage inside `root` without helper must also be rejected.
+        let stage = root.path().join(".dbd-overlay-update-valid");
+        fs::create_dir(&stage).unwrap();
+        create_marker(&stage.join(ROLLBACK_MARKER), b"4.9.3").unwrap();
+        assert!(Startup::from_args_iter(
+            root.path(),
+            ["--updated".into(), stage.as_os_str().to_os_string()],
+        )
+        .is_none());
+
+        // Adding helper allows detection; empty issue.txt yields clean error with no trailing space.
+        fs::write(stage.join(HELPER), b"helper").unwrap();
+        let ok_st = Startup::from_args_iter(
+            root.path(),
+            ["--updated".into(), stage.as_os_str().to_os_string()],
+        )
+        .expect("valid rollback startup");
+        assert!(!ok_st.is_rolled_back());
+        assert!(matches!(ok_st.status(), Status::RolledBack));
+
+        let err_st = Startup::from_args_iter(
+            root.path(),
+            ["--update-rolled-back".into(), stage.as_os_str().to_os_string()],
+        )
+        .expect("valid reverted rollback startup");
+        assert!(err_st.is_rolled_back());
+        match err_st.status() {
+            Status::Error(msg) => assert_eq!(msg, "Откат отменён. Текущая версия восстановлена."),
+            _ => panic!("expected Status::Error"),
+        }
+    }
+
+    #[test]
+    fn updater_check_guards_while_downloading_and_disconnect_uses_op_message() {
+        let ctx = egui::Context::default();
+        let mut u = Updater {
+            status: Status::Downloading(Arc::new(AtomicU64::new(0)), 100),
+            receiver: None,
+            silent_check: false,
+            active_op: OperationKind::Rollback,
+        };
+        u.check(ctx.clone());
+        assert!(matches!(u.status, Status::Downloading(..)));
+        assert!(u.is_rollback());
+        u.check_rollback(ctx);
+        assert!(matches!(u.status, Status::Downloading(..)));
+
+        // Disconnected rollback worker reports rollback-specific error.
+        let (tx, rx) = mpsc::channel::<Event>();
+        drop(tx);
+        u.receiver = Some(rx);
+        assert!(!u.poll(|_| Ok(())));
+        match &u.status {
+            Status::Error(msg) => assert_eq!(msg, "Поток отката завершился раньше времени."),
+            _ => panic!("expected rollback disconnect error"),
+        }
+    }
+
+    #[test]
+    fn portable_rollback_zip_unpack_validate_commit_and_revert_end_to_end() {
+        let root = tempfile::tempdir().unwrap();
+        // Seed a mock installed v4.9.4 Portable folder plus user-owned custom file.
+        fs::create_dir_all(root.path().join("assets/data")).unwrap();
+        fs::write(root.path().join("assets/data/images.json"), b"{\"v\":\"4.9.4\"}").unwrap();
+        fs::write(root.path().join("README.md"), b"readme 4.9.4").unwrap();
+        fs::write(root.path().join("run-admin.bat"), b"@echo 4.9.4").unwrap();
+        fs::write(root.path().join(VERSION_FILE), b"4.9.4").unwrap();
+        fs::write(root.path().join(EXE), b"MZ-4.9.4").unwrap();
+        fs::write(root.path().join("custom-user.txt"), b"keep-me").unwrap();
+
+        // Build a real DBDOverlaySuite-Portable.zip for target previous release 4.9.3.
+        let stage = root.path().join(".dbd-overlay-update-e2e-rb");
+        let incoming = stage.join("incoming");
+        fs::create_dir_all(&incoming).unwrap();
+        let zip_path = stage.join(ASSET);
+        let ps = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let zip_script = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$z = [IO.Compression.ZipFile]::Open($env:DBD_TEST_ZIP, 'Create')
+try {
+    $entries = @{
+        'DBDOverlaySuite-Portable/DBDOverlaySuite.exe' = 'MZ-4.9.3'
+        'DBDOverlaySuite-Portable/README.md' = 'readme 4.9.3'
+        'DBDOverlaySuite-Portable/run-admin.bat' = '@echo 4.9.3'
+        'DBDOverlaySuite-Portable/portable-version.txt' = '4.9.3'
+        'DBDOverlaySuite-Portable/assets/data/images.json' = '{"v":"4.9.3"}'
+    }
+    foreach ($kv in $entries.GetEnumerator()) {
+        $s = $z.CreateEntry($kv.Key).Open()
+        try {
+            $b = [Text.Encoding]::UTF8.GetBytes($kv.Value)
+            $s.Write($b, 0, $b.Length)
+        } finally { $s.Dispose() }
+    }
+} finally { $z.Dispose() }
+"#;
+        let st = Command::new(ps)
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", zip_script])
+            .env("DBD_TEST_ZIP", &zip_path)
+            .status()
+            .unwrap();
+        assert!(st.success(), "creating test portable ZIP failed");
+
+        // Run the real updater unpack + validate_bundle + rollback marker + transactional Install::commit!
+        unpack(&zip_path, &incoming).unwrap();
+        validate_bundle(&incoming, "4.9.3").unwrap();
+        fs::write(stage.join(HELPER), b"MZ-helper").unwrap();
+        create_marker(&stage.join(ROLLBACK_MARKER), b"4.9.3").unwrap();
+
+        let mut install = Install::new(root.path(), &stage);
+        install.commit().unwrap();
+
+        assert_eq!(fs::read_to_string(root.path().join(VERSION_FILE)).unwrap(), "4.9.3");
+        assert_eq!(fs::read(root.path().join(EXE)).unwrap(), b"MZ-4.9.3");
+        assert_eq!(
+            fs::read_to_string(root.path().join("assets/data/images.json")).unwrap(),
+            "{\"v\":\"4.9.3\"}"
+        );
+        assert_eq!(fs::read(root.path().join("custom-user.txt")).unwrap(), b"keep-me");
+
+        let launched = Startup::from_args_iter(
+            root.path(),
+            ["--updated".into(), stage.as_os_str().to_os_string()],
+        )
+        .expect("launched previous binary must recognize rollback stage");
+        assert!(matches!(launched.status(), Status::RolledBack));
+
+        // If the previous version fails health check, Install::rollback restores 4.9.4 cleanly.
+        install.rollback().unwrap();
+        assert_eq!(fs::read_to_string(root.path().join(VERSION_FILE)).unwrap(), "4.9.4");
+        assert_eq!(fs::read(root.path().join(EXE)).unwrap(), b"MZ-4.9.4");
+        assert_eq!(fs::read(root.path().join("custom-user.txt")).unwrap(), b"keep-me");
     }
 }
