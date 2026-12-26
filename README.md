@@ -56,7 +56,7 @@
 | **Decisive Strike (60s)** | Post-unhook countdown in radial **Perk Diamond** or **Capsules** style. Automatically stops when DS triggers, survivor is dropped/saved, and locks out the second hook once spent. |
 | **Winstreak & Crosshair** | 4 streak card styles (**Flat Dark**, **Neon Border**, **Classic**, **Solo Q**) with separate persistent Killer & Survivor profiles, bundled Classic & Competitive (39 portraits) packs, PB/WR & W/L%, plus a pixel-exact centered crosshair (6 shapes, outline, center dot, custom RGBA color). |
 | **Auto Bloodweb** | Visual scanner for 1,073 Killer & Survivor items/addons/offerings, drag-and-drop priority queue, weighted Dijkstra routing, center auto-buy, level-50 Auto-Prestige, level limit, scanner overlay, and `F9` / mouse-move emergency stop. |
-| **Profiles, HUD Editor & Smart Guides** | Instant presets (**Public Surv / Public Killer / 1v1**), **HUD Editor** & **Move HUD** (`Ctrl+Shift+E`) with magnetic alignment guides (`Alt` disables snap), 6-step first-run tutorial, toggleable **Show Recommendations** labels, OBS capture exclusion (`WDA_EXCLUDEFROMCAPTURE`), and full **RU / EN** UI. |
+| **Profiles, HUD Editor & Smart Guides** | Instant presets (**Public Surv / Public Killer / 1v1**), **HUD Editor** & **Move HUD** (`Ctrl+Shift+E`) with magnetic alignment guides (`Alt` disables snap), 6-step first-run tutorial, adaptive **Interface Scale** (`Auto / 90%–150%` for 2K/4K without altering Windows DPI), toggleable **Show Recommendations** labels, OBS capture exclusion (`WDA_EXCLUDEFROMCAPTURE`), and full **RU / EN** UI. |
 | **Performance, Viewport, Rollback & Shortcut** | **0 Hz** settings UI when idle or behind DBD (`~0%` CPU when DBD is closed), unified single-HWND DirectComposition compositor, DXGI Desktop Duplication + GDI fallback, **Game Resolution & Viewport** (`Auto / 16:9 Bars / Native Full / Stretched / Custom`) for 4:3/5:4/16:10/HDR/ReShade, auto-updating Desktop shortcut, and SHA-256 auto-updater with 2-step **Roll Back** to the previous compatible release (`>= v4.6.0`). |
 
 > Pablo and the 1v1 timer share the top chase timer slot; enabling one automatically pauses/disables the other.
@@ -71,7 +71,7 @@
 2. Right-click the ZIP → **Extract All…** into a writable folder (keep the `assets` folder right next to `DBDOverlaySuite.exe`).
 3. Run **`DBDOverlaySuite.exe`** (or **`run-admin.bat`** if Dead by Daylight runs elevated and you need Auto Bloodweb mouse clicks).
 4. Open **Settings & Binds** (`Настройки и бинды`):
-   - Pick your interface language (**English** / **Русский**) and theme (**Google UI** or **Liquid Glass**).
+   - Pick your interface language (**English** / **Русский**), theme (**Google UI** or **Liquid Glass**), and optional **Interface Scale** (**Auto** by default for 2K/4K, or manual `90%–150%`).
    - Match **DBD HUD Scale** (`70%–100%`) and **DBD UI Scale** (`70%–105%`) to your in-game values.
    - Optionally click **Create Shortcut** to add an auto-updating Desktop shortcut, toggle **Show Recommendations**, or click **Overlay Tutorial → Start Tutorial** to replay the guided tour anytime.
 5. Click **HUD Editor** (or press **`Ctrl+Shift+E`** for **Move HUD**) to drag overlays with magnetic alignment guides (hold **`Alt`** for free movement), then click **Done** to lock.
@@ -150,4 +150,4 @@ Verify that **DBD HUD Scale**, **DBD UI Scale**, and **Game Resolution & Viewpor
 DBD Overlay Suite is an independent fan project. Dead by Daylight and all game assets belong to Behaviour Interactive Inc.
 
 ---
-*Latest release: **v5.0.0** — built in Rust with Google Antigravity (Gemini).*
+*Latest release: **v5.0.1** — built in Rust with Google Antigravity (Gemini).*
