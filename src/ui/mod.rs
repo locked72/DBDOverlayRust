@@ -29,8 +29,8 @@ use crate::capture::{
     is_non_16x9_rect, virtual_screen_bounds, Frame, GameViewport, ScreenCapturer, WindowRect,
 };
 use crate::config::{
-    Config, GameViewportMode, ModeProfileId, ModeProfileSnapshot, StreakPortraitSet, UiLang,
-    UiTheme, HOTKEY_LIST,
+    AppUiScale, Config, GameViewportMode, ModeProfileId, ModeProfileSnapshot, StreakPortraitSet,
+    UiLang, UiTheme, HOTKEY_LIST,
 };
 use crate::diag_log::{DiagLog, TabDiagEntry, TabOutcome};
 use crate::ds_tracker::{DsTracker, HudGlyphDetector, SurvivorHudStatus};
@@ -60,7 +60,7 @@ use crate::teammate_perks::{
 #[cfg(test)]
 use crate::teammate_perks::analyze_tab_scoreboard;
 use crate::ui_kit::{
-    clean_slider, configure_theme, configured_theme,
+    clean_slider, compact_segmented, configure_theme, configured_theme,
     current_lang, danger_button, draw_brand_emblem, filter_chip, font_medium, kbd, list_box,
     list_item_row, page_header, primary_button, recommended_badge, row_divider, search_input,
     secondary_button, section_label, segmented, segmented_str, set_lang, set_show_recommendations,
@@ -225,6 +225,7 @@ pub struct DbdSuiteApp {
     update_modal_downloading: bool,
     confirm_profile_reset: Option<(ModeProfileId, Instant)>,
     tutorial: TutorialState,
+    ui_scale: app_shell::UiScaleController,
 }
 
 // Registers the Win32 menu HWND before `glass_scene::caption(cfg.ui_theme)` applies the
@@ -239,12 +240,23 @@ fn register_menu_window_handle(cc: &eframe::CreationContext<'_>) {
 }
 
 impl DbdSuiteApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, root: PathBuf) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        root: PathBuf,
+        mut cfg: Config,
+        saved_win: Option<crate::glass_scene::WindowPlacementState>,
+    ) -> Self {
         register_menu_window_handle(cc);
+        let ui_scale = app_shell::UiScaleController::init_for_startup(
+            &cc.egui_ctx,
+            cfg.app_ui_scale,
+            saved_win,
+            crate::glass_scene::menu_monitor_metrics(),
+            crate::glass_scene::menu_outer_origin_px(),
+        );
         crate::ui_lens_gl::init(cc.gl.as_ref());
         let update_startup = crate::updater::Startup::from_args(&root);
         let update_status = update_startup.as_ref().map_or(crate::updater::Status::Idle, |startup| startup.status());
-        let mut cfg = Config::load();
         configure_theme(&cc.egui_ctx, cfg.ui_theme);
         crate::glass_scene::caption(cfg.ui_theme);
         // Spawn overlay windows and prewarm the native D3D11 optical renderer immediately
@@ -353,6 +365,7 @@ impl DbdSuiteApp {
             update_modal_downloading: false,
             confirm_profile_reset: None,
             tutorial,
+            ui_scale,
             shared,
             bw_catalog,
             bw_detector,

@@ -416,10 +416,9 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, current: &mut T, options: &[(
 }
 
 /// Compact Segmented Control sized to align cleanly with compact rows (outer 7px, 2px pad, inner 5px)
-#[allow(dead_code)]
 pub fn compact_segmented<T: PartialEq + Copy>(ui: &mut Ui, current: &mut T, options: &[(&str, T)]) -> bool {
     let index = options.iter().position(|(_, value)| current == value);
-    if let Some(next) = segment_choice_sized(ui, index, options, 18.0, 26.0, 11.0, 2, (R_NAV, R_NAV), (5, 5), Vec2::new(6.0, 1.0)) {
+    if let Some(next) = segment_choice_sized(ui, index, options, 22.0, 26.0, 11.2, 2, (R_NAV, R_NAV), (5, 5), Vec2::new(6.0, 2.0)) {
         *current = options[next].1;
         return true;
     }

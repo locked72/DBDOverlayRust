@@ -409,3 +409,50 @@ fn legacy_stream_profile_and_show_recommendations_migrate_and_persist_cleanly() 
     assert!(recovered.show_recommendations);
     assert_eq!(recovered.hud_scale_pct, 92);
 }
+
+#[test]
+fn app_ui_scale_defaults_to_auto_persists_all_presets_and_survives_unknown_or_corrupt_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+
+    // 1. Legacy settings without `app_ui_scale` default to `Auto` while keeping in-game `ui_scale_pct` untouched.
+    fs::write(&path, r#"{"ui_scale_pct":90,"hud_scale_pct":85}"#).unwrap();
+    let legacy = Config::load_from(&path);
+    assert_eq!(legacy.app_ui_scale, AppUiScale::Auto);
+    assert_eq!(legacy.ui_scale_pct, 90);
+    assert_eq!(legacy.hud_scale_pct, 85);
+
+    // 2. Round-trip persistence for every preset (`Auto`, `90%`..`150%`) without touching DBD `ui_scale_pct`.
+    for scale in AppUiScale::ALL {
+        let cfg = Config {
+            app_ui_scale: scale,
+            ui_scale_pct: 95,
+            ..Config::default()
+        };
+        cfg.save_to(&path).unwrap();
+        let loaded = Config::load_from(&path);
+        assert_eq!(loaded.app_ui_scale, scale);
+        assert_eq!(loaded.ui_scale_pct, 95);
+    }
+
+    // 3. Mode profile switches & resets never alter global `app_ui_scale`.
+    let mut cfg = Config {
+        app_ui_scale: AppUiScale::Pct125,
+        ..Config::default()
+    };
+    cfg.switch_mode_profile(ModeProfileId::PublicSurvivor);
+    cfg.switch_mode_profile(ModeProfileId::PublicKiller);
+    cfg.reset_mode_profile(ModeProfileId::PublicKiller);
+    assert_eq!(cfg.app_ui_scale, AppUiScale::Pct125);
+
+    // 4. Unknown future preset string falls back cleanly to `Auto`.
+    let future = Config::parse_resilient(r#"{"app_ui_scale":"175","hud_scale_pct":88}"#).unwrap();
+    assert_eq!(future.app_ui_scale, AppUiScale::Auto);
+    assert_eq!(future.hud_scale_pct, 88);
+
+    // 5. Wrong JSON type (integer instead of string) recovers to `Auto` without losing other settings.
+    let corrupt = Config::parse_resilient(r#"{"app_ui_scale":125,"ui_lang":"en","hud_scale_pct":91}"#).unwrap();
+    assert_eq!(corrupt.app_ui_scale, AppUiScale::Auto);
+    assert_eq!(corrupt.ui_lang, UiLang::En);
+    assert_eq!(corrupt.hud_scale_pct, 91);
+}

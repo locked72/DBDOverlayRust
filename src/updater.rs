@@ -104,6 +104,8 @@ pub struct Updater {
     receiver: Option<mpsc::Receiver<Event>>,
     silent_check: bool,
     active_op: OperationKind,
+    #[cfg(test)]
+    test_skip_helper_spawn: bool,
 }
 
 impl Updater {
@@ -121,7 +123,33 @@ impl Updater {
             receiver: None,
             silent_check: false,
             active_op,
+            #[cfg(test)]
+            test_skip_helper_spawn: false,
         }
+    }
+
+    #[cfg(test)]
+    pub fn arm_test_prepared_op(&mut self, op: OperationKind) {
+        let (tx, rx) = mpsc::channel();
+        let stage = tempfile::tempdir().expect("create test update stage");
+        tx.send(Event::Prepared(Ok(stage))).unwrap();
+        self.status = Status::Downloading(Arc::new(AtomicU64::new(10)), 10);
+        self.receiver = Some(rx);
+        self.silent_check = false;
+        self.active_op = op;
+        self.test_skip_helper_spawn = true;
+    }
+
+    #[cfg(test)]
+    pub fn arm_test_failed_op(&mut self, op: OperationKind) {
+        let (tx, rx) = mpsc::channel();
+        let stage = tempfile::tempdir().expect("create test update stage");
+        tx.send(Event::Prepared(Ok(stage))).unwrap();
+        self.status = Status::Downloading(Arc::new(AtomicU64::new(10)), 10);
+        self.receiver = Some(rx);
+        self.silent_check = false;
+        self.active_op = op;
+        self.test_skip_helper_spawn = false;
     }
 
     pub fn is_rollback(&self) -> bool {
@@ -258,7 +286,13 @@ impl Updater {
                 }
             }
             Event::Prepared(Err(error)) => Status::Error(error),
-            Event::Prepared(Ok(stage)) => match before_install(self.active_op).and_then(|()| start_helper(stage)) {
+            Event::Prepared(Ok(stage)) => match before_install(self.active_op).and_then(|()| {
+                #[cfg(test)]
+                if self.test_skip_helper_spawn {
+                    return Ok(());
+                }
+                start_helper(stage)
+            }) {
                 Ok(()) => {
                     self.status = Status::Restarting;
                     return true;
@@ -1450,6 +1484,7 @@ mod tests {
             receiver: Some(rx),
             silent_check: false,
             active_op: OperationKind::Rollback,
+            test_skip_helper_spawn: false,
         };
         let mut seen_op = None;
         let exiting = poll_updater.poll(|op| {
@@ -1532,6 +1567,7 @@ mod tests {
             receiver: None,
             silent_check: false,
             active_op: OperationKind::Rollback,
+            test_skip_helper_spawn: false,
         };
         u.check(ctx.clone());
         assert!(matches!(u.status, Status::Downloading(..)));

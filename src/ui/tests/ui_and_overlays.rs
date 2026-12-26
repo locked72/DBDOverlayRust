@@ -33,6 +33,7 @@ fn all_eight_pages_render_at_minimum_window_size_with_rebound_keys() {
         update_modal_downloading: false,
         confirm_profile_reset: None,
         tutorial: TutorialState::inactive(),
+        ui_scale: crate::ui::app_shell::UiScaleController::default(),
     };
     {
         let mut s = app.shared.write_or_recover();
@@ -161,6 +162,7 @@ fn all_eight_pages_render_in_english_for_both_themes() {
         update_modal_downloading: false,
         confirm_profile_reset: None,
         tutorial: TutorialState::inactive(),
+        ui_scale: crate::ui::app_shell::UiScaleController::default(),
     };
     let mut frame = eframe::Frame::_new_kittest();
     let size = egui::vec2(960.0, 640.0);
@@ -213,6 +215,7 @@ fn sidebar_footer_layout_has_clean_spacing_alignment_and_bottom_margin() {
         update_modal_downloading: false,
         confirm_profile_reset: None,
         tutorial: TutorialState::inactive(),
+        ui_scale: crate::ui::app_shell::UiScaleController::default(),
     };
     let mut frame = eframe::Frame::_new_kittest();
     for theme in [UiTheme::LiquidGlass, UiTheme::Graphite] {
@@ -348,6 +351,7 @@ fn bloodweb_priority_drag_reorder_handles_all_positions() {
         update_modal_downloading: false,
         confirm_profile_reset: None,
         tutorial: TutorialState::inactive(),
+        ui_scale: crate::ui::app_shell::UiScaleController::default(),
     };
     let mut frame = eframe::Frame::_new_kittest();
     let size = egui::vec2(1060.0, 710.0);
@@ -546,6 +550,7 @@ fn startup_update_modal_supports_download_later_and_dismiss_per_version() {
             update_modal_downloading: false,
         confirm_profile_reset: None,
         tutorial: TutorialState::inactive(),
+        ui_scale: crate::ui::app_shell::UiScaleController::default(),
         }
     };
 
@@ -816,6 +821,7 @@ fn settings_viewport_section_renders_cleanly_in_ru_and_en_across_modes() {
         update_modal_downloading: false,
         confirm_profile_reset: None,
         tutorial: TutorialState::inactive(),
+        ui_scale: crate::ui::app_shell::UiScaleController::default(),
     };
     let mut frame = eframe::Frame::_new_kittest();
     let size = egui::vec2(860.0, 580.0);
@@ -1627,6 +1633,7 @@ fn render_visual_redesign_previews() {
         update_startup: None, update_prompt_deferred: false, update_modal_downloading: false,
         confirm_profile_reset: None,
         tutorial: TutorialState::inactive(),
+        ui_scale: crate::ui::app_shell::UiScaleController::default(),
     };
     let mut frame = eframe::Frame::_new_kittest();
     let mut store = TexStore(HashMap::new());
@@ -2049,6 +2056,7 @@ fn new_test_ui_app(cfg: Config, tab: Tab) -> DbdSuiteApp {
         update_modal_downloading: false,
         confirm_profile_reset: None,
         tutorial: TutorialState::inactive(),
+        ui_scale: crate::ui::app_shell::UiScaleController::default(),
     }
 }
 
@@ -4254,6 +4262,7 @@ fn hud_editor_and_positions_banners_render_cleanly_and_dismiss() {
         update_modal_downloading: false,
         confirm_profile_reset: None,
         tutorial: TutorialState::inactive(),
+        ui_scale: crate::ui::app_shell::UiScaleController::default(),
     };
     let mut frame = eframe::Frame::_new_kittest();
     let size = egui::vec2(860.0, 580.0);
@@ -5290,4 +5299,1335 @@ fn settings_version_rollback_ui_fits_860x580_and_never_triggers_update_modal() {
         }
     }
     app.dirty_cfg = false;
+}
+
+#[test]
+fn app_ui_scale_settings_ui_and_live_zoom_resize_pipeline() {
+    use crate::config::AppUiScale;
+    use crate::glass_scene::MonitorMetrics;
+    use windows::Win32::Foundation::RECT;
+
+    let mk_metrics = |w: i32, h: i32, dpi: f32| MonitorMetrics {
+        work: RECT { left: 0, top: 0, right: w, bottom: h },
+        native_dpi: dpi,
+    };
+
+    let find_text = |out: &egui::FullOutput, needle: &str| -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, needle: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.job.text == needle => Some(t.visual_bounding_rect()),
+                egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+                _ => None,
+            }
+        }
+        out.shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+    };
+
+    let root_commands = |out: &egui::FullOutput| -> Vec<egui::ViewportCommand> {
+        out.viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.commands.clone())
+            .unwrap_or_default()
+    };
+
+    // 1. Settings -> Appearance renders Interface Scale + all 7 segments cleanly inside 860x580
+    //    across both themes (Graphite / Liquid Glass) and both languages (Ru / En).
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let cfg = Config {
+        tutorial_prompt_seen: true,
+        ui_scale_pct: 90,
+        ..Config::default()
+    };
+    let mut app = new_test_ui_app(cfg, Tab::Settings);
+    let mut frame = eframe::Frame::_new_kittest();
+    let min_size = egui::vec2(860.0, 580.0);
+
+    let run = |ctx: &egui::Context,
+               app: &mut DbdSuiteApp,
+               frame: &mut eframe::Frame,
+               size: egui::Vec2,
+               ppp: f32,
+               maximized: bool,
+               events: Vec<egui::Event>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            time: Some(ctx.input(|i| i.time) + 1.0 / 60.0),
+            ..Default::default()
+        };
+        let vp = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+        vp.native_pixels_per_point = Some(ppp);
+        vp.inner_rect = Some(egui::Rect::from_min_size(egui::pos2(100.0, 80.0), size));
+        vp.outer_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(92.0, 48.0),
+            egui::vec2(size.x + 16.0, size.y + 44.0),
+        ));
+        vp.maximized = Some(maximized);
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+    };
+
+    for theme in [UiTheme::Graphite, UiTheme::LiquidGlass] {
+        for lang in [UiLang::Ru, UiLang::En] {
+            {
+                let mut s = app.shared.write_or_recover();
+                s.cfg.ui_theme = theme;
+                s.cfg.ui_lang = lang;
+                s.cfg.app_ui_scale = AppUiScale::Auto;
+            }
+            let _ = run(&ctx, &mut app, &mut frame, min_size, 1.0, false, vec![]);
+            let _ = run(&ctx, &mut app, &mut frame, min_size, 1.0, false, vec![]);
+            let out = run(&ctx, &mut app, &mut frame, min_size, 1.0, false, vec![]);
+            let title_r = find_text(&out, lang.t("Масштаб интерфейса", "Interface Scale"))
+                .expect("Interface Scale row title in Appearance");
+            let mut prev_right = title_r.right() + 6.0;
+            for opt in AppUiScale::ALL {
+                let lbl = opt.label(lang);
+                let r = find_text(&out, lbl).unwrap_or_else(|| {
+                    panic!("missing scale segment {lbl:?} ({theme:?}/{lang:?})")
+                });
+                assert!(
+                    r.left() > prev_right && r.right() <= min_size.x - 24.0,
+                    "scale segment {lbl:?} overlapped title/sibling or clipped ({theme:?}/{lang:?}): prev_right={prev_right}, rect={r:?}"
+                );
+                prev_right = r.right();
+            }
+        }
+    }
+
+    // 2. Auto mode on simulated 2K @ 100% monitor (2560x1392) smoothly scales to 1.25
+    //    and emits MinInnerSize + proportional InnerSize ONLY after zoom_factor commits!
+    let ctx2 = egui::Context::default();
+    configure_theme(&ctx2, UiTheme::LiquidGlass);
+    let cfg2 = Config {
+        tutorial_prompt_seen: true,
+        ui_theme: UiTheme::LiquidGlass,
+        ui_scale_pct: 90,
+        ..Config::default()
+    };
+    let mut app2 = new_test_ui_app(cfg2, Tab::Settings);
+    app2.ui_scale.test_monitor_metrics = Some(mk_metrics(2560, 1392, 1.0));
+
+    let norm = egui::vec2(1060.0, 710.0);
+    // Frame 1: requests set_zoom_factor(1.25), does NOT emit InnerSize with stale zoom 1.0,
+    // and suppresses geometry recording while resizing!
+    let out1 = run(&ctx2, &mut app2, &mut frame, norm, 1.0, false, vec![]);
+    assert!(
+        !root_commands(&out1)
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::InnerSize(_))),
+        "must not emit InnerSize before egui commits new zoom_factor"
+    );
+    assert!(app2.ui_scale.should_suppress_geometry_record());
+
+    // Frame 2: egui commits zoom_factor=1.25 -> emits MinInnerSize([860,580]) + InnerSize([1060,710])!
+    let out2 = run(&ctx2, &mut app2, &mut frame, norm, 1.0, false, vec![]);
+    assert!((ctx2.zoom_factor() - 1.25).abs() < 1e-4);
+    assert!((out2.pixels_per_point - 1.25).abs() < 1e-4);
+    let cmds2 = root_commands(&out2);
+    assert!(cmds2.contains(&egui::ViewportCommand::MinInnerSize(egui::vec2(860.0, 580.0))));
+    assert!(cmds2.contains(&egui::ViewportCommand::InnerSize(egui::vec2(1060.0, 710.0))));
+    assert!(!ctx2.options(|o| o.zoom_with_keyboard), "keyboard zoom must stay disabled");
+
+    // Verify Liquid Glass surfaces collected at zoom=1.25 scale cleanly to physical coords.
+    let (_, surfaces) = crate::glass_scene::collect_optical(false, || {
+        run(&ctx2, &mut app2, &mut frame, norm, 1.0, false, vec![])
+    });
+    assert!(!surfaces.is_empty(), "Liquid Glass controls must register physical surfaces at 1.25x zoom");
+
+    // 3. Auto mode on 2K @ 125% Windows DPI (2560x1380 @ 1.25) returns zoom_factor back to 1.00!
+    app2.ui_scale.test_monitor_metrics = Some(mk_metrics(2560, 1380, 1.25));
+    let _ = run(&ctx2, &mut app2, &mut frame, norm, 1.25, false, vec![]);
+    let out_125dpi = run(&ctx2, &mut app2, &mut frame, norm, 1.25, false, vec![]);
+    assert!((ctx2.zoom_factor() - 1.0).abs() < 1e-4, "2K @ 125% Win DPI must keep Auto zoom at 100%");
+    assert!((out_125dpi.pixels_per_point - 1.25).abs() < 1e-4);
+
+    // 4. Dragging to 2K @ 100% while in movesize DEFERS zoom change until drag ends!
+    app2.ui_scale.test_monitor_metrics = Some(mk_metrics(2560, 1392, 1.0));
+    app2.ui_scale.test_in_movesize = Some(true);
+    let _ = run(&ctx2, &mut app2, &mut frame, norm, 1.0, false, vec![]);
+    let _ = run(&ctx2, &mut app2, &mut frame, norm, 1.0, false, vec![]);
+    assert!((ctx2.zoom_factor() - 1.0).abs() < 1e-4, "zoom must defer while user drags window");
+    app2.ui_scale.test_in_movesize = Some(false);
+    let _ = run(&ctx2, &mut app2, &mut frame, norm, 1.0, false, vec![]);
+    let _ = run(&ctx2, &mut app2, &mut frame, norm, 1.0, false, vec![]);
+    assert!((ctx2.zoom_factor() - 1.25).abs() < 1e-4, "zoom must apply cleanly after drag ends");
+
+    // 5. Clicking "150%" in Liquid Glass (press -> hold -> release) updates config without ping-pong
+    //    and leaves DBD's in-game `ui_scale_pct` completely untouched!
+    let out_before_click = run(&ctx2, &mut app2, &mut frame, norm, 1.0, false, vec![]);
+    let pt_150 = find_text(&out_before_click, "150%").expect("150% segment").center();
+    // Press down & hold 1 frame: zoom MUST NOT jump while pointer is still down!
+    let _ = run(
+        &ctx2,
+        &mut app2,
+        &mut frame,
+        norm,
+        1.0,
+        false,
+        vec![
+            egui::Event::PointerMoved(pt_150),
+            egui::Event::PointerButton {
+                pos: pt_150,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert_eq!(app2.shared.read_or_recover().cfg.app_ui_scale, AppUiScale::Pct150);
+    assert!(app2.dirty_cfg, "changing Interface Scale must mark config dirty for persistence");
+    assert!(
+        (ctx2.zoom_factor() - 1.25).abs() < 1e-4,
+        "must not rescale window underneath a held pointer in Liquid Glass"
+    );
+    // Release pointer -> zoom smoothly applies to 1.50!
+    let _ = run(
+        &ctx2,
+        &mut app2,
+        &mut frame,
+        norm,
+        1.0,
+        false,
+        vec![egui::Event::PointerButton {
+            pos: pt_150,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    let _ = run(&ctx2, &mut app2, &mut frame, norm, 1.0, false, vec![]);
+    let out_150 = run(&ctx2, &mut app2, &mut frame, norm, 1.0, false, vec![]);
+    assert!((ctx2.zoom_factor() - 1.50).abs() < 1e-4);
+    assert!((out_150.pixels_per_point - 1.50).abs() < 1e-4);
+    assert_eq!(app2.shared.read_or_recover().cfg.ui_scale_pct, 90, "in-game DBD UI scale must stay untouched");
+
+    // 6. Changing scale while MAXIMIZED updates zoom + MinInnerSize ONLY (never InnerSize/OuterPosition)!
+    app2.shared.write_or_recover().cfg.app_ui_scale = AppUiScale::Pct100;
+    let _ = run(&ctx2, &mut app2, &mut frame, norm, 1.0, true, vec![]);
+    let out_max = run(&ctx2, &mut app2, &mut frame, norm, 1.0, true, vec![]);
+    assert!((ctx2.zoom_factor() - 1.0).abs() < 1e-4);
+    let cmds_max = root_commands(&out_max);
+    assert!(cmds_max.contains(&egui::ViewportCommand::MinInnerSize(egui::vec2(860.0, 580.0))));
+    assert!(
+        !cmds_max
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::InnerSize(_) | egui::ViewportCommand::OuterPosition(_))),
+        "maximized window must never emit InnerSize or OuterPosition on scale change: {cmds_max:?}"
+    );
+
+    // 7. Startup reconciliation when app.ron had stale zoom 1.0 on 2K @ 100% sets zoom immediately
+    //    before Frame 0 and queues exact startup resize + clamped position!
+    let ctx3 = egui::Context::default();
+    let ctrl = crate::ui::app_shell::UiScaleController::init_for_startup(
+        &ctx3,
+        AppUiScale::Auto,
+        None,
+        Some(mk_metrics(2560, 1392, 1.0)),
+        Some((1480, 630)),
+    );
+    assert!((ctx3.zoom_factor() - 1.25).abs() < 1e-4);
+    assert!(!ctx3.options(|o| o.zoom_with_keyboard));
+    let pending = ctrl.pending_dispatch.expect("startup zoom mismatch must queue Frame 0 resize");
+    assert_eq!(pending.inner_size_pt, egui::vec2(1060.0, 710.0));
+    assert!(pending.outer_pos_pt.is_some(), "overhanging initial position must clamp above taskbar");
+
+    // 8. Cramped high-DPI monitor (1920x1020 @ 150%) displays honest clamped hint without colliding with segments!
+    app.ui_scale.test_monitor_metrics = Some(mk_metrics(1920, 1020, 1.5));
+    for lang in [UiLang::Ru, UiLang::En] {
+        {
+            let mut s = app.shared.write_or_recover();
+            s.cfg.ui_lang = lang;
+            s.cfg.app_ui_scale = AppUiScale::Pct150;
+        }
+        let _ = run(&ctx, &mut app, &mut frame, min_size, 1.5, false, vec![]);
+        let _ = run(&ctx, &mut app, &mut frame, min_size, 1.5, false, vec![]);
+        let out_clamp = run(&ctx, &mut app, &mut frame, min_size, 1.5, false, vec![]);
+        let hint_txt = if lang.is_en() {
+            "Clamped to 109% to fit screen"
+        } else {
+            "Ограничено до 109% под экран"
+        };
+        let hint_r = find_text(&out_clamp, hint_txt)
+            .unwrap_or_else(|| panic!("expected clamped hint {hint_txt:?} for {lang:?}"));
+        let auto_r = find_text(&out_clamp, AppUiScale::Auto.label(lang))
+            .expect("Auto segment on clamped monitor");
+        assert!(
+            hint_r.right() + 6.0 < auto_r.left(),
+            "clamped hint overlapped scale selector ({lang:?}): hint={hint_r:?}, auto={auto_r:?}"
+        );
+    }
+
+    app.dirty_cfg = false;
+    app2.dirty_cfg = false;
+}
+
+#[test]
+fn app_ui_scale_tooltip_scrub_hint_order_and_min_size_rounding_regressions() {
+    use crate::config::AppUiScale;
+    use crate::glass_scene::MonitorMetrics;
+    use windows::Win32::Foundation::RECT;
+
+    let mk_metrics = |w: i32, h: i32, dpi: f32| MonitorMetrics {
+        work: RECT { left: 0, top: 0, right: w, bottom: h },
+        native_dpi: dpi,
+    };
+
+    let find_text = |out: &egui::FullOutput, needle: &str| -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, needle: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.job.text == needle => Some(t.visual_bounding_rect()),
+                egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+                _ => None,
+            }
+        }
+        out.shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+    };
+
+    let has_text_containing = |out: &egui::FullOutput, sub: &str| -> bool {
+        fn walk(shape: &egui::Shape, sub: &str) -> bool {
+            match shape {
+                egui::Shape::Text(t) => t.galley.job.text.contains(sub),
+                egui::Shape::Vec(v) => v.iter().any(|s| walk(s, sub)),
+                _ => false,
+            }
+        }
+        out.shapes.iter().any(|cs| walk(&cs.shape, sub))
+    };
+
+    let root_commands = |out: &egui::FullOutput| -> Vec<egui::ViewportCommand> {
+        out.viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.commands.clone())
+            .unwrap_or_default()
+    };
+
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::LiquidGlass);
+    let mut app = new_test_ui_app(
+        Config {
+            tutorial_prompt_seen: true,
+            ui_theme: UiTheme::LiquidGlass,
+            ui_lang: UiLang::En,
+            ..Config::default()
+        },
+        Tab::Settings,
+    );
+    app.ui_scale.test_monitor_metrics = Some(mk_metrics(2560, 1392, 1.0));
+    let mut frame = eframe::Frame::_new_kittest();
+    let norm = egui::vec2(1060.0, 710.0);
+
+    let run_at = |ctx: &egui::Context,
+                  app: &mut DbdSuiteApp,
+                  frame: &mut eframe::Frame,
+                  t: f64,
+                  size: egui::Vec2,
+                  outer_origin_pt: egui::Pos2,
+                  native_dpi: f32,
+                  events: Vec<egui::Event>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            time: Some(t),
+            ..Default::default()
+        };
+        let vp = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+        vp.native_pixels_per_point = Some(native_dpi);
+        vp.inner_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(outer_origin_pt.x + 8.0, outer_origin_pt.y + 32.0),
+            size,
+        ));
+        vp.outer_rect = Some(egui::Rect::from_min_size(
+            outer_origin_pt,
+            egui::vec2(size.x + 16.0, size.y + 44.0),
+        ));
+        vp.maximized = Some(false);
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+    };
+
+    // Settle onto 2K @ 100% -> 125% Auto.
+    let mut t = 1.0;
+    for _ in 0..5 {
+        t += 0.05;
+        let _ = run_at(&ctx, &mut app, &mut frame, t, norm, egui::pos2(100.0, 80.0), 1.0, vec![]);
+    }
+    let out_settled = run_at(&ctx, &mut app, &mut frame, t + 0.05, norm, egui::pos2(100.0, 80.0), 1.0, vec![]);
+    let pt_150 = find_text(&out_settled, "150%").expect("150% button").center();
+
+    // 1. Bug 1: Hovering directly over the "150%" segment button MUST display the scale tooltip!
+    t += 0.1;
+    let _ = run_at(
+        &ctx,
+        &mut app,
+        &mut frame,
+        t,
+        norm,
+        egui::pos2(100.0, 80.0),
+        1.0,
+        vec![egui::Event::PointerMoved(pt_150)],
+    );
+    t += 1.0; // well past egui's default tooltip_delay (0.5s)
+    let out_hover = run_at(&ctx, &mut app, &mut frame, t, norm, egui::pos2(100.0, 80.0), 1.0, vec![]);
+    assert!(
+        has_text_containing(&out_hover, "never modifies Windows DPI"),
+        "hovering a scale segment button must display the localized Windows-safe tooltip"
+    );
+
+    // 2. Bug 2: Pressing & holding "150%" on a 2K monitor in Liquid Glass MUST NOT falsely flash
+    //    "Clamped to 125% to fit screen" while zoom commit is deferred until pointer release!
+    t += 0.05;
+    let out_hold1 = run_at(
+        &ctx,
+        &mut app,
+        &mut frame,
+        t,
+        norm,
+        egui::pos2(100.0, 80.0),
+        1.0,
+        vec![egui::Event::PointerButton {
+            pos: pt_150,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    t += 0.05;
+    let out_hold2 = run_at(&ctx, &mut app, &mut frame, t, norm, egui::pos2(100.0, 80.0), 1.0, vec![]);
+    assert_eq!(app.shared.read_or_recover().cfg.app_ui_scale, AppUiScale::Pct150);
+    assert!(
+        !has_text_containing(&out_hold1, "Clamped to") && !has_text_containing(&out_hold2, "Clamped to"),
+        "holding/scrubbing 150% on a 2K monitor must never falsely flash a clamped hint"
+    );
+
+    // 3. Bug 6: Releasing while overhanging bottom-right of 2K monitor must emit OuterPosition
+    //    BEFORE InnerSize so the window moves inward before expanding past the monitor edge!
+    // First settle `last_stable_outer_px` near bottom-right: (1480, 630) px at ppp=1.25 => (1184, 504) pt.
+    t += 0.05;
+    let _ = run_at(
+        &ctx,
+        &mut app,
+        &mut frame,
+        t,
+        norm,
+        egui::pos2(1480.0 / 1.25, 630.0 / 1.25),
+        1.0,
+        vec![],
+    );
+    t += 0.05;
+    let _ = run_at(
+        &ctx,
+        &mut app,
+        &mut frame,
+        t,
+        norm,
+        egui::pos2(1480.0 / 1.25, 630.0 / 1.25),
+        1.0,
+        vec![egui::Event::PointerButton {
+            pos: pt_150,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    t += 0.05;
+    let out_phase2 = run_at(
+        &ctx,
+        &mut app,
+        &mut frame,
+        t,
+        norm,
+        egui::pos2(1480.0 / 1.25, 630.0 / 1.25),
+        1.0,
+        vec![],
+    );
+    let cmds = root_commands(&out_phase2);
+    let pos_idx = cmds.iter().position(|c| matches!(c, egui::ViewportCommand::OuterPosition(_)));
+    let sz_idx = cmds.iter().position(|c| matches!(c, egui::ViewportCommand::InnerSize(_)));
+    assert!(
+        matches!((pos_idx, sz_idx), (Some(p), Some(s)) if p < s),
+        "OuterPosition must be emitted before InnerSize when clamping inward: {cmds:?}"
+    );
+
+    // 4. Bug 3: Under fractional ppp (1.5625), a window shrunk to minimum size reports 860.16 x 579.84 pt;
+    //    UiScaleController must record that as 860x580 instead of staying stuck at 1060x710!
+    let ctx4 = egui::Context::default();
+    configure_theme(&ctx4, UiTheme::Graphite);
+    let mut app4 = new_test_ui_app(
+        Config {
+            tutorial_prompt_seen: true,
+            app_ui_scale: AppUiScale::Pct125,
+            ..Config::default()
+        },
+        Tab::Settings,
+    );
+    app4.ui_scale.test_monitor_metrics = Some(mk_metrics(2560, 1380, 1.25));
+    let min_q = egui::vec2(1344.0 / 1.5625, 906.0 / 1.5625); // 860.16 x 579.84
+    let mut t4 = 1.0;
+    for _ in 0..8 {
+        t4 += 0.05;
+        let _ = run_at(&ctx4, &mut app4, &mut frame, t4, min_q, egui::pos2(100.0, 80.0), 1.25, vec![]);
+    }
+    // Switch 125% -> 110%: must keep minimum size (~860x580), NOT jump back up to 1060x710!
+    app4.shared.write_or_recover().cfg.app_ui_scale = AppUiScale::Pct110;
+    t4 += 0.05;
+    let _ = run_at(&ctx4, &mut app4, &mut frame, t4, min_q, egui::pos2(100.0, 80.0), 1.25, vec![]);
+    t4 += 0.05;
+    let out_110 = run_at(&ctx4, &mut app4, &mut frame, t4, min_q, egui::pos2(100.0, 80.0), 1.25, vec![]);
+    let inner_cmd = root_commands(&out_110).into_iter().find_map(|c| match c {
+        egui::ViewportCommand::InnerSize(v) => Some(v),
+        _ => None,
+    });
+    assert!(
+        inner_cmd.is_some_and(|v| v.x <= 862.0 && v.y <= 582.0),
+        "quantized min-size window must not jump back up to 1060x710 on scale change: {inner_cmd:?}"
+    );
+
+    // 5. Bug 6b: Rapid scale change while Phase 2 is pending (110% -> 140% on Frame 1, then
+    //    overridden to 100% before Frame 2) skips the obsolete intermediate 140% InnerSize!
+    app4.shared.write_or_recover().cfg.app_ui_scale = AppUiScale::Pct140;
+    t4 += 0.05;
+    let _ = run_at(&ctx4, &mut app4, &mut frame, t4, min_q, egui::pos2(100.0, 80.0), 1.25, vec![]);
+    app4.shared.write_or_recover().cfg.app_ui_scale = AppUiScale::Pct100;
+    t4 += 0.05;
+    let out_superseded = run_at(&ctx4, &mut app4, &mut frame, t4, min_q, egui::pos2(100.0, 80.0), 1.25, vec![]);
+    assert!(
+        !root_commands(&out_superseded)
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::InnerSize(_) | egui::ViewportCommand::OuterPosition(_))),
+        "superseded intermediate scale must skip obsolete InnerSize/OuterPosition"
+    );
+    t4 += 0.05;
+    let out_final = run_at(&ctx4, &mut app4, &mut frame, t4, min_q, egui::pos2(100.0, 80.0), 1.25, vec![]);
+    assert!((ctx4.zoom_factor() - 1.0).abs() < 1e-4);
+    assert!(
+        root_commands(&out_final)
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::InnerSize(_))),
+        "final target scale must still dispatch InnerSize cleanly"
+    );
+
+    app.dirty_cfg = false;
+    app4.dirty_cfg = false;
+}
+
+#[test]
+fn app_ui_scale_rollback_resets_persisted_zoom_across_closing_frame_while_update_keeps_it() {
+    use crate::config::AppUiScale;
+    use crate::glass_scene::MonitorMetrics;
+    use crate::updater::OperationKind;
+    use windows::Win32::Foundation::RECT;
+
+    let mk_metrics = |w: i32, h: i32, dpi: f32| MonitorMetrics {
+        work: RECT { left: 0, top: 0, right: w, bottom: h },
+        native_dpi: dpi,
+    };
+
+    let root_commands = |out: &egui::FullOutput| -> Vec<egui::ViewportCommand> {
+        out.viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.commands.clone())
+            .unwrap_or_default()
+    };
+
+    let run_frame = |ctx: &egui::Context,
+                     app: &mut DbdSuiteApp,
+                     frame: &mut eframe::Frame,
+                     size: egui::Vec2,
+                     close_requested: bool| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            time: Some(ctx.input(|i| i.time) + 1.0 / 60.0),
+            ..Default::default()
+        };
+        let vp = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+        vp.native_pixels_per_point = Some(1.0);
+        vp.inner_rect = Some(egui::Rect::from_min_size(egui::pos2(160.0, 96.0), size));
+        vp.outer_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(152.0, 64.0),
+            egui::vec2(size.x + 16.0, size.y + 44.0),
+        ));
+        vp.maximized = Some(false);
+        if close_requested {
+            vp.events.push(egui::ViewportEvent::Close);
+        }
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+    };
+
+    // 1. Rollback at active 1.25x zoom must reset egui::Options::zoom_factor to 1.0 (and restore
+    //    zoom_with_keyboard = true) on Frame N AND keep it at 1.0 across eframe 0.31's closing
+    //    update() frame (Frame N+1 where Status::Restarting is active and updater.poll returns false).
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let mut app = new_test_ui_app(
+        Config {
+            tutorial_prompt_seen: true,
+            app_ui_scale: AppUiScale::Auto,
+            ..Config::default()
+        },
+        Tab::Settings,
+    );
+    app.ui_scale.test_monitor_metrics = Some(mk_metrics(2560, 1392, 1.0));
+    let mut frame = eframe::Frame::_new_kittest();
+    let norm = egui::vec2(1060.0, 710.0);
+
+    for _ in 0..5 {
+        let _ = run_frame(&ctx, &mut app, &mut frame, norm, false);
+    }
+    assert!((ctx.zoom_factor() - 1.25).abs() < 1e-4, "precondition: settled at 1.25x");
+    assert!(!ctx.options(|o| o.zoom_with_keyboard));
+
+    app.updater.arm_test_prepared_op(OperationKind::Rollback);
+    // Frame N: updater.poll returns true -> closes app and resets zoom_factor for rolled-back binary.
+    // Also inject Ctrl+= on Frame N (end_pass zoom_with_keyboard) to prove Frame N+1 still persists 1.0!
+    let mut input_n = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, norm)),
+        time: Some(ctx.input(|i| i.time) + 1.0 / 60.0),
+        events: vec![egui::Event::Key {
+            key: egui::Key::Plus,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }],
+        ..Default::default()
+    };
+    let vp_n = input_n.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+    vp_n.native_pixels_per_point = Some(1.0);
+    vp_n.inner_rect = Some(egui::Rect::from_min_size(egui::pos2(160.0, 96.0), norm));
+    vp_n.outer_rect = Some(egui::Rect::from_min_size(
+        egui::pos2(152.0, 64.0),
+        egui::vec2(norm.x + 16.0, norm.y + 44.0),
+    ));
+    vp_n.maximized = Some(false);
+    let out_n = ctx.run(input_n, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+    assert!(
+        root_commands(&out_n).contains(&egui::ViewportCommand::Close),
+        "prepared rollback must emit ViewportCommand::Close"
+    );
+    assert!(
+        (ctx.zoom_factor() - 1.0).abs() < 1e-4,
+        "rollback must reset persisted zoom_factor to 1.0 immediately, got {}",
+        ctx.zoom_factor()
+    );
+    assert!(
+        ctx.options(|o| o.zoom_with_keyboard),
+        "rollback must restore egui default zoom_with_keyboard=true for legacy binaries"
+    );
+
+    // Frame N+1: eframe runs one closing update() frame with ViewportEvent::Close while
+    // updater.status == Status::Restarting (and unzoomed physical rect now appears as 1325x888pt).
+    let unzoomed_size = egui::vec2(1325.0, 888.0);
+    let out_closing = run_frame(&ctx, &mut app, &mut frame, unzoomed_size, true);
+    let (mem_zoom, mem_kbd_zoom) = ctx.memory(|m| (m.options.zoom_factor, m.options.zoom_with_keyboard));
+    assert!(
+        (mem_zoom - 1.0).abs() < 1e-4,
+        "closing frame after rollback must keep persisted egui::Memory zoom_factor at 1.0, got {mem_zoom}"
+    );
+    assert!(
+        mem_kbd_zoom,
+        "closing frame after rollback must keep persisted egui::Memory zoom_with_keyboard=true"
+    );
+    assert!(
+        app.ui_scale.should_suppress_geometry_record(),
+        "closing frame during Status::Restarting must skip geometry recording"
+    );
+    assert!(
+        !root_commands(&out_closing)
+            .iter()
+            .any(|c| matches!(c, egui::ViewportCommand::InnerSize(_) | egui::ViewportCommand::OuterPosition(_))),
+        "closing frame after rollback must not dispatch scale resize commands: {:?}",
+        root_commands(&out_closing)
+    );
+    // Verify no deferred ctx.set_zoom_factor(1.25) was queued onto the next pass either.
+    let _ = ctx.run(egui::RawInput::default(), |_| {});
+    assert!(
+        (ctx.zoom_factor() - 1.0).abs() < 1e-4,
+        "closing frame must not queue a deferred set_zoom_factor(1.25), got {}",
+        ctx.zoom_factor()
+    );
+
+    // 2. Contrast: forward Update MUST preserve the active 1.25x zoom across both frames.
+    let ctx_up = egui::Context::default();
+    configure_theme(&ctx_up, UiTheme::Graphite);
+    let mut app_up = new_test_ui_app(
+        Config {
+            tutorial_prompt_seen: true,
+            app_ui_scale: AppUiScale::Auto,
+            ..Config::default()
+        },
+        Tab::Settings,
+    );
+    app_up.ui_scale.test_monitor_metrics = Some(mk_metrics(2560, 1392, 1.0));
+    for _ in 0..5 {
+        let _ = run_frame(&ctx_up, &mut app_up, &mut frame, norm, false);
+    }
+    assert!((ctx_up.zoom_factor() - 1.25).abs() < 1e-4);
+
+    app_up.updater.arm_test_prepared_op(OperationKind::Update);
+    let out_up_n = run_frame(&ctx_up, &mut app_up, &mut frame, norm, false);
+    assert!(root_commands(&out_up_n).contains(&egui::ViewportCommand::Close));
+    assert!(
+        (ctx_up.zoom_factor() - 1.25).abs() < 1e-4,
+        "forward update must keep zoom_factor at 1.25, got {}",
+        ctx_up.zoom_factor()
+    );
+    let _ = run_frame(&ctx_up, &mut app_up, &mut frame, norm, true);
+    assert!(
+        (ctx_up.zoom_factor() - 1.25).abs() < 1e-4,
+        "closing frame after forward update must keep zoom_factor at 1.25, got {}",
+        ctx_up.zoom_factor()
+    );
+
+    // 3. Contrast: a failed rollback (e.g. helper launch error -> Status::Error) must NOT reset zoom_factor!
+    let ctx_err = egui::Context::default();
+    configure_theme(&ctx_err, UiTheme::Graphite);
+    let mut app_err = new_test_ui_app(
+        Config {
+            tutorial_prompt_seen: true,
+            app_ui_scale: AppUiScale::Auto,
+            ..Config::default()
+        },
+        Tab::Settings,
+    );
+    app_err.ui_scale.test_monitor_metrics = Some(mk_metrics(2560, 1392, 1.0));
+    for _ in 0..5 {
+        let _ = run_frame(&ctx_err, &mut app_err, &mut frame, norm, false);
+    }
+    assert!((ctx_err.zoom_factor() - 1.25).abs() < 1e-4);
+    app_err.updater.arm_test_failed_op(OperationKind::Rollback);
+    let out_err = run_frame(&ctx_err, &mut app_err, &mut frame, norm, false);
+    assert!(
+        !root_commands(&out_err).contains(&egui::ViewportCommand::Close),
+        "failed rollback must not close the app"
+    );
+    assert!(
+        (ctx_err.zoom_factor() - 1.25).abs() < 1e-4,
+        "failed rollback must preserve active zoom_factor 1.25, got {}",
+        ctx_err.zoom_factor()
+    );
+    assert!(
+        !ctx_err.options(|o| o.zoom_with_keyboard),
+        "failed rollback must keep keyboard zoom disabled"
+    );
+
+    app.dirty_cfg = false;
+    app_up.dirty_cfg = false;
+    app_err.dirty_cfg = false;
+}
+
+#[test]
+fn app_ui_scale_preserves_preferred_inner_size_across_clamped_presets_and_tight_monitors() {
+    use crate::config::AppUiScale;
+    use crate::glass_scene::{MonitorMetrics, WindowPlacementState};
+    use windows::Win32::Foundation::RECT;
+
+    let mk_metrics = |w: i32, h: i32, dpi: f32| MonitorMetrics {
+        work: RECT { left: 0, top: 0, right: w, bottom: h },
+        native_dpi: dpi,
+    };
+
+    let root_commands = |out: &egui::FullOutput| -> Vec<egui::ViewportCommand> {
+        out.viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.commands.clone())
+            .unwrap_or_default()
+    };
+
+    let last_inner_cmd = |out: &egui::FullOutput| -> Option<egui::Vec2> {
+        root_commands(out).into_iter().rev().find_map(|c| match c {
+            egui::ViewportCommand::InnerSize(v) => Some(v),
+            _ => None,
+        })
+    };
+
+    let run_step = |ctx: &egui::Context,
+                    app: &mut DbdSuiteApp,
+                    frame: &mut eframe::Frame,
+                    cur_size: &mut egui::Vec2,
+                    outer_origin_pt: egui::Pos2,
+                    native_dpi: f32| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, *cur_size)),
+            time: Some(ctx.input(|i| i.time) + 0.05),
+            ..Default::default()
+        };
+        let vp = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+        vp.native_pixels_per_point = Some(native_dpi);
+        vp.inner_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(outer_origin_pt.x + 8.0, outer_origin_pt.y + 32.0),
+            *cur_size,
+        ));
+        vp.outer_rect = Some(egui::Rect::from_min_size(
+            outer_origin_pt,
+            egui::vec2(cur_size.x + 16.0, cur_size.y + 44.0),
+        ));
+        vp.maximized = Some(false);
+        let out = ctx.run(input, |ctx| eframe::App::update(app, ctx, frame));
+        if let Some(sz) = last_inner_cmd(&out) {
+            *cur_size = sz;
+        }
+        out
+    };
+
+    let mut frame = eframe::Frame::_new_kittest();
+
+    // 1. 1080p @ 100% (1920x1032): preferred 1120x740 -> switch to 150% (clamps height to ~658.67)
+    //    -> settle well past suppress_record_frames -> switch back to Auto (100%) -> MUST restore 1120x740!
+    let ctx1 = egui::Context::default();
+    configure_theme(&ctx1, UiTheme::Graphite);
+    let mut app1 = new_test_ui_app(
+        Config {
+            tutorial_prompt_seen: true,
+            app_ui_scale: AppUiScale::Auto,
+            ..Config::default()
+        },
+        Tab::Settings,
+    );
+    app1.ui_scale.test_monitor_metrics = Some(mk_metrics(1920, 1032, 1.0));
+    let mut size1 = egui::vec2(1120.0, 740.0);
+    for _ in 0..4 {
+        let _ = run_step(&ctx1, &mut app1, &mut frame, &mut size1, egui::pos2(100.0, 80.0), 1.0);
+    }
+
+    app1.shared.write_or_recover().cfg.app_ui_scale = AppUiScale::Pct150;
+    for _ in 0..8 {
+        let _ = run_step(&ctx1, &mut app1, &mut frame, &mut size1, egui::pos2(40.0, 20.0), 1.0);
+    }
+    assert!((ctx1.zoom_factor() - 1.5).abs() < 1e-4);
+    assert!(
+        size1.y < 660.0 && (size1.x - 1120.0).abs() < 1.0,
+        "150% on 1080p should clamp height (~658.67) while preserving width (1120): {size1:?}"
+    );
+    assert!(
+        !app1.ui_scale.should_suppress_geometry_record(),
+        "precondition: suppress_record_frames must have expired while at 150%"
+    );
+    // Verify window.json geometry persistence keeps unclamped 1120x740 while updating moved origin (40,20)!
+    let (rec_inner, rec_outer, rec_max, _) =
+        crate::ui::app_shell::viewport_geometry_for_record(&ctx1, Some(&app1.ui_scale))
+            .expect("clamped viewport geometry for record");
+    assert!(!rec_max);
+    assert!(
+        (rec_inner.width() - 1120.0).abs() < 1.0 && (rec_inner.height() - 740.0).abs() < 1.0,
+        "window.json must preserve preferred unclamped 1120x740 while clamped at 150%, got {:?}",
+        rec_inner.size()
+    );
+    assert!(
+        (rec_outer.min.x - 40.0).abs() < 1.0 && (rec_outer.min.y - 20.0).abs() < 1.0,
+        "window.json must still track live moved outer origin while clamped, got {:?}",
+        rec_outer.min
+    );
+
+    // Degenerate minimized 0x0 viewport must NEVER be substituted with preferred size!
+    let mut min_input = egui::RawInput::default();
+    let min_vp = min_input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+    min_vp.inner_rect = Some(egui::Rect::from_min_size(egui::pos2(-32000.0, -32000.0), egui::Vec2::ZERO));
+    min_vp.outer_rect = Some(egui::Rect::from_min_size(egui::pos2(-32000.0, -32000.0), egui::Vec2::ZERO));
+    let _ = ctx1.run(min_input, |ctx| {
+        let (bad_inner, _, _, _) =
+            crate::ui::app_shell::viewport_geometry_for_record(ctx, Some(&app1.ui_scale))
+                .expect("degenerate rect passed through unmodified");
+        assert_eq!(
+            bad_inner.size(),
+            egui::Vec2::ZERO,
+            "clamped preferred override must never mask minimized 0x0 geometry"
+        );
+    });
+    // Restore valid 150% clamped viewport rect in ctx1 before switching back to Auto.
+    let _ = run_step(&ctx1, &mut app1, &mut frame, &mut size1, egui::pos2(40.0, 20.0), 1.0);
+
+    // Switch back to Auto (100%): must restore the unclamped 1120x740 preferred logical size!
+    app1.shared.write_or_recover().cfg.app_ui_scale = AppUiScale::Auto;
+    for _ in 0..4 {
+        let _ = run_step(&ctx1, &mut app1, &mut frame, &mut size1, egui::pos2(40.0, 20.0), 1.0);
+    }
+    assert!((ctx1.zoom_factor() - 1.0).abs() < 1e-4);
+    assert!(
+        (size1.x - 1120.0).abs() < 1.0 && (size1.y - 740.0).abs() < 1.0,
+        "switching 150% -> Auto on 1080p@100% must restore 1120x740 instead of staying squashed: {size1:?}"
+    );
+
+    // 2. Deliberate manual resize while clamped at 150%:
+    //    - Widening unclamped width 1120 -> 1180 updates width while keeping clamped preferred height 740.
+    //    - Shrinking clamped height down to 600 releases height clamp so Auto restores 1180x600.
+    app1.shared.write_or_recover().cfg.app_ui_scale = AppUiScale::Pct150;
+    for _ in 0..8 {
+        let _ = run_step(&ctx1, &mut app1, &mut frame, &mut size1, egui::pos2(40.0, 20.0), 1.0);
+    }
+    size1.x = 1180.0; // manual widen while height stays clamped
+    for _ in 0..3 {
+        let _ = run_step(&ctx1, &mut app1, &mut frame, &mut size1, egui::pos2(40.0, 20.0), 1.0);
+    }
+    app1.shared.write_or_recover().cfg.app_ui_scale = AppUiScale::Pct100;
+    for _ in 0..4 {
+        let _ = run_step(&ctx1, &mut app1, &mut frame, &mut size1, egui::pos2(40.0, 20.0), 1.0);
+    }
+    assert!(
+        (size1.x - 1180.0).abs() < 1.0 && (size1.y - 740.0).abs() < 1.0,
+        "manual width change at clamped 150% must update width to 1180 while still restoring height 740: {size1:?}"
+    );
+
+    app1.shared.write_or_recover().cfg.app_ui_scale = AppUiScale::Pct150;
+    for _ in 0..8 {
+        let _ = run_step(&ctx1, &mut app1, &mut frame, &mut size1, egui::pos2(40.0, 20.0), 1.0);
+    }
+    size1.y = 600.0; // deliberate shrink well below ~658.67 ceiling
+    for _ in 0..3 {
+        let _ = run_step(&ctx1, &mut app1, &mut frame, &mut size1, egui::pos2(40.0, 20.0), 1.0);
+    }
+    app1.shared.write_or_recover().cfg.app_ui_scale = AppUiScale::Pct100;
+    for _ in 0..4 {
+        let _ = run_step(&ctx1, &mut app1, &mut frame, &mut size1, egui::pos2(40.0, 20.0), 1.0);
+    }
+    assert!(
+        (size1.x - 1180.0).abs() < 1.0 && (size1.y - 600.0).abs() < 1.0,
+        "deliberate manual shrink below clamp ceiling must persist as new preferred height 600: {size1:?}"
+    );
+
+    // 3. 1080p @ 125% (1920x1020, logical 1536x816): 1060x710 -> 150% (clamped to 133% & ~580.45h) -> 100% restores 1060x710.
+    let ctx2 = egui::Context::default();
+    configure_theme(&ctx2, UiTheme::Graphite);
+    let mut app2 = new_test_ui_app(
+        Config {
+            tutorial_prompt_seen: true,
+            app_ui_scale: AppUiScale::Auto,
+            ..Config::default()
+        },
+        Tab::Settings,
+    );
+    app2.ui_scale.test_monitor_metrics = Some(mk_metrics(1920, 1020, 1.25));
+    let mut size2 = egui::vec2(1060.0, 710.0);
+    for _ in 0..4 {
+        let _ = run_step(&ctx2, &mut app2, &mut frame, &mut size2, egui::pos2(80.0, 40.0), 1.25);
+    }
+    app2.shared.write_or_recover().cfg.app_ui_scale = AppUiScale::Pct150;
+    for _ in 0..8 {
+        let _ = run_step(&ctx2, &mut app2, &mut frame, &mut size2, egui::pos2(20.0, 10.0), 1.25);
+    }
+    assert!(size2.y <= 582.0, "150% on 1080p@125% must clamp height near 580: {size2:?}");
+    app2.shared.write_or_recover().cfg.app_ui_scale = AppUiScale::Pct100;
+    for _ in 0..4 {
+        let _ = run_step(&ctx2, &mut app2, &mut frame, &mut size2, egui::pos2(20.0, 10.0), 1.25);
+    }
+    assert!(
+        (size2.x - 1060.0).abs() < 1.0 && (size2.y - 710.0).abs() < 1.0,
+        "switching 150% -> 100% on 1080p@125% must restore 1060x710: {size2:?}"
+    );
+
+    // 4. 1080p @ 150% (1920x1020, logical 1280x680): 1060x620 -> 110% (clamped to 109% & ~583.5h) -> Auto restores 1060x620.
+    let ctx3 = egui::Context::default();
+    configure_theme(&ctx3, UiTheme::Graphite);
+    let mut app3 = new_test_ui_app(
+        Config {
+            tutorial_prompt_seen: true,
+            app_ui_scale: AppUiScale::Auto,
+            ..Config::default()
+        },
+        Tab::Settings,
+    );
+    app3.ui_scale.test_monitor_metrics = Some(mk_metrics(1920, 1020, 1.5));
+    let mut size3 = egui::vec2(1060.0, 620.0);
+    for _ in 0..4 {
+        let _ = run_step(&ctx3, &mut app3, &mut frame, &mut size3, egui::pos2(40.0, 20.0), 1.5);
+    }
+    app3.shared.write_or_recover().cfg.app_ui_scale = AppUiScale::Pct110;
+    for _ in 0..8 {
+        let _ = run_step(&ctx3, &mut app3, &mut frame, &mut size3, egui::pos2(10.0, 10.0), 1.5);
+    }
+    assert!(size3.y < 590.0, "110% on 1080p@150% should clamp height near 583.5: {size3:?}");
+    app3.shared.write_or_recover().cfg.app_ui_scale = AppUiScale::Auto;
+    for _ in 0..4 {
+        let _ = run_step(&ctx3, &mut app3, &mut frame, &mut size3, egui::pos2(10.0, 10.0), 1.5);
+    }
+    assert!(
+        (size3.x - 1060.0).abs() < 1.0 && (size3.y - 620.0).abs() < 1.0,
+        "switching 110% -> Auto on 1080p@150% must restore 1060x620: {size3:?}"
+    );
+
+    // 5. Dragging onto a tighter monitor and back (both with zoom change AND same zoom 100%)
+    //    must restore the original preferred logical size!
+    let ctx4 = egui::Context::default();
+    configure_theme(&ctx4, UiTheme::Graphite);
+    let mut app4 = new_test_ui_app(
+        Config {
+            tutorial_prompt_seen: true,
+            app_ui_scale: AppUiScale::Auto,
+            ..Config::default()
+        },
+        Tab::Settings,
+    );
+    let mon_2k = mk_metrics(2560, 1392, 1.0);
+    let mon_tight = mk_metrics(1920, 1020, 1.5); // logical 1280x680 -> max_inner(1.0) = 1264x636
+    let mon_1080 = mk_metrics(1920, 1032, 1.0);  // logical 1920x1032 -> max_inner(1.0) = 1904x988
+    app4.ui_scale.test_monitor_metrics = Some(mon_2k);
+    let mut size4 = egui::vec2(1200.0, 800.0);
+    for _ in 0..6 {
+        let _ = run_step(&ctx4, &mut app4, &mut frame, &mut size4, egui::pos2(100.0, 80.0), 1.0);
+    }
+    // Drag onto tight monitor (zoom changes 1.25 -> 1.0 and height clamps 800 -> 636):
+    app4.ui_scale.test_in_movesize = Some(true);
+    app4.ui_scale.test_monitor_metrics = Some(mon_tight);
+    let _ = run_step(&ctx4, &mut app4, &mut frame, &mut size4, egui::pos2(20.0, 10.0), 1.5);
+    app4.ui_scale.test_in_movesize = Some(false);
+    for _ in 0..8 {
+        let _ = run_step(&ctx4, &mut app4, &mut frame, &mut size4, egui::pos2(20.0, 10.0), 1.5);
+    }
+    assert!(size4.y <= 637.0, "tight monitor must clamp height to <=636: {size4:?}");
+    // Drag back onto 2K monitor (zoom 1.0 -> 1.25): must restore 1200x800!
+    app4.ui_scale.test_in_movesize = Some(true);
+    app4.ui_scale.test_monitor_metrics = Some(mon_2k);
+    let _ = run_step(&ctx4, &mut app4, &mut frame, &mut size4, egui::pos2(100.0, 80.0), 1.0);
+    app4.ui_scale.test_in_movesize = Some(false);
+    for _ in 0..6 {
+        let _ = run_step(&ctx4, &mut app4, &mut frame, &mut size4, egui::pos2(100.0, 80.0), 1.0);
+    }
+    assert!(
+        (size4.x - 1200.0).abs() < 1.0 && (size4.y - 800.0).abs() < 1.0,
+        "dragging back from tight monitor to 2K must restore 1200x800: {size4:?}"
+    );
+
+    // Same-zoom drag: 1080p@100% (1.0x, 1100x740) -> 1080p@150% (1.0x, clamps height to 636) -> back to 1080p@100%!
+    app4.shared.write_or_recover().cfg.app_ui_scale = AppUiScale::Pct100;
+    app4.ui_scale.test_monitor_metrics = Some(mon_1080);
+    for _ in 0..6 {
+        let _ = run_step(&ctx4, &mut app4, &mut frame, &mut size4, egui::pos2(100.0, 80.0), 1.0);
+    }
+    size4 = egui::vec2(1100.0, 740.0);
+    for _ in 0..4 {
+        let _ = run_step(&ctx4, &mut app4, &mut frame, &mut size4, egui::pos2(100.0, 80.0), 1.0);
+    }
+    app4.ui_scale.test_in_movesize = Some(true);
+    app4.ui_scale.test_monitor_metrics = Some(mon_tight);
+    // Simulate OS pre-clamping window height to 636 during drag before WM_EXITSIZEMOVE fires!
+    size4.y = 636.0;
+    let _ = run_step(&ctx4, &mut app4, &mut frame, &mut size4, egui::pos2(20.0, 10.0), 1.5);
+    app4.ui_scale.test_in_movesize = Some(false);
+    for _ in 0..8 {
+        let _ = run_step(&ctx4, &mut app4, &mut frame, &mut size4, egui::pos2(20.0, 10.0), 1.5);
+    }
+    assert!(size4.y <= 637.0, "same-zoom drag onto tight monitor must clamp height to <=636: {size4:?}");
+    let (rec_tight_inner, _, _, _) =
+        crate::ui::app_shell::viewport_geometry_for_record(&ctx4, Some(&app4.ui_scale))
+            .expect("tight-monitor geometry for record");
+    assert!(
+        (rec_tight_inner.width() - 1100.0).abs() < 1.0
+            && (rec_tight_inner.height() - 740.0).abs() < 1.0,
+        "OS pre-clamping during drag onto tighter monitor must preserve preferred 1100x740: {:?}",
+        rec_tight_inner.size()
+    );
+    app4.ui_scale.test_in_movesize = Some(true);
+    app4.ui_scale.test_monitor_metrics = Some(mon_1080);
+    let _ = run_step(&ctx4, &mut app4, &mut frame, &mut size4, egui::pos2(100.0, 80.0), 1.0);
+    app4.ui_scale.test_in_movesize = Some(false);
+    for _ in 0..6 {
+        let _ = run_step(&ctx4, &mut app4, &mut frame, &mut size4, egui::pos2(100.0, 80.0), 1.0);
+    }
+    assert!(
+        (size4.x - 1100.0).abs() < 1.0 && (size4.y - 740.0).abs() < 1.0,
+        "same-zoom drag back to spacious 1080p@100% must restore 1100x740: {size4:?}"
+    );
+
+    // 6. Startup across restart while clamped: saved window.json holds unclamped 1060x710,
+    //    app starts at 150% on 1080p@100% (loaded_zoom=1.5), settles at clamped 1060x658.67,
+    //    then switching to 100% restores 1060x710!
+    let ctx5 = egui::Context::default();
+    configure_theme(&ctx5, UiTheme::Graphite);
+    ctx5.options_mut(|o| o.zoom_factor = 1.5);
+    let saved_unclamped = WindowPlacementState {
+        x: 60.0,
+        y: 20.0,
+        width: 1060.0,
+        height: 710.0,
+        maximized: false,
+        dpi_scale: 1.5,
+        phys_x: Some(90),
+        phys_y: Some(30),
+    };
+    let mut app5 = new_test_ui_app(
+        Config {
+            tutorial_prompt_seen: true,
+            app_ui_scale: AppUiScale::Pct150,
+            ..Config::default()
+        },
+        Tab::Settings,
+    );
+    app5.ui_scale = crate::ui::app_shell::UiScaleController::init_for_startup(
+        &ctx5,
+        AppUiScale::Pct150,
+        Some(saved_unclamped),
+        Some(mon_1080),
+        Some((90, 30)),
+    );
+    app5.ui_scale.test_monitor_metrics = Some(mon_1080);
+    let mut size5 = egui::vec2(1060.0, 658.67);
+    for _ in 0..8 {
+        let _ = run_step(&ctx5, &mut app5, &mut frame, &mut size5, egui::pos2(60.0, 20.0), 1.0);
+    }
+    app5.shared.write_or_recover().cfg.app_ui_scale = AppUiScale::Pct100;
+    for _ in 0..4 {
+        let _ = run_step(&ctx5, &mut app5, &mut frame, &mut size5, egui::pos2(60.0, 20.0), 1.0);
+    }
+    assert!(
+        (size5.x - 1060.0).abs() < 1.0 && (size5.y - 710.0).abs() < 1.0,
+        "restarting while clamped at 150% and later switching to 100% must restore saved 1060x710: {size5:?}"
+    );
+
+    app1.dirty_cfg = false;
+    app2.dirty_cfg = false;
+    app3.dirty_cfg = false;
+    app4.dirty_cfg = false;
+    app5.dirty_cfg = false;
+}
+
+#[test]
+fn app_ui_scale_unmaximize_and_async_resize_preserve_preferred_size() {
+    use crate::config::AppUiScale;
+    use crate::glass_scene::{MonitorMetrics, WindowPlacementState};
+    use windows::Win32::Foundation::RECT;
+
+    let mk_metrics = |w: i32, h: i32, dpi: f32| MonitorMetrics {
+        work: RECT { left: 0, top: 0, right: w, bottom: h },
+        native_dpi: dpi,
+    };
+
+    let last_inner_cmd = |out: &egui::FullOutput| -> Option<egui::Vec2> {
+        out.viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .and_then(|v| {
+                v.commands.iter().rev().find_map(|c| match c {
+                    egui::ViewportCommand::InnerSize(sz) => Some(*sz),
+                    _ => None,
+                })
+            })
+    };
+
+    let run_step = |ctx: &egui::Context,
+                    app: &mut DbdSuiteApp,
+                    frame: &mut eframe::Frame,
+                    dt: f64,
+                    cur_size: &mut egui::Vec2,
+                    apply_inner_cmd: bool,
+                    maximized: bool,
+                    native_dpi: f32| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, *cur_size)),
+            time: Some(ctx.input(|i| i.time) + dt),
+            ..Default::default()
+        };
+        let vp = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+        vp.native_pixels_per_point = Some(native_dpi);
+        vp.inner_rect = Some(egui::Rect::from_min_size(egui::pos2(80.0, 50.0), *cur_size));
+        vp.outer_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(72.0, 18.0),
+            egui::vec2(cur_size.x + 16.0, cur_size.y + 44.0),
+        ));
+        vp.maximized = Some(maximized);
+        let out = ctx.run(input, |ctx| eframe::App::update(app, ctx, frame));
+        if apply_inner_cmd {
+            if let Some(sz) = last_inner_cmd(&out) {
+                *cur_size = sz;
+            }
+        }
+        out
+    };
+
+    let mut frame = eframe::Frame::_new_kittest();
+    let mon_1080 = mk_metrics(1920, 1032, 1.0);
+    let mon_tight = mk_metrics(1920, 1020, 1.5); // max_inner(1.0) = 1264x636
+    let mon_2k = mk_metrics(2560, 1392, 1.0);
+
+    // 1. Scale change while maximized (100% -> 150%) then unmaximize:
+    //    OS restores stale 100%-sized physical frame (clamped to min 860x580pt at 1.5x);
+    //    controller must resize unmaximized window to clamped 1120x658.67 AND keep preferred 1120x740!
+    let ctx1 = egui::Context::default();
+    configure_theme(&ctx1, UiTheme::Graphite);
+    let mut app1 = new_test_ui_app(
+        Config {
+            tutorial_prompt_seen: true,
+            app_ui_scale: AppUiScale::Auto,
+            ..Config::default()
+        },
+        Tab::Settings,
+    );
+    app1.ui_scale.test_monitor_metrics = Some(mon_1080);
+    let mut size1 = egui::vec2(1120.0, 740.0);
+    for _ in 0..4 {
+        let _ = run_step(&ctx1, &mut app1, &mut frame, 0.05, &mut size1, true, false, 1.0);
+    }
+    // Maximize and switch to 150% while maximized:
+    app1.shared.write_or_recover().cfg.app_ui_scale = AppUiScale::Pct150;
+    let mut max_size1 = egui::vec2(1920.0, 1032.0);
+    for _ in 0..4 {
+        let _ = run_step(&ctx1, &mut app1, &mut frame, 0.05, &mut max_size1, true, true, 1.0);
+    }
+    assert!((ctx1.zoom_factor() - 1.5).abs() < 1e-4);
+    // User unmaximizes -> OS restores old 1120x740px normal frame which at 1.5x is 860x580pt (min-clamped):
+    size1 = egui::vec2(860.0, 580.0);
+    for _ in 0..6 {
+        let _ = run_step(&ctx1, &mut app1, &mut frame, 0.05, &mut size1, true, false, 1.0);
+    }
+    assert!(
+        (size1.x - 1120.0).abs() < 1.0 && (size1.y - 658.67).abs() < 1.5,
+        "unmaximizing after 100%->150% while maximized must resize to clamped 1120x658.67, got {size1:?}"
+    );
+    app1.shared.write_or_recover().cfg.app_ui_scale = AppUiScale::Pct100;
+    for _ in 0..5 {
+        let _ = run_step(&ctx1, &mut app1, &mut frame, 0.05, &mut size1, true, false, 1.0);
+    }
+    assert!(
+        (size1.x - 1120.0).abs() < 1.0 && (size1.y - 740.0).abs() < 1.0,
+        "switching back to 100% after maximized scale change must restore preferred 1120x740, got {size1:?}"
+    );
+
+    // 2. Clamped on tight monitor -> maximize -> move maximized window to spacious monitor -> unmaximize:
+    //    OS restores stale clamped 1100x636; controller must automatically restore preferred 1100x740!
+    let ctx2 = egui::Context::default();
+    configure_theme(&ctx2, UiTheme::Graphite);
+    let mut app2 = new_test_ui_app(
+        Config {
+            tutorial_prompt_seen: true,
+            app_ui_scale: AppUiScale::Pct100,
+            ..Config::default()
+        },
+        Tab::Settings,
+    );
+    app2.ui_scale.test_monitor_metrics = Some(mon_1080);
+    let mut size2 = egui::vec2(1100.0, 740.0);
+    for _ in 0..4 {
+        let _ = run_step(&ctx2, &mut app2, &mut frame, 0.05, &mut size2, true, false, 1.0);
+    }
+    app2.ui_scale.test_monitor_metrics = Some(mon_tight);
+    for _ in 0..6 {
+        let _ = run_step(&ctx2, &mut app2, &mut frame, 0.05, &mut size2, true, false, 1.5);
+    }
+    assert!(size2.y <= 637.0, "precondition: clamped on tight monitor: {size2:?}");
+    // Maximize on tight monitor, then move maximized window back to spacious 1080p@100%:
+    let mut max_size2 = egui::vec2(1280.0, 680.0);
+    let _ = run_step(&ctx2, &mut app2, &mut frame, 0.05, &mut max_size2, true, true, 1.5);
+    app2.ui_scale.test_monitor_metrics = Some(mon_1080);
+    let mut max_size2_big = egui::vec2(1920.0, 1032.0);
+    for _ in 0..4 {
+        let _ = run_step(&ctx2, &mut app2, &mut frame, 0.05, &mut max_size2_big, true, true, 1.0);
+    }
+    // Unmaximize on spacious monitor (OS restores stale 1100x636 from tight monitor):
+    size2 = egui::vec2(1100.0, 636.0);
+    for _ in 0..6 {
+        let _ = run_step(&ctx2, &mut app2, &mut frame, 0.05, &mut size2, true, false, 1.0);
+    }
+    assert!(
+        (size2.x - 1100.0).abs() < 1.0 && (size2.y - 740.0).abs() < 1.0,
+        "unmaximizing after moving maximized clamped window to spacious monitor must restore 1100x740, got {size2:?}"
+    );
+
+    // 3. Startup maximized on 2K@100% (Auto=1.25x) with stale app.ron zoom=1.0 then unmaximize:
+    //    OS normal frame has stale 1120x740px = 896x592pt at 1.25x; unmaximizing must restore 1120x740pt!
+    let ctx3 = egui::Context::default();
+    configure_theme(&ctx3, UiTheme::Graphite);
+    let saved_max = WindowPlacementState {
+        x: 200.0,
+        y: 120.0,
+        width: 1120.0,
+        height: 740.0,
+        maximized: true,
+        dpi_scale: 1.0,
+        phys_x: Some(200),
+        phys_y: Some(120),
+    };
+    let mut app3 = new_test_ui_app(
+        Config {
+            tutorial_prompt_seen: true,
+            app_ui_scale: AppUiScale::Auto,
+            ..Config::default()
+        },
+        Tab::Settings,
+    );
+    app3.ui_scale = crate::ui::app_shell::UiScaleController::init_for_startup(
+        &ctx3,
+        AppUiScale::Auto,
+        Some(saved_max),
+        Some(mon_2k),
+        Some((200, 120)),
+    );
+    app3.ui_scale.test_monitor_metrics = Some(mon_2k);
+    let mut max_size3 = egui::vec2(2048.0, 1113.6);
+    for _ in 0..4 {
+        let _ = run_step(&ctx3, &mut app3, &mut frame, 0.05, &mut max_size3, true, true, 1.0);
+    }
+    let mut size3 = egui::vec2(896.0, 592.0); // stale 1120x740px / 1.25
+    for _ in 0..6 {
+        let _ = run_step(&ctx3, &mut app3, &mut frame, 0.05, &mut size3, true, false, 1.0);
+    }
+    assert!(
+        (size3.x - 1120.0).abs() < 1.0 && (size3.y - 740.0).abs() < 1.0,
+        "unmaximizing after startup zoom mismatch must restore saved 1120x740pt instead of 896x592pt, got {size3:?}"
+    );
+
+    // 4. Rapid mouse-move frames (dt=5ms) before winit's SWP_ASYNCWINDOWPOS delivers InnerSize:
+    //    must NOT exhaust suppression and corrupt preferred_inner_pt with stale old_px / new_zoom!
+    let ctx4 = egui::Context::default();
+    configure_theme(&ctx4, UiTheme::Graphite);
+    let mut app4 = new_test_ui_app(
+        Config {
+            tutorial_prompt_seen: true,
+            app_ui_scale: AppUiScale::Pct100,
+            ..Config::default()
+        },
+        Tab::Settings,
+    );
+    app4.ui_scale.test_monitor_metrics = Some(mon_1080);
+    let mut size4 = egui::vec2(1400.0, 950.0);
+    for _ in 0..4 {
+        let _ = run_step(&ctx4, &mut app4, &mut frame, 0.05, &mut size4, true, false, 1.0);
+    }
+    // Switch 100% -> 150%: Phase 1 queues 1.5x, Phase 2 emits InnerSize(1269.33, 658.67),
+    // then 6 rapid 5ms frames occur while OS still reports stale 1400x950px / 1.5 = 933.3x633.3pt!
+    app4.shared.write_or_recover().cfg.app_ui_scale = AppUiScale::Pct150;
+    let _ = run_step(&ctx4, &mut app4, &mut frame, 0.005, &mut size4, false, false, 1.0);
+    let mut stale_size4 = egui::vec2(1400.0 / 1.5, 950.0 / 1.5);
+    let out_p2 = run_step(&ctx4, &mut app4, &mut frame, 0.005, &mut stale_size4, false, false, 1.0);
+    let dispatched_150 = last_inner_cmd(&out_p2).expect("Phase 2 InnerSize for 150%");
+    for _ in 0..6 {
+        let _ = run_step(&ctx4, &mut app4, &mut frame, 0.005, &mut stale_size4, false, false, 1.0);
+    }
+    assert!(
+        app4.ui_scale.should_suppress_geometry_record(),
+        "geometry recording must stay suppressed across rapid 5ms frames while async InnerSize is still in flight"
+    );
+    // Async WM_SIZE arrives with the dispatched 150% clamped size:
+    size4 = dispatched_150;
+    for _ in 0..4 {
+        let _ = run_step(&ctx4, &mut app4, &mut frame, 0.05, &mut size4, true, false, 1.0);
+    }
+    // Now switch back 150% -> 100% with another 6 rapid 5ms frames of stale 150% physical rect
+    // (dispatched_150 * 1.5 = 1904x988pt at 1.0x) before async WM_SIZE lands:
+    app4.shared.write_or_recover().cfg.app_ui_scale = AppUiScale::Pct100;
+    let _ = run_step(&ctx4, &mut app4, &mut frame, 0.005, &mut size4, false, false, 1.0);
+    let mut stale_unzoomed = egui::vec2(dispatched_150.x * 1.5, dispatched_150.y * 1.5);
+    let out_back = run_step(&ctx4, &mut app4, &mut frame, 0.005, &mut stale_unzoomed, false, false, 1.0);
+    let dispatched_100 = last_inner_cmd(&out_back).expect("Phase 2 InnerSize for 100%");
+    assert!(
+        (dispatched_100.x - 1400.0).abs() < 1.0 && (dispatched_100.y - 950.0).abs() < 1.0,
+        "rapid 5ms frames before 150% WM_SIZE must not corrupt preferred 1400x950: got {dispatched_100:?}"
+    );
+    for _ in 0..6 {
+        let _ = run_step(&ctx4, &mut app4, &mut frame, 0.005, &mut stale_unzoomed, false, false, 1.0);
+    }
+    assert!(app4.ui_scale.should_suppress_geometry_record());
+    size4 = dispatched_100;
+    for _ in 0..4 {
+        let _ = run_step(&ctx4, &mut app4, &mut frame, 0.05, &mut size4, true, false, 1.0);
+    }
+    let (rec_final, _, _, _) =
+        crate::ui::app_shell::viewport_geometry_for_record(&ctx4, Some(&app4.ui_scale))
+            .expect("settled final geometry");
+    assert!(
+        (rec_final.width() - 1400.0).abs() < 1.0 && (rec_final.height() - 950.0).abs() < 1.0,
+        "rapid 5ms frames before 100% WM_SIZE must not corrupt final preferred 1400x950: {:?}",
+        rec_final.size()
+    );
+
+    app1.dirty_cfg = false;
+    app2.dirty_cfg = false;
+    app3.dirty_cfg = false;
+    app4.dirty_cfg = false;
 }

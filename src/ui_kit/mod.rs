@@ -51,8 +51,8 @@ pub const SUCCESS_TEXT: Color32 = Color32::from_rgb(126, 224, 174);
 
 
 pub use controls::{
-    clean_slider, danger_button, filter_chip, primary_button, secondary_button, segmented,
-    segmented_str, setting_row, setting_row_recommended, setting_toggle_row,
+    clean_slider, compact_segmented, danger_button, filter_chip, primary_button, secondary_button,
+    segmented, segmented_str, setting_row, setting_row_recommended, setting_toggle_row,
     setting_toggle_row_recommended, toggle_switch, topbar_pill_button, SidebarBtnTone,
 };
 pub use nav_icons::{

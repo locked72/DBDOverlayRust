@@ -66,6 +66,82 @@ impl DbdSuiteApp {
                         ui.ctx().request_repaint();
                     }
                 });
+                row_divider(ui);
+                let current_scale = s.cfg.app_ui_scale;
+                let effective_zoom = if self.ui_scale.last_metrics.is_some()
+                    || current_scale.fixed_zoom().is_some()
+                {
+                    crate::glass_scene::resolve_ui_zoom(current_scale, self.ui_scale.last_metrics)
+                } else {
+                    self.ui_scale.effective_zoom_or(ui.ctx().zoom_factor())
+                };
+                let effective_pct = (effective_zoom * 100.0).round() as u16;
+                let scale_hint = if current_scale == AppUiScale::Auto {
+                    if lang.is_en() {
+                        format!("Auto ({effective_pct}%) · app window only")
+                    } else {
+                        format!("Авто ({effective_pct}%) · только это окно")
+                    }
+                } else if current_scale.pct() != Some(effective_pct) {
+                    if lang.is_en() {
+                        format!("Clamped to {effective_pct}% to fit screen")
+                    } else {
+                        format!("Ограничено до {effective_pct}% под экран")
+                    }
+                } else {
+                    lang.t(
+                        "Только это окно · без настроек Windows",
+                        "App window only · Windows unaffected",
+                    )
+                    .to_owned()
+                };
+                let scale_tooltip = if let Some(m) = self.ui_scale.last_metrics {
+                    let win_dpi_pct = (m.effective_dpi() * 100.0).round() as u16;
+                    let phys_w = (m.work.right - m.work.left).max(0);
+                    let phys_h = (m.work.bottom - m.work.top).max(0);
+                    if lang.is_en() {
+                        format!(
+                            "Scales only this settings window (never modifies Windows DPI or in-game overlays).\nActive monitor work area: {phys_w}×{phys_h} @ {win_dpi_pct}% Windows DPI · Effective scale: {effective_pct}%."
+                        )
+                    } else {
+                        format!(
+                            "Меняет масштаб только этого окна (не трогает настройки Windows и игровые оверлеи).\nРабочая область монитора: {phys_w}×{phys_h} при {win_dpi_pct}% Windows · Текущий масштаб: {effective_pct}%."
+                        )
+                    }
+                } else {
+                    lang.t(
+                        "Авто подстраивает это окно под монитор и DPI Windows, не меняя настройки системы и игровые оверлеи.",
+                        "Auto adapts this window to your monitor and Windows DPI without changing system settings or in-game overlays.",
+                    )
+                    .to_owned()
+                };
+                setting_row(
+                    ui,
+                    lang.t("Масштаб интерфейса", "Interface Scale"),
+                    Some(&scale_hint),
+                    None,
+                    |ui| {
+                        let scale_opts = [
+                            (AppUiScale::Auto.label(lang), AppUiScale::Auto),
+                            ("90%", AppUiScale::Pct90),
+                            ("100%", AppUiScale::Pct100),
+                            ("110%", AppUiScale::Pct110),
+                            ("125%", AppUiScale::Pct125),
+                            ("140%", AppUiScale::Pct140),
+                            ("150%", AppUiScale::Pct150),
+                        ];
+                        let resp = ui.scope(|ui| {
+                            if compact_segmented(ui, &mut s.cfg.app_ui_scale, &scale_opts) {
+                                changed = true;
+                                ui.ctx().request_repaint();
+                            }
+                        }).response;
+                        // Register hover tooltip AFTER child buttons so egui's hit-test orders it
+                        // above the clickable segments without intercepting clicks or scrubbing.
+                        ui.interact(resp.rect, resp.id.with("scale_tip"), egui::Sense::hover())
+                            .on_hover_text(scale_tooltip);
+                    },
+                );
                 if s.cfg.ui_theme.is_glass() {
                     row_divider(ui);
                     let hint = if s.cfg.optical_streak && !s.optical_status.is_empty() {

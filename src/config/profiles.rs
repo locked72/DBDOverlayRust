@@ -38,6 +38,78 @@ impl UiTheme {
     }
 }
 
+/// Main desktop settings window UI scale (strictly inside this app; never alters Windows DPI or in-game overlays).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AppUiScale {
+    #[serde(rename = "90")]
+    Pct90,
+    #[serde(rename = "100")]
+    Pct100,
+    #[serde(rename = "110")]
+    Pct110,
+    #[serde(rename = "125")]
+    Pct125,
+    #[serde(rename = "140")]
+    Pct140,
+    #[serde(rename = "150")]
+    Pct150,
+    #[default]
+    #[serde(rename = "auto", other)]
+    Auto,
+}
+
+impl AppUiScale {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const ALL: [Self; 7] = [
+        Self::Auto,
+        Self::Pct90,
+        Self::Pct100,
+        Self::Pct110,
+        Self::Pct125,
+        Self::Pct140,
+        Self::Pct150,
+    ];
+
+    #[inline]
+    pub fn fixed_zoom(self) -> Option<f32> {
+        match self {
+            Self::Auto => None,
+            Self::Pct90 => Some(0.90),
+            Self::Pct100 => Some(1.00),
+            Self::Pct110 => Some(1.10),
+            Self::Pct125 => Some(1.25),
+            Self::Pct140 => Some(1.40),
+            Self::Pct150 => Some(1.50),
+        }
+    }
+
+    #[inline]
+    pub fn pct(self) -> Option<u16> {
+        match self {
+            Self::Auto => None,
+            Self::Pct90 => Some(90),
+            Self::Pct100 => Some(100),
+            Self::Pct110 => Some(110),
+            Self::Pct125 => Some(125),
+            Self::Pct140 => Some(140),
+            Self::Pct150 => Some(150),
+        }
+    }
+
+    #[inline]
+    pub fn label(self, lang: UiLang) -> &'static str {
+        match self {
+            Self::Auto => lang.t("Авто", "Auto"),
+            Self::Pct90 => "90%",
+            Self::Pct100 => "100%",
+            Self::Pct110 => "110%",
+            Self::Pct125 => "125%",
+            Self::Pct140 => "140%",
+            Self::Pct150 => "150%",
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StreakPortraitSet {

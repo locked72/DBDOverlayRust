@@ -268,12 +268,15 @@ fn main() -> eframe::Result<()> {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .map(|path| path.join("DBD Overlay Suite/data/app.ron"));
+    let startup_cfg = config::Config::load();
     let saved_win = glass_scene::load_normal_window_geometry();
-    let viewport = glass_scene::apply_saved_window_geometry(
+    let startup_zoom = glass_scene::resolve_startup_ui_zoom(startup_cfg.app_ui_scale, saved_win);
+    let viewport = glass_scene::apply_saved_window_geometry_with_zoom(
         eframe::egui::ViewportBuilder::default()
             .with_title(format!("DBD Overlay Suite — Rust Edition v{}", updater::VERSION))
             .with_transparent(true),
         saved_win,
+        startup_zoom,
     );
     // Disable eframe's built-in window persistence (`persist_window: false`) AND re-apply our
     // validated geometry inside `window_builder` (which runs AFTER `eframe::load_window_settings`),
@@ -284,7 +287,7 @@ fn main() -> eframe::Result<()> {
         persistence_path,
         persist_window: false,
         window_builder: Some(Box::new(move |vb| {
-            glass_scene::apply_saved_window_geometry(vb, saved_win)
+            glass_scene::apply_saved_window_geometry_with_zoom(vb, saved_win, startup_zoom)
         })),
         ..Default::default()
     };
@@ -292,7 +295,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "DBD Overlay Suite",
         options,
-        Box::new(move |cc| Ok(Box::new(ui::DbdSuiteApp::new(cc, root)))),
+        Box::new(move |cc| Ok(Box::new(ui::DbdSuiteApp::new(cc, root, startup_cfg, saved_win)))),
     )
 }
 

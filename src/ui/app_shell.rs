@@ -1,10 +1,531 @@
 use super::*;
 
-pub(in crate::ui) fn record_viewport_geometry(ctx: &egui::Context) {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::ui) struct PendingScaleResize {
+    pub(in crate::ui) target_zoom: f32,
+    pub(in crate::ui) inner_size_pt: egui::Vec2,
+    pub(in crate::ui) outer_pos_pt: Option<egui::Pos2>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PendingResizeSettle {
+    expected_inner_pt: egui::Vec2,
+    dispatched_at: f64,
+    frames_waited: u8,
+}
+
+/// Manages in-app `egui` zoom scaling for the main desktop window (`Auto` or manual presets),
+/// synchronizing `MinInnerSize`, proportional `InnerSize`, and work-area clamping strictly
+/// inside the application without altering Windows settings or corrupting `window.json`.
+#[derive(Clone, Debug)]
+pub(in crate::ui) struct UiScaleController {
+    pub(in crate::ui) applied_zoom: f32,
+    last_monitor_key: Option<(i32, i32, i32, i32, u32)>,
+    pub(in crate::ui) pending_dispatch: Option<PendingScaleResize>,
+    pending_resize_settle: Option<PendingResizeSettle>,
+    pending_unmaximize_resize: bool,
+    suppress_record_frames: u8,
+    preferred_inner_pt: Option<egui::Vec2>,
+    clamped_inner_w: Option<f32>,
+    clamped_inner_h: Option<f32>,
+    last_stable_outer_px: Option<(i32, i32)>,
+    rollback_reset: bool,
+    pub(in crate::ui) last_metrics: Option<crate::glass_scene::MonitorMetrics>,
+    #[cfg(test)]
+    pub(in crate::ui) test_monitor_metrics: Option<crate::glass_scene::MonitorMetrics>,
+    #[cfg(test)]
+    pub(in crate::ui) test_in_movesize: Option<bool>,
+}
+
+impl Default for UiScaleController {
+    fn default() -> Self {
+        Self {
+            applied_zoom: 1.0,
+            last_monitor_key: None,
+            pending_dispatch: None,
+            pending_resize_settle: None,
+            pending_unmaximize_resize: false,
+            suppress_record_frames: 0,
+            preferred_inner_pt: None,
+            clamped_inner_w: None,
+            clamped_inner_h: None,
+            last_stable_outer_px: None,
+            rollback_reset: false,
+            last_metrics: None,
+            #[cfg(test)]
+            test_monitor_metrics: None,
+            #[cfg(test)]
+            test_in_movesize: None,
+        }
+    }
+}
+
+fn fit_inner_for_monitor(
+    preferred: egui::Vec2,
+    zoom: f32,
+    metrics: Option<crate::glass_scene::MonitorMetrics>,
+) -> (egui::Vec2, Option<f32>, Option<f32>) {
+    let pref = egui::vec2(
+        preferred.x.max(crate::glass_scene::MIN_WINDOW_INNER_W),
+        preferred.y.max(crate::glass_scene::MIN_WINDOW_INNER_H),
+    );
+    let Some(m) = metrics else {
+        return (pref, None, None);
+    };
+    let (max_w, max_h) = m.max_inner_points(zoom);
+    let fit_w = pref.x.clamp(crate::glass_scene::MIN_WINDOW_INNER_W, max_w);
+    let fit_h = pref.y.clamp(crate::glass_scene::MIN_WINDOW_INNER_H, max_h);
+    let clamped_w = (pref.x > max_w + 0.5).then_some(fit_w);
+    let clamped_h = (pref.y > max_h + 0.5).then_some(fit_h);
+    (egui::vec2(fit_w, fit_h), clamped_w, clamped_h)
+}
+
+fn reconcile_preferred_axis(cur: f32, pref: f32, clamped: &mut Option<f32>) -> f32 {
+    const CLAMP_RELEASE_SLACK: f32 = 8.0;
+    match *clamped {
+        None => cur,
+        Some(clamped_val) => {
+            if cur >= pref - 1.0 || cur < clamped_val - CLAMP_RELEASE_SLACK {
+                *clamped = None;
+                cur
+            } else {
+                pref
+            }
+        }
+    }
+}
+
+impl UiScaleController {
+    pub(in crate::ui) fn init_for_startup(
+        ctx: &egui::Context,
+        scale: AppUiScale,
+        saved: Option<crate::glass_scene::WindowPlacementState>,
+        metrics: Option<crate::glass_scene::MonitorMetrics>,
+        initial_outer_px: Option<(i32, i32)>,
+    ) -> Self {
+        let loaded_zoom = ctx.zoom_factor();
+        let target_zoom = crate::glass_scene::resolve_ui_zoom(scale, metrics);
+        // Commit target zoom before Frame 0 so egui computes the very first frame's screen_rect
+        // at the exact resolved scale (calling `set_zoom_factor` pre-Frame-0 would overwrite
+        // Frame 0's `screen_rect` from an empty `InputState`).
+        ctx.options_mut(|o| {
+            o.zoom_with_keyboard = false;
+            o.zoom_factor = target_zoom;
+        });
+        let valid = saved.filter(crate::glass_scene::WindowPlacementState::is_valid_size);
+        let valid_origin = valid
+            .filter(|s| s.active_monitor().is_some())
+            .map(|s| s.effective_phys_origin());
+        let preferred = valid.map_or(
+            egui::vec2(
+                crate::glass_scene::DEFAULT_WINDOW_INNER_W,
+                crate::glass_scene::DEFAULT_WINDOW_INNER_H,
+            ),
+            |s| egui::vec2(s.width, s.height),
+        );
+        let (inner, clamped_inner_w, clamped_inner_h) =
+            fit_inner_for_monitor(preferred, target_zoom, metrics);
+        let mut outer_pos_pt = None;
+        if let Some(m) = metrics {
+            if let Some(origin_px) = valid_origin.or(initial_outer_px) {
+                let clamped_px = crate::glass_scene::clamp_outer_origin_for_inner_points(
+                    origin_px,
+                    inner,
+                    target_zoom,
+                    m,
+                );
+                if valid_origin.is_some() || clamped_px != origin_px {
+                    let eff_ppp = m.effective_dpi() * target_zoom;
+                    outer_pos_pt = Some(egui::pos2(
+                        clamped_px.0 as f32 / eff_ppp,
+                        clamped_px.1 as f32 / eff_ppp,
+                    ));
+                }
+            }
+        }
+        let mismatch = (loaded_zoom - target_zoom).abs() > 0.002;
+        let pending_dispatch = mismatch.then_some(PendingScaleResize {
+            target_zoom,
+            inner_size_pt: inner,
+            outer_pos_pt,
+        });
+        Self {
+            applied_zoom: target_zoom,
+            last_monitor_key: metrics.map(crate::glass_scene::MonitorMetrics::key),
+            pending_dispatch,
+            pending_resize_settle: None,
+            pending_unmaximize_resize: false,
+            suppress_record_frames: if mismatch { 3 } else { 0 },
+            preferred_inner_pt: Some(preferred),
+            clamped_inner_w,
+            clamped_inner_h,
+            last_stable_outer_px: valid_origin.or(initial_outer_px),
+            rollback_reset: false,
+            last_metrics: metrics,
+            #[cfg(test)]
+            test_monitor_metrics: None,
+            #[cfg(test)]
+            test_in_movesize: None,
+        }
+    }
+
+    /// Resets `egui`'s persisted zoom options back to defaults before exiting into a rolled-back
+    /// binary that has no Smart Scale UI, and prevents closing frames from re-applying zoom.
+    pub(in crate::ui) fn reset_for_rollback(&mut self, ctx: &egui::Context) {
+        self.rollback_reset = true;
+        self.applied_zoom = 1.0;
+        self.pending_dispatch = None;
+        self.pending_resize_settle = None;
+        self.pending_unmaximize_resize = false;
+        self.suppress_record_frames = self.suppress_record_frames.max(3);
+        ctx.options_mut(|o| {
+            o.zoom_factor = 1.0;
+            o.zoom_with_keyboard = true;
+        });
+    }
+
+    #[inline]
+    pub(in crate::ui) fn is_in_movesize(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.test_in_movesize
+                .unwrap_or_else(crate::glass_scene::is_menu_in_movesize)
+        }
+        #[cfg(not(test))]
+        {
+            crate::glass_scene::is_menu_in_movesize()
+        }
+    }
+
+    /// Preserves the user's unclamped preferred axis length when persisting `window.json` while
+    /// the live viewport is work-area-clamped by a large scale preset or tighter monitor.
+    #[inline]
+    pub(in crate::ui) fn effective_record_inner_size(&self, observed_inner: egui::Vec2) -> egui::Vec2 {
+        let Some(pref) = self.preferred_inner_pt else {
+            return observed_inner;
+        };
+        egui::vec2(
+            if self.clamped_inner_w.is_some() {
+                pref.x
+            } else {
+                observed_inner.x
+            },
+            if self.clamped_inner_h.is_some() {
+                pref.y
+            } else {
+                observed_inner.y
+            },
+        )
+    }
+
+    #[inline]
+    pub(in crate::ui) fn should_suppress_geometry_record(&self) -> bool {
+        self.pending_dispatch.is_some()
+            || self.pending_resize_settle.is_some()
+            || self.suppress_record_frames > 0
+    }
+
+    #[inline]
+    pub(in crate::ui) fn tick_suppress(&mut self) {
+        if self.pending_dispatch.is_none()
+            && self.pending_resize_settle.is_none()
+            && self.suppress_record_frames > 0
+        {
+            self.suppress_record_frames -= 1;
+        }
+    }
+
+    fn arm_resize_settle(&mut self, expected_inner_pt: egui::Vec2, now: f64) {
+        self.pending_resize_settle = Some(PendingResizeSettle {
+            expected_inner_pt,
+            dispatched_at: now,
+            frames_waited: 0,
+        });
+        self.suppress_record_frames = self.suppress_record_frames.max(2);
+    }
+
+    #[inline]
+    pub(in crate::ui) fn effective_zoom_or(&self, fallback: f32) -> f32 {
+        if self.applied_zoom.is_finite() && (0.5..=3.0).contains(&self.applied_zoom) {
+            self.applied_zoom
+        } else {
+            fallback
+        }
+    }
+
+    pub(in crate::ui) fn sync(&mut self, ctx: &egui::Context, scale: AppUiScale) {
+        if self.rollback_reset {
+            return;
+        }
+        if ctx.options(|o| o.zoom_with_keyboard) {
+            ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        }
+
+        let (now, minimized, maximized, pointer_any_down, cur_inner_pt, cur_outer_px) =
+            ctx.input(|i| {
+                let vp = i.viewport();
+                let ppp = i.pixels_per_point;
+                let inner = vp.inner_rect.map(|r| r.size());
+                let outer_px = vp
+                    .outer_rect
+                    .map(|r| ((r.min.x * ppp).round() as i32, (r.min.y * ppp).round() as i32));
+                (
+                    i.time,
+                    vp.minimized == Some(true),
+                    vp.maximized == Some(true),
+                    i.pointer.any_down(),
+                    inner,
+                    outer_px,
+                )
+            });
+
+        #[cfg(test)]
+        let metrics = self
+            .test_monitor_metrics
+            .or_else(crate::glass_scene::menu_monitor_metrics);
+        #[cfg(not(test))]
+        let metrics = crate::glass_scene::menu_monitor_metrics();
+        self.last_metrics = metrics;
+
+        let in_movesize = self.is_in_movesize();
+
+        // Wait for Win32's asynchronous `SWP_ASYNCWINDOWPOS` resize (`ViewportCommand::InnerSize`)
+        // to land (or time out after 120ms) before letting live `cur_inner_pt` touch `preferred_inner_pt`.
+        if let Some(mut settle) = self.pending_resize_settle {
+            const SETTLE_TOL_PT: f32 = 2.5;
+            const SETTLE_TIMEOUT_SECS: f64 = 0.12;
+            const SETTLE_MAX_STALE_TIME_FRAMES: u8 = 4;
+            let arrived = cur_inner_pt.is_some_and(|c| {
+                (c.x - settle.expected_inner_pt.x).abs() <= SETTLE_TOL_PT
+                    && (c.y - settle.expected_inner_pt.y).abs() <= SETTLE_TOL_PT
+            });
+            let timed_out = if now > settle.dispatched_at {
+                now - settle.dispatched_at >= SETTLE_TIMEOUT_SECS
+            } else {
+                settle.frames_waited >= SETTLE_MAX_STALE_TIME_FRAMES
+            };
+            if arrived || timed_out || minimized || maximized || in_movesize {
+                self.pending_resize_settle = None;
+                if timed_out {
+                    self.suppress_record_frames = 0;
+                } else if arrived {
+                    self.suppress_record_frames = self.suppress_record_frames.min(1);
+                }
+            } else {
+                settle.frames_waited = settle.frames_waited.saturating_add(1);
+                self.pending_resize_settle = Some(settle);
+            }
+        }
+
+        const MIN_SIZE_QUANT_SLACK: f32 = 1.0;
+        let clamp_stable_inner = |sz: egui::Vec2| -> Option<egui::Vec2> {
+            (sz.x.is_finite()
+                && sz.y.is_finite()
+                && sz.x >= crate::glass_scene::MIN_WINDOW_INNER_W - MIN_SIZE_QUANT_SLACK
+                && sz.y >= crate::glass_scene::MIN_WINDOW_INNER_H - MIN_SIZE_QUANT_SLACK)
+                .then(|| {
+                    egui::vec2(
+                        sz.x.max(crate::glass_scene::MIN_WINDOW_INNER_W),
+                        sz.y.max(crate::glass_scene::MIN_WINDOW_INNER_H),
+                    )
+                })
+        };
+
+        let live_zoom = ctx.zoom_factor();
+        let target_zoom = crate::glass_scene::resolve_ui_zoom(scale, metrics);
+        let mon_key = metrics.map(crate::glass_scene::MonitorMetrics::key);
+        let monitor_changed = match (self.last_monitor_key, mon_key) {
+            (Some(old), Some(new)) => old != new,
+            _ => false,
+        };
+        let zoom_changed = (target_zoom - self.applied_zoom).abs() > 0.002
+            || (self.pending_dispatch.is_none() && (live_zoom - target_zoom).abs() > 0.002);
+
+        if !self.should_suppress_geometry_record() && !minimized && !maximized && !in_movesize {
+            if !zoom_changed && !monitor_changed && !self.pending_unmaximize_resize {
+                if let Some(sz) = cur_inner_pt.and_then(clamp_stable_inner) {
+                    let next_pref = match self.preferred_inner_pt {
+                        Some(prev) => egui::vec2(
+                            reconcile_preferred_axis(sz.x, prev.x, &mut self.clamped_inner_w),
+                            reconcile_preferred_axis(sz.y, prev.y, &mut self.clamped_inner_h),
+                        ),
+                        None => sz,
+                    };
+                    self.preferred_inner_pt = Some(next_pref);
+                }
+            }
+            if let Some(px) = cur_outer_px {
+                self.last_stable_outer_px = Some(px);
+            }
+        }
+
+        // Phase 2: once egui has committed `target_zoom`, emit `MinInnerSize`, clamped
+        // `OuterPosition` (before expanding so we never spill onto an adjacent monitor/taskbar),
+        // and proportional `InnerSize` using the NEW `pixels_per_point = target_zoom * native_dpi`.
+        if let Some(req) = self.pending_dispatch {
+            if !minimized && (live_zoom - req.target_zoom).abs() < 0.002 {
+                self.pending_dispatch = None;
+                let superseded = !in_movesize
+                    && !pointer_any_down
+                    && (target_zoom - req.target_zoom).abs() > 0.002;
+                if !superseded {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                        crate::glass_scene::MIN_WINDOW_INNER_W,
+                        crate::glass_scene::MIN_WINDOW_INNER_H,
+                    )));
+                    if !maximized {
+                        self.pending_unmaximize_resize = false;
+                        if let Some(pos_pt) = req.outer_pos_pt {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos_pt));
+                        }
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(req.inner_size_pt));
+                        self.arm_resize_settle(req.inner_size_pt, now);
+                    } else {
+                        self.pending_unmaximize_resize = true;
+                        self.pending_resize_settle = None;
+                        self.suppress_record_frames = 0;
+                    }
+                }
+            }
+        }
+
+        // Phase 1: detect config scale change, active monitor change, or deferred unmaximize resize
+        // (deferring while user holds a pointer button or drags so widgets/window never jump mid-gesture).
+        if !minimized && !in_movesize && !pointer_any_down {
+            let dpi_changed = match (self.last_monitor_key, mon_key) {
+                (Some((_, _, _, _, old_dpi)), Some((_, _, _, _, new_dpi))) => old_dpi != new_dpi,
+                _ => false,
+            };
+            self.last_monitor_key = mon_key;
+
+            let clamped_outer_pos =
+                |inner_pt: egui::Vec2, zoom: f32, m: crate::glass_scene::MonitorMetrics| {
+                    let origin_px = crate::glass_scene::menu_outer_origin_px()
+                        .or(self.last_stable_outer_px)
+                        .or(cur_outer_px)?;
+                    let clamped_px = crate::glass_scene::clamp_outer_origin_for_inner_points(
+                        origin_px, inner_pt, zoom, m,
+                    );
+                    if clamped_px != origin_px {
+                        let eff_ppp = m.effective_dpi() * zoom;
+                        Some(egui::pos2(
+                            clamped_px.0 as f32 / eff_ppp,
+                            clamped_px.1 as f32 / eff_ppp,
+                        ))
+                    } else {
+                        None
+                    }
+                };
+
+            if zoom_changed {
+                let preferred = self
+                    .preferred_inner_pt
+                    .or_else(|| cur_inner_pt.and_then(clamp_stable_inner))
+                    .unwrap_or(egui::vec2(
+                        crate::glass_scene::DEFAULT_WINDOW_INNER_W,
+                        crate::glass_scene::DEFAULT_WINDOW_INNER_H,
+                    ));
+                self.preferred_inner_pt = Some(preferred);
+                let (fit_inner, next_cw, next_ch) =
+                    fit_inner_for_monitor(preferred, target_zoom, metrics);
+                self.clamped_inner_w = next_cw;
+                self.clamped_inner_h = next_ch;
+                let outer_pos_pt =
+                    metrics.and_then(|m| clamped_outer_pos(fit_inner, target_zoom, m));
+                self.applied_zoom = target_zoom;
+                self.pending_unmaximize_resize = false;
+                self.pending_resize_settle = None;
+                self.pending_dispatch = Some(PendingScaleResize {
+                    target_zoom,
+                    inner_size_pt: fit_inner,
+                    outer_pos_pt,
+                });
+                self.suppress_record_frames = self.suppress_record_frames.max(3);
+                if (live_zoom - target_zoom).abs() > 0.002 {
+                    ctx.set_zoom_factor(target_zoom);
+                } else {
+                    ctx.request_repaint();
+                }
+            } else if monitor_changed {
+                if dpi_changed {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                        crate::glass_scene::MIN_WINDOW_INNER_W,
+                        crate::glass_scene::MIN_WINDOW_INNER_H,
+                    )));
+                }
+                if let Some(m) = metrics {
+                    let preferred = self
+                        .preferred_inner_pt
+                        .or_else(|| cur_inner_pt.and_then(clamp_stable_inner))
+                        .unwrap_or(egui::vec2(
+                            crate::glass_scene::DEFAULT_WINDOW_INNER_W,
+                            crate::glass_scene::DEFAULT_WINDOW_INNER_H,
+                        ));
+                    self.preferred_inner_pt = Some(preferred);
+                    let was_clamped =
+                        self.clamped_inner_w.is_some() || self.clamped_inner_h.is_some();
+                    let (fit_inner, next_cw, next_ch) =
+                        fit_inner_for_monitor(preferred, target_zoom, Some(m));
+                    let now_clamped = next_cw.is_some() || next_ch.is_some();
+                    self.clamped_inner_w = next_cw;
+                    self.clamped_inner_h = next_ch;
+                    let cur_differs = cur_inner_pt.is_some_and(|c| {
+                        (c.x - fit_inner.x).abs() > 2.0 || (c.y - fit_inner.y).abs() > 2.0
+                    });
+                    if maximized {
+                        if was_clamped || now_clamped {
+                            self.pending_unmaximize_resize = true;
+                        }
+                    } else {
+                        let had_pending_unmax = std::mem::take(&mut self.pending_unmaximize_resize);
+                        if (was_clamped || now_clamped || had_pending_unmax) && cur_differs {
+                            if let Some(pos_pt) = clamped_outer_pos(fit_inner, target_zoom, m) {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos_pt));
+                            }
+                            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(fit_inner));
+                            self.arm_resize_settle(fit_inner, now);
+                        }
+                    }
+                }
+            } else if !maximized && self.pending_unmaximize_resize && self.pending_dispatch.is_none()
+            {
+                self.pending_unmaximize_resize = false;
+                if let Some(preferred) = self.preferred_inner_pt {
+                    let (fit_inner, next_cw, next_ch) =
+                        fit_inner_for_monitor(preferred, target_zoom, metrics);
+                    self.clamped_inner_w = next_cw;
+                    self.clamped_inner_h = next_ch;
+                    let cur_differs = cur_inner_pt.is_none_or(|c| {
+                        (c.x - fit_inner.x).abs() > 2.0 || (c.y - fit_inner.y).abs() > 2.0
+                    });
+                    if cur_differs {
+                        if let Some(pos_pt) =
+                            metrics.and_then(|m| clamped_outer_pos(fit_inner, target_zoom, m))
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos_pt));
+                        }
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(fit_inner));
+                        self.arm_resize_settle(fit_inner, now);
+                    }
+                }
+            }
+        } else if !minimized && !maximized && !in_movesize && self.pending_unmaximize_resize {
+            // Pointer held on the exact frame the window unmaximizes: prevent recording the stale
+            // restored frame before the deferred unmaximize resize can dispatch on pointer release.
+            self.suppress_record_frames = self.suppress_record_frames.max(1);
+        }
+    }
+}
+
+pub(in crate::ui) fn viewport_geometry_for_record(
+    ctx: &egui::Context,
+    ui_scale: Option<&UiScaleController>,
+) -> Option<(egui::Rect, egui::Rect, bool, f32)> {
+    const MIN_SIZE_QUANT_SLACK: f32 = 1.0;
     // Read `i.pixels_per_point` directly from `InputState` — calling `ctx.pixels_per_point()`
     // inside `ctx.input(...)` re-enters `egui::Context`'s non-reentrant write lock and deadlocks
     // the UI thread on frame 0 before `eframe` ever shows the window!
-    if let Some((inner, outer, maximized, dpi_scale)) = ctx.input(|i| {
+    let (inner, outer, maximized, dpi_scale) = ctx.input(|i| {
         let vp = i.viewport();
         Some((
             vp.inner_rect?,
@@ -12,7 +533,31 @@ pub(in crate::ui) fn record_viewport_geometry(ctx: &egui::Context) {
             vp.maximized == Some(true),
             i.pixels_per_point,
         ))
-    }) {
+    })?;
+    let valid_inner = inner.width().is_finite()
+        && inner.height().is_finite()
+        && inner.width() >= crate::glass_scene::MIN_WINDOW_INNER_W - MIN_SIZE_QUANT_SLACK
+        && inner.height() >= crate::glass_scene::MIN_WINDOW_INNER_H - MIN_SIZE_QUANT_SLACK;
+    let effective_inner = match (ui_scale, !maximized && valid_inner) {
+        (Some(scale), true) => {
+            egui::Rect::from_min_size(inner.min, scale.effective_record_inner_size(inner.size()))
+        }
+        _ => inner,
+    };
+    Some((effective_inner, outer, maximized, dpi_scale))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::ui) fn record_viewport_geometry(ctx: &egui::Context) {
+    record_viewport_geometry_with_scale(ctx, None);
+}
+
+pub(in crate::ui) fn record_viewport_geometry_with_scale(
+    ctx: &egui::Context,
+    ui_scale: Option<&UiScaleController>,
+) {
+    if let Some((inner, outer, maximized, dpi_scale)) = viewport_geometry_for_record(ctx, ui_scale)
+    {
         crate::glass_scene::record_normal_window_geometry(inner, outer, maximized, dpi_scale);
     }
 }
@@ -126,6 +671,9 @@ impl eframe::App for DbdSuiteApp {
             }
             Ok(())
         }) {
+            if self.updater.is_rollback() {
+                self.ui_scale.reset_for_rollback(ctx);
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
@@ -138,7 +686,7 @@ impl eframe::App for DbdSuiteApp {
         // smooth live ticks only while active timers, downloads, Auto Bloodweb, or debounced saves run!
         let bw_on = self.bw_ctrl.lock().map(|c| c.is_running()).unwrap_or(false);
         let dl_update = matches!(self.updater.status, crate::updater::Status::Downloading(..));
-        let (fast_ui, dbd_fg_now, theme, lang, show_rec, has_save_err) = {
+        let (fast_ui, dbd_fg_now, theme, lang, app_ui_scale, show_rec, has_save_err) = {
             let s = self.shared.read_or_recover();
             let live_1v1 = s.cfg.timer.enabled && s.timer.state == OneVOneState::Running && self.tab == Tab::Timer1v1;
             let live_pablo = s.cfg.chase_timer.enabled && s.chase_timer.running && self.tab == Tab::Pablo;
@@ -156,10 +704,19 @@ impl eframe::App for DbdSuiteApp {
                 s.dbd_foreground,
                 s.cfg.ui_theme,
                 s.cfg.ui_lang,
+                s.cfg.app_ui_scale,
                 s.cfg.show_recommendations,
                 s.config_save_error.is_some(),
             )
         };
+        let restarting = matches!(self.updater.status, crate::updater::Status::Restarting);
+        if restarting {
+            if self.updater.is_rollback() {
+                self.ui_scale.reset_for_rollback(ctx);
+            }
+        } else {
+            self.ui_scale.sync(ctx, app_ui_scale);
+        }
         if configured_theme(ctx) != Some(theme) {
             configure_theme(ctx, theme);
             crate::glass_scene::caption(theme);
@@ -230,7 +787,15 @@ impl eframe::App for DbdSuiteApp {
             }
             return;
         }
-        record_viewport_geometry(ctx);
+        if restarting {
+            // Preserve previously recorded normal bounds during update/rollback shutdown
+            // (especially after rollback resets zoom_factor to 1.0 on the existing physical window).
+        } else if self.ui_scale.should_suppress_geometry_record() {
+            self.ui_scale.tick_suppress();
+            ctx.request_repaint_after(Duration::from_millis(32));
+        } else if !self.ui_scale.is_in_movesize() {
+            record_viewport_geometry_with_scale(ctx, Some(&self.ui_scale));
+        }
 
         // Unified Top Command Bar (Brand + 1-click Mode Profiles + Quick Utility Pills)
         let mut topbar_changed = false;

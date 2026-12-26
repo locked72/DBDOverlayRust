@@ -5,8 +5,8 @@ pub use streak::{StreakRole, StoredStreak};
 mod tests;
 
 pub use profiles::{
-    GameViewportMode, HexFontStyle, ModeProfileId, ModeProfileSnapshot, StreakPortraitSet, UiLang,
-    UiTheme,
+    AppUiScale, GameViewportMode, HexFontStyle, ModeProfileId, ModeProfileSnapshot,
+    StreakPortraitSet, UiLang, UiTheme,
 };
 
 use serde::{Deserialize, Serialize};
@@ -60,6 +60,7 @@ pub struct Config {
     pub use_square_font: bool,
     pub ui_theme: UiTheme,
     pub ui_lang: UiLang,
+    pub app_ui_scale: AppUiScale,
     pub show_recommendations: bool,
     pub optical_streak: bool,
     pub optical_blur_pct: i32,         // 0..100 (default 78)
@@ -209,6 +210,7 @@ impl Default for Config {
             use_square_font: false,
             ui_theme: UiTheme::Graphite,
             ui_lang: UiLang::Ru,
+            app_ui_scale: AppUiScale::Auto,
             show_recommendations: true,
             optical_streak: false,
             optical_blur_pct: 78,
