@@ -7,7 +7,8 @@ use tiny_skia::{
 use crate::config::Config;
 use crate::onevone::accent;
 use crate::overlay::{
-    draw_text, fill_round_rect, fonts, measure_text, streak_glass_plate, stroke_round_rect, TextAlign,
+    draw_text, draw_text_outlined, fill_round_rect, fill_soft_scrim_pill, fonts, measure_text,
+    streak_glass_plate, stroke_round_rect, TextAlign,
 };
 
 pub const POPULAR_CHARACTERS: &[&str] = &[
@@ -401,7 +402,9 @@ mod streak_tests {
     }
 }
 
+mod ot_streak;
 mod solo_q;
+pub use ot_streak::OT_STREAK_THEMES;
 
 /// Renders the selected Winstreak widget and positions it on the game display.
 pub fn render_streak_overlay(
@@ -422,13 +425,16 @@ pub fn render_streak_layer(
     let fb = fonts();
     let wr_pct = cfg.session_win_rate();
     let acc = accent(cfg.accent_index);
-    let digit_font = if cfg.use_square_font || cfg.streak_theme == 2 {
+    let glass = cfg.ui_theme.is_glass();
+    let quiet = cfg.ui_theme.is_quiet();
+    let digit_font = if quiet {
+        if cfg.use_square_font { &fb.square } else { &fb.ui_bold }
+    } else if cfg.use_square_font || cfg.streak_theme == 2 {
         &fb.square
     } else {
         &fb.ui_bold
     };
-    let glass = cfg.ui_theme.is_glass();
-    let solo = cfg.streak_theme == 3;
+    let solo = cfg.streak_theme == 3 && !quiet;
     let classic_glass = glass && cfg.streak_theme == 2;
     let portrait = portrait.filter(|portrait| portrait.silhouette.is_some());
     let (gx, gy, sw, sh) = crate::capture::game_bounds(game);
@@ -436,6 +442,31 @@ pub fn render_streak_layer(
     let custom_xy = !(cfg.streak.x == -1 && cfg.streak.y == -1);
     let fit_w = if !cfg.streak_anchor_right && cfg.streak.x != -1 { vw } else { sw }.max(1);
     let fit_h = if cfg.streak.y != -1 { vh } else { sh }.max(1);
+
+    if cfg.ui_theme.is_overlay_tools() {
+        return ot_streak::render_overlay_tools_streak(
+            cfg,
+            portrait,
+            scale,
+            (gx, gy, sw, sh),
+            (vx, vy, vw, vh),
+            (fit_w, fit_h),
+            custom_xy,
+        );
+    }
+    if quiet {
+        return render_quiet_streak_overlay(
+            cfg,
+            portrait,
+            digit_font,
+            wr_pct,
+            scale,
+            (gx, gy, sw, sh),
+            (vx, vy, vw, vh),
+            (fit_w, fit_h),
+            custom_xy,
+        );
+    }
     let column = if classic_glass { classic_glass_column(digit_font) } else { 0.0 };
     let (base_w, base_h) = if solo {
         let (width, height) = solo_q::size(portrait.is_some());
@@ -589,6 +620,146 @@ pub fn render_streak_layer(
         cfg.streak.y.clamp(gy, (gy + sh - h as i32).max(gy))
     } else {
         gy + if classic_glass || solo { (sh - h as i32).clamp(0, 16) } else { 16 }
+    };
+    (pm, ox, oy)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_quiet_streak_overlay(
+    cfg: &Config,
+    portrait: Option<&StreakPortrait>,
+    digit_font: &ab_glyph::FontArc,
+    wr_pct: u8,
+    mut scale: f32,
+    (gx, gy, sw, sh): (i32, i32, i32, i32),
+    (vx, vy, vw, vh): (i32, i32, i32, i32),
+    (fit_w, fit_h): (i32, i32),
+    custom_xy: bool,
+) -> (Pixmap, i32, i32) {
+    let fb = fonts();
+    let out_col = [8, 8, 10, 238];
+
+    if cfg.streak_compact {
+        // Ultra-compact 1-line frameless pill: `42 · PB 57 · 92%`
+        let cur_txt = cfg.streak_current.to_string();
+        let mid_txt = format!(" · PB {} · ", cfg.streak_best);
+        let rate_txt = format!("{wr_pct}%");
+        let cur_w = measure_text(digit_font, &cur_txt, 20.0);
+        let mid_w = measure_text(&fb.ui_regular, &mid_txt, 12.5);
+        let rate_w = measure_text(&fb.ui_bold, &rate_txt, 13.0);
+        let content_w = cur_w + mid_w + rate_w;
+        let pad_x = 18.0_f32;
+        let base_w = (content_w + pad_x * 2.0).ceil().max(112.0);
+        let base_h = 38.0_f32;
+        scale = scale.min(fit_w as f32 / base_w).min(fit_h as f32 / base_h);
+        let w = ((base_w * scale).ceil() as u32).max(16).min(fit_w as u32);
+        let h = ((base_h * scale).ceil() as u32).max(16).min(fit_h as u32);
+        let mut pm = Pixmap::new(w, h).unwrap();
+        let s = |v: f32| v * scale;
+
+        fill_soft_scrim_pill(&mut pm, s(2.0), s(2.0), s(base_w - 4.0), s(base_h - 4.0), s(14.0), 156);
+        let mut cx = s((base_w - content_w) * 0.5);
+        draw_text_outlined(&mut pm, digit_font, &cur_txt, cx, s(8.0), s(cur_w + 4.0), s(20.0), [237, 239, 242, 255], out_col, TextAlign::Left);
+        cx += s(cur_w);
+        draw_text_outlined(&mut pm, &fb.ui_regular, &mid_txt, cx, s(13.0), s(mid_w + 4.0), s(12.5), [194, 199, 208, 245], out_col, TextAlign::Left);
+        cx += s(mid_w);
+        draw_text_outlined(&mut pm, &fb.ui_bold, &rate_txt, cx, s(12.5), s(rate_w + 6.0), s(13.0), [78, 196, 139, 255], out_col, TextAlign::Left);
+
+        if cfg.edit_mode {
+            stroke_round_rect(&mut pm, s(1.0), s(1.0), s(base_w - 2.0), s(base_h - 2.0), s(10.0), s(1.8), [224, 172, 82, 235]);
+        }
+        let ox = if cfg.streak_anchor_right {
+            gx + (sw - w as i32 - cfg.streak_right_margin).max(0)
+        } else if custom_xy && cfg.streak.x != -1 {
+            cfg.streak.x.clamp(vx, (vx + vw - w as i32).max(vx))
+        } else {
+            gx + (sw - w as i32 - 16).max(0)
+        };
+        let oy = if !cfg.streak_anchor_right && custom_xy && cfg.streak.y != -1 {
+            cfg.streak.y.clamp(vy, (vy + vh - h as i32).max(vy))
+        } else if cfg.streak_anchor_right && custom_xy && cfg.streak.y != -1 {
+            cfg.streak.y.clamp(gy, (gy + sh - h as i32).max(gy))
+        } else {
+            gy + (sh - h as i32).clamp(0, 16)
+        };
+        return (pm, ox, oy);
+    }
+
+    // Frameless Portrait + Tabular Metrics layout (clean monochrome + calm jade session %)
+    let show_wr = cfg.streak_world_record > 0;
+    let col_count = if show_wr { 4usize } else { 3usize };
+    let col_w = if show_wr { 56.0_f32 } else { 62.0_f32 };
+    let col_gap = 8.0_f32;
+    let metrics_w = col_count as f32 * col_w + (col_count as f32 - 1.0) * col_gap;
+    let pad_x = 16.0_f32;
+    let portrait_w = if portrait.is_some() { 70.0_f32 } else { 0.0_f32 };
+    let portrait_gap = if portrait.is_some() { 10.0_f32 } else { 0.0_f32 };
+    let base_w = (pad_x * 2.0 + portrait_w + portrait_gap + metrics_w).ceil();
+    let base_h = 94.0_f32;
+    scale = scale.min(fit_w as f32 / base_w).min(fit_h as f32 / base_h);
+    let w = ((base_w * scale).ceil() as u32).max(16).min(fit_w as u32);
+    let h = ((base_h * scale).ceil() as u32).max(16).min(fit_h as u32);
+    let mut pm = Pixmap::new(w, h).unwrap();
+    let s = |v: f32| v * scale;
+
+    fill_soft_scrim_pill(&mut pm, s(2.0), s(2.0), s(base_w - 4.0), s(base_h - 4.0), s(22.0), 144);
+
+    if let Some(portrait) = portrait {
+        if let Some(region) = Rect::from_xywh(s(pad_x - 2.0), s(10.0), s(portrait_w), s(base_h - 18.0)) {
+            portrait.draw(&mut pm, region, s(4.0));
+        }
+    }
+
+    let rx = pad_x + portrait_w + portrait_gap;
+    let char_display = crate::i18n::format_character_name(&cfg.streak_character, cfg.ui_lang);
+    draw_text_outlined(&mut pm, &fb.ui_bold, &cfg.streak_title, s(rx), s(10.0), s(metrics_w), s(13.0), [237, 239, 242, 255], out_col, TextAlign::Left);
+    draw_text_outlined(&mut pm, &fb.ui_regular, char_display, s(rx), s(26.5), s(metrics_w), s(11.2), [190, 196, 206, 242], out_col, TextAlign::Left);
+
+    let fit_val = |font: &ab_glyph::FontArc, val: &str, max_px: f32| -> f32 {
+        let adv = measure_text(font, val, max_px);
+        let budget = (col_w - 2.0).max(18.0);
+        if adv > budget && adv > 0.0 {
+            (max_px * budget / adv).max(10.5)
+        } else {
+            max_px
+        }
+    };
+
+    let lang = cfg.ui_lang;
+    let mut entries: Vec<(&str, String, [u8; 4], f32, bool)> = Vec::with_capacity(4);
+    entries.push((lang.t("Серия", "Streak"), cfg.streak_current.to_string(), [237, 239, 242, 255], 22.0, true));
+    entries.push((lang.t("Рекорд", "Best"), cfg.streak_best.to_string(), [216, 220, 226, 255], 19.0, true));
+    if show_wr {
+        entries.push((lang.t("Мир", "WR"), cfg.streak_world_record.to_string(), [188, 194, 204, 245], 17.5, true));
+    }
+    entries.push((lang.t("Сессия", "Session"), format!("{wr_pct}%"), [78, 196, 139, 255], 17.5, false));
+
+    for (i, (label, val, col, base_px, use_digit_font)) in entries.into_iter().enumerate() {
+        let cx = rx + i as f32 * (col_w + col_gap);
+        draw_text_outlined(&mut pm, &fb.ui_regular, label, s(cx), s(45.0), s(col_w), s(10.6), [176, 182, 192, 240], out_col, TextAlign::Left);
+        let f = if use_digit_font { digit_font } else { &fb.ui_bold };
+        let px = fit_val(f, &val, base_px);
+        let y_off = 58.0 + (22.0 - px) * 0.55;
+        draw_text_outlined(&mut pm, f, &val, s(cx), s(y_off), s(col_w + 4.0), s(px), col, out_col, TextAlign::Left);
+    }
+
+    if cfg.edit_mode {
+        stroke_round_rect(&mut pm, s(1.0), s(1.0), s(base_w - 2.0), s(base_h - 2.0), s(10.0), s(1.8), [224, 172, 82, 235]);
+    }
+
+    let ox = if cfg.streak_anchor_right {
+        gx + (sw - w as i32 - cfg.streak_right_margin).max(0)
+    } else if custom_xy && cfg.streak.x != -1 {
+        cfg.streak.x.clamp(vx, (vx + vw - w as i32).max(vx))
+    } else {
+        gx + (sw - w as i32 - 16).max(0)
+    };
+    let oy = if !cfg.streak_anchor_right && custom_xy && cfg.streak.y != -1 {
+        cfg.streak.y.clamp(vy, (vy + vh - h as i32).max(vy))
+    } else if cfg.streak_anchor_right && custom_xy && cfg.streak.y != -1 {
+        cfg.streak.y.clamp(gy, (gy + sh - h as i32).max(gy))
+    } else {
+        gy + (sh - h as i32).clamp(0, 16)
     };
     (pm, ox, oy)
 }
@@ -848,6 +1019,131 @@ pub fn render_crosshair_in_bounds(cfg: &Config, bounds: (i32, i32, i32, i32)) ->
 #[cfg(test)]
 pub fn render_crosshair_overlay(cfg: &Config, game: Option<crate::capture::WindowRect>) -> (Pixmap, i32, i32) {
     render_crosshair_in_bounds(cfg, crate::capture::game_bounds(game))
+}
+
+/// Encodes all crosshair appearance settings into a compact shareable code (chat/clipboard safe).
+pub fn encode_crosshair_preset(cfg: &Config) -> String {
+    let [r, g, b, a] = cfg.cross_color;
+    format!(
+        "DBDCH1-S{}-SZ{}-T{}-G{}-D{}-O{}-OP{}-H{}-C{:02X}{:02X}{:02X}{:02X}",
+        cfg.cross_style.clamp(0, 5),
+        cfg.cross_size.clamp(3, 60),
+        cfg.cross_thickness.clamp(1, 8),
+        cfg.cross_gap.clamp(0, 16),
+        u8::from(cfg.cross_center_dot),
+        u8::from(cfg.cross_outline),
+        cfg.crosshair.opacity.clamp(25, 100),
+        u8::from(cfg.cross_hold_mode),
+        r,
+        g,
+        b,
+        a,
+    )
+}
+
+/// Decodes and validates a shareable crosshair preset code (`DBDCH1-...`), updating `cfg` atomically.
+pub fn decode_crosshair_preset(raw: &str, cfg: &mut Config) -> Result<(), String> {
+    let code = raw.trim().to_ascii_uppercase();
+    let mut parts = code.split('-');
+    if parts.next() != Some("DBDCH1") {
+        return Err("Unsupported crosshair code prefix (expected DBDCH1-...)".into());
+    }
+    let mut style: Option<i32> = None;
+    let mut size: Option<i32> = None;
+    let mut thick: Option<i32> = None;
+    let mut gap: Option<i32> = None;
+    let mut dot: Option<bool> = None;
+    let mut outline: Option<bool> = None;
+    let mut opacity: Option<i32> = None;
+    let mut hold: Option<bool> = None;
+    let mut color: Option<[u8; 4]> = None;
+
+    for tok in parts {
+        if let Some(v) = tok.strip_prefix("SZ") {
+            let n: i32 = v.parse().map_err(|_| "Invalid size value")?;
+            if !(3..=60).contains(&n) {
+                return Err("Crosshair size out of range (3..60)".into());
+            }
+            size = Some(n);
+        } else if let Some(v) = tok.strip_prefix("OP") {
+            let n: i32 = v.parse().map_err(|_| "Invalid opacity value")?;
+            if !(25..=100).contains(&n) {
+                return Err("Crosshair opacity out of range (25..100)".into());
+            }
+            opacity = Some(n);
+        } else if let Some(v) = tok.strip_prefix('S') {
+            let n: i32 = v.parse().map_err(|_| "Invalid style value")?;
+            if !(0..=5).contains(&n) {
+                return Err("Crosshair style out of range (0..5)".into());
+            }
+            style = Some(n);
+        } else if let Some(v) = tok.strip_prefix('T') {
+            let n: i32 = v.parse().map_err(|_| "Invalid thickness value")?;
+            if !(1..=8).contains(&n) {
+                return Err("Crosshair thickness out of range (1..8)".into());
+            }
+            thick = Some(n);
+        } else if let Some(v) = tok.strip_prefix('G') {
+            let n: i32 = v.parse().map_err(|_| "Invalid gap value")?;
+            if !(0..=16).contains(&n) {
+                return Err("Crosshair gap out of range (0..16)".into());
+            }
+            gap = Some(n);
+        } else if let Some(v) = tok.strip_prefix('D') {
+            dot = Some(match v {
+                "0" => false,
+                "1" => true,
+                _ => return Err("Invalid center dot flag".into()),
+            });
+        } else if let Some(v) = tok.strip_prefix('O') {
+            outline = Some(match v {
+                "0" => false,
+                "1" => true,
+                _ => return Err("Invalid outline flag".into()),
+            });
+        } else if let Some(v) = tok.strip_prefix('H') {
+            hold = Some(match v {
+                "0" => false,
+                "1" => true,
+                _ => return Err("Invalid hold mode flag".into()),
+            });
+        } else if let Some(v) = tok.strip_prefix('C') {
+            if v.len() != 8 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("Invalid RGBA hex color".into());
+            }
+            let r = u8::from_str_radix(&v[0..2], 16).map_err(|_| "Invalid hex R")?;
+            let g = u8::from_str_radix(&v[2..4], 16).map_err(|_| "Invalid hex G")?;
+            let b = u8::from_str_radix(&v[4..6], 16).map_err(|_| "Invalid hex B")?;
+            let a = u8::from_str_radix(&v[6..8], 16).map_err(|_| "Invalid hex A")?;
+            color = Some([r, g, b, a]);
+        } else {
+            return Err(format!("Unknown preset token: {tok}"));
+        }
+    }
+
+    let style = style.ok_or("Missing style token")?;
+    let size = size.ok_or("Missing size token")?;
+    let thick = thick.ok_or("Missing thickness token")?;
+    let gap = gap.ok_or("Missing gap token")?;
+    let dot = dot.ok_or("Missing dot token")?;
+    let outline = outline.ok_or("Missing outline token")?;
+    let color = color.ok_or("Missing color token")?;
+
+    cfg.cross_style = style;
+    cfg.cross_size = size;
+    cfg.cross_thickness = thick;
+    cfg.cross_gap = gap;
+    cfg.cross_center_dot = dot;
+    cfg.cross_outline = outline;
+    cfg.cross_color = color;
+    if let Some(op) = opacity {
+        cfg.crosshair.opacity = op;
+    }
+    if let Some(h) = hold {
+        cfg.cross_hold_mode = h;
+    }
+    cfg.fix();
+    Ok(())
 }
 
 #[cfg(test)]

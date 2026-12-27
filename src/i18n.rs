@@ -41,6 +41,7 @@ pub fn hotkey_title(id: &str, lang: UiLang) -> &'static str {
         "s_win" => "Winstreak: Win (+1)",
         "s_loss" => "Winstreak: Loss (Reset)",
         "s_undo" => "Winstreak: Undo (-1)",
+        "s_screenshot" => "Winstreak: Capture Scoreboard Screenshot",
         "c_toggle" => "Crosshair: Show / Hide",
         _ => "",
     }
@@ -51,20 +52,34 @@ pub fn accent_name(idx: usize, lang: UiLang) -> &'static str {
         return crate::onevone::accent(idx).name;
     }
     const EN_NAMES: &[&str] = &[
-        "Indigo (Default)",
-        "Blue (Classic)",
-        "Crimson",
-        "Rose",
-        "Amber",
-        "Gold",
-        "Emerald",
-        "Teal",
-        "Sky",
-        "Violet",
-        "Fuchsia",
-        "Coral",
-        "Slate",
-        "Silver",
+        "Royal Blue (Default)",
+        "Bubblegum Pink",
+        "Coral Red",
+        "Tangerine Orange",
+        "Warm Gold",
+        "Sunburst Yellow",
+        "Emerald Green",
+        "Lime Mint",
+        "Cobalt Blue",
+        "Sky Azure",
+        "Cyan Ice",
+        "Royal Purple",
+        "Lavender Lilac",
+        "Bronze Amber",
+        "Slate Steel",
+        "Silver Chrome",
+        "Peach Salmon",
+        "Aqua Teal",
+        "Periwinkle Indigo",
+        "Neon Magenta",
+        "Seafoam Mint",
+        "Apricot Sunset",
+        "Pride Rainbow",
+        "Dusty Rose",
+        "Warm Cocoa",
+        "Sage Forest",
+        "Nordic Steel",
+        "Dusk Violet",
     ];
     EN_NAMES[idx.min(EN_NAMES.len() - 1)]
 }
@@ -318,6 +333,12 @@ pub fn localize_status(msg: &str, lang: UiLang) -> String {
         "Создание ярлыка отключено в изолированном тестовом режиме." => {
             return "Shortcut creation is disabled in isolated test mode.".into();
         }
+        "Не удалось захватить кадр для скриншота" => {
+            return "Failed to capture frame for screenshot".into();
+        }
+        "Переменная LOCALAPPDATA не определена" => {
+            return "LOCALAPPDATA environment variable is not set".into();
+        }
         _ => {}
     }
 
@@ -444,6 +465,11 @@ pub fn localize_status(msg: &str, lang: UiLang) -> String {
         ("Узлов ", "Nodes "),
         ("Доступно ", "Available "),
         ("Опознано ", "Matched "),
+        ("Скриншот сохранён: ", "Screenshot saved: "),
+        ("Не удалось создать папку скриншотов: ", "Failed to create screenshots folder: "),
+        ("Ошибка сохранения PNG: ", "Failed to save PNG: "),
+        ("Папка не найдена: ", "Folder not found: "),
+        ("Не удалось открыть Проводник: ", "Failed to open Explorer: "),
     ];
 
     let mut out = msg.to_string();

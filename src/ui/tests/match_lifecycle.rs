@@ -348,6 +348,7 @@ fn pablo_tab_displays_chase_breakdown_for_first_hit_and_down() {
         confirm_profile_reset: None,
         tutorial: TutorialState::inactive(),
         ui_scale: crate::ui::app_shell::UiScaleController::default(),
+        topbar_tools: TopbarToolsState::default(),
     };
     let mut frame = eframe::Frame::_new_kittest();
 

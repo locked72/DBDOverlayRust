@@ -456,3 +456,128 @@ fn app_ui_scale_defaults_to_auto_persists_all_presets_and_survives_unknown_or_co
     assert_eq!(corrupt.ui_lang, UiLang::En);
     assert_eq!(corrupt.hud_scale_pct, 91);
 }
+
+#[test]
+fn overlay_position_slots_detect_reset_individually_and_sync_active_profile() {
+    let mut cfg = Config::default();
+    assert_eq!(cfg.custom_overlay_position_count(), 0);
+    for slot in OverlayPosSlot::ALL {
+        assert!(!cfg.is_overlay_position_custom(slot), "{slot:?} should start default");
+        assert!(!slot.label(UiLang::Ru).is_empty());
+        assert!(!slot.label(UiLang::En).is_empty());
+        assert!(!cfg.reset_overlay_position(slot), "resetting default {slot:?} should be no-op");
+    }
+
+    cfg.switch_mode_profile(ModeProfileId::PublicSurvivor);
+    cfg.map.x = 420;
+    cfg.map.y = 180;
+    cfg.map_corner_preset = 0;
+    cfg.ds.x = 640;
+    cfg.ds.y = 320;
+    cfg.ds_position_mode = 2;
+    cfg.streak.x = 900;
+    cfg.streak.y = 120;
+    cfg.streak_anchor_right = false;
+    cfg.hex_x = 1200;
+    cfg.hex_y = 260;
+    cfg.timer.x = 500;
+    cfg.timer.y = 40;
+    cfg.chase_timer.x = 510;
+    cfg.chase_timer.y = 80;
+    cfg.teammate_perks.x = 220;
+    cfg.teammate_perks.y = 410;
+    cfg.swf_party.x = 1400;
+    cfg.swf_party.y = 600;
+    assert_eq!(cfg.custom_overlay_position_count(), OverlayPosSlot::ALL.len());
+
+    // Resetting a single slot leaves all other custom positions intact and syncs active profile.
+    assert!(cfg.reset_overlay_position(OverlayPosSlot::Map));
+    assert!(!cfg.is_overlay_position_custom(OverlayPosSlot::Map));
+    assert_eq!(cfg.map.x, 0);
+    assert_eq!(cfg.map.y, 0);
+    assert_eq!(cfg.map_corner_preset, 1);
+    assert_eq!(cfg.custom_overlay_position_count(), OverlayPosSlot::ALL.len() - 1);
+    assert!(cfg.is_overlay_position_custom(OverlayPosSlot::Ds));
+    let prof_snap = cfg.mode_profiles.get(&ModeProfileId::PublicSurvivor).unwrap();
+    assert_eq!(prof_snap.map_corner_preset, 1);
+    assert_eq!(prof_snap.ds.x, 640);
+
+    // Resetting all slots restores every overlay cleanly and updates active profile snapshot.
+    cfg.reset_overlay_positions();
+    assert_eq!(cfg.custom_overlay_position_count(), 0);
+    for slot in OverlayPosSlot::ALL {
+        assert!(!cfg.is_overlay_position_custom(slot), "{slot:?} should be default after reset_all");
+    }
+    let prof_after = cfg.mode_profiles.get(&ModeProfileId::PublicSurvivor).unwrap();
+    assert_eq!(prof_after.ds_position_mode, 0);
+    assert_eq!(prof_after.ds.x, -1);
+    assert!(prof_after.streak_anchor_right);
+    assert_eq!(prof_after.streak_right_margin, 16);
+
+    // Stale coordinates left over after switching back to a default preset must NOT falsely count as moved!
+    cfg.map.x = 340;
+    cfg.map.y = 140;
+    cfg.map_corner_preset = 1; // Top-Left default ignores map.x/y
+    cfg.ds.x = 720;
+    cfg.ds.y = 290;
+    cfg.ds_position_mode = 0; // Left of Portraits default ignores ds.x/y
+    cfg.streak.x = 900;
+    cfg.streak.y = -1;
+    cfg.streak_anchor_right = true;
+    cfg.streak_right_margin = 16; // Anchored right ignores streak.x
+    assert!(!cfg.is_overlay_position_custom(OverlayPosSlot::Map));
+    assert!(!cfg.is_overlay_position_custom(OverlayPosSlot::Ds));
+    assert!(!cfg.is_overlay_position_custom(OverlayPosSlot::Streak));
+    assert_eq!(cfg.custom_overlay_position_count(), 0);
+    // Streak Y override under right anchor IS still custom.
+    cfg.streak.y = 88;
+    assert!(cfg.is_overlay_position_custom(OverlayPosSlot::Streak));
+    assert_eq!(cfg.custom_overlay_position_count(), 1);
+    assert!(cfg.reset_overlay_position(OverlayPosSlot::Streak));
+    assert_eq!(cfg.streak.x, -1);
+    assert_eq!(cfg.streak.y, -1);
+}
+
+#[test]
+fn quiet_graphite_theme_and_new_fields_persist_with_legacy_compatibility() {
+    // Legacy JSON without new fields keeps default Graphite, pablo_dim_idle = true, streak_compact = false.
+    let legacy: Config = serde_json::from_str(r#"{"streak_theme":3,"hud_scale_pct":90}"#).unwrap();
+    assert_eq!(legacy.ui_theme, UiTheme::Graphite);
+    assert!(!legacy.ui_theme.is_quiet() && !legacy.ui_theme.is_glass());
+    assert!(legacy.pablo_dim_idle);
+    assert!(!legacy.streak_compact);
+    assert_eq!(legacy.streak_theme, 3);
+
+    // Round-trip QuietGraphite + toggles + preserved Solo Q setting across theme switch
+    let mut cfg = legacy;
+    cfg.ui_theme = UiTheme::QuietGraphite;
+    cfg.pablo_dim_idle = false;
+    cfg.streak_compact = true;
+    cfg.fix();
+    assert!(cfg.ui_theme.is_quiet() && !cfg.ui_theme.is_glass());
+    assert_eq!(cfg.streak_theme, 3, "QuietGraphite must never destroy saved streak_theme");
+
+    let json = serde_json::to_string(&cfg).unwrap();
+    assert!(json.contains("\"quiet_graphite\""));
+    let restored: Config = serde_json::from_str(&json).unwrap();
+    assert_eq!(restored.ui_theme, UiTheme::QuietGraphite);
+    assert!(!restored.pablo_dim_idle);
+    assert!(restored.streak_compact);
+    assert_eq!(restored.streak_theme, 3);
+
+    // Profile snapshot preserves pablo_dim_idle and streak_compact independently
+    let mut prof_cfg = Config {
+        ui_theme: UiTheme::QuietGraphite,
+        ..Config::default()
+    };
+    prof_cfg.switch_mode_profile(ModeProfileId::PublicSurvivor);
+    prof_cfg.pablo_dim_idle = false;
+    prof_cfg.switch_mode_profile(ModeProfileId::PublicKiller);
+    assert!(prof_cfg.pablo_dim_idle);
+    prof_cfg.streak_compact = true;
+    prof_cfg.switch_mode_profile(ModeProfileId::PublicSurvivor);
+    assert!(!prof_cfg.pablo_dim_idle);
+    assert!(!prof_cfg.streak_compact);
+    prof_cfg.switch_mode_profile(ModeProfileId::PublicKiller);
+    assert!(prof_cfg.streak_compact);
+}

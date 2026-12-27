@@ -1,5 +1,6 @@
 mod controls;
 mod nav_icons;
+mod overlay_tools;
 mod surfaces;
 mod theme;
 
@@ -51,17 +52,23 @@ pub const SUCCESS_TEXT: Color32 = Color32::from_rgb(126, 224, 174);
 
 
 pub use controls::{
-    clean_slider, compact_segmented, danger_button, filter_chip, primary_button, secondary_button,
-    segmented, segmented_str, setting_row, setting_row_recommended, setting_toggle_row,
-    setting_toggle_row_recommended, toggle_switch, topbar_pill_button, SidebarBtnTone,
+    clean_slider, compact_segmented, danger_button, draw_reset_arrow_icon, filter_chip,
+    primary_button, secondary_button, segmented, segmented_str, setting_row,
+    setting_row_recommended, setting_toggle_row, setting_toggle_row_recommended, toggle_switch,
+    topbar_ghost_button, topbar_pill_button, topbar_reset_button, SidebarBtnTone,
 };
 pub use nav_icons::{
     draw_brand_emblem, draw_nav_icon_scaled, sidebar_nav_grouped, NavIcon, SidebarNavItem,
 };
+pub use overlay_tools::{
+    accent_swatch_grid_2x14, auto_badge, gradient_label, ot_card_heading, ot_outlined_button,
+    ot_subcard, overlay_tools_hero_card, paint_gradient_text, stepper_button, OtHeroActions,
+    OT_HEADER_BG, OT_HEADER_BORDER, OT_RECESSED_INPUT, OT_SIDEBAR_CARD, R_OT_CARD,
+};
 pub(crate) use surfaces::glass_surface;
 pub use surfaces::{
     kbd, list_box, list_item_row, page_header, recommended_badge, row_divider, search_input,
-    section_label, status_dot, styled_text_input, surface_card,
+    section_label, settings_group, status_dot, styled_text_input, surface_card,
 };
 #[cfg(test)]
 pub use theme::current_theme;

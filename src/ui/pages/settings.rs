@@ -8,8 +8,8 @@ impl DbdSuiteApp {
             ui,
             lang.t("Настройки и бинды", "Settings & Keybinds"),
             lang.t(
-                "Язык, оформление, разрешение игры, масштаб интерфейса DBD, позиции оверлеев и хоткеи",
-                "Language, theme, game resolution/viewport, DBD UI/HUD scale, overlay positions, and hotkeys",
+                "Язык, оформление, разрешение игры, масштаб интерфейса DBD и хоткеи",
+                "Language, theme, game resolution/viewport, DBD UI/HUD scale, and hotkeys",
             ),
         );
         self.ui_updates(ui);
@@ -30,7 +30,7 @@ impl DbdSuiteApp {
             let mut s = self.shared.write_or_recover();
             glass_section(ui, "appearance");
             section_label(ui, lang.t("ОФОРМЛЕНИЕ", "APPEARANCE"));
-            surface_card(ui, |ui| {
+            settings_group(ui, |ui| {
                 setting_row(
                     ui,
                     lang.t("Язык интерфейса", "Interface Language"),
@@ -57,15 +57,27 @@ impl DbdSuiteApp {
                     },
                 );
                 row_divider(ui);
-                setting_row(ui, lang.t("Тема интерфейса", "UI Theme"), None, None, |ui| {
-                    if segmented(ui, &mut s.cfg.ui_theme, &[
-                        ("Google UI", UiTheme::Graphite),
-                        ("Liquid Glass", UiTheme::LiquidGlass),
-                    ]) {
-                        changed = true;
-                        ui.ctx().request_repaint();
-                    }
-                });
+                setting_row(
+                    ui,
+                    lang.t("Тема интерфейса", "UI Theme"),
+                    Some(lang.t(
+                        "«Тихий Графит» и «OverlayTools» — новые дизайны в статусе Beta",
+                        "Quiet Graphite & OverlayTools are new designs currently in Beta",
+                    )),
+                    None,
+                    |ui| {
+                        if compact_segmented(ui, &mut s.cfg.ui_theme, &[
+                            ("Google UI", UiTheme::Graphite),
+                            ("Liquid Glass", UiTheme::LiquidGlass),
+                            (lang.t("Тихий Графит (Beta)", "Quiet Graphite (Beta)"), UiTheme::QuietGraphite),
+                            ("OverlayTools (Beta)", UiTheme::OverlayTools),
+                        ]) {
+                            s.overlays_dirty = true;
+                            changed = true;
+                            ui.ctx().request_repaint();
+                        }
+                    },
+                );
                 row_divider(ui);
                 let current_scale = s.cfg.app_ui_scale;
                 let effective_zoom = if self.ui_scale.last_metrics.is_some()
@@ -229,7 +241,7 @@ impl DbdSuiteApp {
             ui.add_space(12.0);
             glass_section(ui, "general");
             section_label(ui, lang.t("ОБЩИЕ ПАРАМЕТРЫ", "GENERAL"));
-            surface_card(ui, |ui| {
+            settings_group(ui, |ui| {
                 if s.desktop_shortcut_status.is_none() && !s.desktop_shortcut_syncing {
                     if crate::desktop_shortcut::is_test_isolated() {
                         s.desktop_shortcut_status =
@@ -398,7 +410,7 @@ impl DbdSuiteApp {
                     ui.label(
                         RichText::new(localized)
                             .size(11.5)
-                            .color(if is_err { DANGER_TEXT } else { STATUS_OK }),
+                            .color(if is_err { palette.danger_text } else { palette.status_ok }),
                     );
                 }
                 row_divider(ui);
@@ -460,7 +472,11 @@ impl DbdSuiteApp {
                             egui::Button::new(label_rt)
                                 .fill(if selected { palette.active } else { palette.control })
                                 .stroke(if selected {
-                                    Stroke::NONE
+                                    if palette.quiet {
+                                        Stroke::new(1.0_f32, palette.strong_border)
+                                    } else {
+                                        Stroke::NONE
+                                    }
                                 } else {
                                     Stroke::new(1.0_f32, palette.border)
                                 })
@@ -505,6 +521,7 @@ impl DbdSuiteApp {
                     ui.ctx().request_repaint();
                 }
                 row_divider(ui);
+                glass_section(ui, "dbd_scale");
                 setting_row(
                     ui,
                     lang.t("Масштаб HUD в DBD", "DBD HUD Scale"),
@@ -541,19 +558,78 @@ impl DbdSuiteApp {
                     &mut s.cfg.diag_log_enabled,
                 );
                 row_divider(ui);
+                glass_section(ui, "obs_capture");
                 setting_row(
                     ui,
-                    lang.t("Позиции оверлеев", "Overlay Positions"),
-                    Some(lang.t("Вернуть все оверлеи в стандартное расположение на экране", "Reset all overlays to their default screen locations")),
+                    lang.t("Совместимость захвата OBS", "OBS Capture Compatibility"),
+                    Some(s.cfg.obs_capture_mode.description(lang)),
                     None,
                     |ui| {
-                        if secondary_button(ui, lang.t("Сбросить позиции", "Reset Positions"), Vec2::new(0.0, 26.0)).clicked() {
-                            s.cfg.reset_overlay_positions();
+                        if compact_segmented(
+                            ui,
+                            &mut s.cfg.obs_capture_mode,
+                            &[
+                                (ObsCaptureMode::Standard.short_label(lang), ObsCaptureMode::Standard),
+                                (ObsCaptureMode::WindowCapture.short_label(lang), ObsCaptureMode::WindowCapture),
+                                (ObsCaptureMode::MaxVisibility.short_label(lang), ObsCaptureMode::MaxVisibility),
+                            ],
+                        ) {
                             s.overlays_dirty = true;
                             changed = true;
                         }
                     },
                 );
+                if s.cfg.obs_capture_mode != ObsCaptureMode::Standard && s.cfg.exclude_from_capture {
+                    ui.label(
+                        RichText::new(lang.t(
+                            "Подсказка: включено «Скрыть от OBS» — отключите его в верхней панели, чтобы OBS видел окна оверлеев.",
+                            "Tip: 'Hide from OBS' is currently ON — disable the OBS pill in the top bar so OBS can capture overlay windows.",
+                        ))
+                        .size(11.2)
+                        .color(palette.status_warn),
+                    );
+                }
+                row_divider(ui);
+                let dbd_cfg_note_id = egui::Id::new("dbd_config_folder_note");
+                let mut dbd_cfg_note: Option<(bool, String)> = ui.ctx().data(|d| d.get_temp(dbd_cfg_note_id));
+                setting_row(
+                    ui,
+                    lang.t("Папка конфигурации DBD", "DBD Config Folder"),
+                    Some(lang.t(
+                        "Быстрый доступ к GameUserSettings.ini (%LOCALAPPDATA%\\DeadByDaylight\\Saved\\Config\\WindowsClient)",
+                        "Quick access to GameUserSettings.ini (%LOCALAPPDATA%\\DeadByDaylight\\Saved\\Config\\WindowsClient)",
+                    )),
+                    None,
+                    |ui| {
+                        if secondary_button(
+                            ui,
+                            lang.t("Открыть папку конфига DBD", "Open DBD Config Folder"),
+                            Vec2::new(0.0, 26.0),
+                        )
+                        .clicked()
+                        {
+                            match super::open_dbd_config_folder() {
+                                Ok(dir) => {
+                                    dbd_cfg_note = Some((false, dir.display().to_string()));
+                                }
+                                Err(err) => {
+                                    dbd_cfg_note = Some((true, err));
+                                }
+                            }
+                            if let Some(ref note) = dbd_cfg_note {
+                                ui.ctx().data_mut(|d| d.insert_temp(dbd_cfg_note_id, note.clone()));
+                            }
+                        }
+                    },
+                );
+                if let Some((is_err, ref note)) = dbd_cfg_note {
+                    let disp = crate::i18n::localize_status(note, lang);
+                    ui.label(
+                        RichText::new(disp)
+                            .size(11.0)
+                            .color(if is_err { palette.danger_text } else { palette.status_ok }),
+                    );
+                }
                 row_divider(ui);
                 ui.label(
                     RichText::new(lang.t(
@@ -572,7 +648,7 @@ impl DbdSuiteApp {
             ui.add_space(12.0);
             glass_section(ui, "resolution");
             section_label(ui, lang.t("РАЗРЕШЕНИЕ И ОБЛАСТЬ ИГРЫ", "GAME RESOLUTION & VIEWPORT"));
-            surface_card(ui, |ui| {
+            settings_group(ui, |ui| {
                 let mut vp_changed = false;
                 let detected_win = s.last_dbd_window;
                 let live_vp = s.resolve_viewport(detected_win);
@@ -580,7 +656,7 @@ impl DbdSuiteApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if let (Some(client), Some(vp)) = (detected_win, live_vp) {
-                        status_dot(ui, STATUS_OK);
+                        status_dot(ui, palette.status_ok);
                         ui.label(text_medium(
                             lang.t("Активная геометрия:", "Active Geometry:"),
                             12.2,
@@ -593,7 +669,7 @@ impl DbdSuiteApp {
                                 .color(palette.accent),
                         );
                     } else {
-                        status_dot(ui, STATUS_IDLE);
+                        status_dot(ui, palette.status_idle);
                         let idle_msg = if lang.is_en() {
                             format!(
                                 "DBD not detected · Mode: {}",
@@ -801,16 +877,18 @@ impl DbdSuiteApp {
                     }
                 });
             });
-            surface_card(ui, |ui| {
+            settings_group(ui, |ui| {
                 ui.label(
                     RichText::new(lang.t(
-                        "Кликните по клавише для изменения (например F8, Ctrl+H, Ctrl+Alt+Up · Enter сохранить · Esc отмена)",
-                        "Click a keybind to edit (e.g. F8, Ctrl+H, Ctrl+Alt+Up · Enter to save · Esc to cancel)",
+                        "Кликните по клавише и нажмите нужную комбинацию клавиатуры или мыши (MButton / Mouse4 / Mouse5 · Esc отмена · «Ввод» для ручного ввода)",
+                        "Click a keybind and press any keyboard or mouse button (MButton / Mouse4 / Mouse5 · Esc to cancel · 'Type' for manual entry)",
                     ))
                     .size(11.5)
                     .color(palette.muted),
                 );
                 ui.add_space(6.0);
+                let manual_mode_id = egui::Id::new("hk_manual_type_mode");
+                let mut manual_mode = ui.ctx().data(|d| d.get_temp::<bool>(manual_mode_id).unwrap_or(false));
                 for (hi, (id, _title, _def)) in HOTKEY_LIST.iter().enumerate() {
                     if hi > 0 {
                         row_divider(ui);
@@ -822,21 +900,21 @@ impl DbdSuiteApp {
                         ui.label(RichText::new(crate::i18n::hotkey_title(id, lang)).size(12.5).color(palette.text));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if self.editing_hotkey.as_deref() == Some(*id) {
-                                let valid_buf = KeyCombo::parse(self.hotkey_buf.trim()).is_some();
-                                let mut commit = ui
-                                    .add_enabled(
-                                        valid_buf,
-                                        egui::Button::new(RichText::new("OK").size(11.5).strong())
-                                            .corner_radius(CornerRadius::same(5))
-                                            .min_size(Vec2::new(36.0, 24.0)),
-                                    )
-                                    .clicked();
-                                if secondary_button(ui, "X", Vec2::new(24.0, 24.0)).clicked()
-                                    || ui.input(|i| i.key_pressed(egui::Key::Escape))
-                                {
+                                let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                if secondary_button(ui, "X", Vec2::new(24.0, 24.0)).clicked() || esc_pressed {
                                     self.editing_hotkey = None;
                                     self.hotkey_just_opened = false;
-                                } else {
+                                    manual_mode = false;
+                                } else if manual_mode {
+                                    let valid_buf = KeyCombo::parse(self.hotkey_buf.trim()).is_some();
+                                    let mut commit = ui
+                                        .add_enabled(
+                                            valid_buf,
+                                            egui::Button::new(RichText::new("OK").size(11.5).strong())
+                                                .corner_radius(CornerRadius::same(5))
+                                                .min_size(Vec2::new(36.0, 24.0)),
+                                        )
+                                        .clicked();
                                     let te = ui.add(
                                         egui::TextEdit::singleline(&mut self.hotkey_buf).desired_width(120.0),
                                     );
@@ -848,21 +926,58 @@ impl DbdSuiteApp {
                                         commit = true;
                                     }
                                     if !valid_buf {
-                                        ui.label(RichText::new(lang.t("Неверная клавиша", "Invalid key")).size(11.0).color(DANGER_TEXT));
+                                        ui.label(RichText::new(lang.t("Неверная клавиша", "Invalid key")).size(11.0).color(palette.danger_text));
                                     }
-                                }
-                                if commit {
-                                    s.cfg.hotkeys.insert((*id).to_string(), self.hotkey_buf.trim().to_string());
-                                    self.editing_hotkey = None;
-                                    self.hotkey_just_opened = false;
-                                    changed = true;
+                                    if commit {
+                                        s.cfg.hotkeys.insert((*id).to_string(), self.hotkey_buf.trim().to_string());
+                                        self.editing_hotkey = None;
+                                        self.hotkey_just_opened = false;
+                                        manual_mode = false;
+                                        changed = true;
+                                    }
+                                } else {
+                                    // Click-to-record live keyboard + mouse capture (supports MButton / Mouse4 / Mouse5!)
+                                    let switched_to_manual =
+                                        secondary_button(ui, lang.t("Ввод", "Type"), Vec2::new(48.0, 24.0)).clicked();
+                                    if switched_to_manual {
+                                        manual_mode = true;
+                                        self.hotkey_just_opened = true;
+                                        ui.ctx().request_repaint();
+                                    }
+                                    egui::Frame::new()
+                                        .fill(palette.active)
+                                        .stroke(Stroke::new(1.2_f32, palette.accent))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(egui::Margin::symmetric(10, 4))
+                                        .show(ui, |ui| {
+                                            ui.label(text_medium(
+                                                lang.t("Нажмите клавишу / мышь…", "Press key or mouse…"),
+                                                11.3,
+                                                palette.accent_on_container,
+                                            ));
+                                        });
+                                    if !switched_to_manual {
+                                        if self.hotkey_just_opened {
+                                            self.hotkey_just_opened = false;
+                                        } else if let Some(captured) = capture_hotkey_input(ui.ctx()) {
+                                            s.cfg.hotkeys.insert((*id).to_string(), captured);
+                                            self.editing_hotkey = None;
+                                            self.hotkey_just_opened = false;
+                                            changed = true;
+                                        }
+                                        // Always keep the 24ms repaint alive while recording (even on frame 1)
+                                        // so stationary Mouse4 / Mouse5 / MButton presses are captured immediately!
+                                        if self.editing_hotkey.is_some() {
+                                            ui.ctx().request_repaint_after(Duration::from_millis(24));
+                                        }
+                                    }
                                 }
                             } else {
                                 let btn = egui::Button::new(
                                     RichText::new(&cur)
                                         .monospace()
                                         .size(11.5)
-                                        .color(if cur_valid { palette.text } else { DANGER_TEXT }),
+                                        .color(if cur_valid { palette.text } else { palette.danger_text }),
                                 )
                                 .fill(palette.track)
                                 .stroke(Stroke::new(1.0_f32, palette.border))
@@ -872,11 +987,13 @@ impl DbdSuiteApp {
                                     self.editing_hotkey = Some((*id).to_string());
                                     self.hotkey_buf = cur;
                                     self.hotkey_just_opened = true;
+                                    manual_mode = false;
                                 }
                             }
                         });
                     });
                 }
+                ui.ctx().data_mut(|d| d.insert_temp(manual_mode_id, manual_mode));
                 s.hotkey_editing = self.editing_hotkey.is_some();
             });
         }
@@ -952,4 +1069,138 @@ impl DbdSuiteApp {
             self.start_tutorial_from_settings(ui.ctx());
         }
     }
+}
+
+fn egui_key_to_vk(key: egui::Key) -> Option<i32> {
+    use egui::Key;
+    Some(match key {
+        Key::F1 => 0x70,
+        Key::F2 => 0x71,
+        Key::F3 => 0x72,
+        Key::F4 => 0x73,
+        Key::F5 => 0x74,
+        Key::F6 => 0x75,
+        Key::F7 => 0x76,
+        Key::F8 => 0x77,
+        Key::F9 => 0x78,
+        Key::F10 => 0x79,
+        Key::F11 => 0x7A,
+        Key::F12 => 0x7B,
+        Key::ArrowUp => 0x26,
+        Key::ArrowDown => 0x28,
+        Key::ArrowLeft => 0x25,
+        Key::ArrowRight => 0x27,
+        Key::Space => 0x20,
+        Key::Tab => 0x09,
+        Key::Insert => 0x2D,
+        Key::Delete => 0x2E,
+        Key::Home => 0x24,
+        Key::End => 0x23,
+        Key::PageUp => 0x21,
+        Key::PageDown => 0x22,
+        Key::Num0 => 0x30,
+        Key::Num1 => 0x31,
+        Key::Num2 => 0x32,
+        Key::Num3 => 0x33,
+        Key::Num4 => 0x34,
+        Key::Num5 => 0x35,
+        Key::Num6 => 0x36,
+        Key::Num7 => 0x37,
+        Key::Num8 => 0x38,
+        Key::Num9 => 0x39,
+        Key::A => b'A' as i32,
+        Key::B => b'B' as i32,
+        Key::C => b'C' as i32,
+        Key::D => b'D' as i32,
+        Key::E => b'E' as i32,
+        Key::F => b'F' as i32,
+        Key::G => b'G' as i32,
+        Key::H => b'H' as i32,
+        Key::I => b'I' as i32,
+        Key::J => b'J' as i32,
+        Key::K => b'K' as i32,
+        Key::L => b'L' as i32,
+        Key::M => b'M' as i32,
+        Key::N => b'N' as i32,
+        Key::O => b'O' as i32,
+        Key::P => b'P' as i32,
+        Key::Q => b'Q' as i32,
+        Key::R => b'R' as i32,
+        Key::S => b'S' as i32,
+        Key::T => b'T' as i32,
+        Key::U => b'U' as i32,
+        Key::V => b'V' as i32,
+        Key::W => b'W' as i32,
+        Key::X => b'X' as i32,
+        Key::Y => b'Y' as i32,
+        Key::Z => b'Z' as i32,
+        _ => return None,
+    })
+}
+
+/// Captures a single pressed keyboard or extra mouse button (`MButton`, `Mouse4`, `Mouse5`)
+/// together with held Ctrl/Alt/Shift modifiers for click-to-record hotkey rebinding.
+pub(in crate::ui) fn capture_hotkey_input(ctx: &egui::Context) -> Option<String> {
+    let from_events = ctx.input(|i| {
+        let ctrl = i.modifiers.ctrl || i.modifiers.command;
+        let alt = i.modifiers.alt;
+        let shift = i.modifiers.shift;
+        for ev in &i.events {
+            match ev {
+                egui::Event::Key {
+                    key,
+                    physical_key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                } => {
+                    if *key == egui::Key::Escape || *key == egui::Key::Enter {
+                        continue;
+                    }
+                    let c = modifiers.ctrl || modifiers.command || ctrl;
+                    let a = modifiers.alt || alt;
+                    let s = modifiers.shift || shift;
+                    if let Some(vk) = egui_key_to_vk(*key).or_else(|| physical_key.and_then(egui_key_to_vk)) {
+                        if let Some(combo) = crate::input::format_key_combo(c, a, s, vk) {
+                            return Some(combo);
+                        }
+                    }
+                }
+                egui::Event::PointerButton {
+                    button,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    let vk = match button {
+                        egui::PointerButton::Middle => Some(0x04),
+                        egui::PointerButton::Extra1 => Some(0x05),
+                        egui::PointerButton::Extra2 => Some(0x06),
+                        _ => None,
+                    };
+                    if let Some(vk) = vk {
+                        let c = modifiers.ctrl || modifiers.command || ctrl;
+                        let a = modifiers.alt || alt;
+                        let s = modifiers.shift || shift;
+                        if let Some(combo) = crate::input::format_key_combo(c, a, s, vk) {
+                            return Some(combo);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    });
+    if from_events.is_some() {
+        return from_events;
+    }
+    #[cfg(not(test))]
+    {
+        if let Some(vk) = crate::input::pressed_recordable_mouse_vk() {
+            let (ctrl, alt, shift) = ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.alt, i.modifiers.shift));
+            return crate::input::format_key_combo(ctrl, alt, shift, vk);
+        }
+    }
+    None
 }

@@ -7,11 +7,11 @@ mod window;
 mod tests;
 
 pub use dxgi::{
-    query_qpc, AsyncEnqueueResult, AsyncHudBatch, AsyncHudReadback, AsyncTabReadback,
-    ScreenCapturer,
+    capture_gdi_rect, query_qpc, AsyncEnqueueResult, AsyncHudBatch, AsyncHudReadback,
+    AsyncTabReadback, ScreenCapturer,
 };
 #[cfg(test)]
-pub(self) use dxgi::{capture_gdi_rect, recent_roi};
+pub(self) use dxgi::recent_roi;
 pub use frame::Frame;
 pub use viewport::{centered_16x9_rect, is_non_16x9_rect, GameViewport};
 pub use window::{

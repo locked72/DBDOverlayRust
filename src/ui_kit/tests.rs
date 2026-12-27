@@ -4,17 +4,17 @@ mod rendering_tests {
     use egui::{Color32, Pos2, Rect, Vec2};
 
     use super::super::controls::{
-        clean_slider, glass_switch_colors, secondary_button, segmented, setting_row,
-        setting_row_recommended, setting_toggle_row_recommended,
+        clean_slider, glass_switch_colors, quiet_switch_colors, secondary_button, segmented,
+        setting_row, setting_row_recommended, setting_toggle_row_recommended, toggle_switch,
     };
     use super::super::nav_icons::{
         sidebar_nav_grouped, sidebar_nav_grouped_with_gl_lens, NavIcon, SidebarNavItem,
     };
     use super::super::surfaces::{
         glass_surface, lerp_color, list_item_row, recommended_badge, recommended_badge_colors,
-        search_input,
+        search_input, settings_group,
     };
-    use super::super::theme::{configure_theme, set_show_recommendations};
+    use super::super::theme::{configure_theme, set_show_recommendations, theme_palette};
     use crate::config::UiTheme;
 
 
@@ -760,6 +760,112 @@ mod rendering_tests {
         assert!(
             out_off.shapes.iter().any(|cs| matches!(&cs.shape, egui::Shape::Text(t) if t.galley.job.text == "Ctrl+H")),
             "hotkey badge must remain visible when recommendations are disabled"
+        );
+    }
+
+    #[test]
+    fn quiet_graphite_palette_switch_sidebar_and_flat_settings_group() {
+        let p = theme_palette(UiTheme::QuietGraphite);
+        assert!(p.quiet && !p.glass);
+        // Core neutral monochrome surfaces must have near-zero chroma (no blue-slate cast!)
+        for (name, c) in [
+            ("sidebar", p.sidebar),
+            ("canvas", p.canvas),
+            ("card", p.card),
+            ("control", p.control),
+            ("border", p.border),
+        ] {
+            let max_c = c.r().max(c.g()).max(c.b());
+            let min_c = c.r().min(c.g()).min(c.b());
+            assert!(
+                max_c - min_c <= 10,
+                "QuietGraphite {name} must stay neutral achromatic (got {c:?})"
+            );
+        }
+        assert_eq!(p.accent, Color32::from_rgb(230, 232, 236));
+        assert_eq!(p.status_ok, Color32::from_rgb(78, 196, 139));
+
+        // Compact 32x18 switch geometry & contrast across all animation steps
+        let luminance = |color: Color32| {
+            let linear = |channel: u8| {
+                let v = f32::from(channel) / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.722 * 0.0 + 0.0722 * linear(color.b())
+        };
+        for (enabled, hover, pressed) in [(true, false, false), (true, true, false), (true, true, true)] {
+            let (off_t, _, off_k) = quiet_switch_colors(enabled, hover, pressed, 0.0);
+            let (on_t, _, on_k) = quiet_switch_colors(enabled, hover, pressed, 1.0);
+            assert_ne!(off_t, on_t);
+            let r_off = (luminance(off_k).max(luminance(off_t)) + 0.05) / (luminance(off_k).min(luminance(off_t)) + 0.05);
+            let r_on = (luminance(on_k).max(luminance(on_t)) + 0.05) / (luminance(on_k).min(luminance(on_t)) + 0.05);
+            assert!(r_off >= 4.5, "QuietGraphite OFF switch contrast {r_off:.2} < 4.5");
+            assert!(r_on >= 7.0, "QuietGraphite ON switch contrast {r_on:.2} < 7.0");
+        }
+
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, UiTheme::QuietGraphite);
+        let mut val = true;
+        let mut sw_rect = Rect::NOTHING;
+        let mut group_rect = Rect::NOTHING;
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                sw_rect = toggle_switch(ui, &mut val).rect;
+                let r = ui.vertical(|ui| {
+                    settings_group(ui, |ui| {
+                        ui.label("Flat row");
+                    });
+                });
+                group_rect = r.response.rect;
+            });
+        });
+        assert!((sw_rect.width() - 32.0).abs() <= 0.5 && (sw_rect.height() - 18.0).abs() <= 0.5);
+        // Flat settings_group must NOT draw a card box background inside group_rect
+        let has_card_box = out.shapes.iter().any(|cs| match &cs.shape {
+            egui::Shape::Rect(r) => r.fill == p.card && group_rect.contains_rect(r.rect.shrink(1.0)),
+            _ => false,
+        });
+        assert!(!has_card_box, "QuietGraphite settings_group must render flat without nested card fill");
+
+        // Quiet Graphite sidebar keeps single-line 31px height even with recommendation label
+        let nav_out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::SidePanel::left("qg_nav_test").exact_width(214.0).show(ctx, |ui| {
+                let items = [
+                    SidebarNavItem {
+                        section_header: Some("AUTOMATION"),
+                        id: 0u8,
+                        live_dot: true,
+                        label: "Pablo",
+                        recommended_label: Some("Рекомендуется"),
+                        icon: NavIcon::Activity,
+                    },
+                    SidebarNavItem {
+                        section_header: None,
+                        id: 1u8,
+                        live_dot: false,
+                        label: "Settings",
+                        recommended_label: None,
+                        icon: NavIcon::Settings,
+                    },
+                ];
+                let _ = sidebar_nav_grouped(ui, 0u8, &items);
+            });
+        });
+        let active_pill = nav_out.shapes.iter().find_map(|cs| match &cs.shape {
+            egui::Shape::Vec(v) => v.iter().find_map(|s| match s {
+                egui::Shape::Rect(r) if r.fill == p.active => Some(r.rect),
+                _ => None,
+            }),
+            _ => None,
+        }).expect("QuietGraphite active sidebar pill");
+        assert!(
+            (active_pill.height() - 31.0).abs() < 0.5,
+            "QuietGraphite sidebar row must stay single-line 31px even when recommended (got {:.1}px)",
+            active_pill.height()
+        );
+        assert!(
+            !nav_out.shapes.iter().any(|cs| matches!(&cs.shape, egui::Shape::Text(t) if t.galley.job.text == "Рекомендуется")),
+            "QuietGraphite sidebar must use a quiet marker instead of noisy 2nd-line text"
         );
     }
 }

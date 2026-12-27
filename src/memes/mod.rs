@@ -6,9 +6,7 @@ mod timer;
 mod tests;
 
 pub use detector::ChaseDetector;
-pub use render::{draw_chase_timer_digits, render_chase_timer_backdrop};
+pub use render::{draw_chase_timer_digits_ex, render_chase_timer_backdrop_ex};
 #[cfg(test)]
 pub use render::render_chase_timer_overlay;
-pub use timer::{ChaseEvent, ChaseTimerState};
-#[cfg(test)]
-pub use timer::{ChaseBreakdown, ChaseResult};
+pub use timer::{ChaseBreakdown, ChaseEvent, ChaseResult, ChaseTimerState};

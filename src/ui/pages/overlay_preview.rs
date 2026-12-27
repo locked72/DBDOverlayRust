@@ -1,0 +1,746 @@
+use crate::ds_tracker::{DsSlotDisplay, SurvivorHudStatus};
+use crate::memes::{render_chase_timer_backdrop_ex, draw_chase_timer_digits_ex, ChaseBreakdown, ChaseResult, ChaseTimerState};
+use crate::ui::*;
+use tiny_skia::Pixmap;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+enum PreviewScene {
+    Amethyst,
+    #[default]
+    Midwich,
+    Ormond,
+}
+
+fn current_scene(ctx: &egui::Context, default_amethyst: bool) -> PreviewScene {
+    ctx.data(|d| {
+        d.get_temp::<PreviewScene>(egui::Id::new("qg_overlay_preview_scene"))
+            .unwrap_or(if default_amethyst {
+                PreviewScene::Amethyst
+            } else {
+                PreviewScene::Midwich
+            })
+    })
+}
+
+fn set_scene(ctx: &egui::Context, scene: PreviewScene) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("qg_overlay_preview_scene"), scene));
+}
+
+fn pixmap_to_color_image(pm: &Pixmap) -> egui::ColorImage {
+    egui::ColorImage::from_rgba_premultiplied(
+        [pm.width() as usize, pm.height() as usize],
+        pm.data(),
+    )
+}
+
+/// Crops a transparent-padded overlay pixmap (such as 4-slot DS) to its tight opaque bounding box
+/// plus `pad` pixels on each side so mini-previews stay crisp at ~1:1 scale.
+fn crop_pixmap_opaque(pm: &Pixmap, pad: u32) -> Pixmap {
+    let w = pm.width() as usize;
+    let h = pm.height() as usize;
+    let data = pm.data();
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    for y in 0..h {
+        let row = &data[y * w * 4..(y + 1) * w * 4];
+        for x in 0..w {
+            if row[x * 4 + 3] > 6 {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if min_x > max_x || min_y > max_y {
+        return pm.clone();
+    }
+    let p = pad as usize;
+    let x0 = min_x.saturating_sub(p);
+    let y0 = min_y.saturating_sub(p);
+    let x1 = (max_x + 1 + p).min(w);
+    let y1 = (max_y + 1 + p).min(h);
+    let cw = (x1 - x0).max(1) as u32;
+    let ch = (y1 - y0).max(1) as u32;
+    let mut out = Pixmap::new(cw, ch).unwrap();
+    let dst = out.data_mut();
+    for y in 0..ch as usize {
+        let src_row = &data[((y0 + y) * w + x0) * 4..((y0 + y) * w + x1) * 4];
+        let dst_row = &mut dst[y * cw as usize * 4..(y + 1) * cw as usize * 4];
+        dst_row.copy_from_slice(src_row);
+    }
+    out
+}
+
+fn update_cached_tex<K: PartialEq + Clone + Send + Sync + 'static>(
+    ctx: &egui::Context,
+    cache_id: &'static str,
+    key: K,
+    build: impl FnOnce() -> Pixmap,
+) -> TextureHandle {
+    let id = egui::Id::new(cache_id);
+    let cached: Option<(K, TextureHandle)> = ctx.data(|d| d.get_temp(id));
+    if let Some((old_key, mut handle)) = cached {
+        if old_key == key {
+            return handle;
+        }
+        let pm = build();
+        let ci = pixmap_to_color_image(&pm);
+        // Intel Xe OpenGL (`igxelpicd64.dll`) can fault on in-place `glTexImage2D` dimension
+        // reallocations during `wglMakeCurrent` churn; allocate a fresh texture on size changes.
+        if handle.size() == ci.size {
+            handle.set(ci, egui::TextureOptions::LINEAR);
+        } else {
+            handle = ctx.load_texture(cache_id, ci, egui::TextureOptions::LINEAR);
+        }
+        ctx.data_mut(|d| d.insert_temp(id, (key, handle.clone())));
+        return handle;
+    }
+    let pm = build();
+    let handle = ctx.load_texture(cache_id, pixmap_to_color_image(&pm), egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, (key, handle.clone())));
+    handle
+}
+
+fn build_scene_backdrop_image(scene: PreviewScene) -> egui::ColorImage {
+    const W: usize = 256;
+    const H: usize = 64;
+    let mut pixels = Vec::with_capacity(W * H);
+    for y in 0..H {
+        let fy = y as f32 / (H - 1) as f32;
+        for x in 0..W {
+            let fx = x as f32 / (W - 1) as f32;
+            let px = match scene {
+                PreviewScene::Amethyst => {
+                    // OverlayTools signature #160D24 deep amethyst preview studio with soft center glow
+                    let d_glow = ((fx - 0.50).powi(2) * 0.75 + (fy - 0.50).powi(2)).sqrt();
+                    let glow = (1.0 - d_glow / 0.68).clamp(0.0, 1.0).powi(2);
+                    Color32::from_rgb(
+                        (20.0 + glow * 22.0).clamp(0.0, 255.0) as u8,
+                        (12.0 + glow * 10.0).clamp(0.0, 255.0) as u8,
+                        (34.0 + glow * 34.0).clamp(0.0, 255.0) as u8,
+                    )
+                }
+                PreviewScene::Midwich => {
+                    // Silky smooth dark Midwich fog atmosphere (no hard geometric shapes!)
+                    let base_r = 15.0 + 6.0 * (1.0 - (fy - 0.5).abs() * 2.0).max(0.0);
+                    let base_g = 18.0 + 7.0 * (1.0 - (fy - 0.5).abs() * 2.0).max(0.0);
+                    let base_b = 19.0 + 7.0 * (1.0 - (fy - 0.5).abs() * 2.0).max(0.0);
+                    let d_warm = ((fx - 0.24).powi(2) + (fy - 0.72).powi(2)).sqrt();
+                    let warm = (1.0 - d_warm / 0.55).clamp(0.0, 1.0).powi(2);
+                    let d_cool = ((fx - 0.72).powi(2) + (fy - 0.34).powi(2)).sqrt();
+                    let cool = (1.0 - d_cool / 0.52).clamp(0.0, 1.0).powi(2);
+                    Color32::from_rgb(
+                        (base_r + warm * 24.0 + cool * 10.0).clamp(0.0, 255.0) as u8,
+                        (base_g + warm * 12.0 + cool * 16.0).clamp(0.0, 255.0) as u8,
+                        (base_b + warm * 6.0 + cool * 13.0).clamp(0.0, 255.0) as u8,
+                    )
+                }
+                PreviewScene::Ormond => {
+                    // Silky bright white Mount Ormond snow gradient reaching pure #FFFFFF
+                    let snow_band = (1.0 - (fy - 0.40).abs() * 1.6).clamp(0.0, 1.0);
+                    let drift = (1.0 - ((fx - 0.58).powi(2) + (fy - 0.28).powi(2)).sqrt() / 0.62)
+                        .clamp(0.0, 1.0)
+                        .powi(2);
+                    let boost = (snow_band * 20.0 + drift * 34.0).min(38.0);
+                    Color32::from_rgb(
+                        (224.0 + boost).clamp(0.0, 255.0) as u8,
+                        (232.0 + boost).clamp(0.0, 255.0) as u8,
+                        (242.0 + boost).clamp(0.0, 255.0) as u8,
+                    )
+                }
+            };
+            pixels.push(px);
+        }
+    }
+    egui::ColorImage {
+        size: [W, H],
+        pixels,
+    }
+}
+
+fn scene_backdrop_tex(ctx: &egui::Context, scene: PreviewScene) -> TextureHandle {
+    let key = match scene {
+        PreviewScene::Amethyst => "qg_preview_bg_amethyst",
+        PreviewScene::Midwich => "qg_preview_bg_midwich",
+        PreviewScene::Ormond => "qg_preview_bg_ormond",
+    };
+    let id = egui::Id::new(key);
+    if let Some(h) = ctx.data(|d| d.get_temp::<TextureHandle>(id)) {
+        return h;
+    }
+    let h = ctx.load_texture(key, build_scene_backdrop_image(scene), egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, h.clone()));
+    h
+}
+
+fn paint_scene_backdrop(ctx: &egui::Context, painter: &egui::Painter, rect: egui::Rect, scene: PreviewScene) {
+    let tex = scene_backdrop_tex(ctx, scene);
+    let r = CornerRadius { nw: 0, ne: 0, sw: R_CONTAINER, se: R_CONTAINER };
+    painter.rect_filled(
+        rect,
+        r,
+        match scene {
+            PreviewScene::Amethyst => Color32::from_rgb(22, 13, 36),
+            PreviewScene::Midwich => Color32::from_rgb(16, 19, 20),
+            PreviewScene::Ormond => Color32::from_rgb(234, 240, 246),
+        },
+    );
+    let inner = rect.shrink2(Vec2::new(1.0, 1.0));
+    painter.image(
+        tex.id(),
+        inner,
+        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+        Color32::WHITE,
+    );
+}
+
+fn render_preview_stage(
+    ui: &mut egui::Ui,
+    palette: UiPalette,
+    lang: UiLang,
+    stage_h: f32,
+    hint: Option<&str>,
+    draw_overlays: impl FnOnce(&egui::Painter, egui::Rect),
+) {
+    let mut scene = current_scene(ui.ctx(), palette.overlay_tools);
+    if !palette.overlay_tools && scene == PreviewScene::Amethyst {
+        scene = PreviewScene::Midwich;
+    }
+    let card_r = if palette.overlay_tools { R_OT_CARD } else { R_CONTAINER };
+    egui::Frame::new()
+        .fill(palette.card)
+        .stroke(Stroke::new(1.0_f32, palette.border))
+        .corner_radius(CornerRadius::same(card_r))
+        .inner_margin(egui::Margin::ZERO)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            // Header bar with Amethyst / Midwich / Ormond backdrop switcher
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::symmetric(12, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(text_medium(
+                            lang.t("Живой вид в игре", "Live HUD Preview"),
+                            11.5,
+                            palette.secondary,
+                        ));
+                        if let Some(h) = hint {
+                            ui.label(RichText::new(format!("· {h}")).size(11.0).color(palette.muted));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let changed_scene = if palette.overlay_tools {
+                                compact_segmented(
+                                    ui,
+                                    &mut scene,
+                                    &[
+                                        ("Amethyst", PreviewScene::Amethyst),
+                                        ("Midwich", PreviewScene::Midwich),
+                                        ("Ormond", PreviewScene::Ormond),
+                                    ],
+                                )
+                            } else {
+                                compact_segmented(
+                                    ui,
+                                    &mut scene,
+                                    &[
+                                        ("Midwich", PreviewScene::Midwich),
+                                        (lang.t("Ormond (снег)", "Ormond (snow)"), PreviewScene::Ormond),
+                                    ],
+                                )
+                            };
+                            if changed_scene {
+                                set_scene(ui.ctx(), scene);
+                                ui.ctx().request_repaint();
+                            }
+                        });
+                    });
+                });
+
+            let avail_w = ui.available_width().max(120.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, stage_h), egui::Sense::hover());
+            if ui.is_rect_visible(rect) {
+                let p = ui.painter();
+                p.line_segment(
+                    [egui::pos2(rect.left(), rect.top()), egui::pos2(rect.right(), rect.top())],
+                    Stroke::new(1.0_f32, palette.divider),
+                );
+                paint_scene_backdrop(ui.ctx(), p, rect, scene);
+                draw_overlays(p, rect);
+            }
+        });
+}
+
+fn draw_tex_fitted(painter: &egui::Painter, tex: &TextureHandle, bounds: egui::Rect) {
+    let [tw, th] = tex.size();
+    let sw = tw.max(1) as f32;
+    let sh = th.max(1) as f32;
+    let k = (bounds.width() / sw).min(bounds.height() / sh).min(1.0);
+    let draw_sz = Vec2::new(sw * k, sh * k);
+    let dst = egui::Rect::from_center_size(bounds.center(), draw_sz);
+    painter.image(
+        tex.id(),
+        dst,
+        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+        Color32::WHITE,
+    );
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PabloPreviewKey {
+    theme: UiTheme,
+    lang: UiLang,
+    show_ms: bool,
+    square: bool,
+    dim_idle: bool,
+    running: bool,
+    time_str: String,
+    breakdown: Option<String>,
+    hist_bits: [Option<u64>; 3],
+    sample: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct HexPreviewKey {
+    theme: UiTheme,
+    lang: UiLang,
+    font_style: crate::config::HexFontStyle,
+    hex_sig: u64,
+}
+
+/// Live `tiny-skia` mini-preview for Pablo (+ revealed Hexes when enabled) on the Pablo tab.
+pub(super) fn draw_pablo_live_preview(
+    ui: &mut egui::Ui,
+    s: &SharedRuntime,
+    palette: UiPalette,
+    lang: UiLang,
+) {
+    let use_live = s.chase_timer.running || s.chase_timer.has_recorded_data();
+    let (time_str, running, breakdown, hist_bits) = if use_live {
+        let t = OneVOneLogic::format_time(s.chase_timer.current_sec(), s.cfg.timer_show_ms);
+        let bd = s.chase_timer.last_breakdown_label_lang(s.cfg.timer_show_ms, lang);
+        let hb = std::array::from_fn(|i| s.chase_timer.history.get(i).map(|r| r.total_sec.to_bits()));
+        (t, s.chase_timer.running, bd, hb)
+    } else {
+        let t = OneVOneLogic::format_time(24.82, s.cfg.timer_show_ms);
+        (t, false, Some("sample_first_hit".into()), [Some(24.82f64.to_bits()), Some(41.0f64.to_bits()), Some(18.0f64.to_bits())])
+    };
+    let pkey = PabloPreviewKey {
+        theme: s.cfg.ui_theme,
+        lang,
+        show_ms: s.cfg.timer_show_ms,
+        square: s.cfg.use_square_font,
+        dim_idle: s.cfg.pablo_dim_idle,
+        running,
+        time_str: time_str.clone(),
+        breakdown,
+        hist_bits,
+        sample: !use_live,
+    };
+    let pablo_tex = update_cached_tex(ui.ctx(), "qg_pablo_preview_tex", pkey, || {
+        let mut preview_cfg = s.cfg.clone();
+        preview_cfg.chase_timer.scale = 100;
+        preview_cfg.edit_mode = false;
+        if use_live {
+            // Use `preview = false` on finished live chases so toggling `pablo_dim_idle` reflects immediately!
+            let full_clarity = s.chase_timer.running;
+            let mut pm = render_chase_timer_backdrop_ex(&preview_cfg, &s.chase_timer, full_clarity);
+            let has_bd = s.chase_timer.last_breakdown_label_lang(preview_cfg.timer_show_ms, lang).is_some();
+            draw_chase_timer_digits_ex(&mut pm, &preview_cfg, s.chase_timer.running, has_bd, &time_str, full_clarity);
+            pm
+        } else {
+            let mut sample_ct = ChaseTimerState::new();
+            let r1 = ChaseResult {
+                total_sec: 24.82,
+                breakdown: Some(ChaseBreakdown::FirstHit { before_sec: 11.2, after_sec: 13.62 }),
+            };
+            let _ = sample_ct.on_chase_started_at(Instant::now());
+            let _ = sample_ct.on_chase_ended_after(r1);
+            sample_ct.history.push(ChaseResult { total_sec: 41.0, breakdown: None });
+            sample_ct.history.push(ChaseResult { total_sec: 18.0, breakdown: None });
+            let mut pm = render_chase_timer_backdrop_ex(&preview_cfg, &sample_ct, true);
+            draw_chase_timer_digits_ex(&mut pm, &preview_cfg, true, true, &time_str, true);
+            pm
+        }
+    });
+
+    let hex_tex = s.cfg.pablo_hex_tracker.then(|| {
+        let hkey = HexPreviewKey {
+            theme: s.cfg.ui_theme,
+            lang,
+            font_style: s.cfg.hex_font_style,
+            hex_sig: s.hex.render_signature(),
+        };
+        update_cached_tex(ui.ctx(), "qg_hex_preview_tex", hkey, || {
+            s.hex
+                .render_preview_in_lang_styled(s.cfg.ui_theme, lang, s.cfg.hex_font_style, 260, 140)
+                .unwrap_or_else(|| Pixmap::new(16, 16).unwrap())
+        })
+    });
+
+    let hint = if use_live {
+        (palette.quiet && !s.chase_timer.running && s.cfg.pablo_dim_idle)
+            .then(|| lang.t("приглушён вне погони", "dimmed while idle"))
+    } else if palette.quiet && s.cfg.pablo_dim_idle {
+        Some(lang.t("скрыт в покое", "hidden when idle"))
+    } else {
+        Some(lang.t("образец", "sample"))
+    };
+    render_preview_stage(ui, palette, lang, 94.0, hint, |p, rect| {
+        let inner = rect.shrink2(Vec2::new(14.0, 8.0));
+        if let Some(ref htex) = hex_tex {
+            let split_x = inner.left() + inner.width() * 0.58;
+            let left_r = egui::Rect::from_min_max(inner.min, egui::pos2(split_x - 8.0, inner.max.y));
+            let right_r = egui::Rect::from_min_max(egui::pos2(split_x + 8.0, inner.min.y), inner.max);
+            draw_tex_fitted(p, &pablo_tex, left_r);
+            draw_tex_fitted(p, htex, right_r);
+        } else {
+            draw_tex_fitted(p, &pablo_tex, inner);
+        }
+    });
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TimerPreviewKey {
+    theme: UiTheme,
+    lang: UiLang,
+    style: i32,
+    ot_timer_theme: i32,
+    timer_name_bg: i32,
+    sub60_compact: bool,
+    show_history: bool,
+    rounds_sig: u64,
+    accent_index: usize,
+    show_ms: bool,
+    square: bool,
+    p1: String,
+    p2: String,
+    score: [i32; 2],
+    state: OneVOneState,
+    survivor: usize,
+    warn: u8,
+    times_bucket: [u64; 2],
+    sample: bool,
+}
+
+/// Live `tiny-skia` mini-preview for the 1v1 Timer tab.
+pub(super) fn draw_timer_live_preview(
+    ui: &mut egui::Ui,
+    s: &SharedRuntime,
+    palette: UiPalette,
+    lang: UiLang,
+) {
+    let (live_times, live_warn) = s.timer.shown();
+    let use_live = s.timer.state != OneVOneState::Idle
+        || live_times[0] > 0.0
+        || live_times[1] > 0.0
+        || s.timer.score != [0, 0];
+    let mult = if s.cfg.timer_show_ms { 100.0 } else { 1.0 };
+    let tkey = TimerPreviewKey {
+        theme: s.cfg.ui_theme,
+        lang,
+        style: s.cfg.timer_style,
+        ot_timer_theme: s.cfg.ot_timer_theme,
+        timer_name_bg: s.cfg.timer_name_bg,
+        sub60_compact: s.cfg.timer_sub60_compact,
+        show_history: s.cfg.timer_show_history,
+        rounds_sig: s.timer.rounds_signature(),
+        accent_index: s.cfg.accent_index,
+        show_ms: s.cfg.timer_show_ms,
+        square: s.cfg.use_square_font,
+        p1: s.cfg.player1.clone(),
+        p2: s.cfg.player2.clone(),
+        score: if use_live { s.timer.score } else if palette.overlay_tools { [2, 1] } else { [1, 0] },
+        state: if use_live { s.timer.state } else { OneVOneState::Running },
+        survivor: if use_live { s.timer.survivor } else if palette.overlay_tools { 1 } else { 0 },
+        warn: if use_live { live_warn } else { 0 },
+        times_bucket: if use_live {
+            [(live_times[0].max(0.0) * mult).floor() as u64, (live_times[1].max(0.0) * mult).floor() as u64]
+        } else if palette.overlay_tools {
+            [4512, 3046]
+        } else {
+            [7245, 0]
+        },
+        sample: !use_live,
+    };
+    let tex = update_cached_tex(ui.ctx(), "qg_1v1_preview_tex", tkey, || {
+        let mut preview_cfg = s.cfg.clone();
+        preview_cfg.timer.scale = 100;
+        preview_cfg.edit_mode = false;
+        if use_live {
+            render_timer_overlay(&preview_cfg, &s.timer)
+        } else if palette.overlay_tools {
+            let sample = OneVOneLogic::sample_preview_duel(45.12, 30.46, [2, 1]);
+            render_timer_overlay(&preview_cfg, &sample)
+        } else {
+            let sample = OneVOneLogic::sample_preview(72.45, [1, 0]);
+            render_timer_overlay(&preview_cfg, &sample)
+        }
+    });
+    let hint = (!use_live).then(|| lang.t("образец", "sample"));
+    let stage_h = if palette.overlay_tools {
+        (match s.cfg.ot_timer_theme {
+            2 => 154.0,
+            4 | 1 => 126.0,
+            5 => 72.0,
+            _ => 112.0,
+        }) + if s.cfg.timer_show_history { 22.0 } else { 0.0 }
+    } else {
+        78.0
+    };
+    render_preview_stage(ui, palette, lang, stage_h, hint, |p, rect| {
+        draw_tex_fitted(p, &tex, rect.shrink2(Vec2::new(14.0, 8.0)));
+    });
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct DsPreviewKey {
+    theme: UiTheme,
+    lang: UiLang,
+    ds_style: i32,
+    square: bool,
+    slots: [(bool, bool, bool, u8, u16, u16); 4],
+    sample: bool,
+}
+
+fn ds_status_code(st: SurvivorHudStatus) -> u8 {
+    match st {
+        SurvivorHudStatus::Other => 0,
+        SurvivorHudStatus::Hooked => 1,
+        SurvivorHudStatus::Carried => 2,
+        SurvivorHudStatus::Dying => 3,
+        SurvivorHudStatus::Dead => 4,
+    }
+}
+
+/// Live `tiny-skia` mini-preview for the Decisive Strike tab (shows calm `48s` + urgent `8s` or all active/hooked live slots `S1..S4`).
+pub(super) fn draw_ds_live_preview(
+    ui: &mut egui::Ui,
+    s: &SharedRuntime,
+    palette: UiPalette,
+    lang: UiLang,
+) {
+    let dur = s.cfg.ds_duration_sec.max(1);
+    let live_disp = s.ds.display_readonly(dur);
+    let slot_visible = |d: &DsSlotDisplay| d.active || (d.last_status == SurvivorHudStatus::Hooked && !d.ds_used);
+    let use_live = live_disp.iter().any(slot_visible);
+    let disp = if use_live {
+        live_disp
+    } else {
+        let mut slots = [DsSlotDisplay::default(); 4];
+        slots[0] = DsSlotDisplay {
+            active: true,
+            remaining_sec: 48.0,
+            progress_fraction: 1.0 - (48.0 / dur as f64).clamp(0.0, 1.0),
+            expired: false,
+            ds_used: false,
+            last_status: SurvivorHudStatus::Other,
+            ..DsSlotDisplay::default()
+        };
+        slots[1] = DsSlotDisplay {
+            active: true,
+            remaining_sec: 8.0,
+            progress_fraction: 1.0 - (8.0 / dur as f64).clamp(0.0, 1.0),
+            expired: false,
+            ds_used: false,
+            last_status: SurvivorHudStatus::Other,
+            ..DsSlotDisplay::default()
+        };
+        slots
+    };
+    let dkey = DsPreviewKey {
+        theme: s.cfg.ui_theme,
+        lang,
+        ds_style: s.cfg.ds_style,
+        square: s.cfg.use_square_font,
+        slots: std::array::from_fn(|i| {
+            let d = &disp[i];
+            (
+                d.active,
+                d.expired,
+                d.ds_used,
+                ds_status_code(d.last_status),
+                d.remaining_sec.max(0.0).ceil() as u16,
+                (d.progress_fraction.clamp(0.0, 1.0) * 200.0) as u16,
+            )
+        }),
+        sample: !use_live,
+    };
+    let tex = update_cached_tex(ui.ctx(), "qg_ds_preview_tex", dkey, || {
+        let mut preview_cfg = s.cfg.clone();
+        preview_cfg.ds.scale = 100;
+        preview_cfg.ds_position_mode = 0;
+        preview_cfg.edit_mode = false;
+        let vp = crate::capture::GameViewport::unstretched(WindowRect {
+            hwnd: 0,
+            pid: 0,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        });
+        // Render every visible slot (0..4) at its true survivor index `i` so S3/S4 triggers and 4-slot Demo
+        // never render blank or mislabeled as S1!
+        let mut crops: Vec<Pixmap> = Vec::with_capacity(4);
+        for (i, d) in disp.iter().enumerate() {
+            if !slot_visible(d) {
+                continue;
+            }
+            let mut one = [DsSlotDisplay::default(); 4];
+            one[i] = *d;
+            if let Some((pm, _, _)) =
+                crate::ds_tracker::render_ds_overlay_vp(&preview_cfg, &one, Some(vp), 100, false, false)
+            {
+                crops.push(crop_pixmap_opaque(&pm, 6));
+            }
+        }
+        if crops.is_empty() {
+            return Pixmap::new(16, 16).unwrap();
+        }
+        let paint = tiny_skia::PixmapPaint::default();
+        if preview_cfg.ds_style == 0 || crops.len() == 1 {
+            // Horizontal row for 1..4 diamonds (or single capsule)
+            let gap = 18u32;
+            let w: u32 = crops.iter().map(Pixmap::width).sum::<u32>()
+                + gap * (crops.len().saturating_sub(1) as u32);
+            let h: u32 = crops.iter().map(Pixmap::height).max().unwrap_or(16);
+            let mut out = Pixmap::new(w.max(16), h.max(16)).unwrap();
+            let mut x = 0i32;
+            for c in &crops {
+                out.draw_pixmap(x, ((h - c.height()) / 2) as i32, c.as_ref(), &paint, tiny_skia::Transform::identity(), None);
+                x += (c.width() + gap) as i32;
+            }
+            out
+        } else if crops.len() == 2 {
+            // Clean 2-row stack for 2 capsules
+            let gap_y = 8u32;
+            let w = crops.iter().map(Pixmap::width).max().unwrap_or(16);
+            let h = crops[0].height() + gap_y + crops[1].height();
+            let mut out = Pixmap::new(w.max(16), h.max(16)).unwrap();
+            out.draw_pixmap(((w - crops[0].width()) / 2) as i32, 0, crops[0].as_ref(), &paint, tiny_skia::Transform::identity(), None);
+            out.draw_pixmap(((w - crops[1].width()) / 2) as i32, (crops[0].height() + gap_y) as i32, crops[1].as_ref(), &paint, tiny_skia::Transform::identity(), None);
+            out
+        } else {
+            // Clean 2x2 grid for 3..4 active capsules (e.g., Demo 4 Slots) so digits stay crisp!
+            let gap_x = 14u32;
+            let gap_y = 8u32;
+            let cell_w = crops.iter().map(Pixmap::width).max().unwrap_or(16);
+            let cell_h = crops.iter().map(Pixmap::height).max().unwrap_or(16);
+            let w = cell_w * 2 + gap_x;
+            let h = cell_h * 2 + gap_y;
+            let mut out = Pixmap::new(w.max(16), h.max(16)).unwrap();
+            for (idx, c) in crops.iter().enumerate() {
+                let col = (idx % 2) as u32;
+                let row = (idx / 2) as u32;
+                let ox = (col * (cell_w + gap_x) + (cell_w - c.width()) / 2) as i32;
+                let oy = (row * (cell_h + gap_y) + (cell_h - c.height()) / 2) as i32;
+                out.draw_pixmap(ox, oy, c.as_ref(), &paint, tiny_skia::Transform::identity(), None);
+            }
+            out
+        }
+    });
+    let hint = (!use_live).then(|| lang.t("48с и <=10с", "48s & <=10s"));
+    let stage_h = if s.cfg.ds_style == 0 { 96.0 } else { 112.0 };
+    render_preview_stage(ui, palette, lang, stage_h, hint, |p, rect| {
+        draw_tex_fitted(p, &tex, rect.shrink2(Vec2::new(14.0, 8.0)));
+    });
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct StreakPreviewKey {
+    theme: UiTheme,
+    lang: UiLang,
+    ot_streak_theme: i32,
+    streak_mode: crate::config::StreakMode,
+    all_killers_count: usize,
+    all_killers_best: i32,
+    all_killers_runs: i32,
+    accent_index: usize,
+    compact: bool,
+    square: bool,
+    title: String,
+    character: String,
+    current: i32,
+    best: i32,
+    world_record: i32,
+    wins: i32,
+    losses: i32,
+    portrait_gen: u64,
+}
+
+/// Live `tiny-skia` mini-preview for the Winstreak section on the Streak & Crosshair tab.
+pub(super) fn draw_streak_live_preview(
+    ui: &mut egui::Ui,
+    s: &SharedRuntime,
+    palette: UiPalette,
+    lang: UiLang,
+) {
+    let skey = StreakPreviewKey {
+        theme: s.cfg.ui_theme,
+        lang,
+        ot_streak_theme: s.cfg.ot_streak_theme,
+        streak_mode: s.cfg.streak_mode,
+        all_killers_count: s.cfg.all_killers_completed.len(),
+        all_killers_best: s.cfg.all_killers_best,
+        all_killers_runs: s.cfg.all_killers_runs,
+        accent_index: s.cfg.accent_index,
+        compact: s.cfg.streak_compact,
+        square: s.cfg.use_square_font,
+        title: s.cfg.streak_title.clone(),
+        character: s.cfg.streak_character.clone(),
+        current: s.cfg.streak_current,
+        best: s.cfg.streak_best,
+        world_record: s.cfg.streak_world_record,
+        wins: s.cfg.session_wins,
+        losses: s.cfg.session_losses,
+        portrait_gen: s.portrait_gen,
+    };
+    let tex = update_cached_tex(ui.ctx(), "qg_streak_preview_tex", skey, || {
+        let mut preview_cfg = s.cfg.clone();
+        preview_cfg.streak.scale = 100;
+        preview_cfg.edit_mode = false;
+        let game = WindowRect {
+            hwnd: 0,
+            pid: 0,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let (pm, _, _) = render_streak_overlay(&preview_cfg, s.loaded_portrait.as_ref(), Some(game));
+        pm
+    });
+    let stage_h = if palette.overlay_tools {
+        match s.cfg.ot_streak_theme {
+            0 | 1 => 152.0,
+            6 => 76.0,
+            _ => 126.0,
+        }
+    } else if s.cfg.streak_compact {
+        66.0
+    } else {
+        112.0
+    };
+    render_preview_stage(ui, palette, lang, stage_h, None, |p, rect| {
+        draw_tex_fitted(p, &tex, rect.shrink2(Vec2::new(14.0, 8.0)));
+    });
+}
+
+/// Shared Live HUD Preview studio (`Amethyst / Midwich / Ormond`) for Wave 2 OverlayTools modules.
+pub(super) fn draw_custom_pixmap_preview<K: PartialEq + Clone + Send + Sync + 'static>(
+    ui: &mut egui::Ui,
+    palette: UiPalette,
+    lang: UiLang,
+    cache_id: &'static str,
+    stage_h: f32,
+    hint: Option<&str>,
+    key: K,
+    build: impl FnOnce() -> Pixmap,
+) {
+    let tex = update_cached_tex(ui.ctx(), cache_id, key, build);
+    render_preview_stage(ui, palette, lang, stage_h, hint, |p, rect| {
+        draw_tex_fitted(p, &tex, rect.shrink2(Vec2::new(14.0, 8.0)));
+    });
+}

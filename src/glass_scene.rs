@@ -107,6 +107,8 @@ static MENU_AFFINITY: AtomicI8 = AtomicI8::new(-1);
 static MENU_DESIRED_EXCLUDED: AtomicI8 = AtomicI8::new(-1);
 static MENU_WAS_MINIMIZED: AtomicBool = AtomicBool::new(false);
 static MENU_GLASS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static MENU_DWM_GLASS_APPLIED: AtomicI8 = AtomicI8::new(-1);
+static MENU_THEME_CODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static MENU_SUBCLASSED: AtomicBool = AtomicBool::new(false);
 static PREV_MENU_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 static MENU_IN_MOVESIZE: AtomicBool = AtomicBool::new(false);
@@ -900,12 +902,14 @@ unsafe extern "system" fn menu_snap_wnd_proc(
             if let Ok(mut guard) = WCA_STATE_LOCK.lock() {
                 *guard = None;
             }
+            MENU_DWM_GLASS_APPLIED.store(-1, Ordering::Relaxed);
             MENU_AFFINITY.store(-1, Ordering::Relaxed);
             reapply_affinity = true;
-            let theme = if MENU_GLASS_ACTIVE.load(Ordering::Relaxed) {
-                crate::config::UiTheme::LiquidGlass
-            } else {
-                crate::config::UiTheme::Graphite
+            let theme = match MENU_THEME_CODE.load(Ordering::Relaxed) {
+                1 => crate::config::UiTheme::LiquidGlass,
+                2 => crate::config::UiTheme::QuietGraphite,
+                3 => crate::config::UiTheme::OverlayTools,
+                _ => crate::config::UiTheme::Graphite,
             };
             caption(theme);
             let _ = InvalidateRect(hwnd, None, false);
@@ -1294,6 +1298,7 @@ unsafe fn apply_pending_startup_window_position(hwnd: HWND) {
 pub fn menu_window(hwnd: isize) {
     if MENU_HWND.swap(hwnd, Ordering::AcqRel) != hwnd {
         MENU_AFFINITY.store(-1, Ordering::Relaxed);
+        MENU_DWM_GLASS_APPLIED.store(-1, Ordering::Relaxed);
     }
     if let Ok(mut cache) = MENU_RECT_CACHE.lock() {
         *cache = None;
@@ -1563,15 +1568,27 @@ unsafe fn apply_wca_blur(hwnd: HWND, enable: bool) -> bool {
     }
 }
 
-pub fn is_menu_glass_active() -> bool {
-    MENU_GLASS_ACTIVE.load(Ordering::Relaxed)
+pub fn menu_theme() -> crate::config::UiTheme {
+    match MENU_THEME_CODE.load(Ordering::Relaxed) {
+        1 => crate::config::UiTheme::LiquidGlass,
+        2 => crate::config::UiTheme::QuietGraphite,
+        3 => crate::config::UiTheme::OverlayTools,
+        _ => crate::config::UiTheme::Graphite,
+    }
 }
 
 /// Applies native see-through DWM blur to the main settings window in Liquid Glass mode
 /// while preserving `winit`/`eframe` WGL per-pixel alpha transparency, or restores a clean
-/// 100% solid opaque Win11 titlebar matching `BG_SIDEBAR` (`#12151B`) in Graphite mode.
+/// 100% solid opaque Win11 titlebar matching the active dark sidebar color.
 pub fn caption(theme: crate::config::UiTheme) {
     let glass = theme.is_glass();
+    let theme_code = match theme {
+        crate::config::UiTheme::Graphite => 0,
+        crate::config::UiTheme::LiquidGlass => 1,
+        crate::config::UiTheme::QuietGraphite => 2,
+        crate::config::UiTheme::OverlayTools => 3,
+    };
+    MENU_THEME_CODE.store(theme_code, Ordering::Relaxed);
     MENU_GLASS_ACTIVE.store(glass, Ordering::Relaxed);
     if !glass {
         MENU_SNAP_PAUSED.store(false, Ordering::Relaxed);
@@ -1581,51 +1598,61 @@ pub fn caption(theme: crate::config::UiTheme) {
     let dark: i32 = 1;
     let backdrop = DWMSBT_NONE;
     let corners = DWMWCP_ROUND;
-    // Exact BGR match for `ui_kit::BG_SIDEBAR` = RGB(18, 21, 27) -> 0x001B1512
-    let caption_bgr: u32 = 0x001b_1512;
+    // Exact BGR match for top bar / sidebar: `#121212` (OverlayTools), `#111214` (Quiet Graphite), `#12151B` (Google UI / Glass)
+    let caption_bgr: u32 = if theme.is_overlay_tools() {
+        0x0012_1212
+    } else if theme.is_quiet() {
+        0x0014_1211
+    } else {
+        0x001b_1512
+    };
     unsafe {
         ensure_menu_subclass(hwnd);
-        if glass {
-            // Re-enable winit's empty-region blur-behind (required for WGL client alpha on Win11)
-            // and extend the DWM sheet-of-glass so WCA Acrylic blurs seamlessly behind the window.
-            let empty_rgn = CreateRectRgn(0, 0, -1, -1);
-            let bb = DWM_BLURBEHIND {
-                dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
-                fEnable: true.into(),
-                hRgnBlur: empty_rgn,
-                fTransitionOnMaximized: false.into(),
-            };
-            let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
-            if !empty_rgn.is_invalid() {
-                let _ = DeleteObject(empty_rgn);
+        let desired_glass_state = i8::from(glass);
+        let glass_mode_changed =
+            MENU_DWM_GLASS_APPLIED.swap(desired_glass_state, Ordering::AcqRel) != desired_glass_state;
+        if glass_mode_changed {
+            if glass {
+                // Re-enable winit's empty-region blur-behind (required for WGL client alpha on Win11)
+                // and extend the DWM sheet-of-glass so WCA Acrylic blurs seamlessly behind the window.
+                let empty_rgn = CreateRectRgn(0, 0, -1, -1);
+                let bb = DWM_BLURBEHIND {
+                    dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+                    fEnable: true.into(),
+                    hRgnBlur: empty_rgn,
+                    fTransitionOnMaximized: false.into(),
+                };
+                let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
+                if !empty_rgn.is_invalid() {
+                    let _ = DeleteObject(empty_rgn);
+                }
+                let margins = MARGINS {
+                    cxLeftWidth: -1,
+                    cxRightWidth: -1,
+                    cyTopHeight: -1,
+                    cyBottomHeight: -1,
+                };
+                if let Err(error) = DwmExtendFrameIntoClientArea(hwnd, &margins) {
+                    crate::log_step(&format!("DWM glass margins: {error}"));
+                }
+            } else {
+                // In solid themes, disable sheet-of-glass and blur-behind so DWM paints a
+                // 100% opaque dark native title bar (`DWMWA_CAPTION_COLOR`).
+                let bb = DWM_BLURBEHIND {
+                    dwFlags: DWM_BB_ENABLE,
+                    fEnable: false.into(),
+                    hRgnBlur: Default::default(),
+                    fTransitionOnMaximized: false.into(),
+                };
+                let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
+                let margins = MARGINS {
+                    cxLeftWidth: 0,
+                    cxRightWidth: 0,
+                    cyTopHeight: 0,
+                    cyBottomHeight: 0,
+                };
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
             }
-            let margins = MARGINS {
-                cxLeftWidth: -1,
-                cxRightWidth: -1,
-                cyTopHeight: -1,
-                cyBottomHeight: -1,
-            };
-            if let Err(error) = DwmExtendFrameIntoClientArea(hwnd, &margins) {
-                crate::log_step(&format!("DWM glass margins: {error}"));
-            }
-        } else {
-            // In solid Graphite mode, disable sheet-of-glass and blur-behind so DWM paints a
-            // 100% opaque dark native title bar (`DWMWA_CAPTION_COLOR`) instead of leaving the
-            // caption strip see-through over desktop windows behind it!
-            let bb = DWM_BLURBEHIND {
-                dwFlags: DWM_BB_ENABLE,
-                fEnable: false.into(),
-                hRgnBlur: Default::default(),
-                fTransitionOnMaximized: false.into(),
-            };
-            let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
-            let margins = MARGINS {
-                cxLeftWidth: 0,
-                cxRightWidth: 0,
-                cyTopHeight: 0,
-                cyBottomHeight: 0,
-            };
-            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
         }
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -1652,15 +1679,24 @@ pub fn caption(theme: crate::config::UiTheme) {
             std::mem::size_of_val(&backdrop) as u32,
         );
         sync_menu_wca_state(hwnd, false);
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
+        if glass_mode_changed {
+            // Post frame refresh asynchronously so Win32 never re-enters winit's WndProc
+            // (`WM_SIZE` -> `glutin.resize()` -> `wglMakeCurrent`) mid-eframe::App::update().
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED
+                    | SWP_ASYNCWINDOWPOS
+                    | SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_NOACTIVATE,
+            );
+        }
     }
 }
 

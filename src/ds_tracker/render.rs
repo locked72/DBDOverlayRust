@@ -356,9 +356,16 @@ pub fn render_ds_overlay_vp(
 
     let mut pm = Pixmap::new(w.max(16), h.max(16))?;
     let fb = fonts();
-    let digit_font = if cfg.use_square_font { &fb.square } else { &fb.ds_heavy };
-    let cap_digit_font = if cfg.use_square_font { &fb.square } else { &fb.ui_bold };
     let glass = cfg.ui_theme.is_glass();
+    let quiet = cfg.ui_theme.is_quiet();
+    let digit_font = if cfg.use_square_font {
+        &fb.square
+    } else if quiet {
+        &fb.ui_bold
+    } else {
+        &fb.ds_heavy
+    };
+    let cap_digit_font = if cfg.use_square_font { &fb.square } else { &fb.ui_bold };
 
     for i in 0..4 {
         let s = slots[i];
@@ -375,7 +382,198 @@ pub fn render_ds_overlay_vp(
         let urgent = s.active && !s.expired && s.remaining_sec <= 10.0;
         let rem_frac = (1.0 - s.progress_fraction as f32).clamp(0.0, 1.0);
 
-        if cfg.ds_style == 0 {
+        if cfg.ds_style == 0 && quiet {
+            // ── Quiet Graphite: calm DBD Tier-3 purple perk diamond (#7A3C9E) + crisp outlined bone digits ──
+            let cx = w as f32 * 0.5;
+            let rad = eff_rad;
+            let draw_k = draw_k_global;
+            let corner_r = rad * 0.11;
+
+            if let Some(sh_outer) = rounded_diamond_path(cx, cy + 1.2 * draw_k, rad + 2.4 * draw_k, corner_r) {
+                let mut sp = Paint::default();
+                let a = if s.expired { (54.0 * s.progress_fraction as f32) as u8 } else { 78 };
+                sp.set_color(Color::from_rgba8(6, 6, 8, a));
+                sp.anti_alias = true;
+                pm.fill_path(&sh_outer, &sp, FillRule::Winding, Transform::identity(), None);
+            }
+
+            if let Some(diamond) = rounded_diamond_path(cx, cy, rad, corner_r) {
+                // Calm Tier-3 Very Rare DBD Purple (#7A3C9E -> #3C1D52), zero neon magenta bloom
+                let (top_c, bot_c) = if s.expired {
+                    let a = (200.0 * s.progress_fraction as f32) as u8;
+                    ([74, 38, 96, a], [38, 20, 52, a])
+                } else if s.active {
+                    ([122, 60, 158, 242], [60, 29, 82, 248])
+                } else if s.last_status == SurvivorHudStatus::Hooked {
+                    ([92, 46, 120, 232], [46, 22, 64, 240])
+                } else {
+                    ([52, 28, 68, 206], [28, 16, 38, 218])
+                };
+                fill_diamond_gradient(&mut pm, &diamond, cx, cy, rad, top_c, bot_c);
+
+                // Dim the elapsed sector cleanly under the white perk icon
+                if s.active && !s.expired && rem_frac < 0.996 {
+                    if let Some(el_wedge) = diamond_elapsed_wedge(cx, cy, rad * 0.96, rem_frac) {
+                        let mut ep = Paint::default();
+                        ep.set_color(Color::from_rgba8(10, 8, 14, 174));
+                        ep.anti_alias = true;
+                        pm.fill_path(&el_wedge, &ep, FillRule::Winding, Transform::identity(), None);
+                    }
+                }
+
+                // Crisp official white DS perk icon (no neon glow)
+                let icon_opacity = if s.active && !s.expired {
+                    0.96
+                } else if s.expired {
+                    (0.68 * s.progress_fraction as f32).clamp(0.0, 1.0)
+                } else if s.last_status == SurvivorHudStatus::Hooked {
+                    0.82
+                } else {
+                    0.46
+                };
+                draw_ds_icon_centered(
+                    &mut pm,
+                    cx,
+                    cy - 0.5 * draw_k,
+                    rad * 1.44,
+                    icon_opacity,
+                    false,
+                );
+
+                // Subtle DBD-native outer bone rim with dark shadow backing for Ormond snow legibility
+                let mut dark_rim = Paint::default();
+                let rim_a = if s.expired { (190.0 * s.progress_fraction as f32) as u8 } else { 225 };
+                dark_rim.set_color(Color::from_rgba8(10, 8, 12, rim_a));
+                dark_rim.anti_alias = true;
+                pm.stroke_path(
+                    &diamond,
+                    &dark_rim,
+                    &Stroke {
+                        width: (2.6 * draw_k).max(1.6),
+                        line_join: LineJoin::Round,
+                        ..Default::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
+
+                let mut bone_rim = Paint::default();
+                let bone_a = if s.expired {
+                    (130.0 * s.progress_fraction as f32) as u8
+                } else if s.active || s.last_status == SurvivorHudStatus::Hooked {
+                    155
+                } else {
+                    95
+                };
+                bone_rim.set_color(Color::from_rgba8(236, 233, 226, bone_a));
+                bone_rim.anti_alias = true;
+                pm.stroke_path(
+                    &diamond,
+                    &bone_rim,
+                    &Stroke {
+                        width: (1.25 * draw_k).max(0.95),
+                        line_join: LineJoin::Round,
+                        ..Default::default()
+                    },
+                    Transform::identity(),
+                    None,
+                );
+
+                // Clean perimeter progress trace (bone white, warm amber only at <= 10s)
+                if s.active && !s.expired {
+                    if let Some(arc) = diamond_perimeter_path(cx, cy, rad, rem_frac) {
+                        let mut ap = Paint::default();
+                        let col = if urgent {
+                            Color::from_rgba8(240, 184, 96, 245)
+                        } else {
+                            Color::from_rgba8(242, 239, 232, 235)
+                        };
+                        ap.set_color(col);
+                        ap.anti_alias = true;
+                        pm.stroke_path(
+                            &arc,
+                            &ap,
+                            &Stroke {
+                                width: (1.85 * draw_k).max(1.2),
+                                line_cap: LineCap::Round,
+                                line_join: LineJoin::Round,
+                                ..Default::default()
+                            },
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                }
+            }
+
+            // Crisp outlined white/bone countdown digits (warm highlight strictly at <= 10s)
+            let num_sz = (19.5 * draw_k).clamp(11.0, 44.0);
+            let bottom_y = cy + rad - num_sz * 0.56;
+            let out_col = [8, 8, 10, 242];
+            if s.active && !s.expired {
+                let sec_txt = format!("{:.0}", s.remaining_sec.ceil());
+                let core = if urgent {
+                    [240, 184, 96, 255] // warm highlight <= 10s
+                } else {
+                    [242, 239, 232, 255] // crisp bone white
+                };
+                crate::overlay::draw_text_outlined(
+                    &mut pm,
+                    digit_font,
+                    &sec_txt,
+                    cx - rad * 1.1,
+                    bottom_y,
+                    rad * 2.2,
+                    num_sz,
+                    core,
+                    out_col,
+                    TextAlign::Center,
+                );
+            } else if s.expired {
+                let a = (225.0 * s.progress_fraction as f32) as u8;
+                let sz = (11.5 * draw_k).clamp(8.5, 26.0);
+                crate::overlay::draw_text_outlined(
+                    &mut pm,
+                    &fb.ui_bold,
+                    cfg.ui_lang.t("НЕТ", "OFF"),
+                    cx - rad,
+                    cy + rad - sz * 0.56,
+                    rad * 2.0,
+                    sz,
+                    [196, 198, 204, a],
+                    [8, 8, 10, a],
+                    TextAlign::Center,
+                );
+            } else if s.last_status == SurvivorHudStatus::Hooked {
+                let sz = (11.0 * draw_k).clamp(8.0, 24.0);
+                crate::overlay::draw_text_outlined(
+                    &mut pm,
+                    &fb.ui_bold,
+                    cfg.ui_lang.t("КРЮК", "HOOK"),
+                    cx - rad * 1.05,
+                    cy + rad - sz * 0.56,
+                    rad * 2.1,
+                    sz,
+                    [236, 233, 226, 245],
+                    out_col,
+                    TextAlign::Center,
+                );
+            } else {
+                let sz = (11.5 * draw_k).clamp(8.5, 26.0);
+                crate::overlay::draw_text_outlined(
+                    &mut pm,
+                    &fb.ui_bold,
+                    &format!("S{}", i + 1),
+                    cx - rad * 0.9,
+                    cy + rad - sz * 0.58,
+                    rad * 1.8,
+                    sz,
+                    [202, 206, 214, 220],
+                    [8, 8, 10, 215],
+                    TextAlign::Center,
+                );
+            }
+        } else if cfg.ds_style == 0 {
             // ── dbdoverlaytools.com Decisive Strike Perk Diamond ──
             let cx = w as f32 * 0.5;
             let rad = eff_rad;
@@ -582,6 +780,123 @@ pub fn render_ds_overlay_vp(
                     [214, 192, 228, 215],
                     TextAlign::Center,
                     true,
+                );
+            }
+        } else if quiet {
+            // ── Quiet Graphite: clean frameless-style capsule (Tier-3 purple icon, no loud neon magenta) ──
+            let ch = cap_h;
+            let cap_k = (ch / 34.0).clamp(0.45, 2.6);
+            let cw = w as f32 - 4.0;
+            let x0 = 2.0_f32;
+            let y0 = cy - ch * 0.5;
+            let out_col = [8, 8, 10, 236];
+            let fade_a = if s.expired { (144.0 * s.progress_fraction as f32) as u8 } else { 146 };
+            crate::overlay::fill_soft_scrim_pill(&mut pm, x0, y0, cw, ch, (12.0 * cap_k).max(4.0), fade_a);
+
+            let content_cy = y0 + ch * if s.active && !s.expired { 0.42 } else { 0.50 };
+            let mini_cx = x0 + 19.0 * cap_k;
+            let mini_rad = 10.5 * cap_k;
+            if let Some(mini_d) = rounded_diamond_path(mini_cx, content_cy, mini_rad, 1.4 * cap_k) {
+                let (mt, mb) = if s.active && !s.expired {
+                    ([122, 60, 158, 242], [60, 29, 82, 248])
+                } else if s.last_status == SurvivorHudStatus::Hooked {
+                    ([92, 46, 120, 228], [46, 22, 64, 236])
+                } else {
+                    ([52, 28, 68, 196], [28, 16, 38, 208])
+                };
+                fill_diamond_gradient(&mut pm, &mini_d, mini_cx, content_cy, mini_rad, mt, mb);
+                let mut rim = Paint::default();
+                rim.set_color(Color::from_rgba8(236, 233, 226, 145));
+                rim.anti_alias = true;
+                pm.stroke_path(
+                    &mini_d,
+                    &rim,
+                    &Stroke { width: (1.05 * cap_k).max(0.9), ..Default::default() },
+                    Transform::identity(),
+                    None,
+                );
+                draw_ds_icon_centered(
+                    &mut pm,
+                    mini_cx,
+                    content_cy,
+                    mini_rad * 1.44,
+                    if s.active && !s.expired { 0.96 } else { 0.68 },
+                    false,
+                );
+            }
+
+            let mid_x = mini_cx + mini_rad + 8.0 * cap_k;
+            let right_pad = 15.0 * cap_k;
+            let avail_w = (x0 + cw - right_pad - mid_x).max(24.0);
+            if s.active && !s.expired {
+                let lbl_sz = (12.0 * cap_k).clamp(8.0, 26.0);
+                let num_sz = (14.5 * cap_k).clamp(9.0, 32.0);
+                let num_col = if urgent { [240, 184, 96, 255] } else { [242, 239, 232, 255] };
+                crate::overlay::draw_text_outlined(
+                    &mut pm,
+                    &fb.ui_bold,
+                    &format!("S{}  DS", i + 1),
+                    mid_x,
+                    content_cy - lbl_sz * 0.54,
+                    avail_w * 0.58,
+                    lbl_sz,
+                    [206, 210, 218, 245],
+                    out_col,
+                    TextAlign::Left,
+                );
+                let time_txt = format!("{:.0}{}", s.remaining_sec.ceil(), cfg.ui_lang.t("с", "s"));
+                crate::overlay::draw_text_outlined(
+                    &mut pm,
+                    cap_digit_font,
+                    &time_txt,
+                    mid_x,
+                    content_cy - num_sz * 0.56,
+                    avail_w,
+                    num_sz,
+                    num_col,
+                    out_col,
+                    TextAlign::Right,
+                );
+
+                let track_h = (2.8 * cap_k).clamp(2.0, 5.0);
+                let track_x = mid_x;
+                let track_w = avail_w;
+                let track_y = y0 + ch - track_h - 4.5 * cap_k;
+                fill_round_rect(&mut pm, track_x, track_y, track_w, track_h, track_h * 0.5, [12, 12, 15, 195]);
+                let fill_w = (track_w * rem_frac).max(if rem_frac > 0.01 { track_h } else { 0.0 });
+                if fill_w > 0.5 {
+                    let bar_col = if urgent {
+                        [224, 172, 82, 245]
+                    } else {
+                        [156, 98, 196, 240]
+                    };
+                    fill_round_rect(&mut pm, track_x, track_y, fill_w, track_h, track_h * 0.5, bar_col);
+                }
+            } else {
+                let status_txt = if s.expired {
+                    format!("S{}  {}", i + 1, cfg.ui_lang.t("DS истёк", "DS expired"))
+                } else {
+                    format!("S{}  {}", i + 1, s.last_status.label_lang(cfg.ui_lang))
+                };
+                let font_sz = (12.0 * cap_k).clamp(8.0, 28.0);
+                let txt_col = if s.last_status == SurvivorHudStatus::Hooked {
+                    [236, 233, 226, 245]
+                } else if s.expired {
+                    [188, 192, 200, (220.0 * s.progress_fraction as f32) as u8]
+                } else {
+                    [186, 192, 202, 225]
+                };
+                crate::overlay::draw_text_outlined(
+                    &mut pm,
+                    &fb.ui_bold,
+                    &status_txt,
+                    mid_x,
+                    content_cy - font_sz * 0.54,
+                    avail_w,
+                    font_sz,
+                    txt_col,
+                    out_col,
+                    TextAlign::Left,
                 );
             }
         } else {

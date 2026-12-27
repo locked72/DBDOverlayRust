@@ -100,6 +100,7 @@ fn http_get_bytes(url: &str, limit: usize) -> Result<Vec<u8>, String> {
 pub struct MapEntry {
     pub file_path: String, // e.g. "maps/Hens333/The MacMillan Estate/Coal Tower.webp"
     pub source_url: Option<String>, // Direct image URL when sourced from hens333.com/callouts
+    pub local_path: Option<PathBuf>, // Direct local filesystem path for user-imported custom callouts
     pub md5: Option<String>,
     pub creator: String,
     pub realm: String,
@@ -441,6 +442,7 @@ impl MapCatalog {
             entries.push(MapEntry {
                 file_path: fp,
                 source_url: None,
+                local_path: None,
                 md5: item.md5.filter(|hash| hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
                     .map(|hash| hash.to_ascii_lowercase()),
                 creator,
@@ -460,6 +462,12 @@ impl MapCatalog {
 
         if entries.is_empty() {
             return;
+        }
+        for custom in self.entries.iter().filter(|e| e.local_path.is_some()) {
+            if !creators.contains(&custom.creator) {
+                creators.push(custom.creator.clone());
+            }
+            entries.push(custom.clone());
         }
         sort_creators(&mut creators);
         entries.sort_by(|a, b| {
@@ -533,6 +541,7 @@ impl MapCatalog {
             MapEntry {
                 file_path,
                 source_url: Some(url.to_string()),
+                local_path: None,
                 md5: None,
                 creator: creator.to_string(),
                 realm: realm.to_string(),
@@ -592,6 +601,123 @@ impl MapCatalog {
         );
     }
 
+    /// Imports user-supplied callout images from a local directory (`<dir>/<Map>.png` or `<dir>/<Realm>/<Map>.png`)
+    /// under creator `"Custom"`, matching built-in RU/EN map names so OCR auto-detect works on them too!
+    pub fn load_custom_folder(&mut self, dir: &Path) -> Result<usize, String> {
+        self.entries.retain(|e| e.local_path.is_none());
+        let mut added = 0usize;
+        let is_supported = |p: &Path| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif"))
+        };
+        if !dir.is_dir() {
+            self.rebuild_creators_and_counts();
+            return Err("Custom callouts folder does not exist".into());
+        }
+        let mut discovered: Vec<(String, PathBuf)> = Vec::new();
+        let rd = std::fs::read_dir(dir).map_err(|e| format!("Failed to read folder: {e}"))?;
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.is_file() && is_supported(&path) {
+                discovered.push(("Custom".to_string(), path));
+            } else if path.is_dir() {
+                let realm_name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Custom")
+                    .to_string();
+                if let Ok(sub) = std::fs::read_dir(&path) {
+                    for sub_entry in sub.flatten() {
+                        let sp = sub_entry.path();
+                        if sp.is_file() && is_supported(&sp) {
+                            discovered.push((realm_name.clone(), sp));
+                        }
+                    }
+                }
+            }
+        }
+        discovered.sort_by(|a, b| a.1.cmp(&b.1));
+        for (folder_realm, path) in discovered {
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
+                continue;
+            };
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("png")
+                .to_ascii_lowercase();
+            let tr = self.find_translation(&folder_realm, &stem);
+            let realm = tr.map(|t| t.realm.clone()).unwrap_or(folder_realm);
+            let name_ru = tr.map(|t| t.ru.clone()).unwrap_or_default();
+            let realm_ru = tr.map(|t| t.realm_ru.clone()).unwrap_or_else(|| realm.clone());
+            let mut realm_names = tr.map(|t| t.realm_names.clone()).unwrap_or_default();
+            if !realm_names.iter().any(|r| r.eq_ignore_ascii_case(&realm)) {
+                realm_names.push(realm.clone());
+            }
+            let mut all_names = tr.map(|t| t.all_names.clone()).unwrap_or_default();
+            if !all_names.iter().any(|n| n.eq_ignore_ascii_case(&stem)) {
+                all_names.push(stem.clone());
+            }
+            let file_path = format!(
+                "custom/{}/{}.{}",
+                sanitize_path_segment(&realm),
+                sanitize_path_segment(&stem),
+                ext
+            );
+            let folded_realms = realm_names.iter().map(|r| fold_realm(r)).collect();
+            let folded_names = all_names.iter().map(|n| fold_map_name(n)).collect();
+            let folded_scheme_name = fold(strip_suffix(&stem));
+            let folded_name_ru = fold(&name_ru);
+            let is_gideon_realm = realm.to_ascii_lowercase().contains("gideon");
+            let is_floor_variant = stem.contains("Floor");
+            self.entries.push(MapEntry {
+                file_path,
+                source_url: None,
+                local_path: Some(path),
+                md5: None,
+                creator: "Custom".to_string(),
+                realm,
+                name_en: stem,
+                name_ru,
+                realm_ru,
+                all_names,
+                folded_realms,
+                folded_names,
+                folded_scheme_name,
+                folded_name_ru,
+                is_gideon_realm,
+                is_floor_variant,
+            });
+            added += 1;
+        }
+        self.rebuild_creators_and_counts();
+        Ok(added)
+    }
+
+    pub fn clear_custom_folder(&mut self) {
+        self.entries.retain(|e| e.local_path.is_none());
+        self.rebuild_creators_and_counts();
+    }
+
+    fn rebuild_creators_and_counts(&mut self) {
+        let mut creators: Vec<String> = Vec::new();
+        for e in &self.entries {
+            if !creators.contains(&e.creator) {
+                creators.push(e.creator.clone());
+            }
+        }
+        sort_creators(&mut creators);
+        self.entries.sort_by(|a, b| {
+            a.creator
+                .cmp(&b.creator)
+                .then(a.realm.cmp(&b.realm))
+                .then(a.name_en.cmp(&b.name_en))
+        });
+        self.creators = creators;
+        self.refresh_cached_counts();
+    }
+
     /// Scans the local offline map cache directory on disk (safe to run outside any RwLock!).
     pub fn scan_cached_map_files() -> std::collections::HashSet<String> {
         let cache_dir = Config::app_dir().join("maps");
@@ -627,8 +753,12 @@ impl MapCatalog {
     /// Updates in-memory per-creator cached map counts from a pre-scanned set (~5 µs, zero disk I/O).
     pub fn apply_cached_map_files(&mut self, valid_files: &std::collections::HashSet<String>) {
         let mut counts = HashMap::new();
-        if !valid_files.is_empty() {
-            for e in &self.entries {
+        for e in &self.entries {
+            if e.local_path.is_some() {
+                *counts.entry(e.creator.clone()).or_insert(0) += 1;
+                continue;
+            }
+            if !valid_files.is_empty() {
                 let safe: String = e
                     .file_path
                     .chars()
@@ -1002,6 +1132,12 @@ impl MapCatalog {
     }
 
     pub fn download_or_cached_map(entry: &MapEntry) -> Result<(MapPicture, Option<String>), String> {
+        if let Some(ref lp) = entry.local_path {
+            let file = std::fs::File::open(lp).map_err(|e| format!("Не удалось открыть файл схемы: {e}"))?;
+            let bytes = read_limited(file, MAX_MAP_BYTES)?;
+            let pic = decode_map(&bytes)?;
+            return Ok((pic, image_md5(&bytes)));
+        }
         let local = Self::cache_path_for(&entry.file_path);
         if let Some(ref url) = entry.source_url {
             return load_cached_url_image(&local, url, || {

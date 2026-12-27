@@ -23,6 +23,15 @@ impl EngineState {
                     OverlayId::Streak => { s.cfg.streak.x = sx; s.cfg.streak.y = sy; s.cfg.streak_anchor_right = false; }
                     OverlayId::HexTracker => { s.cfg.hex_x = sx; s.cfg.hex_y = sy; }
                     OverlayId::SwfParty => { s.cfg.swf_party.x = sx; s.cfg.swf_party.y = sy; }
+                    OverlayId::EventTimers => { s.cfg.ot_suite.event_timers.pos.x = sx; s.cfg.ot_suite.event_timers.pos.y = sy; }
+                    OverlayId::SpinWheel => { s.cfg.ot_suite.spin_wheel.pos.x = sx; s.cfg.ot_suite.spin_wheel.pos.y = sy; }
+                    OverlayId::WinLoss => { s.cfg.ot_suite.win_loss.pos.x = sx; s.cfg.ot_suite.win_loss.pos.y = sy; }
+                    OverlayId::Scoreboard => { s.cfg.ot_suite.scoreboard.pos.x = sx; s.cfg.ot_suite.scoreboard.pos.y = sy; }
+                    OverlayId::Scrims => { s.cfg.ot_suite.scrims.pos.x = sx; s.cfg.ot_suite.scrims.pos.y = sy; }
+                    OverlayId::Tournament => { s.cfg.ot_suite.tournament.pos.x = sx; s.cfg.ot_suite.tournament.pos.y = sy; }
+                    OverlayId::Broadcast => { s.cfg.ot_suite.broadcast.pos.x = sx; s.cfg.ot_suite.broadcast.pos.y = sy; }
+                    OverlayId::EventCountdown => { s.cfg.ot_suite.countdown.pos.x = sx; s.cfg.ot_suite.countdown.pos.y = sy; }
+                    OverlayId::Ladder => { s.cfg.ot_suite.ladder.pos.x = sx; s.cfg.ot_suite.ladder.pos.y = sy; }
                     OverlayId::Crosshair | OverlayId::BloodwebPreview => {}
                 }
             }
@@ -78,6 +87,42 @@ impl EngineState {
                         }
                         OverlayId::SwfParty => {
                             s.cfg.swf_party.enabled = !s.cfg.swf_party.enabled;
+                            changed_any = true;
+                        }
+                        OverlayId::EventTimers => {
+                            s.cfg.ot_suite.event_timers.pos.enabled = !s.cfg.ot_suite.event_timers.pos.enabled;
+                            changed_any = true;
+                        }
+                        OverlayId::SpinWheel => {
+                            s.cfg.ot_suite.spin_wheel.pos.enabled = !s.cfg.ot_suite.spin_wheel.pos.enabled;
+                            changed_any = true;
+                        }
+                        OverlayId::WinLoss => {
+                            s.cfg.ot_suite.win_loss.pos.enabled = !s.cfg.ot_suite.win_loss.pos.enabled;
+                            changed_any = true;
+                        }
+                        OverlayId::Scoreboard => {
+                            s.cfg.ot_suite.scoreboard.pos.enabled = !s.cfg.ot_suite.scoreboard.pos.enabled;
+                            changed_any = true;
+                        }
+                        OverlayId::Scrims => {
+                            s.cfg.ot_suite.scrims.pos.enabled = !s.cfg.ot_suite.scrims.pos.enabled;
+                            changed_any = true;
+                        }
+                        OverlayId::Tournament => {
+                            s.cfg.ot_suite.tournament.pos.enabled = !s.cfg.ot_suite.tournament.pos.enabled;
+                            changed_any = true;
+                        }
+                        OverlayId::Broadcast => {
+                            s.cfg.ot_suite.broadcast.pos.enabled = !s.cfg.ot_suite.broadcast.pos.enabled;
+                            changed_any = true;
+                        }
+                        OverlayId::EventCountdown => {
+                            s.cfg.ot_suite.countdown.pos.enabled = !s.cfg.ot_suite.countdown.pos.enabled;
+                            changed_any = true;
+                        }
+                        OverlayId::Ladder => {
+                            s.cfg.ot_suite.ladder.pos.enabled = !s.cfg.ot_suite.ladder.pos.enabled;
                             changed_any = true;
                         }
                         OverlayId::Crosshair | OverlayId::BloodwebPreview => {}
@@ -144,15 +189,68 @@ impl EngineState {
 
         // 2. Poll global hotkeys OUTSIDE `shared` lock with deduplicated `GetAsyncKeyState` calls
         //    so hotkey polling never stalls the UI thread or background workers.
-        let (hk_editing, tutorial_open, only_when_dbd, any_edit_mode) = {
+        let (hk_editing, ui_modal_or_search, only_when_dbd, any_edit_mode) = {
             let s = self.shared.read_or_recover();
-            if self.cached_hotkeys != s.cfg.hotkeys {
-                self.cached_hotkeys.clone_from(&s.cfg.hotkeys);
-                self.hotkeys.sync_bindings(&self.cached_hotkeys);
+            let is_ot = s.cfg.ui_theme.is_overlay_tools();
+            // Zero-allocation order-independent signature check so idle 60 Hz ticks do 0 heap clones.
+            let hk_sig = {
+                use std::hash::{Hash, Hasher};
+                let mut acc = if is_ot { 0x9E37_79B9_7F4A_7C15_u64 } else { 0x517C_C1B7_2722_0A95_u64 };
+                acc ^= (s.cfg.hotkeys.len() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                for (k, v) in &s.cfg.hotkeys {
+                    let mut eh = std::collections::hash_map::DefaultHasher::new();
+                    (k.as_str(), v.as_str()).hash(&mut eh);
+                    acc ^= eh.finish().rotate_left(13);
+                }
+                if is_ot {
+                    for id in crate::overlay_tools::BuiltinEventTimerId::ALL {
+                        if let Some(slot) = s.cfg.ot_suite.event_timers.builtins.get(id.key()) {
+                            let hk = slot.hotkey.trim();
+                            if !hk.is_empty() {
+                                let mut eh = std::collections::hash_map::DefaultHasher::new();
+                                (1u8, id.key(), hk).hash(&mut eh);
+                                acc ^= eh.finish().rotate_left(7);
+                            }
+                        }
+                    }
+                    for c in &s.cfg.ot_suite.event_timers.custom {
+                        let hk = c.hotkey.trim();
+                        if !hk.is_empty() {
+                            let mut eh = std::collections::hash_map::DefaultHasher::new();
+                            (2u8, c.id, hk).hash(&mut eh);
+                            acc ^= eh.finish().rotate_left(19);
+                        }
+                    }
+                }
+                acc
+            };
+            if self.cached_hotkeys.is_empty() || self.cached_hotkeys_sig != hk_sig {
+                let mut effective_hotkeys = s.cfg.hotkeys.clone();
+                if is_ot {
+                    for id in crate::overlay_tools::BuiltinEventTimerId::ALL {
+                        if let Some(slot) = s.cfg.ot_suite.event_timers.builtins.get(id.key()) {
+                            let hk = slot.hotkey.trim();
+                            if !hk.is_empty() {
+                                effective_hotkeys.insert(format!("ot_et_b:{}", id.key()), hk.to_owned());
+                            }
+                        }
+                    }
+                    for c in &s.cfg.ot_suite.event_timers.custom {
+                        let hk = c.hotkey.trim();
+                        if !hk.is_empty() {
+                            effective_hotkeys.insert(format!("ot_et_c:{}", c.id), hk.to_owned());
+                        }
+                    }
+                }
+                self.cached_hotkeys_sig = hk_sig;
+                if self.cached_hotkeys != effective_hotkeys {
+                    self.cached_hotkeys = effective_hotkeys;
+                    self.hotkeys.sync_bindings(&self.cached_hotkeys);
+                }
             }
             (
                 s.hotkey_editing,
-                s.tutorial_open,
+                s.tutorial_open || s.ui_search_open,
                 s.cfg.only_when_dbd_active,
                 s.any_edit_mode(),
             )
@@ -164,7 +262,7 @@ impl EngineState {
             if should_dispatch_hotkey(
                 hk,
                 hk_editing,
-                tutorial_open,
+                ui_modal_or_search,
                 only_when_dbd,
                 dbd_fg,
                 emergency_stop,
@@ -178,6 +276,62 @@ impl EngineState {
             handle_hotkey("bw_stop", &self.shared, &self.bw_catalog, &self.bw_detector, &self.bw_ctrl);
         }
         if any_hotkey_fired {
+            request_ui_repaint_if_visible(&self.egui_ctx);
+        }
+
+        // Crosshair Hold Mode: update live held visibility without re-triggering toggle state.
+        let (cross_hold_mode, prev_hold_active, want_screenshot, screenshot_char, screenshot_cur) = {
+            let s = self.shared.read_or_recover();
+            (
+                s.cfg.cross_hold_mode,
+                s.crosshair_hold_active,
+                s.streak_screenshot_requested,
+                s.cfg.streak_character.clone(),
+                s.cfg.streak_current,
+            )
+        };
+        let next_hold_active = cross_hold_mode
+            && !hk_editing
+            && !(ui_modal_or_search && !dbd_fg)
+            && (!only_when_dbd || dbd_fg)
+            && self.hotkeys.is_binding_held("c_toggle");
+        if next_hold_active != prev_hold_active {
+            let mut s = self.shared.write_or_recover();
+            s.crosshair_hold_active = next_hold_active;
+            s.overlays_dirty = true;
+        }
+
+        // End-Game Scoreboard Screenshot capture (triggered via hotkey or UI button; runs off UI thread).
+        if want_screenshot {
+            let (x, y, w, h) = game_bounds(dbd_win);
+            let mut frame = self.capturer.capture_rect_fresh(x, y, w, h);
+            if !frame.is_valid() {
+                frame = crate::capture::capture_gdi_rect(x, y, w, h);
+            }
+            let saved = crate::ui::runtime::save_scoreboard_screenshot_frame(
+                &frame,
+                &screenshot_char,
+                screenshot_cur,
+            );
+            {
+                let mut s = self.shared.write_or_recover();
+                s.streak_screenshot_requested = false;
+                match saved {
+                    Ok(path) => {
+                        let fname = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("scoreboard.png")
+                            .to_owned();
+                        s.last_streak_screenshot = Some(path);
+                        s.refresh_streak_screenshots();
+                        s.streak_screenshot_status = format!("Скриншот сохранён: {fname}");
+                    }
+                    Err(err) => {
+                        s.streak_screenshot_status = err;
+                    }
+                }
+            }
             request_ui_repaint_if_visible(&self.egui_ctx);
         }
 

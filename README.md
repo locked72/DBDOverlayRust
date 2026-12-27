@@ -25,15 +25,23 @@
 
 ## Showcase
 
-### Desktop Application (v5.0.0)
+### New Designs (Beta) — v5.1.0
+
+| Quiet Graphite (Beta) · Search & Reset | OverlayTools Control Panel (Beta) |
+| :---: | :---: |
+| ![DBD Overlay Suite v5.1.0 Quiet Graphite Beta theme, Feature Search Ctrl+K, and Quick Reset](docs/media/quiet-graphite-beta-en.jpg) | ![DBD Overlay Suite v5.1.0 OverlayTools Beta Obsidian control panel and Event Timers](docs/media/overlaytools-beta-en.jpg) |
+
+*Both **Quiet Graphite** and **OverlayTools** are optional new designs currently in **Beta** — switch anytime in **Settings & Keybinds → UI Theme** (**Google UI** remains the default).*
+
+### Classic Desktop Application
 
 | Auto Bloodweb & Priority Queue | Liquid Glass, Rollback & Settings |
 | :---: | :---: |
-| ![DBD Overlay Suite v5.0.0 Auto Bloodweb and priority queue](docs/media/application.jpg) | ![DBD Overlay Suite v5.0.0 Liquid Glass theme, version rollback, desktop shortcut, and settings](docs/media/liquid-glass-settings.jpg) |
+| ![DBD Overlay Suite Auto Bloodweb and priority queue](docs/media/application.jpg) | ![DBD Overlay Suite Liquid Glass theme, version rollback, desktop shortcut, and settings](docs/media/liquid-glass-settings.jpg) |
 
 | SWF Party Room Setup | First-Run Interactive Tutorial |
 | :---: | :---: |
-| ![DBD Overlay Suite v5.0.0 SWF Party room setup](docs/media/swf-party.jpg) | ![DBD Overlay Suite v5.0.0 interactive first-run tutorial](docs/media/tutorial-onboarding.jpg) |
+| ![DBD Overlay Suite SWF Party room setup](docs/media/swf-party.jpg) | ![DBD Overlay Suite interactive first-run tutorial](docs/media/tutorial-onboarding.jpg) |
 
 ### Smart Alignment Guides (HUD Editor & Move HUD)
 
@@ -47,7 +55,7 @@
 
 | Module | What it does |
 | --- | --- |
-| **Native GPU Liquid Glass (Optional)** | Default theme is lightweight **Google UI**; switching to **Liquid Glass** and enabling opt-in **Optical Glass (D3D11)** (OFF by default to avoid extra match GPU load) renders live Direct3D 11 + DirectComposition + Zero-Copy WGC refraction & Dual-Kawase blur (60 Hz paced in steady fullscreen) with 5 sliders (Blur, IOR, Bevel, Highlight, Edge Dispersion). Zero Electron/WebView2 runtime. |
+| **UI Themes: Google UI, Liquid Glass, Quiet Graphite (Beta) & OverlayTools (Beta)** | Default theme is lightweight **Google UI**. **Liquid Glass** adds opt-in D3D11 + DirectComposition + Zero-Copy WGC optical glass (OFF by default). **Quiet Graphite (Beta)** offers a monochrome UI with frameless HUD overlays and idle-dim Pablo. **OverlayTools (Beta)** adds an Obsidian control panel with 7 1v1 themes, 28 accent swatches, 7 Streak themes + 45-Killer World Records / All-Killers / Copycat mode, 14 Event Timers + custom countdowns, Killer/Survivor Spin Wheels, Win/Loss, Scoreboard, Scrims, Tournament, Broadcast, Countdown, DBDLeague Ladder, Transparent/Custom Map mode, Crosshair Hold & preset codes, and Mouse4/Mouse5 bind recording. Zero Electron/WebView2 runtime. |
 | **Map Callouts** | Auto-detects maps from match intro or Tab scoreboard via native WinRT `Windows.Media.Ocr` with a built-in offline RTen PaddleOCR fallback for RU/EN (4K & 32:9 safe). Supports LucaFontanot & Hens333 catalogs, animated GIF/WebP/APNG multi-floor maps, offline cache, `0°/90°/180°/270°` rotation, corner presets, and endgame auto-hide. |
 | **Teammate Perks** | Reads perk diamonds from a quick `Tab` press, matches against the 180-perk bundled library, and pins icons beside each survivor portrait (row or compact 2×2 diamond). Survives occluded portraits, colorblind filters, stretched screens, and duplicate characters via HUD name matching. |
 | **SWF Party** | Share a 6-character code for built-in end-to-end encrypted (E2EE) Cloud room sync of Map, revealed Hexes, Teammate Perks, and live chase status with a compact party mini-overlay and zero-OCR Guest Economy Mode. Also supports Direct TCP (LAN/VPN) and Custom WebSocket Relay (`wss://`). |
@@ -56,7 +64,7 @@
 | **Decisive Strike (60s)** | Post-unhook countdown in radial **Perk Diamond** or **Capsules** style. Automatically stops when DS triggers, survivor is dropped/saved, and locks out the second hook once spent. |
 | **Winstreak & Crosshair** | 4 streak card styles (**Flat Dark**, **Neon Border**, **Classic**, **Solo Q**) with separate persistent Killer & Survivor profiles, bundled Classic & Competitive (39 portraits) packs, PB/WR & W/L%, plus a pixel-exact centered crosshair (6 shapes, outline, center dot, custom RGBA color). |
 | **Auto Bloodweb** | Visual scanner for 1,073 Killer & Survivor items/addons/offerings, drag-and-drop priority queue, weighted Dijkstra routing, center auto-buy, level-50 Auto-Prestige, level limit, scanner overlay, and `F9` / mouse-move emergency stop. |
-| **Profiles, HUD Editor & Smart Guides** | Instant presets (**Public Surv / Public Killer / 1v1**), **HUD Editor** & **Move HUD** (`Ctrl+Shift+E`) with magnetic alignment guides (`Alt` disables snap), 6-step first-run tutorial, adaptive **Interface Scale** (`Auto / 90%–150%` for 2K/4K without altering Windows DPI), toggleable **Show Recommendations** labels, OBS capture exclusion (`WDA_EXCLUDEFROMCAPTURE`), and full **RU / EN** UI. |
+| **Profiles, Search, HUD Editor & Smart Guides** | Instant presets (**Public Surv / Public Killer / 1v1**), topbar **Feature Search (`Ctrl+K`)** & **Quick Reset Positions (`↺`)**, **HUD Editor** & **Move HUD** (`Ctrl+Shift+E`) with magnetic alignment guides (`Alt` disables snap), 6-step first-run tutorial, adaptive **Interface Scale** (`Auto / 90%–150%` for 2K/4K without altering Windows DPI), toggleable **Show Recommendations** labels, 3-way OBS capture compatibility (`WDA_EXCLUDEFROMCAPTURE` / window capture), and full **RU / EN** UI. |
 | **Performance, Viewport, Rollback & Shortcut** | **0 Hz** settings UI when idle or behind DBD (`~0%` CPU when DBD is closed), unified single-HWND DirectComposition compositor, DXGI Desktop Duplication + GDI fallback, **Game Resolution & Viewport** (`Auto / 16:9 Bars / Native Full / Stretched / Custom`) for 4:3/5:4/16:10/HDR/ReShade, auto-updating Desktop shortcut, and SHA-256 auto-updater with 2-step **Roll Back** to the previous compatible release (`>= v4.6.0`). |
 
 > Pablo and the 1v1 timer share the top chase timer slot; enabling one automatically pauses/disables the other.
@@ -71,7 +79,7 @@
 2. Right-click the ZIP → **Extract All…** into a writable folder (keep the `assets` folder right next to `DBDOverlaySuite.exe`).
 3. Run **`DBDOverlaySuite.exe`** (or **`run-admin.bat`** if Dead by Daylight runs elevated and you need Auto Bloodweb mouse clicks).
 4. Open **Settings & Binds** (`Настройки и бинды`):
-   - Pick your interface language (**English** / **Русский**), theme (**Google UI** or **Liquid Glass**), and optional **Interface Scale** (**Auto** by default for 2K/4K, or manual `90%–150%`).
+   - Pick your interface language (**English** / **Русский**), theme (**Google UI**, **Liquid Glass**, **Quiet Graphite (Beta)**, or **OverlayTools (Beta)**), and optional **Interface Scale** (**Auto** by default for 2K/4K, or manual `90%–150%`).
    - Match **DBD HUD Scale** (`70%–100%`) and **DBD UI Scale** (`70%–105%`) to your in-game values.
    - Optionally click **Create Shortcut** to add an auto-updating Desktop shortcut, toggle **Show Recommendations**, or click **Overlay Tutorial → Start Tutorial** to replay the guided tour anytime.
 5. Click **HUD Editor** (or press **`Ctrl+Shift+E`** for **Move HUD**) to drag overlays with magnetic alignment guides (hold **`Alt`** for free movement), then click **Done** to lock.
@@ -104,6 +112,7 @@ This builds the optimized release binary `DBDOverlaySuite.exe` and packages `dis
 
 | Module | Default Shortcuts |
 | --- | --- |
+| **Feature Search** | <kbd>Ctrl</kbd>+<kbd>K</kbd> quick search across modules and settings |
 | **Mode Profiles** | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> cycle profile (active in DBD) |
 | **Move HUD** | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd> unlock / lock overlay dragging |
 | **Auto Bloodweb** | <kbd>F8</kbd> start/pause · <kbd>F9</kbd> emergency stop · <kbd>Ctrl</kbd>+<kbd>F10</kbd> scanner overlay |
@@ -150,4 +159,4 @@ Verify that **DBD HUD Scale**, **DBD UI Scale**, and **Game Resolution & Viewpor
 DBD Overlay Suite is an independent fan project. Dead by Daylight and all game assets belong to Behaviour Interactive Inc.
 
 ---
-*Latest release: **v5.0.1** — built in Rust with Google Antigravity (Gemini).*
+*Latest release: **v5.1.0** — built in Rust with Google Antigravity (Gemini).*

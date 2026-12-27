@@ -26,7 +26,18 @@ pub struct UiPalette {
     pub accent: Color32,
     pub accent_text: Color32,
     pub accent_on_container: Color32,
+    pub status_ok: Color32,
+    pub status_warn: Color32,
+    pub status_idle: Color32,
+    pub danger_bg: Color32,
+    pub danger_border: Color32,
+    pub danger_text: Color32,
+    pub success_bg: Color32,
+    pub success_border: Color32,
+    pub success_text: Color32,
     pub glass: bool,
+    pub quiet: bool,
+    pub overlay_tools: bool,
 }
 
 const GRAPHITE: UiPalette = UiPalette {
@@ -35,8 +46,72 @@ const GRAPHITE: UiPalette = UiPalette {
     border: BORDER_SUBTLE, strong_border: BORDER_STRONG, divider: DIVIDER,
     text: TEXT_PRIMARY, secondary: TEXT_SECONDARY, muted: TEXT_MUTED,
     accent: ACCENT_LIGHT, accent_text: ACCENT_DARK_TEXT, accent_on_container: ACCENT_CONTAINER_TEXT,
-    glass: false,
+    status_ok: STATUS_OK, status_warn: STATUS_WARN, status_idle: STATUS_IDLE,
+    danger_bg: DANGER_BG, danger_border: DANGER_BORDER, danger_text: DANGER_TEXT,
+    success_bg: SUCCESS_BG, success_border: SUCCESS_BORDER, success_text: SUCCESS_TEXT,
+    glass: false, quiet: false, overlay_tools: false,
 };
+
+// ── Quiet Graphite ("Тихий Графит"): 100% neutral achromatic monochrome + matte titanium CTA + calm jade status ──
+const QUIET_GRAPHITE: UiPalette = UiPalette {
+    sidebar: Color32::from_rgb(17, 18, 20),       // #111214
+    canvas: Color32::from_rgb(22, 23, 25),        // #161719
+    card: Color32::from_rgb(28, 30, 33),          // #1C1E21
+    track: Color32::from_rgb(19, 20, 23),         // #131417
+    control: Color32::from_rgb(37, 40, 45),       // #25282D
+    hover: Color32::from_rgb(46, 50, 56),         // #2E3238
+    active: Color32::from_rgb(39, 42, 48),        // #272A30
+    border: Color32::from_rgb(45, 48, 54),        // #2D3036
+    strong_border: Color32::from_rgb(67, 72, 82), // #434852
+    divider: Color32::from_rgb(38, 41, 46),       // #26292E
+    text: Color32::from_rgb(237, 239, 242),       // #EDEFF2
+    secondary: Color32::from_rgb(174, 179, 188),  // #AEB3BC
+    muted: Color32::from_rgb(144, 150, 160),      // #9096A0
+    accent: Color32::from_rgb(230, 232, 236),     // #E6E8EC matte titanium CTA
+    accent_text: Color32::from_rgb(17, 18, 20),   // #111214
+    accent_on_container: Color32::from_rgb(244, 246, 248), // #F4F6F8
+    status_ok: Color32::from_rgb(78, 196, 139),   // #4EC48B calm jade
+    status_warn: Color32::from_rgb(224, 172, 82), // #E0AC52 calm amber
+    status_idle: Color32::from_rgb(104, 109, 118),// #686D76
+    danger_bg: Color32::from_rgb(47, 25, 28),     // #2F191C
+    danger_border: Color32::from_rgb(106, 49, 54),// #6A3136
+    danger_text: Color32::from_rgb(240, 151, 155),// #F0979B
+    success_bg: Color32::from_rgb(20, 36, 29),    // #14241D calm jade well
+    success_border: Color32::from_rgb(46, 102, 74),// #2E664A
+    success_text: Color32::from_rgb(78, 196, 139),// #4EC48B
+    glass: false, quiet: true, overlay_tools: false,
+};
+
+// ── OverlayTools v2.0 Obsidian Control Panel Palette (#060606 canvas, #111111 cards, #34C759 toggles) ──
+const OVERLAY_TOOLS: UiPalette = UiPalette {
+    sidebar: Color32::from_rgb(6, 6, 6),          // #060606
+    canvas: Color32::from_rgb(6, 6, 6),           // #060606
+    card: Color32::from_rgb(17, 17, 17),          // #111111
+    track: Color32::from_rgb(10, 10, 10),         // #0A0A0A nested subcards / option bars
+    control: Color32::from_rgb(21, 21, 21),       // #151515 outlined buttons
+    hover: Color32::from_rgb(29, 29, 34),         // #1D1D22
+    active: Color32::from_rgb(33, 33, 33),        // #212121 segmented active pill
+    border: Color32::from_rgb(36, 36, 36),        // #242424
+    strong_border: Color32::from_rgb(54, 54, 54), // #363636
+    divider: Color32::from_rgb(36, 36, 36),       // #242424
+    text: Color32::from_rgb(255, 255, 255),       // #FFFFFF
+    secondary: Color32::from_rgb(160, 160, 160),  // #A0A0A0
+    muted: Color32::from_rgb(112, 112, 120),      // #707078
+    accent: Color32::from_rgb(255, 255, 255),     // #FFFFFF crisp monochrome slider & CTA
+    accent_text: Color32::from_rgb(6, 6, 6),      // #060606
+    accent_on_container: Color32::from_rgb(255, 255, 255), // #FFFFFF
+    status_ok: Color32::from_rgb(74, 222, 128),   // #4ADE80
+    status_warn: Color32::from_rgb(245, 182, 86), // #F5B656
+    status_idle: Color32::from_rgb(104, 104, 114),// #686872
+    danger_bg: Color32::from_rgb(25, 16, 16),     // #191010 stepper -1
+    danger_border: Color32::from_rgb(67, 34, 34), // #432222
+    danger_text: Color32::from_rgb(251, 143, 143),// #FB8F8F
+    success_bg: Color32::from_rgb(14, 23, 17),    // #0E1711 stepper +1
+    success_border: Color32::from_rgb(25, 61, 38),// #193D26
+    success_text: Color32::from_rgb(110, 231, 154),// #6EE79A
+    glass: false, quiet: false, overlay_tools: true,
+};
+
 // ── Apple Liquid Glass (macOS Tahoe / iOS 26) Calm Smoked Crystal Palette ──
 // Note: all translucent premultiplied channels strictly satisfy r,g,b <= a (zero additive white glare!),
 // while smoked-crystal opacity + crisp high-contrast light text stay effortless to read even over bright backgrounds.
@@ -57,7 +132,10 @@ const GLASS: UiPalette = UiPalette {
     accent: Color32::from_rgb(168, 206, 255),
     accent_text: Color32::from_rgb(8, 30, 62),
     accent_on_container: Color32::from_rgb(244, 250, 255),
-    glass: true,
+    status_ok: STATUS_OK, status_warn: STATUS_WARN, status_idle: STATUS_IDLE,
+    danger_bg: DANGER_BG, danger_border: DANGER_BORDER, danger_text: DANGER_TEXT,
+    success_bg: SUCCESS_BG, success_border: SUCCESS_BORDER, success_text: SUCCESS_TEXT,
+    glass: true, quiet: false, overlay_tools: false,
 };
 
 thread_local! {
@@ -111,7 +189,12 @@ pub fn text_semibold(text: impl Into<String>, size: f32, color: Color32) -> Rich
 }
 
 pub fn theme_palette(theme: UiTheme) -> UiPalette {
-    if theme.is_glass() { GLASS } else { GRAPHITE }
+    match theme {
+        UiTheme::LiquidGlass => GLASS,
+        UiTheme::QuietGraphite => QUIET_GRAPHITE,
+        UiTheme::OverlayTools => OVERLAY_TOOLS,
+        UiTheme::Graphite => GRAPHITE,
+    }
 }
 
 pub fn current_theme(ctx: &egui::Context) -> UiTheme {

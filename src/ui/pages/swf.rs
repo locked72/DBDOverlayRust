@@ -28,14 +28,16 @@ impl DbdSuiteApp {
             .flatten();
         let mut show_advanced: bool = ctx.data(|d| d.get_temp::<bool>(adv_id)).unwrap_or(false);
 
-        page_header(
-            ui,
-            lang.t("SWF Пати", "SWF Party"),
-            lang.t(
-                "Нажмите «Создать комнату» и отправьте короткий код друзьям — карта, порчи, перки и погони синхронизируются автоматически",
-                "Click 'Create Room' and share the short code with friends — Map, Hexes, Perks, and Chases sync automatically",
-            ),
-        );
+        if !palette.overlay_tools {
+            page_header(
+                ui,
+                lang.t("SWF Пати", "SWF Party"),
+                lang.t(
+                    "Нажмите «Создать комнату» и отправьте короткий код друзьям — карта, порчи, перки и погони синхронизируются автоматически",
+                    "Click 'Create Room' and share the short code with friends — Map, Hexes, Perks, and Chases sync automatically",
+                ),
+            );
+        }
 
         // Snapshot everything needed under a brief read lock so UI rendering, `detect_local_ips()`,
         // and clipboard operations NEVER hold `self.shared` write lock against the 60 Hz engine!
@@ -97,8 +99,42 @@ impl DbdSuiteApp {
         let active = snap.mode != SwfMode::Disconnected && snap.state != SwfConnState::Error;
 
         // ── Card 1: Room Connection (Balanced Status + Nickname Header + Side-by-Side Pods) ──
+        if palette.overlay_tools {
+            let locked = !self.shared.read_or_recover().any_edit_mode();
+            let hero = overlay_tools_hero_card(
+                ui,
+                lang.t("SWF ПАТИ", "SWF PARTY OVERLAY"),
+                Some("AUTO"),
+                Some((&mut swf_party_scale, 70..=160)),
+                locked,
+                None,
+                lang,
+            );
+            if hero.scale_changed {
+                changed_cfg = true;
+                overlays_dirty = true;
+            }
+            if hero.toggle_lock {
+                let mut s = self.shared.write_or_recover();
+                if s.layout_studio_mode {
+                    s.layout_studio_mode = false;
+                    s.cfg.edit_mode = false;
+                } else {
+                    s.cfg.edit_mode = !s.cfg.edit_mode;
+                }
+                s.overlays_dirty = true;
+                changed_cfg = true;
+            }
+            if hero.open_position {
+                self.toggle_hud_editor(ctx);
+            }
+            ui.add_space(12.0);
+        }
+        glass_section(ui, "swf_room");
         let pod_fill = if palette.glass {
             Color32::from_rgba_premultiplied(8, 11, 17, 138)
+        } else if palette.quiet || palette.overlay_tools {
+            palette.track
         } else {
             Color32::from_rgb(19, 23, 31)
         };
@@ -120,18 +156,18 @@ impl DbdSuiteApp {
                         }
                         SwfMode::Disconnected => lang.t("Не в комнате", "Not in a room"),
                     };
-                    (STATUS_OK, lbl)
+                    (palette.status_ok, lbl)
                 }
                 SwfConnState::Connecting => {
-                    (STATUS_WARN, lang.t("Подключение к комнате…", "Connecting to room…"))
+                    (palette.status_warn, lang.t("Подключение к комнате…", "Connecting to room…"))
                 }
                 SwfConnState::Reconnecting => {
-                    (STATUS_WARN, lang.t("Переподключение…", "Reconnecting…"))
+                    (palette.status_warn, lang.t("Переподключение…", "Reconnecting…"))
                 }
                 SwfConnState::Error => {
-                    (DANGER_TEXT, lang.t("Ошибка подключения", "Connection Error"))
+                    (palette.danger_text, lang.t("Ошибка подключения", "Connection Error"))
                 }
-                SwfConnState::Disconnected => (STATUS_IDLE, lang.t("Не в комнате", "Not in a room")),
+                SwfConnState::Disconnected => (palette.status_idle, lang.t("Не в комнате", "Not in a room")),
             };
 
             ui.allocate_ui_with_layout(
@@ -160,7 +196,7 @@ impl DbdSuiteApp {
                                         RichText::new(format!("{}/4 · {}", snap.members.len(), rtt_txt))
                                             .monospace()
                                             .size(11.0)
-                                            .color(STATUS_OK),
+                                            .color(palette.status_ok),
                                     );
                                 });
                         } else if !active {
@@ -190,13 +226,13 @@ impl DbdSuiteApp {
             if let Some(err) = action_err.as_deref().or(snap.error.as_deref()) {
                 ui.add_space(8.0);
                 egui::Frame::new()
-                    .fill(crate::ui_kit::DANGER_BG)
-                    .stroke(Stroke::new(1.0_f32, crate::ui_kit::DANGER_BORDER))
+                    .fill(palette.danger_bg)
+                    .stroke(Stroke::new(1.0_f32, palette.danger_border))
                     .corner_radius(CornerRadius::same(R_CONTROL))
                     .inner_margin(egui::Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        ui.label(RichText::new(err).size(11.8).color(DANGER_TEXT));
+                        ui.label(RichText::new(err).size(11.8).color(palette.danger_text));
                     });
             }
 
@@ -232,7 +268,7 @@ impl DbdSuiteApp {
                                     "Primary server unavailable — room opened on backup server (updated code copied to clipboard).",
                                 ))
                                 .size(11.2)
-                                .color(STATUS_WARN),
+                                .color(palette.status_warn),
                             );
                         });
                     ui.add_space(8.0);
@@ -505,9 +541,15 @@ impl DbdSuiteApp {
                     }
                     ui.horizontal(|ui| {
                         let dot_col = if m.in_chase {
-                            Color32::from_rgb(255, 118, 86)
+                            if palette.quiet {
+                                palette.status_ok
+                            } else {
+                                Color32::from_rgb(255, 118, 86)
+                            }
+                        } else if palette.quiet {
+                            palette.status_idle
                         } else {
-                            STATUS_OK
+                            palette.status_ok
                         };
                         status_dot(ui, dot_col);
                         let mut title = m.nick.clone();
@@ -530,7 +572,11 @@ impl DbdSuiteApp {
                                         .monospace()
                                         .strong()
                                         .size(12.0)
-                                        .color(Color32::from_rgb(255, 148, 112)),
+                                        .color(if palette.quiet {
+                                            palette.status_ok
+                                        } else {
+                                            Color32::from_rgb(255, 148, 112)
+                                        }),
                                 );
                             } else if let Some(last) = m.last_chase_sec {
                                 ui.label(
@@ -562,7 +608,7 @@ impl DbdSuiteApp {
             ui,
             lang.t("СИНХРОНИЗАЦИЯ И ПРОИЗВОДИТЕЛЬНОСТЬ", "SYNC & PERFORMANCE"),
         );
-        surface_card(ui, |ui| {
+        settings_group(ui, |ui| {
 
             if setting_toggle_row(
                 ui,
@@ -642,7 +688,7 @@ impl DbdSuiteApp {
                             "✓ Economy Mode active: local OCR skipped (covered by teammate).",
                         ))
                         .size(11.0)
-                        .color(STATUS_OK),
+                        .color(palette.status_ok),
                     );
                 } else if snap.members.len() > 1 {
                     ui.label(
@@ -651,7 +697,7 @@ impl DbdSuiteApp {
                             "⚠ All peers also have Economy Mode on (or detectors off) — local OCR stays active automatically.",
                         ))
                         .size(11.0)
-                        .color(STATUS_WARN),
+                        .color(palette.status_warn),
                     );
                 }
             }
@@ -659,8 +705,9 @@ impl DbdSuiteApp {
 
         // ── Card 4: Party Mini-Overlay Settings ──
         ui.add_space(14.0);
+        glass_section(ui, "swf_overlay");
         section_label(ui, lang.t("МИНИ-ОВЕРЛЕЙ ПАТИ", "PARTY MINI-OVERLAY"));
-        surface_card(ui, |ui| {
+        settings_group(ui, |ui| {
             if setting_toggle_row(
                 ui,
                 lang.t(
@@ -733,6 +780,8 @@ impl DbdSuiteApp {
         surface_card(ui, |ui| {
             let adv_cap_col = if palette.glass {
                 Color32::from_rgb(196, 212, 236)
+            } else if palette.quiet {
+                palette.muted
             } else {
                 Color32::from_rgb(176, 196, 224)
             };

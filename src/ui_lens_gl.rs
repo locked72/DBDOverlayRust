@@ -561,6 +561,8 @@ impl GlLensResources {
         if self.tex_w == 0 && self.tex_h == 0 {
             return;
         }
+        const ZERO_PX: [u8; 4] = [0; 4];
+        gl.active_texture(glow::TEXTURE0);
         gl.bind_texture(glow::TEXTURE_2D, Some(self.tex));
         gl.tex_image_2d(
             glow::TEXTURE_2D,
@@ -571,7 +573,7 @@ impl GlLensResources {
             0,
             glow::RGBA,
             glow::UNSIGNED_BYTE,
-            glow::PixelUnpackData::Slice(None),
+            glow::PixelUnpackData::Slice(Some(&ZERO_PX)),
         );
         gl.bind_texture(glow::TEXTURE_2D, None);
         self.tex_w = 0;
@@ -615,16 +617,30 @@ pub fn init(gl: Option<&Arc<glow::Context>>) {
     }
 }
 
-/// Releases the OpenGL backdrop capture texture VRAM when switching from Liquid Glass -> Graphite.
-pub fn release_backdrop(gl: Option<&glow::Context>) {
-    let Some(gl) = gl else {
+/// Schedules releasing the OpenGL backdrop capture texture inside `egui_glow`'s paint pass
+/// (never mutating raw OpenGL state mid-`eframe::App::update()`).
+pub fn schedule_release_backdrop(ctx: &egui::Context) {
+    if !is_available() {
         return;
-    };
-    if let Ok(mut guard) = store().lock() {
-        if let Some(res) = guard.as_mut() {
-            unsafe { res.shrink_backdrop(gl) };
-        }
     }
+    let has_alloc = store()
+        .lock()
+        .ok()
+        .is_some_and(|g| g.as_ref().is_some_and(|r| r.tex_w > 0 || r.tex_h > 0));
+    if !has_alloc {
+        return;
+    }
+    let cb = eframe::egui_glow::CallbackFn::new(move |_info, painter| {
+        if let Ok(mut guard) = store().lock() {
+            if let Some(res) = guard.as_mut() {
+                unsafe { res.shrink_backdrop(painter.gl()) };
+            }
+        }
+    });
+    ctx.layer_painter(egui::LayerId::background()).add(egui::PaintCallback {
+        rect: Rect::from_min_size(Pos2::ZERO, Vec2::splat(1.0)),
+        callback: Arc::new(cb),
+    });
 }
 
 /// Releases OpenGL resources cleanly on application shutdown.

@@ -8,10 +8,10 @@ use super::surfaces::{glass_drop_optical, glass_surface, lerp_color, step_spring
 use super::theme::{font_medium, text_medium, ui_palette};
 use super::*;
 
-/// Smooth Material 3 Expressive / Apple Liquid Glass pill toggle switch
+/// Smooth Material 3 Expressive / Apple Liquid Glass / Quiet Graphite compact pill toggle switch
 pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> Response {
     let palette = ui_palette(ui);
-    let desired_size = Vec2::new(38.0, 21.0);
+    let desired_size = if palette.quiet { Vec2::new(32.0, 18.0) } else { Vec2::new(38.0, 21.0) };
     let (rect, mut response) = ui.allocate_exact_size(desired_size, Sense::click());
     if response.clicked() {
         *on = !*on;
@@ -20,13 +20,17 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> Response {
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *on, ""));
 
     if ui.is_rect_visible(rect) {
-        let how_on = ui.ctx().animate_bool_with_time(response.id, *on, if palette.glass { 0.19 } else { 0.15 });
+        let how_on = ui.ctx().animate_bool_with_time(response.id, *on, if palette.glass { 0.19 } else { 0.14 });
         let painter = ui.painter();
         let rect = rect.round_to_pixels(painter.pixels_per_point());
         let radius = rect.height() * 0.5;
         let pressed = response.is_pointer_button_down_on();
         let (track, outline, knob) = if palette.glass {
             glass_switch_colors(response.enabled(), response.hovered(), pressed, how_on)
+        } else if palette.quiet {
+            quiet_switch_colors(response.enabled(), response.hovered(), pressed, how_on)
+        } else if palette.overlay_tools {
+            ot_switch_colors(response.enabled(), response.hovered(), pressed, how_on)
         } else {
             (
                 lerp_color(
@@ -40,7 +44,7 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> Response {
         };
         let rounding = CornerRadius::same(radius.round() as u8);
         if palette.glass { crate::glass_scene::control(ui,rect,radius); }
-        let edge = Stroke::new(if palette.glass { 1.0_f32 } else { 1.25_f32 }, outline);
+        let edge = Stroke::new(if palette.glass || palette.quiet { 1.0_f32 } else { 1.25_f32 }, outline);
         painter.rect(rect, rounding, track, edge, StrokeKind::Inside);
         if response.has_focus() {
             painter.rect_stroke(rect.expand(2.0), CornerRadius::same(rounding.nw + 2),
@@ -49,9 +53,14 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> Response {
 
         let center_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
         let center = Pos2::new(center_x, rect.center().y);
-        // Material 3 Expressive thumb expands smoothly from 5.6px (OFF) to 7.6px (ON)!
+        // Material 3 Expressive thumb expands smoothly from 5.6px (OFF) to 7.6px (ON);
+        // Quiet Graphite uses a crisp, calm 6.5px circular thumb inside the 32×18 track.
         let knob_radius = if palette.glass {
             radius - if pressed { 3.8 } else { 3.0 }
+        } else if palette.quiet {
+            if pressed { 6.1 } else { 6.5 }
+        } else if palette.overlay_tools {
+            radius - if pressed { 3.4 } else { 2.8 }
         } else {
             egui::lerp(5.6..=7.6, how_on) + if pressed { 0.8 } else { 0.0 }
         };
@@ -74,6 +83,36 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> Response {
     }
 
     response
+}
+
+/// OverlayTools v2.0 iOS-style `#34C759` green ON / dark `#2A2A2E` OFF switch with pure white thumb.
+pub(super) fn ot_switch_colors(enabled: bool, hover: bool, pressed: bool, t: f32) -> (Color32, Color32, Color32) {
+    let (off, on, edge_off, knob_off, knob_on) = match (enabled, pressed, hover) {
+        (false, _, _) => ([28, 28, 32], [38, 92, 54], [44, 44, 50], [116, 116, 124], [200, 200, 205]),
+        (true, true, _) => ([44, 44, 50], [44, 178, 78], [66, 66, 74], [225, 225, 232], [255, 255, 255]),
+        (true, false, true) => ([50, 50, 58], [64, 212, 102], [72, 72, 82], [235, 235, 240], [255, 255, 255]),
+        (true, false, false) => ([42, 42, 46], [52, 199, 89], [58, 58, 66], [216, 216, 224], [255, 255, 255]),
+    };
+    let rgb = |[r, g, b]: [u8; 3]| Color32::from_rgb(r, g, b);
+    let track = lerp_color(rgb(off), rgb(on), t);
+    let outline = lerp_color(rgb(edge_off), rgb(on), t);
+    let knob = lerp_color(rgb(knob_off), rgb(knob_on), t);
+    (track, outline, knob)
+}
+
+/// Calm jade `#4EC48B` ON / neutral graphite `#25282D` OFF switch colors for Quiet Graphite.
+pub(super) fn quiet_switch_colors(enabled: bool, hover: bool, pressed: bool, t: f32) -> (Color32, Color32, Color32) {
+    let (off, on, edge_off, knob_off, knob_on) = match (enabled, pressed, hover) {
+        (false, _, _) => ([32, 34, 38], [52, 96, 74], [54, 58, 66], [118, 122, 130], [22, 24, 26]),
+        (true, true, _) => ([42, 46, 52], [68, 178, 124], [78, 84, 96], [190, 195, 204], [17, 18, 20]),
+        (true, false, true) => ([46, 50, 56], [92, 208, 152], [82, 88, 100], [200, 205, 214], [17, 18, 20]),
+        (true, false, false) => ([37, 40, 45], [78, 196, 139], [67, 72, 82], [174, 179, 188], [17, 18, 20]),
+    };
+    let rgb = |[r, g, b]: [u8; 3]| Color32::from_rgb(r, g, b);
+    let track = lerp_color(rgb(off), rgb(on), t);
+    let outline = lerp_color(rgb(edge_off), rgb(on), t);
+    let knob = lerp_color(rgb(knob_off), rgb(knob_on), t);
+    (track, outline, knob)
 }
 
 
@@ -264,7 +303,9 @@ pub fn topbar_pill_button(
                 None,
             ),
             SidebarBtnTone::ActiveAccent => (
-                if hovered {
+                if palette.quiet {
+                    if hovered { palette.hover } else { palette.active }
+                } else if hovered {
                     Color32::from_rgb(36, 64, 102)
                 } else {
                     palette.active
@@ -273,18 +314,36 @@ pub fn topbar_pill_button(
                 palette.accent_on_container,
                 Some(palette.accent),
             ),
-            SidebarBtnTone::ActiveOk => (
-                if hovered { Color32::from_rgb(20, 52, 42) } else { Color32::from_rgb(16, 40, 32) },
-                Color32::from_rgb(44, 122, 92),
-                STATUS_OK,
-                Some(STATUS_OK),
-            ),
-            SidebarBtnTone::ActiveWarn => (
-                if hovered { Color32::from_rgb(52, 40, 20) } else { Color32::from_rgb(38, 30, 16) },
-                Color32::from_rgb(118, 86, 30),
-                STATUS_WARN,
-                Some(STATUS_WARN),
-            ),
+            SidebarBtnTone::ActiveOk => if palette.quiet {
+                (
+                    if hovered { Color32::from_rgb(26, 48, 38) } else { Color32::from_rgb(21, 38, 30) },
+                    Color32::from_rgb(54, 118, 86),
+                    palette.status_ok,
+                    Some(palette.status_ok),
+                )
+            } else {
+                (
+                    if hovered { Color32::from_rgb(20, 52, 42) } else { Color32::from_rgb(16, 40, 32) },
+                    Color32::from_rgb(44, 122, 92),
+                    STATUS_OK,
+                    Some(STATUS_OK),
+                )
+            },
+            SidebarBtnTone::ActiveWarn => if palette.quiet {
+                (
+                    if hovered { Color32::from_rgb(52, 42, 22) } else { Color32::from_rgb(40, 33, 18) },
+                    Color32::from_rgb(118, 90, 36),
+                    palette.status_warn,
+                    Some(palette.status_warn),
+                )
+            } else {
+                (
+                    if hovered { Color32::from_rgb(52, 40, 20) } else { Color32::from_rgb(38, 30, 16) },
+                    Color32::from_rgb(118, 86, 30),
+                    STATUS_WARN,
+                    Some(STATUS_WARN),
+                )
+            },
         };
         let radius = f32::from(R_CONTROL);
         let rounding = CornerRadius::same(R_CONTROL);
@@ -323,6 +382,202 @@ pub fn topbar_pill_button(
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Quiet borderless ghost flag button for secondary topbar states (`DBD / OBS / RU`) in Quiet Graphite.
+pub fn topbar_ghost_button(
+    ui: &mut Ui,
+    label: &str,
+    tone: SidebarBtnTone,
+    height: f32,
+    monospace: bool,
+) -> Response {
+    let palette = ui_palette(ui);
+    let font = if monospace {
+        egui::FontId::monospace(11.4)
+    } else {
+        font_medium(11.5)
+    };
+    let galley_w = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font.clone(), palette.text).size().x);
+    let has_dot = tone != SidebarBtnTone::Neutral;
+    let pad_x = if monospace { 7.0 } else { 8.0 };
+    let total_w = (galley_w + pad_x * 2.0 + if has_dot { 9.0 } else { 0.0 }).ceil().max(30.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let active_press = resp.is_pointer_button_down_on();
+        let (fill, text_col, dot_col) = match tone {
+            SidebarBtnTone::Neutral => (
+                if active_press {
+                    palette.active
+                } else if hovered {
+                    palette.control
+                } else {
+                    Color32::TRANSPARENT
+                },
+                if hovered || active_press { palette.text } else { palette.muted },
+                None,
+            ),
+            SidebarBtnTone::ActiveOk | SidebarBtnTone::ActiveAccent => (
+                if hovered || active_press {
+                    Color32::from_rgba_unmultiplied(78, 196, 139, 44)
+                } else {
+                    Color32::from_rgba_unmultiplied(78, 196, 139, 28)
+                },
+                palette.status_ok,
+                Some(palette.status_ok),
+            ),
+            SidebarBtnTone::ActiveWarn => (
+                if hovered || active_press {
+                    Color32::from_rgba_unmultiplied(224, 172, 82, 42)
+                } else {
+                    Color32::from_rgba_unmultiplied(224, 172, 82, 26)
+                },
+                palette.status_warn,
+                Some(palette.status_warn),
+            ),
+        };
+        let painter = ui.painter();
+        if fill != Color32::TRANSPARENT {
+            painter.rect_filled(rect, CornerRadius::same(R_CONTROL), fill);
+        }
+        if let Some(dot) = dot_col {
+            let galley = painter.layout_no_wrap(label.to_owned(), font, text_col);
+            let content_w = 9.0 + galley.size().x;
+            let start_x = rect.center().x - content_w * 0.5;
+            painter.circle_filled(Pos2::new(start_x + 2.6, rect.center().y), 2.5, dot);
+            painter.galley(
+                Pos2::new(start_x + 9.0, rect.center().y - galley.size().y * 0.5),
+                galley,
+                text_col,
+            );
+        } else {
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, font, text_col);
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Crisp vector counter-clockwise reset arrow (DPI-independent, no font glyph fallbacks).
+pub fn draw_reset_arrow_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+    let r = 4.6_f32;
+    let start = 2.15_f32; // ~7 o'clock
+    let end = -2.40_f32;  // ~10:30 (261 deg counter-clockwise sweep)
+    const STEPS: usize = 14;
+    let pts: Vec<Pos2> = (0..=STEPS)
+        .map(|i| {
+            let t = i as f32 / STEPS as f32;
+            let a = start + (end - start) * t;
+            Pos2::new(center.x + r * a.cos(), center.y + r * a.sin())
+        })
+        .collect();
+    let stroke = Stroke::new(1.45_f32, color);
+    painter.add(egui::Shape::line(pts, stroke));
+
+    let tip = Pos2::new(center.x + r * end.cos(), center.y + r * end.sin());
+    // Backward tangent at `end` (opposite of CCW motion direction `(sin, -cos)`)
+    let back = Vec2::new(-end.sin(), end.cos());
+    let wing = |angle_rad: f32| {
+        let (s, c) = angle_rad.sin_cos();
+        let dir = Vec2::new(back.x * c - back.y * s, back.x * s + back.y * c);
+        tip + dir * 3.1
+    };
+    painter.line_segment([tip, wing(0.55)], stroke);
+    painter.line_segment([tip, wing(-0.85)], stroke);
+}
+
+/// Compact topbar Reset Positions button (icon-only on tight widths, icon + label when wide)
+/// with a subtle amber dot when any overlay has a custom moved position.
+pub fn topbar_reset_button(
+    ui: &mut Ui,
+    label: Option<&str>,
+    active_open: bool,
+    has_custom: bool,
+    height: f32,
+) -> Response {
+    let palette = ui_palette(ui);
+    let font = font_medium(11.6);
+    let text_w = label
+        .map(|l| ui.fonts(|f| f.layout_no_wrap(l.to_owned(), font.clone(), palette.text).size().x))
+        .unwrap_or(0.0);
+    let total_w = if label.is_some() {
+        (10.0 + 12.0 + 5.0 + text_w + 10.0).ceil().max(56.0)
+    } else {
+        height.max(26.0)
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let active_press = resp.is_pointer_button_down_on();
+        let (fill, stroke_col, fg) = if active_open {
+            (
+                if palette.quiet {
+                    if hovered { palette.hover } else { palette.active }
+                } else if hovered {
+                    Color32::from_rgb(36, 64, 102)
+                } else {
+                    palette.active
+                },
+                palette.strong_border,
+                palette.accent_on_container,
+            )
+        } else {
+            (
+                if active_press {
+                    palette.active
+                } else if hovered {
+                    palette.hover
+                } else {
+                    palette.control
+                },
+                if hovered || active_press {
+                    palette.strong_border
+                } else {
+                    palette.border
+                },
+                if hovered || active_press {
+                    palette.text
+                } else {
+                    palette.secondary
+                },
+            )
+        };
+        let radius = f32::from(R_CONTROL);
+        let rounding = CornerRadius::same(R_CONTROL);
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            rounding,
+            fill,
+            Stroke::new(1.0_f32, stroke_col),
+            StrokeKind::Inside,
+        );
+        if palette.glass {
+            crate::glass_scene::control(ui, rect, radius);
+            if hovered || active_open {
+                painter.add(glass_surface(ui, rect, radius));
+            }
+        }
+        if let Some(lbl) = label {
+            let galley = painter.layout_no_wrap(lbl.to_owned(), font, fg);
+            let content_w = 12.0 + 5.0 + galley.size().x;
+            let start_x = rect.center().x - content_w * 0.5;
+            draw_reset_arrow_icon(painter, Pos2::new(start_x + 6.0, rect.center().y), fg);
+            painter.galley(
+                Pos2::new(start_x + 17.0, rect.center().y - galley.size().y * 0.5),
+                galley,
+                fg,
+            );
+        } else {
+            draw_reset_arrow_icon(painter, rect.center(), fg);
+        }
+        if has_custom && !active_open {
+            let dot = Pos2::new(rect.right() - 5.2, rect.top() + 5.2);
+            painter.circle_filled(dot, 2.9, fill);
+            painter.circle_filled(dot, 2.1, palette.status_warn);
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Full-width sidebar action button with guaranteed horizontally & vertically centered text,
 /// subtle glass specular bevel in Liquid Glass, and crisp hover/active states.
 #[allow(dead_code)]
@@ -353,16 +608,16 @@ pub fn sidebar_action_button(ui: &mut Ui, label: &str, tone: SidebarBtnTone, hei
                 Some(palette.accent),
             ),
             SidebarBtnTone::ActiveOk => (
-                if hovered { Color32::from_rgb(20, 50, 40) } else { Color32::from_rgb(16, 40, 32) },
-                Color32::from_rgb(42, 118, 90),
-                STATUS_OK,
-                Some(STATUS_OK),
+                if hovered { Color32::from_rgb(20, 50, 40) } else { palette.success_bg },
+                palette.success_border,
+                palette.status_ok,
+                Some(palette.status_ok),
             ),
             SidebarBtnTone::ActiveWarn => (
                 if hovered { Color32::from_rgb(48, 37, 19) } else { Color32::from_rgb(38, 30, 16) },
                 Color32::from_rgb(112, 82, 28),
-                STATUS_WARN,
-                Some(STATUS_WARN),
+                palette.status_warn,
+                Some(palette.status_warn),
             ),
         };
         let radius = f32::from(R_CONTROL);
@@ -451,7 +706,7 @@ fn segment_choice_sized<T>(
     let mut choice = None;
     let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
     egui::Frame::new()
-        .fill(palette.track)
+        .fill(if palette.overlay_tools { super::overlay_tools::OT_RECESSED_INPUT } else { palette.track })
         .stroke(Stroke::new(1.0_f32, palette.border))
         .corner_radius(palette.radius(outer_r.0, outer_r.1))
         .inner_margin(Margin::same(frame_pad))
@@ -646,11 +901,21 @@ pub fn clean_slider(
             let t = ((*val - min) as f32 / span).clamp(0.0, 1.0);
             let kx = x0 + t * usable;
 
-            let track_h: f32 = if palette.glass { 4.0 } else { 6.0 };
+            let track_h: f32 = if palette.glass || palette.quiet || palette.overlay_tools { 4.0 } else { 6.0 };
             let track_r = (track_h * 0.5_f32).round() as u8;
-            if palette.glass {
+            if palette.glass || palette.quiet || palette.overlay_tools {
                 let track_rect = Rect::from_min_max(Pos2::new(x0, cy - track_h * 0.5), Pos2::new(x1, cy + track_h * 0.5));
-                ui.painter().rect_filled(track_rect, CornerRadius::same(track_r), palette.hover);
+                ui.painter().rect_filled(
+                    track_rect,
+                    CornerRadius::same(track_r),
+                    if palette.overlay_tools {
+                        Color32::from_rgb(44, 44, 50)
+                    } else if palette.quiet {
+                        palette.control
+                    } else {
+                        palette.hover
+                    },
+                );
                 let fill_rect = Rect::from_min_max(Pos2::new(x0, cy - track_h * 0.5), Pos2::new(kx, cy + track_h * 0.5));
                 ui.painter().rect_filled(fill_rect, CornerRadius::same(track_r), palette.accent);
             } else {
@@ -669,7 +934,15 @@ pub fn clean_slider(
             }
 
             let active = resp.hovered() || resp.dragged();
-            let kr = if palette.glass { 7.0 } else if active { 7.5 } else { 6.5 };
+            let kr = if palette.glass {
+                7.0
+            } else if palette.quiet || palette.overlay_tools {
+                if active { 6.6 } else { 5.8 }
+            } else if active {
+                7.5
+            } else {
+                6.5
+            };
             if palette.glass {
                 // Activate magnifying crystal droplet strictly while pressing/dragging (calm crisp pearl at rest!).
                 let drag_target = if resp.dragged() || resp.is_pointer_button_down_on() {
@@ -687,6 +960,14 @@ pub fn clean_slider(
                     ),
                     palette.accent,
                     lift,
+                );
+            } else if palette.quiet || palette.overlay_tools {
+                let c = Pos2::new(kx, cy);
+                ui.painter().circle(
+                    c,
+                    kr,
+                    palette.text,
+                    Stroke::new(1.2_f32, palette.sidebar),
                 );
             } else {
                 // Material 3 Expressive vertical rounded handle with calm hover halo
@@ -748,7 +1029,10 @@ pub fn secondary_button(ui: &mut Ui, text: &str, min_size: Vec2) -> Response {
     let r = R_CONTROL;
     let btn = egui::Button::new(text_medium(text, 12.0, palette.text))
         .fill(palette.control)
-        .stroke(Stroke::new(1.0_f32, palette.border))
+        .stroke(Stroke::new(
+            1.0_f32,
+            if palette.overlay_tools { palette.strong_border } else { palette.border },
+        ))
         .corner_radius(CornerRadius::same(r))
         .min_size(min_size);
     let response = ui.add(btn);
@@ -765,9 +1049,9 @@ pub fn secondary_button(ui: &mut Ui, text: &str, min_size: Vec2) -> Response {
 pub fn danger_button(ui: &mut Ui, text: &str, min_size: Vec2) -> Response {
     let palette = ui_palette(ui);
     let r = R_CONTROL;
-    let btn = egui::Button::new(text_medium(text, 12.5, DANGER_TEXT))
-        .fill(DANGER_BG)
-        .stroke(Stroke::new(1.0_f32, DANGER_BORDER))
+    let btn = egui::Button::new(text_medium(text, 12.5, palette.danger_text))
+        .fill(palette.danger_bg)
+        .stroke(Stroke::new(1.0_f32, palette.danger_border))
         .corner_radius(CornerRadius::same(r))
         .min_size(min_size);
     let response = ui.add(btn);
@@ -786,7 +1070,11 @@ pub fn filter_chip(ui: &mut Ui, selected: bool, text: &str) -> Response {
     let btn = egui::Button::new(label)
         .fill(if selected { palette.active } else { palette.control })
         .stroke(if selected {
-            Stroke::NONE
+            if palette.quiet {
+                Stroke::new(1.0_f32, palette.strong_border)
+            } else {
+                Stroke::NONE
+            }
         } else {
             Stroke::new(1.0_f32, palette.border)
         })

@@ -140,6 +140,7 @@ impl DbdSuiteApp {
     fn prepare_ui_for_tutorial(&mut self, ctx: &egui::Context) {
         self.confirm_profile_reset = None;
         self.bw_drag_idx = None;
+        self.topbar_tools.close_all();
         if self.editing_hotkey.take().is_some() {
             self.hotkey_just_opened = false;
         }
@@ -496,10 +497,8 @@ impl DbdSuiteApp {
                             .wrap(),
                         );
 
-                        // 3-card preview strip inside a recessed pod layout
-                        let pod_fill = tutorial_pod_fill(palette);
-                        let gap = 8.0;
-                        let pod_w = ((inner_w - gap * 2.0) / 3.0).floor().max(100.0);
+                        // Preview strip: clean single-column structured list in Quiet Graphite (no 3-card AI grid!),
+                        // preserving the 3-pod strip in Google UI & Liquid Glass.
                         let highlights = [
                             (
                                 NavIcon::Flame,
@@ -526,57 +525,94 @@ impl DbdSuiteApp {
                                 ),
                             ),
                         ];
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            for (icon, title, desc) in highlights {
-                                egui::Frame::new()
-                                    .fill(pod_fill)
-                                    .stroke(Stroke::new(1.0_f32, palette.border))
-                                    .corner_radius(CornerRadius::same(R_CONTAINER))
-                                    .inner_margin(egui::Margin::symmetric(11, 10))
-                                    .show(ui, |ui| {
-                                        let content_w = (pod_w - 22.0).max(80.0);
-                                        ui.allocate_ui_with_layout(
-                                            Vec2::new(content_w, 56.0),
-                                            egui::Layout::top_down(egui::Align::LEFT),
-                                            |ui| {
-                                                ui.set_width(content_w);
-                                                ui.set_max_width(content_w);
-                                                ui.set_min_height(56.0);
-                                                ui.spacing_mut().item_spacing.y = 6.0;
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                                    let (ir, _) = ui.allocate_exact_size(
-                                                        Vec2::splat(16.0),
-                                                        Sense::hover(),
-                                                    );
-                                                    draw_nav_icon_scaled(
-                                                        ui.painter(),
-                                                        ir.center(),
-                                                        icon,
-                                                        palette.accent,
-                                                        true,
-                                                        0.88,
-                                                    );
-                                                    ui.label(text_semibold(
-                                                        title,
-                                                        12.5,
-                                                        palette.text,
-                                                    ));
-                                                });
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(desc)
-                                                            .size(11.4)
-                                                            .color(palette.muted),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                            },
+                        if palette.quiet {
+                            settings_group(ui, |ui| {
+                                for (idx, (icon, title, desc)) in highlights.into_iter().enumerate() {
+                                    if idx > 0 {
+                                        row_divider(ui);
+                                    }
+                                    ui.horizontal_top(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 10.0;
+                                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                                        draw_nav_icon_scaled(
+                                            ui.painter(),
+                                            ir.center(),
+                                            icon,
+                                            palette.accent,
+                                            true,
+                                            0.90,
                                         );
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                            ui.label(text_semibold(title, 12.6, palette.text));
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(desc)
+                                                        .size(11.6)
+                                                        .color(palette.muted),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
                                     });
-                            }
-                        });
+                                }
+                            });
+                        } else {
+                            let pod_fill = tutorial_pod_fill(palette);
+                            let gap = 8.0;
+                            let pod_w = ((inner_w - gap * 2.0) / 3.0).floor().max(100.0);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for (icon, title, desc) in highlights {
+                                    egui::Frame::new()
+                                        .fill(pod_fill)
+                                        .stroke(Stroke::new(1.0_f32, palette.border))
+                                        .corner_radius(CornerRadius::same(R_CONTAINER))
+                                        .inner_margin(egui::Margin::symmetric(11, 10))
+                                        .show(ui, |ui| {
+                                            let content_w = (pod_w - 22.0).max(80.0);
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(content_w, 56.0),
+                                                egui::Layout::top_down(egui::Align::LEFT),
+                                                |ui| {
+                                                    ui.set_width(content_w);
+                                                    ui.set_max_width(content_w);
+                                                    ui.set_min_height(56.0);
+                                                    ui.spacing_mut().item_spacing.y = 6.0;
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                                        let (ir, _) = ui.allocate_exact_size(
+                                                            Vec2::splat(16.0),
+                                                            Sense::hover(),
+                                                        );
+                                                        draw_nav_icon_scaled(
+                                                            ui.painter(),
+                                                            ir.center(),
+                                                            icon,
+                                                            palette.accent,
+                                                            true,
+                                                            0.88,
+                                                        );
+                                                        ui.label(text_semibold(
+                                                            title,
+                                                            12.5,
+                                                            palette.text,
+                                                        ));
+                                                    });
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(desc)
+                                                                .size(11.4)
+                                                                .color(palette.muted),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                }
+                            });
+                        }
 
                         ui.add(
                             egui::Label::new(
@@ -895,7 +931,7 @@ impl DbdSuiteApp {
                         let (icon_box, _) =
                             ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
                         let (b_fill, b_stroke, b_fg) = if step == TUTORIAL_STEP_COUNT - 1 {
-                            (SUCCESS_BG, SUCCESS_BORDER, STATUS_OK)
+                            (palette.success_bg, palette.success_border, palette.status_ok)
                         } else {
                             (
                                 palette.active,
@@ -1355,7 +1391,7 @@ fn tutorial_card_chrome(palette: UiPalette) -> (Color32, Stroke) {
         )
     } else {
         (
-            Color32::from_rgb(24, 28, 36),
+            palette.card,
             Stroke::new(1.0_f32, palette.strong_border),
         )
     }

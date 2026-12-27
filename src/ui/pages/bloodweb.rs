@@ -131,7 +131,7 @@ impl DbdSuiteApp {
                 ui.add_space(12.0);
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        status_dot(ui, if bw_status.running { STATUS_OK } else { STATUS_IDLE });
+                        status_dot(ui, if bw_status.running { palette.status_ok } else { palette.status_idle });
                         let status_disp = crate::i18n::localize_status(&bw_status.status_text, lang);
                         ui.label(text_semibold(&status_disp, 13.4, palette.text));
                     });
@@ -333,13 +333,13 @@ impl DbdSuiteApp {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(lang.t("Легенда:", "Legend:")).size(11.0).color(palette.muted));
-                        ui.label(RichText::new(lang.t("Цель", "Target")).size(11.0).color(STATUS_OK));
+                        ui.label(RichText::new(lang.t("Цель", "Target")).size(11.0).color(palette.status_ok));
                         ui.label(RichText::new("·").size(11.0).color(palette.muted));
                         ui.label(RichText::new(lang.t("Маршрут", "Route")).size(11.0).color(Color32::from_rgb(52, 211, 153)));
                         ui.label(RichText::new("·").size(11.0).color(palette.muted));
                         ui.label(RichText::new(lang.t("Доступно", "Available")).size(11.0).color(Color32::from_rgb(245, 200, 75)));
                         ui.label(RichText::new("·").size(11.0).color(palette.muted));
-                        ui.label(RichText::new(lang.t("Куплено", "Purchased")).size(11.0).color(DANGER_TEXT));
+                        ui.label(RichText::new(lang.t("Куплено", "Purchased")).size(11.0).color(palette.danger_text));
                         ui.label(RichText::new("·").size(11.0).color(palette.muted));
                         ui.label(RichText::new(lang.t("Закрыто", "Locked")).size(11.0).color(palette.secondary));
                     });
@@ -537,7 +537,11 @@ impl DbdSuiteApp {
                                         let painter = ui.painter();
                                         let r = f32::from(R_NAV);
                                         let bg = if is_dragged {
-                                            Color32::from_rgba_unmultiplied(120, 132, 152, 18)
+                                            if palette.quiet {
+                                                Color32::from_rgba_unmultiplied(144, 150, 160, 18)
+                                            } else {
+                                                Color32::from_rgba_unmultiplied(120, 132, 152, 18)
+                                            }
                                         } else if row_hovered {
                                             if palette.glass {
                                                 Color32::from_rgba_premultiplied(34, 42, 58, 136)
@@ -546,6 +550,8 @@ impl DbdSuiteApp {
                                             }
                                         } else if palette.glass {
                                             Color32::from_rgba_premultiplied(15, 19, 28, 76)
+                                        } else if palette.quiet {
+                                            palette.canvas
                                         } else {
                                             Color32::from_rgb(24, 29, 38)
                                         };
@@ -581,10 +587,11 @@ impl DbdSuiteApp {
                                         );
                                         let is_top = idx == 0;
                                         if is_top {
+                                            let ok = palette.status_ok;
                                             painter.rect_filled(
                                                 rank_rect,
                                                 6.0,
-                                                Color32::from_rgba_unmultiplied(52, 211, 153, (34.0 * dim) as u8),
+                                                Color32::from_rgba_unmultiplied(ok.r(), ok.g(), ok.b(), (34.0 * dim) as u8),
                                             );
                                         }
                                         painter.text(
@@ -593,7 +600,7 @@ impl DbdSuiteApp {
                                             format!("#{}", idx + 1),
                                             egui::FontId::proportional(11.0),
                                             if is_top {
-                                                STATUS_OK.gamma_multiply(dim)
+                                                palette.status_ok.gamma_multiply(dim)
                                             } else {
                                                 palette.secondary.gamma_multiply(dim)
                                             },
@@ -604,7 +611,11 @@ impl DbdSuiteApp {
                                             egui::Pos2::new(row_rect.left() + 58.0, cy),
                                             Vec2::splat(34.0),
                                         );
-                                        let well_bg = Color32::from_rgba_premultiplied(8, 11, 16, (170.0 * dim) as u8);
+                                        let well_bg = if palette.quiet {
+                                            Color32::from_rgba_premultiplied(14, 15, 17, (176.0 * dim) as u8)
+                                        } else {
+                                            Color32::from_rgba_premultiplied(8, 11, 16, (170.0 * dim) as u8)
+                                        };
                                         let well_tint = Color32::from_rgba_unmultiplied(
                                             rarity_col.r(),
                                             rarity_col.g(),
@@ -635,9 +646,9 @@ impl DbdSuiteApp {
                                         // Subtle right-side drag grip (quiet when idle, illuminates cleanly on hover)
                                         let grip_cx = rm_rect.left() - 10.0;
                                         let grip_col = if row_hovered {
-                                            Color32::from_rgba_unmultiplied(210, 218, 232, 130)
+                                            palette.secondary.gamma_multiply(0.75)
                                         } else {
-                                            Color32::from_rgba_unmultiplied(160, 170, 188, 42)
+                                            palette.muted.gamma_multiply(0.32)
                                         }
                                         .gamma_multiply(dim);
                                         for gx in [grip_cx - 2.0, grip_cx + 2.0] {
@@ -694,11 +705,11 @@ impl DbdSuiteApp {
                                             );
                                         }
                                         let x_col = if rm_resp.hovered() && self.bw_drag_idx.is_none() {
-                                            DANGER_TEXT
+                                            palette.danger_text
                                         } else if row_hovered {
-                                            Color32::from_rgba_unmultiplied(210, 218, 232, 150)
+                                            palette.secondary.gamma_multiply(0.85)
                                         } else {
-                                            Color32::from_rgba_unmultiplied(160, 170, 188, 52)
+                                            palette.muted.gamma_multiply(0.38)
                                         }
                                         .gamma_multiply(dim);
                                         painter.text(
@@ -772,9 +783,9 @@ impl DbdSuiteApp {
                                             let p = ui.painter();
                                             p.line_segment(
                                                 [egui::Pos2::new(x0, line_y), egui::Pos2::new(x1, line_y)],
-                                                Stroke::new(2.5_f32, STATUS_OK),
+                                                Stroke::new(2.5_f32, palette.status_ok),
                                             );
-                                            p.circle_filled(egui::Pos2::new(x0, line_y), 3.8, STATUS_OK);
+                                            p.circle_filled(egui::Pos2::new(x0, line_y), 3.8, palette.status_ok);
                                         }
 
                                         // Floating ghost card following cursor smoothly on Tooltip layer
@@ -802,7 +813,7 @@ impl DbdSuiteApp {
                                                 } else {
                                                     palette.active
                                                 },
-                                                Stroke::new(1.2_f32, STATUS_OK),
+                                                Stroke::new(1.2_f32, palette.status_ok),
                                                 egui::StrokeKind::Inside,
                                             );
                                             let gcy = ghost_rect.center().y;
@@ -815,7 +826,12 @@ impl DbdSuiteApp {
                                                 egui::Pos2::new(ghost_rect.left() + 34.0, gcy),
                                                 Vec2::splat(32.0),
                                             );
-                                            tp.rect_filled(g_well, 7.0, Color32::from_rgba_premultiplied(8, 11, 16, 190));
+                                            let gw_fill = if palette.quiet {
+                                                Color32::from_rgba_premultiplied(14, 15, 17, 196)
+                                            } else {
+                                                Color32::from_rgba_premultiplied(8, 11, 16, 190)
+                                            };
+                                            tp.rect_filled(g_well, 7.0, gw_fill);
                                             if let Some(tid) = tid {
                                                 tp.image(
                                                     tid,
@@ -955,12 +971,12 @@ impl DbdSuiteApp {
                                         let prio_pos = prio_ranks.get(it.id.as_str()).copied();
                                         let selected = prio_pos.is_some();
                                         let border = if selected {
-                                            Stroke::new(1.6_f32, STATUS_OK)
+                                            Stroke::new(1.6_f32, palette.status_ok)
                                         } else {
                                             Stroke::NONE
                                         };
                                         let fill = if selected {
-                                            SUCCESS_BG
+                                            palette.success_bg
                                         } else if palette.glass {
                                             Color32::from_rgba_premultiplied(24, 28, 36, 108)
                                         } else {
@@ -1035,13 +1051,13 @@ impl DbdSuiteApp {
                                                 Vec2::new(badge_w, 14.0),
                                             );
                                             let p = ui.painter();
-                                            p.rect_filled(badge_rect, 4.0, Color32::from_rgba_unmultiplied(12, 34, 26, 232));
+                                            p.rect_filled(badge_rect, 4.0, palette.success_bg);
                                             p.text(
                                                 badge_rect.center(),
                                                 egui::Align2::CENTER_CENTER,
                                                 badge_text,
                                                 egui::FontId::monospace(9.5),
-                                                STATUS_OK,
+                                                palette.status_ok,
                                             );
                                         }
                                         if resp.clicked() {
@@ -1063,7 +1079,7 @@ impl DbdSuiteApp {
                                             if !secondary_name.is_empty() && secondary_name != primary_name {
                                                 ui.label(RichText::new(secondary_name).size(11.5).color(palette.muted));
                                             }
-                                            ui.label(RichText::new(action_hint).size(11.5).color(STATUS_OK));
+                                            ui.label(RichText::new(action_hint).size(11.5).color(palette.status_ok));
                                             if !it.description.is_empty() {
                                                 ui.add_space(2.0);
                                                 ui.label(RichText::new(&it.description).size(11.5));

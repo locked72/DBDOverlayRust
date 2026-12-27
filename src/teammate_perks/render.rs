@@ -255,12 +255,12 @@ pub fn render_teammate_perks_overlay_vp(
                     draw_diamond_backing(&mut pm, px, py, diamond * 0.50);
                     blit_crisp_diamond_tile(&mut pm, tile, px, py, diamond);
                 } else {
-                    draw_empty_diamond(&mut pm, px, py, diamond * 0.45);
+                    draw_empty_diamond(&mut pm, px, py, diamond * 0.45, cfg.ui_theme.is_quiet());
                 }
             }
         } else if edit_override {
             for &(px, py) in &positions {
-                draw_empty_diamond(&mut pm, px, py, diamond * 0.45);
+                draw_empty_diamond(&mut pm, px, py, diamond * 0.45, cfg.ui_theme.is_quiet());
             }
         }
     }
@@ -306,7 +306,7 @@ pub(super) fn draw_diamond_border(pm: &mut Pixmap, cx: f32, cy: f32, r: f32) {
     }
 }
 
-pub(super) fn draw_empty_diamond(pm: &mut Pixmap, cx: f32, cy: f32, r: f32) {
+pub(super) fn draw_empty_diamond(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, quiet: bool) {
     let mut pb = PathBuilder::new();
     pb.move_to(cx, cy - r);
     pb.line_to(cx + r, cy);
@@ -315,11 +315,13 @@ pub(super) fn draw_empty_diamond(pm: &mut Pixmap, cx: f32, cy: f32, r: f32) {
     pb.close();
     if let Some(p) = pb.finish() {
         let mut fill = Paint::default();
-        fill.set_color(Color::from_rgba8(18, 20, 28, 200));
+        let fc = if quiet { [18, 19, 22, 196] } else { [18, 20, 28, 200] };
+        fill.set_color(Color::from_rgba8(fc[0], fc[1], fc[2], fc[3]));
         fill.anti_alias = true;
         pm.fill_path(&p, &fill, FillRule::Winding, Transform::identity(), None);
         let mut stroke = Paint::default();
-        stroke.set_color(Color::from_rgba8(70, 78, 98, 210));
+        let sc = if quiet { [94, 98, 108, 210] } else { [70, 78, 98, 210] };
+        stroke.set_color(Color::from_rgba8(sc[0], sc[1], sc[2], sc[3]));
         stroke.anti_alias = true;
         pm.stroke_path(&p, &stroke, &Stroke { width: 1.2, ..Default::default() }, Transform::identity(), None);
     }

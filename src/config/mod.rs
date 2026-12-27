@@ -1,12 +1,17 @@
 mod profiles;
 mod streak;
-pub use streak::{StreakRole, StoredStreak};
+pub use streak::{
+    builtin_world_record, is_individual_killer, CharacterStreakRecord, StoredStreak, StreakRole,
+    ALL_KILLERS_ROSTER_LEN,
+};
+#[cfg(test)]
+pub use streak::{COPYCAT_WORLD_RECORD, KILLER_WORLD_RECORDS, SURVIVOR_ESCAPE_WORLD_RECORD};
 #[cfg(test)]
 mod tests;
 
 pub use profiles::{
     AppUiScale, GameViewportMode, HexFontStyle, ModeProfileId, ModeProfileSnapshot,
-    StreakPortraitSet, UiLang, UiTheme,
+    ObsCaptureMode, StreakCycleMode, StreakMode, StreakPortraitSet, UiLang, UiTheme,
 };
 
 use serde::{Deserialize, Serialize};
@@ -38,6 +43,94 @@ impl Default for OverlayPos {
     }
 }
 
+/// Movable overlay windows whose screen coordinates can be customized via drag or reset to defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayPosSlot {
+    Map,
+    Timer,
+    ChaseTimer,
+    HexTracker,
+    Ds,
+    TeammatePerks,
+    Streak,
+    SwfParty,
+    EventTimers,
+    SpinWheel,
+    WinLoss,
+    Scoreboard,
+    Scrims,
+    Tournament,
+    Broadcast,
+    EventCountdown,
+    Ladder,
+}
+
+impl OverlayPosSlot {
+    /// Core 8 overlays universal across all UI themes.
+    pub const ALL: [Self; 8] = [
+        Self::Map,
+        Self::Timer,
+        Self::ChaseTimer,
+        Self::HexTracker,
+        Self::Ds,
+        Self::TeammatePerks,
+        Self::Streak,
+        Self::SwfParty,
+    ];
+
+    /// Complete 17-slot list shown under `UiTheme::OverlayTools`.
+    pub const ALL_WITH_OT: [Self; 17] = [
+        Self::Map,
+        Self::Timer,
+        Self::ChaseTimer,
+        Self::HexTracker,
+        Self::Ds,
+        Self::TeammatePerks,
+        Self::Streak,
+        Self::SwfParty,
+        Self::EventTimers,
+        Self::SpinWheel,
+        Self::WinLoss,
+        Self::Scoreboard,
+        Self::Scrims,
+        Self::Tournament,
+        Self::Broadcast,
+        Self::EventCountdown,
+        Self::Ladder,
+    ];
+
+    #[inline]
+    pub const fn slots_for_theme(theme: UiTheme) -> &'static [Self] {
+        if matches!(theme, UiTheme::OverlayTools) {
+            &Self::ALL_WITH_OT
+        } else {
+            &Self::ALL
+        }
+    }
+
+    pub fn label(self, lang: UiLang) -> &'static str {
+        match self {
+            Self::Map => lang.t("Карта и коллауты", "Map & Callouts"),
+            Self::Timer => lang.t("1v1 Таймер", "1v1 Timer"),
+            Self::ChaseTimer => lang.t("Pablo таймер", "Pablo Timer"),
+            Self::HexTracker => lang.t("Список порч (Hex)", "Hex Tracker"),
+            Self::Ds => "Decisive Strike",
+            Self::TeammatePerks => lang.t("Перки тиммейтов", "Teammate Perks"),
+            Self::Streak => lang.t("Винстрик", "Winstreak"),
+            Self::SwfParty => lang.t("SWF Пати", "SWF Party"),
+            Self::EventTimers => lang.t("Таймеры событий", "Event Timers"),
+            Self::SpinWheel => lang.t("Колесо персонажей", "Spin Wheel"),
+            Self::WinLoss => lang.t("Счётчик Win/Loss", "Win/Loss Counter"),
+            Self::Scoreboard => lang.t("Табло матча", "Scoreboard"),
+            Self::Scrims => lang.t("Скримы (Scrims)", "Scrims"),
+            Self::Tournament => lang.t("Турнир", "Tournament"),
+            Self::Broadcast => lang.t("Трансляция матча", "Broadcast Match"),
+            Self::EventCountdown => lang.t("Обратный отсчёт", "Event Countdown"),
+            Self::Ladder => lang.t("Ладдер (DBDLeague)", "DBDLeague Ladder"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -45,6 +138,7 @@ pub struct Config {
     pub only_when_dbd_active: bool,
     pub edit_mode: bool,
     pub exclude_from_capture: bool,
+    pub obs_capture_mode: ObsCaptureMode,
     pub hud_scale_pct: i32, // 70..100 (90 or 100 recommended)
     pub ui_scale_pct: i32,  // 90 or 100
     // Global game resolution / viewport geometry (not swapped by mode profiles)
@@ -93,6 +187,8 @@ pub struct Config {
     pub map_creator: String,
     pub map_last_key: String,
     pub map_show_title: bool,
+    pub map_transparent_style: bool,
+    pub map_custom_dir: String,
     pub map_rotation: i32,      // 0, 90, 180, 270
     pub map_corner_preset: i32, // 0=Custom, 1=TL, 2=TR, 3=BL, 4=BR
 
@@ -100,6 +196,10 @@ pub struct Config {
     pub player1: String,
     pub player2: String,
     pub timer_style: i32, // 0 = Modern Dark Flat, 1 = Classic Digital Banner
+    pub ot_timer_theme: i32, // 0=Default, 1=Minimal Glass, 2=Circular, 3=Nostalgia, 4=Arcade, 5=Nano Strip, 6=Slate Stack
+    pub timer_name_bg: i32,  // 0=Default, 1=Dark, 2=White
+    pub timer_sub60_compact: bool, // Format <60s as SS.CC (e.g. 45.12)
+    pub timer_show_history: bool,  // Optional on-overlay round history strip
     pub timer_show_ms: bool,
     pub timer_auto_mode: bool, // Auto-arm on match, auto-start on Ctrl/LMB, auto-stop on down
     pub auto_score_enabled: bool,
@@ -145,6 +245,15 @@ pub struct Config {
     pub session_wins: i32,
     pub session_losses: i32,
     pub streak_theme: i32, // 0 = Flat Dark, 1 = Neon Border, 2 = Classic, 3 = Solo Q
+    pub ot_streak_theme: i32, // 0=Steaxs Chevron, 1=Classic, 2=Badges, 3=Editorial Minimal, 4=Nano Glass, 5=Split Monolith, 6=Simple Text
+    pub streak_mode: StreakMode,
+    pub streak_cycle_mode: StreakCycleMode,
+    pub streak_by_character: HashMap<String, CharacterStreakRecord>,
+    pub copycat_streak: CharacterStreakRecord,
+    pub all_killers_completed: Vec<String>,
+    pub all_killers_best: i32,
+    pub all_killers_runs: i32,
+    pub streak_compact: bool, // Compact 1-line mode under Quiet Graphite
     pub streak_anchor_right: bool,
     pub streak_right_margin: i32,
 
@@ -156,9 +265,11 @@ pub struct Config {
     pub cross_gap: i32,
     pub cross_center_dot: bool,
     pub cross_outline: bool,
+    pub cross_hold_mode: bool, // false=Toggle, true=Hold hotkey to show crosshair
 
     #[serde(alias = "memes_chase_auto_timer")]
     pub pablo_auto_timer: bool,
+    pub pablo_dim_idle: bool,
     pub pablo_hex_tracker: bool,
     pub hex_font_style: HexFontStyle,
     pub hex_x: i32,
@@ -187,6 +298,9 @@ pub struct Config {
     pub active_profile: Option<ModeProfileId>,
     pub mode_profiles: HashMap<ModeProfileId, ModeProfileSnapshot>,
 
+    // OverlayTools v2.0 Wave 2 exclusive overlays (Event Timers, Spin Wheels, Competitive & Broadcast)
+    pub ot_suite: crate::overlay_tools::OverlayToolsSuiteConfig,
+
     pub hotkeys: HashMap<String, String>,
 }
 
@@ -196,6 +310,7 @@ impl Default for Config {
             only_when_dbd_active: false,
             edit_mode: false,
             exclude_from_capture: false,
+            obs_capture_mode: ObsCaptureMode::Standard,
             hud_scale_pct: 100,
             ui_scale_pct: 100,
             game_viewport_mode: GameViewportMode::Auto,
@@ -240,12 +355,18 @@ impl Default for Config {
             map_creator: "Hens333".to_string(),
             map_last_key: String::new(),
             map_show_title: true,
+            map_transparent_style: false,
+            map_custom_dir: String::new(),
             map_rotation: 0,
             map_corner_preset: 1,
 
             player1: "PLAYER 1".to_string(),
             player2: "PLAYER 2".to_string(),
             timer_style: 0,
+            ot_timer_theme: 0,
+            timer_name_bg: 0,
+            timer_sub60_compact: true,
+            timer_show_history: false,
             timer_show_ms: true,
             timer_auto_mode: true,
             auto_score_enabled: true,
@@ -295,6 +416,19 @@ impl Default for Config {
             session_wins: 0,
             session_losses: 0,
             streak_theme: 2,
+            ot_streak_theme: 0,
+            streak_mode: StreakMode::Standard,
+            streak_cycle_mode: StreakCycleMode::Off,
+            streak_by_character: HashMap::new(),
+            copycat_streak: CharacterStreakRecord {
+                current: 0,
+                best: 0,
+                world_record: streak::COPYCAT_WORLD_RECORD,
+            },
+            all_killers_completed: Vec::new(),
+            all_killers_best: 0,
+            all_killers_runs: 1,
+            streak_compact: false,
             streak_anchor_right: true,
             streak_right_margin: 16,
 
@@ -305,8 +439,10 @@ impl Default for Config {
             cross_gap: 3,
             cross_center_dot: true,
             cross_outline: true,
+            cross_hold_mode: false,
 
             pablo_auto_timer: true,
+            pablo_dim_idle: true,
             pablo_hex_tracker: false,
             hex_font_style: HexFontStyle::default(),
             hex_x: -1,
@@ -329,6 +465,8 @@ impl Default for Config {
 
             active_profile: None,
             mode_profiles: HashMap::new(),
+
+            ot_suite: crate::overlay_tools::OverlayToolsSuiteConfig::default(),
 
             hotkeys: default_hotkeys(),
         };
@@ -361,6 +499,7 @@ pub const HOTKEY_LIST: &[(&str, &str, &str)] = &[
     ("s_win", "Винстрик: Победа (+1)", "Ctrl+Alt+Up"),
     ("s_loss", "Винстрик: Поражение (сброс)", "Ctrl+Alt+Down"),
     ("s_undo", "Винстрик: Отменить (-1)", "Ctrl+Alt+Left"),
+    ("s_screenshot", "Винстрик: Скриншот итогов матча", "Ctrl+Alt+S"),
     ("c_toggle", "Прицел: Показать / скрыть", "F10"),
 ];
 
@@ -484,6 +623,8 @@ impl Config {
                 "tp_size_mode",
                 "timer_style",
                 "streak_theme",
+                "streak_compact",
+                "pablo_dim_idle",
             ];
             let promoted: Vec<(&str, serde_json::Value)> = PROMOTED_KEYS
                 .iter()
@@ -755,6 +896,8 @@ impl Config {
         }
         self.map_corner_preset = self.map_corner_preset.clamp(0, 4);
         self.timer_style = self.timer_style.clamp(0, 1);
+        self.ot_timer_theme = self.ot_timer_theme.clamp(0, 6);
+        self.timer_name_bg = self.timer_name_bg.clamp(0, 2);
         self.auto_score_threshold_sec = self.auto_score_threshold_sec.clamp(0, 180);
         self.ds_style = self.ds_style.clamp(0, 1);
         self.ds_duration_sec = self.ds_duration_sec.clamp(30, 90);
@@ -803,6 +946,7 @@ impl Config {
         self.bw_hold_ms = self.bw_hold_ms.clamp(180, 900);
         self.normalize_streak();
         self.streak_theme = self.streak_theme.clamp(0, 3);
+        self.ot_streak_theme = self.ot_streak_theme.clamp(0, 6);
         self.streak_right_margin = self.streak_right_margin.clamp(0, 400);
         self.cross_style = self.cross_style.clamp(0, 5);
         self.cross_size = self.cross_size.clamp(3, 60);
@@ -846,6 +990,18 @@ impl Config {
         self.optical_specular_pct = self.optical_specular_pct.clamp(0, 150);
         self.optical_dispersion_x1000 = self.optical_dispersion_x1000.clamp(0, 30);
         self.optical_clarity_pct = self.optical_clarity_pct.clamp(0, 100);
+        self.ot_suite.fix();
+    }
+
+    /// Syncs DBDLeague Ladder player & opponent (+ rank) directly into 1v1 Timer names.
+    pub fn sync_ladder_to_1v1(&mut self) {
+        let p1 = self.ot_suite.ladder.player_name.trim();
+        self.player1 = if p1.is_empty() {
+            "PLAYER 1".to_owned()
+        } else {
+            p1.to_owned()
+        };
+        self.player2 = self.ot_suite.ladder.formatted_opponent_for_1v1();
     }
 
     pub fn optical_material(&self) -> crate::optical_native::OpticalMaterial {
@@ -870,27 +1026,150 @@ impl Config {
         self.optical_clarity_pct = 74;
     }
 
+    pub fn is_overlay_position_custom(&self, slot: OverlayPosSlot) -> bool {
+        match slot {
+            // `map_corner_preset == 1` (Top-Left default) ignores `map.x`/`map.y` in render_map_overlay.
+            OverlayPosSlot::Map => self.map_corner_preset != 1,
+            OverlayPosSlot::Timer => self.timer.x != -1 || self.timer.y != -1,
+            OverlayPosSlot::ChaseTimer => self.chase_timer.x != -1 || self.chase_timer.y != -1,
+            OverlayPosSlot::HexTracker => self.hex_x != -1 || self.hex_y != -1,
+            // `ds_position_mode == 0` (Left of Portraits default) ignores `ds.x`/`ds.y` in render_ds_overlay_vp.
+            OverlayPosSlot::Ds => self.ds_position_mode != 0,
+            OverlayPosSlot::TeammatePerks => {
+                self.teammate_perks.x != -1 || self.teammate_perks.y != -1
+            }
+            // `streak_anchor_right == true` ignores `streak.x`, while `streak.y != -1` still overrides Y.
+            OverlayPosSlot::Streak => {
+                !self.streak_anchor_right
+                    || self.streak_right_margin != 16
+                    || self.streak.y != -1
+            }
+            OverlayPosSlot::SwfParty => self.swf_party.x != -1 || self.swf_party.y != -1,
+            OverlayPosSlot::EventTimers => {
+                self.ot_suite.event_timers.pos.x != -1 || self.ot_suite.event_timers.pos.y != -1
+            }
+            OverlayPosSlot::SpinWheel => {
+                self.ot_suite.spin_wheel.pos.x != -1 || self.ot_suite.spin_wheel.pos.y != -1
+            }
+            OverlayPosSlot::WinLoss => {
+                self.ot_suite.win_loss.pos.x != -1 || self.ot_suite.win_loss.pos.y != -1
+            }
+            OverlayPosSlot::Scoreboard => {
+                self.ot_suite.scoreboard.pos.x != -1 || self.ot_suite.scoreboard.pos.y != -1
+            }
+            OverlayPosSlot::Scrims => {
+                self.ot_suite.scrims.pos.x != -1 || self.ot_suite.scrims.pos.y != -1
+            }
+            OverlayPosSlot::Tournament => {
+                self.ot_suite.tournament.pos.x != -1 || self.ot_suite.tournament.pos.y != -1
+            }
+            OverlayPosSlot::Broadcast => {
+                self.ot_suite.broadcast.pos.x != -1 || self.ot_suite.broadcast.pos.y != -1
+            }
+            OverlayPosSlot::EventCountdown => {
+                self.ot_suite.countdown.pos.x != -1 || self.ot_suite.countdown.pos.y != -1
+            }
+            OverlayPosSlot::Ladder => {
+                self.ot_suite.ladder.pos.x != -1 || self.ot_suite.ladder.pos.y != -1
+            }
+        }
+    }
+
+    pub fn custom_overlay_position_count(&self) -> usize {
+        OverlayPosSlot::slots_for_theme(self.ui_theme)
+            .iter()
+            .filter(|&&slot| self.is_overlay_position_custom(slot))
+            .count()
+    }
+
+    /// Resets a single overlay's position fields to defaults and keeps the active profile snapshot synced.
+    /// Returns `true` when any active position changed.
+    pub fn reset_overlay_position(&mut self, slot: OverlayPosSlot) -> bool {
+        let was_custom = self.is_overlay_position_custom(slot);
+        match slot {
+            OverlayPosSlot::Map => {
+                self.map.x = 0;
+                self.map.y = 0;
+                self.map_corner_preset = 1;
+            }
+            OverlayPosSlot::Timer => {
+                self.timer.x = -1;
+                self.timer.y = -1;
+            }
+            OverlayPosSlot::ChaseTimer => {
+                self.chase_timer.x = -1;
+                self.chase_timer.y = -1;
+            }
+            OverlayPosSlot::HexTracker => {
+                self.hex_x = -1;
+                self.hex_y = -1;
+            }
+            OverlayPosSlot::Ds => {
+                self.ds.x = -1;
+                self.ds.y = -1;
+                self.ds_position_mode = 0;
+            }
+            OverlayPosSlot::TeammatePerks => {
+                self.teammate_perks.x = -1;
+                self.teammate_perks.y = -1;
+            }
+            OverlayPosSlot::Streak => {
+                self.streak.x = -1;
+                self.streak.y = -1;
+                self.streak_anchor_right = true;
+                self.streak_right_margin = 16;
+            }
+            OverlayPosSlot::SwfParty => {
+                self.swf_party.x = -1;
+                self.swf_party.y = -1;
+            }
+            OverlayPosSlot::EventTimers => {
+                self.ot_suite.event_timers.pos.x = -1;
+                self.ot_suite.event_timers.pos.y = -1;
+            }
+            OverlayPosSlot::SpinWheel => {
+                self.ot_suite.spin_wheel.pos.x = -1;
+                self.ot_suite.spin_wheel.pos.y = -1;
+            }
+            OverlayPosSlot::WinLoss => {
+                self.ot_suite.win_loss.pos.x = -1;
+                self.ot_suite.win_loss.pos.y = -1;
+            }
+            OverlayPosSlot::Scoreboard => {
+                self.ot_suite.scoreboard.pos.x = -1;
+                self.ot_suite.scoreboard.pos.y = -1;
+            }
+            OverlayPosSlot::Scrims => {
+                self.ot_suite.scrims.pos.x = -1;
+                self.ot_suite.scrims.pos.y = -1;
+            }
+            OverlayPosSlot::Tournament => {
+                self.ot_suite.tournament.pos.x = -1;
+                self.ot_suite.tournament.pos.y = -1;
+            }
+            OverlayPosSlot::Broadcast => {
+                self.ot_suite.broadcast.pos.x = -1;
+                self.ot_suite.broadcast.pos.y = -1;
+            }
+            OverlayPosSlot::EventCountdown => {
+                self.ot_suite.countdown.pos.x = -1;
+                self.ot_suite.countdown.pos.y = -1;
+            }
+            OverlayPosSlot::Ladder => {
+                self.ot_suite.ladder.pos.x = -1;
+                self.ot_suite.ladder.pos.y = -1;
+            }
+        }
+        if was_custom {
+            self.sync_active_profile_snapshot();
+        }
+        was_custom
+    }
+
     pub fn reset_overlay_positions(&mut self) {
-        self.timer.x = -1;
-        self.timer.y = -1;
-        self.chase_timer.x = -1;
-        self.chase_timer.y = -1;
-        self.map.x = 0;
-        self.map.y = 0;
-        self.map_corner_preset = 1;
-        self.ds.x = -1;
-        self.ds.y = -1;
-        self.ds_position_mode = 0;
-        self.teammate_perks.x = -1;
-        self.teammate_perks.y = -1;
-        self.streak.x = -1;
-        self.streak.y = -1;
-        self.streak_anchor_right = true;
-        self.streak_right_margin = 16;
-        self.hex_x = -1;
-        self.hex_y = -1;
-        self.swf_party.x = -1;
-        self.swf_party.y = -1;
+        for slot in OverlayPosSlot::ALL_WITH_OT {
+            self.reset_overlay_position(slot);
+        }
     }
 
     pub fn hotkey(&self, action: &str) -> Option<&str> {

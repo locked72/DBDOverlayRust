@@ -1,6 +1,10 @@
 mod bloodweb;
 mod ds_perks;
 mod map;
+mod ot_competitive;
+mod ot_event_timers;
+mod ot_wheels;
+mod overlay_preview;
 mod pablo;
 mod settings;
 mod streak_crosshair;
@@ -12,6 +16,8 @@ mod updates;
 pub(in crate::ui) use bloodweb::catalog_thumbnail;
 #[cfg(test)]
 pub(in crate::ui) use bloodweb::reorder_priority_item;
+#[cfg(test)]
+pub(in crate::ui) use settings::capture_hotkey_input;
 #[cfg(test)]
 pub(in crate::ui) use tutorial::{TutorialStage, TUTORIAL_STEP_COUNT};
 pub(in crate::ui) use tutorial::{TutorialAnchors, TutorialState};
@@ -28,6 +34,82 @@ pub(super) fn open_windows_language_settings() {
         .arg("ms-settings:regionlanguage")
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
+}
+
+/// Resolves `%LOCALAPPDATA%\DeadByDaylight\Saved\Config\WindowsClient` (with fallback to
+/// `WindowsNoEditor` or `Saved\Config`) for quick Borderless Fullscreen / GameUserSettings access.
+pub(in crate::ui) fn resolve_dbd_config_folder() -> Option<std::path::PathBuf> {
+    let local_app = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())?;
+    let base = local_app.join("DeadByDaylight").join("Saved").join("Config");
+    for cand in [
+        base.join("WindowsClient"),
+        base.join("WindowsNoEditor"),
+        base.clone(),
+    ] {
+        if cand.is_dir() {
+            return Some(cand);
+        }
+    }
+    Some(base.join("WindowsClient"))
+}
+
+pub(in crate::ui) fn open_folder_in_explorer(dir: &std::path::Path) -> Result<(), String> {
+    if !dir.exists() {
+        return Err(format!("Папка не найдена: {}", dir.display()));
+    }
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("explorer.exe")
+        .arg(dir)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Не удалось открыть Проводник: {e}"))
+}
+
+pub(in crate::ui) fn open_dbd_config_folder() -> Result<std::path::PathBuf, String> {
+    let dir = resolve_dbd_config_folder()
+        .ok_or_else(|| "Переменная LOCALAPPDATA не определена".to_string())?;
+    open_folder_in_explorer(&dir)?;
+    Ok(dir)
+}
+
+/// Opens a modern native Windows folder picker (`IFileOpenDialog` with `FOS_PICKFOLDERS`).
+pub(in crate::ui) fn browse_local_folder(title: &str) -> Option<std::path::PathBuf> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
+        SIGDN_FILESYSPATH,
+    };
+    unsafe {
+        let co_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let result = (|| -> Option<std::path::PathBuf> {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let opts = dialog.GetOptions().ok()?;
+            dialog
+                .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+                .ok()?;
+            let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+            let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+            dialog.Show(None).ok()?;
+            let item = dialog.GetResult().ok()?;
+            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let s = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0.cast()));
+            s.map(std::path::PathBuf::from)
+        })();
+        if co_hr.is_ok() {
+            CoUninitialize();
+        }
+        result
+    }
 }
 
 /// Renders a live progress or actionable fallback banner whenever OCR is downloading,
@@ -53,9 +135,17 @@ pub(super) fn draw_ocr_missing_banner(
         let done_mb = *done_bytes as f64 / (1024.0 * 1024.0);
         let total_mb = total as f64 / (1024.0 * 1024.0);
         ui.add_space(8.0);
+        let (dl_fill, dl_stroke) = if palette.quiet {
+            (palette.card, palette.strong_border)
+        } else {
+            (
+                Color32::from_rgba_unmultiplied(59, 130, 246, 18),
+                Color32::from_rgba_unmultiplied(59, 130, 246, 100),
+            )
+        };
         egui::Frame::new()
-            .fill(Color32::from_rgba_unmultiplied(59, 130, 246, 18))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(59, 130, 246, 100)))
+            .fill(dl_fill)
+            .stroke(Stroke::new(1.0_f32, dl_stroke))
             .corner_radius(CornerRadius::same(R_CONTROL))
             .inner_margin(egui::Margin::symmetric(12, 9))
             .show(ui, |ui| {
@@ -152,7 +242,7 @@ pub(super) fn draw_ocr_missing_banner(
         .corner_radius(CornerRadius::same(R_CONTROL))
         .inner_margin(egui::Margin::symmetric(12, 9))
         .show(ui, |ui| {
-            ui.label(text_semibold(title, 12.5, STATUS_WARN));
+            ui.label(text_semibold(title, 12.5, palette.status_warn));
             ui.add_space(3.0);
             ui.label(RichText::new(desc).size(11.5).color(palette.secondary));
             ui.add_space(6.0);

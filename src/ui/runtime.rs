@@ -46,6 +46,7 @@ pub(in crate::ui) struct MapRenderKey {
     pub(in crate::ui) scale: i32,
     pub(in crate::ui) rotation: i32,
     pub(in crate::ui) title: bool,
+    pub(in crate::ui) transparent_style: bool,
     pub(in crate::ui) editing: bool,
 }
 
@@ -58,6 +59,12 @@ pub(in crate::ui) struct StreakRenderKey {
     pub(in crate::ui) edit_mode: bool,
     pub(in crate::ui) enabled: bool,
     pub(in crate::ui) streak_theme: i32,
+    pub(in crate::ui) ot_streak_theme: i32,
+    pub(in crate::ui) streak_mode: crate::config::StreakMode,
+    pub(in crate::ui) all_killers_count: usize,
+    pub(in crate::ui) all_killers_best: i32,
+    pub(in crate::ui) all_killers_runs: i32,
+    pub(in crate::ui) streak_compact: bool,
     pub(in crate::ui) character: String,
     pub(in crate::ui) title: String,
     pub(in crate::ui) solo_heading: String,
@@ -95,6 +102,11 @@ pub(in crate::ui) struct TimerRenderKey {
     pub(in crate::ui) edit_mode: bool,
     pub(in crate::ui) enabled: bool,
     pub(in crate::ui) style: i32,
+    pub(in crate::ui) ot_timer_theme: i32,
+    pub(in crate::ui) timer_name_bg: i32,
+    pub(in crate::ui) sub60_compact: bool,
+    pub(in crate::ui) show_history: bool,
+    pub(in crate::ui) rounds_sig: u64,
     pub(in crate::ui) accent_index: usize,
     pub(in crate::ui) use_square_font: bool,
     pub(in crate::ui) show_ms: bool,
@@ -151,6 +163,8 @@ pub(in crate::ui) struct PabloBackdropKey {
     pub(in crate::ui) lang: UiLang,
     pub(in crate::ui) optical: bool,
     pub(in crate::ui) edit_mode: bool,
+    pub(in crate::ui) preview: bool,
+    pub(in crate::ui) dim_idle: bool,
     pub(in crate::ui) accent_index: usize,
     pub(in crate::ui) use_square_font: bool,
     pub(in crate::ui) scale: i32,
@@ -436,11 +450,19 @@ pub struct SharedRuntime {
     pub swf: crate::swf::SwfManager,
     pub hotkey_editing: bool,
     pub tutorial_open: bool,
+    pub ui_search_open: bool,
     pub layout_studio_mode: bool,
     pub(in crate::ui) desktop_shortcut_status: Option<crate::desktop_shortcut::ShortcutStatus>,
     pub(in crate::ui) desktop_shortcut_syncing: bool,
     pub(in crate::ui) desktop_shortcut_note: Option<(bool, String)>,
     pub crosshair_bounds: (i32, i32, i32, i32),
+    pub crosshair_hold_active: bool,
+    pub streak_screenshot_requested: bool,
+    pub streak_screenshots: Vec<PathBuf>,
+    pub last_streak_screenshot: Option<PathBuf>,
+    pub streak_screenshot_status: String,
+    pub event_timers: crate::overlay_tools::EventTimersRuntime,
+    pub spin_wheel: crate::overlay_tools::SpinWheelRuntime,
     pub overlays_dirty: bool,
     pub(in crate::ui) tp_dirty: bool,
 }
@@ -457,6 +479,8 @@ impl SharedRuntime {
         let hidden_by_endgame_at = (cfg.map_hidden && cfg.map_auto_hidden).then(Instant::now);
         let mut ds = DsTracker::new();
         ds.set_duration_sec(cfg.ds_duration_sec);
+        let initial_screenshots = scan_recent_streak_screenshots();
+        let last_screenshot = initial_screenshots.first().cloned();
         Self {
             cfg,
             config_saver: ConfigSaver::new(),
@@ -507,14 +531,61 @@ impl SharedRuntime {
             swf: crate::swf::SwfManager::new(),
             hotkey_editing: false,
             tutorial_open: false,
+            ui_search_open: false,
             layout_studio_mode: false,
             desktop_shortcut_status: None,
             desktop_shortcut_syncing: false,
             desktop_shortcut_note: None,
             crosshair_bounds: crosshair_target_bounds(None, 0),
+            crosshair_hold_active: false,
+            streak_screenshot_requested: false,
+            streak_screenshots: initial_screenshots,
+            last_streak_screenshot: last_screenshot,
+            streak_screenshot_status: String::new(),
+            event_timers: crate::overlay_tools::EventTimersRuntime::new(),
+            spin_wheel: crate::overlay_tools::SpinWheelRuntime::new(),
             overlays_dirty: true,
             tp_dirty: false,
         }
+    }
+
+    pub(in crate::ui) fn refresh_streak_screenshots(&mut self) {
+        self.streak_screenshots = scan_recent_streak_screenshots();
+        if self.last_streak_screenshot.as_ref().is_none_or(|p| !p.is_file()) {
+            self.last_streak_screenshot = self.streak_screenshots.first().cloned();
+        }
+    }
+
+    /// Commits a finished Spin Wheel winner into rolled list + history and persists config.
+    pub(in crate::ui) fn commit_wheel_winner(
+        &mut self,
+        kind: crate::overlay_tools::WheelKind,
+        winner: String,
+    ) {
+        let entry = crate::overlay_tools::WheelHistoryEntry {
+            character: winner.clone(),
+            outcome: String::new(),
+            note: String::new(),
+        };
+        let sw = &mut self.cfg.ot_suite.spin_wheel;
+        match kind {
+            crate::overlay_tools::WheelKind::Killer => {
+                if sw.killer_no_repeats && !sw.killer_rolled.iter().any(|c| c == &winner) {
+                    sw.killer_rolled.push(winner);
+                }
+                sw.killer_history.insert(0, entry);
+                sw.killer_history.truncate(40);
+            }
+            crate::overlay_tools::WheelKind::Survivor => {
+                if sw.survivor_no_repeats && !sw.survivor_rolled.iter().any(|c| c == &winner) {
+                    sw.survivor_rolled.push(winner);
+                }
+                sw.survivor_history.insert(0, entry);
+                sw.survivor_history.truncate(40);
+            }
+        }
+        self.overlays_dirty = true;
+        self.save_config();
     }
 
     pub(in crate::ui) fn optical_active(&self) -> bool {
@@ -1189,6 +1260,76 @@ pub(in crate::ui) fn select_map_creator(shared: &Arc<RwLock<SharedRuntime>>, s: 
     }
 }
 
+
+pub(in crate::ui) fn streak_screenshots_dir() -> PathBuf {
+    Config::app_dir().join("screenshots")
+}
+
+pub(in crate::ui) fn scan_recent_streak_screenshots() -> Vec<PathBuf> {
+    let dir = streak_screenshots_dir();
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut items: Vec<(std::time::SystemTime, PathBuf)> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+        })
+        .map(|p| {
+            let mtime = std::fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            (mtime, p)
+        })
+        .collect();
+    items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    items.into_iter().take(24).map(|(_, p)| p).collect()
+}
+
+pub(in crate::ui) fn save_scoreboard_screenshot_frame(
+    frame: &Frame,
+    character: &str,
+    streak_count: i32,
+) -> Result<PathBuf, String> {
+    if !frame.is_valid() || frame.width < 16 || frame.height < 16 {
+        return Err("Не удалось захватить кадр для скриншота".into());
+    }
+    let dir = streak_screenshots_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Не удалось создать папку скриншотов: {e}"))?;
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let slug: String = character
+        .split('(')
+        .next()
+        .unwrap_or(character)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(18)
+        .collect();
+    let safe_slug = if slug.is_empty() { "streak" } else { slug.as_str() };
+    let path = dir.join(format!("scoreboard_{safe_slug}_{streak_count}_{unix_ms}.png"));
+    let w = frame.width;
+    let h = frame.height;
+    let mut rgba = image::RgbaImage::new(w, h);
+    let dst = rgba.as_mut();
+    for y in 0..h {
+        let src_row = frame.row_bytes(y);
+        let dst_row = &mut dst[(y as usize) * (w as usize) * 4..((y as usize) + 1) * (w as usize) * 4];
+        for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = 255;
+        }
+    }
+    rgba.save(&path).map_err(|e| format!("Ошибка сохранения PNG: {e}"))?;
+    Ok(path)
+}
 
 #[test]
 fn config_final_flush_supersedes_a_woken_background_writer() {

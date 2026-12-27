@@ -528,7 +528,11 @@ impl HexTracker {
         if !self.active || max_width < 48 || max_height < 64 {
             return None;
         }
-        let max_rows = (max_height.saturating_sub(42) / 26) as usize;
+        let max_rows = if theme.is_quiet() {
+            (max_height.saturating_sub(12) / 25) as usize
+        } else {
+            (max_height.saturating_sub(42) / 26) as usize
+        };
         let unrecognized = self.names.is_empty();
         let rows: Vec<String> = if unrecognized {
             vec![lang.t("Название не распознано", "Name not recognized").to_string()]

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -44,6 +44,98 @@ pub enum OverlayId {
     Crosshair,
     BloodwebPreview,
     SwfParty,
+    EventTimers,
+    SpinWheel,
+    WinLoss,
+    Scoreboard,
+    Scrims,
+    Tournament,
+    Broadcast,
+    EventCountdown,
+    Ladder,
+}
+
+impl OverlayId {
+    pub const ALL: [Self; 19] = [
+        Self::Timer,
+        Self::Map,
+        Self::Ds,
+        Self::TeammatePerks,
+        Self::Streak,
+        Self::Crosshair,
+        Self::ChaseTimer,
+        Self::HexTracker,
+        Self::BloodwebPreview,
+        Self::SwfParty,
+        Self::EventTimers,
+        Self::SpinWheel,
+        Self::WinLoss,
+        Self::Scoreboard,
+        Self::Scrims,
+        Self::Tournament,
+        Self::Broadcast,
+        Self::EventCountdown,
+        Self::Ladder,
+    ];
+
+    /// OverlayTools v2.0 Wave 2 exclusive overlays (auto-hidden when `ui_theme != OverlayTools`).
+    #[cfg(test)]
+    #[inline]
+    pub const fn is_overlay_tools_exclusive(self) -> bool {
+        matches!(
+            self,
+            Self::EventTimers
+                | Self::SpinWheel
+                | Self::WinLoss
+                | Self::Scoreboard
+                | Self::Scrims
+                | Self::Tournament
+                | Self::Broadcast
+                | Self::EventCountdown
+                | Self::Ladder
+        )
+    }
+
+    /// Human-readable Win32 window title shown in OBS Window Capture pickers.
+    pub const fn window_title(self) -> &'static str {
+        match self {
+            Self::Timer => "DBDOverlaySuite - 1v1 Timer",
+            Self::ChaseTimer => "DBDOverlaySuite - Pablo Chase Timer",
+            Self::HexTracker => "DBDOverlaySuite - Hex Tracker",
+            Self::Map => "DBDOverlaySuite - Map Callouts",
+            Self::Ds => "DBDOverlaySuite - Decisive Strike",
+            Self::TeammatePerks => "DBDOverlaySuite - Teammate Perks",
+            Self::Streak => "DBDOverlaySuite - Winstreak",
+            Self::Crosshair => "DBDOverlaySuite - Crosshair",
+            Self::BloodwebPreview => "DBDOverlaySuite - Bloodweb Preview",
+            Self::SwfParty => "DBDOverlaySuite - SWF Party",
+            Self::EventTimers => "DBDOverlaySuite - Event Timers",
+            Self::SpinWheel => "DBDOverlaySuite - Spin Wheel",
+            Self::WinLoss => "DBDOverlaySuite - Win/Loss Counter",
+            Self::Scoreboard => "DBDOverlaySuite - Scoreboard",
+            Self::Scrims => "DBDOverlaySuite - Scrims",
+            Self::Tournament => "DBDOverlaySuite - Tournament",
+            Self::Broadcast => "DBDOverlaySuite - Broadcast Match",
+            Self::EventCountdown => "DBDOverlaySuite - Event Countdown",
+            Self::Ladder => "DBDOverlaySuite - DBDLeague Ladder",
+        }
+    }
+}
+
+fn obs_mode_to_u8(mode: crate::config::ObsCaptureMode) -> u8 {
+    match mode {
+        crate::config::ObsCaptureMode::Standard => 0,
+        crate::config::ObsCaptureMode::WindowCapture => 1,
+        crate::config::ObsCaptureMode::MaxVisibility => 2,
+    }
+}
+
+fn obs_mode_from_u8(code: u8) -> crate::config::ObsCaptureMode {
+    match code {
+        1 => crate::config::ObsCaptureMode::WindowCapture,
+        2 => crate::config::ObsCaptureMode::MaxVisibility,
+        _ => crate::config::ObsCaptureMode::Standard,
+    }
 }
 
 pub struct OverlayUpdate {
@@ -90,6 +182,7 @@ pub struct OverlayHost {
     pub optical: Arc<crate::optical_host::OpticalHost>,
     pending: Arc<Mutex<HashMap<OverlayId, OverlayUpdate>>>,
     snap_ctx: Arc<Mutex<(crate::config::UiLang, Option<super::snap::SnapRect>)>>,
+    obs_mode: Arc<AtomicU8>,
     moved: Arc<Mutex<HashMap<OverlayId, (i32, i32)>>>,
     toggled: Arc<Mutex<Vec<OverlayId>>>,
     error: Arc<Mutex<Option<String>>>,
@@ -108,6 +201,7 @@ impl OverlayHost {
     pub fn spawn() -> Self {
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let snap_ctx = Arc::new(Mutex::new((crate::config::UiLang::Ru, None)));
+        let obs_mode = Arc::new(AtomicU8::new(0));
         let moved = Arc::new(Mutex::new(HashMap::new()));
         let toggled = Arc::new(Mutex::new(Vec::new()));
         if let Ok(mut cb) = OVERLAY_MOVED_CB.get_or_init(|| Mutex::new(None)).lock() {
@@ -130,10 +224,12 @@ impl OverlayHost {
 
         let moved_bg = moved.clone();
         let toggled_bg = toggled.clone();
+        let obs_mode_bg = obs_mode.clone();
         let worker = thread::spawn(move || {
             run_overlay_thread(
                 pending_bg,
                 snap_ctx_bg,
+                obs_mode_bg,
                 moved_bg,
                 toggled_bg,
                 error_bg,
@@ -146,6 +242,7 @@ impl OverlayHost {
         Self {
             pending,
             snap_ctx,
+            obs_mode,
             moved,
             toggled,
             error,
@@ -160,6 +257,16 @@ impl OverlayHost {
     /// or monitor topology change) so the engine can re-layout overlays & re-center Crosshair.
     pub fn display_change_generation(&self) -> u64 {
         display_change_generation()
+    }
+
+    /// Updates 3-way OBS capture compatibility mode (`Standard` DComp vs `WindowCapture` / `MaxVisibility`).
+    pub fn set_obs_capture_mode(&self, mode: crate::config::ObsCaptureMode) {
+        let next = obs_mode_to_u8(mode);
+        if self.obs_mode.swap(next, Ordering::AcqRel) != next {
+            if let Some(ref wake) = self.wake {
+                wake.signal();
+            }
+        }
     }
 
     /// Updates language and active DBD game viewport for Edit-Mode / HUD-Editor smart guides.
@@ -366,6 +473,7 @@ struct WinSlot {
     visible: bool,
     edit_mode: bool,
     exclude_capture: bool,
+    max_obs_visibility: bool,
     x: i32,
     y: i32,
     w: i32,
@@ -398,10 +506,15 @@ unsafe fn ensure_legacy_slot<'a>(
         std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
         std::collections::hash_map::Entry::Vacant(e) => {
             let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let title_w: Vec<u16> = id
+                .window_title()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
             let hwnd = CreateWindowExW(
                 ex,
                 PCWSTR(class_name.as_ptr()),
-                PCWSTR(class_name.as_ptr()),
+                PCWSTR(title_w.as_ptr()),
                 WS_POPUP,
                 0,
                 0,
@@ -425,6 +538,7 @@ unsafe fn ensure_legacy_slot<'a>(
                 visible: false,
                 edit_mode: false,
                 exclude_capture: false,
+                max_obs_visibility: false,
                 x: 0,
                 y: 0,
                 w: 64,
@@ -437,6 +551,21 @@ unsafe fn ensure_legacy_slot<'a>(
     }
 }
 
+pub(super) fn compute_legacy_ex_style(base_ex: isize, edit_mode: bool, want_max_vis: bool) -> isize {
+    let mut ex = base_ex;
+    if edit_mode {
+        ex &= !(WS_EX_TRANSPARENT.0 as isize);
+    } else {
+        ex |= WS_EX_TRANSPARENT.0 as isize;
+    }
+    if want_max_vis {
+        ex &= !(WS_EX_TOOLWINDOW.0 as isize);
+    } else {
+        ex |= WS_EX_TOOLWINDOW.0 as isize;
+    }
+    ex
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn apply_legacy_slot_update(
     slot: &mut WinSlot,
@@ -447,6 +576,7 @@ unsafe fn apply_legacy_slot_update(
     opacity: u8,
     edit_mode: bool,
     exclude_from_capture: bool,
+    max_obs_visibility: bool,
     pixmap: Option<Arc<Pixmap>>,
     surfaces: &[crate::glass_scene::Surface],
     last_error: &Arc<Mutex<Option<String>>>,
@@ -454,14 +584,22 @@ unsafe fn apply_legacy_slot_update(
     optical_dirty: &mut bool,
     promoted_any: &mut bool,
 ) {
-    if slot.edit_mode != edit_mode {
-        slot.edit_mode = edit_mode;
-        let mut ex = GetWindowLongPtrW(slot.hwnd, GWL_EXSTYLE);
-        if edit_mode {
-            ex &= !(WS_EX_TRANSPARENT.0 as isize);
-        } else {
-            ex |= WS_EX_TRANSPARENT.0 as isize;
+    let want_max_vis = max_obs_visibility && id != OverlayId::BloodwebPreview;
+    let max_vis_changed = slot.max_obs_visibility != want_max_vis;
+    if slot.edit_mode != edit_mode || max_vis_changed {
+        // Windows Shell & OBS Window Capture only refresh `WS_EX_TOOLWINDOW` visibility
+        // reliably when the window is hidden before changing GWL_EXSTYLE and re-shown after.
+        if max_vis_changed && slot.visible {
+            let _ = ShowWindow(slot.hwnd, SW_HIDE);
+            slot.visible = false;
         }
+        slot.edit_mode = edit_mode;
+        slot.max_obs_visibility = want_max_vis;
+        let ex = compute_legacy_ex_style(
+            GetWindowLongPtrW(slot.hwnd, GWL_EXSTYLE),
+            edit_mode,
+            want_max_vis,
+        );
         SetWindowLongPtrW(slot.hwnd, GWL_EXSTYLE, ex);
         let _ = SetWindowPos(
             slot.hwnd,
@@ -744,6 +882,7 @@ unsafe extern "system" fn overlay_wnd_proc(
 fn run_overlay_thread(
     pending: Arc<Mutex<HashMap<OverlayId, OverlayUpdate>>>,
     snap_ctx: Arc<Mutex<(crate::config::UiLang, Option<super::snap::SnapRect>)>>,
+    obs_mode_atomic: Arc<AtomicU8>,
     moved_cb: Arc<Mutex<HashMap<OverlayId, (i32, i32)>>>,
     toggled_cb: Arc<Mutex<Vec<OverlayId>>>,
     last_error: Arc<Mutex<Option<String>>>,
@@ -764,18 +903,7 @@ fn run_overlay_thread(
         };
         let _ = RegisterClassW(&wc);
 
-        let all_ids = [
-            OverlayId::Timer,
-            OverlayId::Map,
-            OverlayId::Ds,
-            OverlayId::TeammatePerks,
-            OverlayId::Streak,
-            OverlayId::Crosshair,
-            OverlayId::ChaseTimer,
-            OverlayId::HexTracker,
-            OverlayId::BloodwebPreview,
-            OverlayId::SwfParty,
-        ];
+        let all_ids = OverlayId::ALL;
         // Legacy per-window layered slots are created lazily on demand (Edit Mode, BloodwebPreview,
         // or fallback if DirectComposition is unavailable) so normal gameplay owns ONLY ONE overlay HWND!
         let mut windows_map: HashMap<OverlayId, WinSlot> = HashMap::new();
@@ -799,6 +927,7 @@ fn run_overlay_thread(
         let mut prev_overflow_ids: Vec<OverlayId> = Vec::new();
         let mut cached_plan: Option<super::dcomp::MonitorCanvasPlan> = None;
         let mut plan_dirty = true;
+        let mut prev_obs_mode = obs_mode_from_u8(obs_mode_atomic.load(Ordering::Acquire));
         let mut dcomp_retry_after: Option<Instant> = None;
         let mut dcomp_retry_backoff_ms: u64 = 1000;
 
@@ -865,6 +994,7 @@ fn run_overlay_thread(
                                 upd.opacity,
                                 upd.edit_mode,
                                 upd.exclude_from_capture,
+                                false,
                                 upd.pixmap,
                                 &upd.surfaces,
                                 &last_error,
@@ -991,7 +1121,13 @@ fn run_overlay_thread(
                     }
                 }
             }
-            let mut use_unified_now = !any_gameplay_edit && unified_dcomp.is_some();
+            let cur_obs_mode = obs_mode_from_u8(obs_mode_atomic.load(Ordering::Acquire));
+            let obs_mode_changed = cur_obs_mode != prev_obs_mode;
+            prev_obs_mode = cur_obs_mode;
+            let force_legacy_for_obs = cur_obs_mode != crate::config::ObsCaptureMode::Standard;
+            let max_obs_vis = cur_obs_mode == crate::config::ObsCaptureMode::MaxVisibility;
+
+            let mut use_unified_now = !any_gameplay_edit && !force_legacy_for_obs && unified_dcomp.is_some();
             let mut occluded_recovered = false;
             if use_unified_now {
                 if let Some(ref mut u) = unified_dcomp {
@@ -1168,6 +1304,7 @@ fn run_overlay_thread(
                                             ls.opacity,
                                             ls.edit_mode,
                                             ls.exclude_capture,
+                                            max_obs_vis,
                                             ls.pixmap.clone(),
                                             &ls.surfaces,
                                             &last_error,
@@ -1255,8 +1392,8 @@ fn run_overlay_thread(
                 }
             }
 
-            if !use_unified_now && (!updated_gameplay_ids.is_empty() || prev_using_unified) {
-                let ids_to_sync: Vec<OverlayId> = if prev_using_unified {
+            if !use_unified_now && (!updated_gameplay_ids.is_empty() || prev_using_unified || obs_mode_changed) {
+                let ids_to_sync: Vec<OverlayId> = if prev_using_unified || obs_mode_changed {
                     GAMEPLAY_Z_ORDER.to_vec()
                 } else {
                     updated_gameplay_ids
@@ -1276,6 +1413,7 @@ fn run_overlay_thread(
                                     ls.opacity,
                                     ls.edit_mode,
                                     ls.exclude_capture,
+                                    max_obs_vis,
                                     ls.pixmap.clone(),
                                     &ls.surfaces,
                                     &last_error,
@@ -1801,6 +1939,83 @@ mod tests {
         ]);
         std::thread::sleep(Duration::from_millis(60));
         assert_eq!(host.display_change_generation(), before_gen);
+        drop(host);
+    }
+
+    #[test]
+    fn obs_capture_mode_ex_style_and_live_mode_cycling_work_cleanly() {
+        let base = (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0 as isize;
+        let win_cap = compute_legacy_ex_style(base, false, false);
+        assert_ne!(win_cap & (WS_EX_TRANSPARENT.0 as isize), 0);
+        assert_ne!(win_cap & (WS_EX_TOOLWINDOW.0 as isize), 0);
+
+        let max_vis = compute_legacy_ex_style(win_cap, false, true);
+        assert_ne!(max_vis & (WS_EX_TRANSPARENT.0 as isize), 0);
+        assert_eq!(
+            max_vis & (WS_EX_TOOLWINDOW.0 as isize),
+            0,
+            "MaxVisibility must clear WS_EX_TOOLWINDOW"
+        );
+
+        let edit_max = compute_legacy_ex_style(max_vis, true, true);
+        assert_eq!(edit_max & (WS_EX_TRANSPARENT.0 as isize), 0);
+        assert_eq!(edit_max & (WS_EX_TOOLWINDOW.0 as isize), 0);
+
+        let restored = compute_legacy_ex_style(edit_max, false, false);
+        assert_ne!(restored & (WS_EX_TRANSPARENT.0 as isize), 0);
+        assert_ne!(
+            restored & (WS_EX_TOOLWINDOW.0 as isize),
+            0,
+            "leaving MaxVisibility must restore WS_EX_TOOLWINDOW"
+        );
+
+        // Exercise real Win32 OverlayHost across Standard -> WindowCapture -> MaxVisibility -> Standard
+        // plus Edit Mode transitions with multiple overlays enabled, verifying zero errors/panics.
+        let host = OverlayHost::spawn();
+        let mut pm = Pixmap::new(48, 32).expect("pixmap");
+        pm.fill(tiny_skia::Color::from_rgba8(24, 24, 32, 220));
+        let pm = Arc::new(pm);
+
+        let push_pair = |host: &OverlayHost, edit: bool| {
+            host.push_batch([
+                OverlayUpdate {
+                    id: OverlayId::Timer,
+                    visible: true,
+                    x: 80,
+                    y: 40,
+                    opacity: 240,
+                    edit_mode: edit,
+                    exclude_from_capture: false,
+                    pixmap: Some(Arc::clone(&pm)),
+                    surfaces: Vec::new(),
+                },
+                OverlayUpdate {
+                    id: OverlayId::Streak,
+                    visible: true,
+                    x: 200,
+                    y: 40,
+                    opacity: 240,
+                    edit_mode: edit,
+                    exclude_from_capture: false,
+                    pixmap: Some(Arc::clone(&pm)),
+                    surfaces: Vec::new(),
+                },
+            ]);
+        };
+
+        for (mode, edit) in [
+            (crate::config::ObsCaptureMode::Standard, false),
+            (crate::config::ObsCaptureMode::WindowCapture, false),
+            (crate::config::ObsCaptureMode::MaxVisibility, false),
+            (crate::config::ObsCaptureMode::MaxVisibility, true),
+            (crate::config::ObsCaptureMode::WindowCapture, false),
+            (crate::config::ObsCaptureMode::Standard, false),
+        ] {
+            host.set_obs_capture_mode(mode);
+            push_pair(&host, edit);
+            std::thread::sleep(Duration::from_millis(35));
+        }
+        assert_eq!(host.take_error(), None);
         drop(host);
     }
 }

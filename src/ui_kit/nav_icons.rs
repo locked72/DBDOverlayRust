@@ -99,7 +99,13 @@ fn sidebar_nav_grouped_inner<T: PartialEq + Copy>(
 ) -> Option<T> {
     let (_, rec_col) = recommended_badge_colors(palette.glass);
 
-    let group_id = Id::new(if palette.glass { "sidebar_nav_glass_lens" } else { "sidebar_nav_m3_pill" });
+    let group_id = Id::new(if palette.glass {
+        "sidebar_nav_glass_lens"
+    } else if palette.quiet {
+        "sidebar_nav_quiet_pill"
+    } else {
+        "sidebar_nav_m3_pill"
+    });
     let rest_layer = ui.painter().add(egui::Shape::Noop);
     let origin_y = ui.cursor().top();
     let mut clicked = None;
@@ -135,7 +141,10 @@ fn sidebar_nav_grouped_inner<T: PartialEq + Copy>(
             ui.add_space(2.0);
         }
         let active = current == id;
-        let row_h = if rec_sub.is_some() { 41.0 } else { 31.0 };
+        // Quiet Graphite keeps every sidebar nav tab compact single-line (no noisy 2-line badges).
+        let show_two_line_rec = !palette.quiet && rec_sub.is_some();
+        let show_quiet_rec = palette.quiet && rec_sub.is_some();
+        let row_h = if show_two_line_rec { 41.0 } else { 31.0 };
         let size = Vec2::new(ui.available_width(), row_h);
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
         resp.widget_info(|| {
@@ -179,13 +188,15 @@ fn sidebar_nav_grouped_inner<T: PartialEq + Copy>(
             } else {
                 egui::FontId::proportional(12.7)
             };
-            let right_reserve = if live_dot { 22.0 } else { 10.0 };
+            let right_reserve = 10.0
+                + if live_dot { 14.0 } else { 0.0 }
+                + if show_quiet_rec { 14.0 } else { 0.0 };
             let text_rect = Rect::from_min_max(
                 Pos2::new(rect.left() + 35.0, rect.top()),
                 Pos2::new((rect.right() - right_reserve).max(rect.left() + 38.0), rect.bottom()),
             );
             let clipped = painter.with_clip_rect(text_rect);
-            if let Some(sub) = rec_sub {
+            if let Some(sub) = rec_sub.filter(|_| show_two_line_rec) {
                 let title_galley = painter.layout_no_wrap(label.to_owned(), text_font, text_col);
                 let sub_galley = painter.layout_no_wrap(sub.to_owned(), font_medium(10.4), rec_col);
                 let title_h = title_galley.size().y;
@@ -207,13 +218,32 @@ fn sidebar_nav_grouped_inner<T: PartialEq + Copy>(
                     text_col,
                 );
             }
+            if show_quiet_rec {
+                // Quiet single-line recommendation diamond marker (zero font glyph fallback, muted neutral)
+                let rx = rect.right() - if live_dot { 24.0 } else { 12.0 };
+                let cy = rect.center().y;
+                let r = 2.6_f32;
+                let diamond = vec![
+                    Pos2::new(rx, cy - r),
+                    Pos2::new(rx + r, cy),
+                    Pos2::new(rx, cy + r),
+                    Pos2::new(rx - r, cy),
+                ];
+                painter.add(egui::Shape::convex_polygon(diamond, palette.muted, Stroke::NONE));
+            }
             if live_dot {
                 let dot_pos = Pos2::new(rect.right() - 12.0, rect.center().y);
-                painter.circle_filled(dot_pos, 5.0, Color32::from_rgba_unmultiplied(STATUS_OK.r(), STATUS_OK.g(), STATUS_OK.b(), 36));
-                painter.circle_filled(dot_pos, 2.7, STATUS_OK);
+                let ok = palette.status_ok;
+                painter.circle_filled(dot_pos, 5.0, Color32::from_rgba_unmultiplied(ok.r(), ok.g(), ok.b(), 36));
+                painter.circle_filled(dot_pos, 2.7, ok);
             }
         }
-        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        let mut resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if show_quiet_rec {
+            if let Some(sub) = rec_sub {
+                resp = resp.on_hover_text(sub);
+            }
+        }
         if active {
             active_rect = Some(rect);
             active_idx = Some(idx);
@@ -245,6 +275,18 @@ fn sidebar_nav_grouped_inner<T: PartialEq + Copy>(
             let shape = egui::Shape::rect_filled(rect, CornerRadius::same(R_NAV), fill);
             if palette.glass {
                 ui.painter().set(rest_layer, egui::Shape::Vec(vec![shape, glass_surface(ui, rect, f32::from(R_NAV))]));
+            } else if palette.quiet {
+                let bar = Rect::from_min_size(
+                    Pos2::new(rect.left(), rect.top() + 6.0),
+                    Vec2::new(2.2, (rect.height() - 12.0).max(6.0)),
+                );
+                ui.painter().set(
+                    rest_layer,
+                    egui::Shape::Vec(vec![
+                        shape,
+                        egui::Shape::rect_filled(bar, CornerRadius::same(1), palette.accent),
+                    ]),
+                );
             } else {
                 ui.painter().set(rest_layer, shape);
             }
@@ -415,14 +457,15 @@ pub fn sidebar_nav_item(ui: &mut Ui, active: bool, live_dot: bool, label: &str, 
 
         if live_dot {
             let dot_pos = Pos2::new(rect.right() - 12.0, rect.center().y);
-            painter.circle_filled(dot_pos, 5.0, Color32::from_rgba_unmultiplied(STATUS_OK.r(), STATUS_OK.g(), STATUS_OK.b(), 36));
-            painter.circle_filled(dot_pos, 2.7, STATUS_OK);
+            let ok = palette.status_ok;
+            painter.circle_filled(dot_pos, 5.0, Color32::from_rgba_unmultiplied(ok.r(), ok.g(), ok.b(), 36));
+            painter.circle_filled(dot_pos, 2.7, ok);
         }
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub enum NavIcon {
     Activity, Timer, Shield, Map, People, Party, Flame, Network, Settings,
 }
@@ -434,10 +477,16 @@ pub fn draw_brand_emblem(p: &egui::Painter, center: Pos2, size: f32, palette: Ui
     let rect = Rect::from_center_size(center, Vec2::splat(size));
     let bg = if palette.glass {
         Color32::from_rgba_unmultiplied(154, 198, 255, 36)
+    } else if palette.quiet {
+        palette.card
     } else {
         palette.active
     };
-    let border = Color32::from_rgba_unmultiplied(palette.accent.r(), palette.accent.g(), palette.accent.b(), 64);
+    let border = if palette.quiet {
+        palette.border
+    } else {
+        Color32::from_rgba_unmultiplied(palette.accent.r(), palette.accent.g(), palette.accent.b(), 64)
+    };
     p.rect(
         rect,
         CornerRadius::same((size * 0.30).round() as u8),

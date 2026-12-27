@@ -10,9 +10,10 @@ impl DbdSuiteApp {
         let mut check_rollback = false;
         let mut download_rollback = false;
         let mut cancel_rollback = false;
+        let palette = ui_palette(ui);
         glass_section(ui, "updates");
         section_label(ui, lang.t("ОБНОВЛЕНИЯ", "UPDATES"));
-        surface_card(ui, |ui| {
+        settings_group(ui, |ui| {
             let busy = matches!(
                 self.updater.status,
                 Status::Checking | Status::CheckingRollback | Status::Downloading(..) | Status::Restarting
@@ -135,11 +136,11 @@ impl DbdSuiteApp {
                 }
                 Status::Installed => { ui.label(lang.t("Обновление установлено.", "Update installed.")); }
                 Status::RolledBack => {
-                    ui.label(RichText::new(lang.t("Выполнен откат на предыдущую версию.", "Rolled back to the previous version.")).color(STATUS_OK));
+                    ui.label(RichText::new(lang.t("Выполнен откат на предыдущую версию.", "Rolled back to the previous version.")).color(palette.status_ok));
                 }
                 Status::Error(message) => {
                     let msg = crate::i18n::localize_status(message, lang);
-                    ui.label(RichText::new(msg).color(DANGER_TEXT));
+                    ui.label(RichText::new(msg).color(palette.danger_text));
                 }
             }
         });
@@ -185,7 +186,6 @@ impl DbdSuiteApp {
     }
 
     pub(in crate::ui) fn ui_update_prompt_modal(&mut self, ctx: &egui::Context, palette: UiPalette, lang: UiLang) {
-        use crate::ui_kit::{DANGER_BG, DANGER_BORDER};
         use crate::updater::{Status, VERSION};
         use egui::{Pos2, Rect, Sense, StrokeKind};
 
@@ -198,6 +198,7 @@ impl DbdSuiteApp {
         if !self.should_show_update_modal(&dismissed) {
             return;
         }
+        self.topbar_tools.close_popovers();
 
         let busy = matches!(
             self.updater.status,
@@ -240,7 +241,7 @@ impl DbdSuiteApp {
         let card_fill = if palette.glass {
             Color32::from_rgba_unmultiplied(16, 20, 28, 232)
         } else {
-            Color32::from_rgb(24, 28, 36)
+            palette.card
         };
         let card_stroke = if palette.glass {
             Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(204, 222, 248, 52))
@@ -280,7 +281,7 @@ impl DbdSuiteApp {
                             let is_err = matches!(self.updater.status, Status::Error(_));
                             let (badge_rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
                             let (b_fill, b_stroke, b_fg) = if is_err {
-                                (DANGER_BG, DANGER_BORDER, DANGER_TEXT)
+                                (palette.danger_bg, palette.danger_border, palette.danger_text)
                             } else {
                                 (
                                     palette.active,
@@ -329,8 +330,8 @@ impl DbdSuiteApp {
                                         );
                                         ui.label(RichText::new("->").size(11.0).color(palette.muted));
                                         egui::Frame::new()
-                                            .fill(SUCCESS_BG)
-                                            .stroke(Stroke::new(1.0_f32, SUCCESS_BORDER))
+                                            .fill(palette.success_bg)
+                                            .stroke(Stroke::new(1.0_f32, palette.success_border))
                                             .corner_radius(CornerRadius::same(5))
                                             .inner_margin(egui::Margin::symmetric(6, 1))
                                             .show(ui, |ui| {
@@ -339,7 +340,7 @@ impl DbdSuiteApp {
                                                         .monospace()
                                                         .size(11.5)
                                                         .strong()
-                                                        .color(SUCCESS_TEXT),
+                                                        .color(palette.success_text),
                                                 );
                                             });
                                         let size_mb = release.size as f64 / (1024.0 * 1024.0);
@@ -512,7 +513,7 @@ impl DbdSuiteApp {
                             Status::Restarting => {
                                 let bar_w = ui.available_width();
                                 let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 8.0), Sense::hover());
-                                ui.painter().rect_filled(bar_rect, CornerRadius::same(4), STATUS_OK);
+                                ui.painter().rect_filled(bar_rect, CornerRadius::same(4), palette.status_ok);
                                 ui.label(
                                     RichText::new(lang.t(
                                         "Перезапускаю DBDOverlaySuite для применения обновления…",
@@ -525,13 +526,13 @@ impl DbdSuiteApp {
                             Status::Error(message) => {
                                 let msg = crate::i18n::localize_status(message, lang);
                                 egui::Frame::new()
-                                    .fill(DANGER_BG)
-                                    .stroke(Stroke::new(1.0_f32, DANGER_BORDER))
+                                    .fill(palette.danger_bg)
+                                    .stroke(Stroke::new(1.0_f32, palette.danger_border))
                                     .corner_radius(CornerRadius::same(10))
                                     .inner_margin(egui::Margin::symmetric(12, 10))
                                     .show(ui, |ui| {
                                         ui.set_min_width(ui.available_width());
-                                        ui.label(RichText::new(msg).size(12.2).color(DANGER_TEXT));
+                                        ui.label(RichText::new(msg).size(12.2).color(palette.danger_text));
                                     });
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if secondary_button(ui, lang.t("Закрыть", "Close"), Vec2::new(92.0, 30.0))

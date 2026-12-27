@@ -1,7 +1,9 @@
 use crate::sync_util::{CondvarExt, MutexExt, RwLockExt};
 mod engine;
 mod app_shell;
+mod feature_search;
 mod hotkeys;
+mod ot_shell;
 mod overlays;
 mod pages;
 mod runtime;
@@ -29,8 +31,8 @@ use crate::capture::{
     is_non_16x9_rect, virtual_screen_bounds, Frame, GameViewport, ScreenCapturer, WindowRect,
 };
 use crate::config::{
-    AppUiScale, Config, GameViewportMode, ModeProfileId, ModeProfileSnapshot, StreakPortraitSet,
-    UiLang, UiTheme, HOTKEY_LIST,
+    AppUiScale, Config, GameViewportMode, ModeProfileId, ModeProfileSnapshot, ObsCaptureMode,
+    OverlayPosSlot, StreakCycleMode, StreakMode, StreakPortraitSet, UiLang, UiTheme, HOTKEY_LIST,
 };
 use crate::diag_log::{DiagLog, TabDiagEntry, TabOutcome};
 use crate::ds_tracker::{DsTracker, HudGlyphDetector, SurvivorHudStatus};
@@ -45,14 +47,15 @@ use crate::memes::{ChaseDetector, ChaseEvent, ChaseTimerState};
 use crate::memes::render_chase_timer_overlay;
 use crate::onevone::{
     is_lobby_play_button_bar, is_menu_esc_bar, is_post_match_continue_bar, killer_match_hud_visible,
-    render_timer_overlay, AutoStartGate, OneVOneLogic, OneVOneState, PALETTE,
+    render_timer_overlay, AutoStartGate, OneVOneLogic, OneVOneState, OT_TIMER_THEMES,
 };
 use crate::match_state::{
     HudObservation, LobbyReason, LobbyTransition, MatchState,
 };
 use crate::overlay::{OverlayHost, OverlayId, OverlayUpdate};
 use crate::small_overlays::{
-    render_crosshair_in_bounds, render_streak_overlay, StreakPortrait, POPULAR_CHARACTERS,
+    decode_crosshair_preset, encode_crosshair_preset, render_crosshair_in_bounds,
+    render_streak_overlay, StreakPortrait, OT_STREAK_THEMES, POPULAR_CHARACTERS,
 };
 use crate::teammate_perks::{
     TabReadAnalysis, TeammatePerksState,
@@ -60,16 +63,18 @@ use crate::teammate_perks::{
 #[cfg(test)]
 use crate::teammate_perks::analyze_tab_scoreboard;
 use crate::ui_kit::{
-    clean_slider, compact_segmented, configure_theme, configured_theme,
-    current_lang, danger_button, draw_brand_emblem, filter_chip, font_medium, kbd, list_box,
-    list_item_row, page_header, primary_button, recommended_badge, row_divider, search_input,
-    secondary_button, section_label, segmented, segmented_str, set_lang, set_show_recommendations,
-    setting_row, setting_row_recommended, setting_toggle_row, setting_toggle_row_recommended,
-    show_recommendations, sidebar_nav_grouped, status_dot, styled_text_input, surface_card,
-    sync_frame_font_weights,
-    text_medium, text_semibold, theme_palette, topbar_pill_button, ui_palette, NavIcon,
-    SidebarBtnTone, SidebarNavItem, DANGER_TEXT, R_CARD, R_CONTAINER, R_CONTROL, R_MICRO, R_NAV,
-    STATUS_IDLE, STATUS_OK, STATUS_WARN, SUCCESS_BG, SUCCESS_BORDER, SUCCESS_TEXT, UiPalette,
+    accent_swatch_grid_2x14, auto_badge, clean_slider, compact_segmented, configure_theme,
+    configured_theme, current_lang, danger_button, draw_brand_emblem, filter_chip, font_medium,
+    font_semibold, gradient_label, kbd, list_box, list_item_row, ot_card_heading,
+    ot_outlined_button, ot_subcard, overlay_tools_hero_card, page_header, paint_gradient_text,
+    primary_button, recommended_badge, row_divider, search_input, secondary_button, section_label,
+    segmented, segmented_str, set_lang, set_show_recommendations, setting_row,
+    setting_row_recommended, setting_toggle_row, setting_toggle_row_recommended, settings_group,
+    show_recommendations, sidebar_nav_grouped, status_dot, stepper_button, styled_text_input,
+    surface_card, sync_frame_font_weights, text_medium, text_semibold, theme_palette,
+    toggle_switch, topbar_ghost_button, topbar_pill_button, topbar_reset_button, ui_palette,
+    NavIcon, SidebarBtnTone, SidebarNavItem, UiPalette, OT_HEADER_BG, OT_HEADER_BORDER,
+    OT_RECESSED_INPUT, OT_SIDEBAR_CARD, R_CARD, R_CONTAINER, R_CONTROL, R_MICRO, R_NAV, R_OT_CARD,
 };
 #[cfg(test)]
 use crate::ui_kit::current_theme;
@@ -77,13 +82,19 @@ use crate::vision::WinOcr;
 
 
 pub(in crate::ui) use engine::run_engine_loop;
+pub(in crate::ui) use feature_search::{
+    search_features_for_theme, surrender_topbar_search_focus, FeatureEntry, TopbarToolsState,
+};
+#[cfg(test)]
+pub(in crate::ui) use feature_search::search_features;
 pub(in crate::ui) use hotkeys::{handle_hotkey, should_dispatch_hotkey};
 pub(in crate::ui) use overlays::{
     build_ds_overlay, build_teammate_perks_overlay, push_all_overlays, push_chase_timer_only,
-    push_map_overlay, push_swf_party_only, push_timer_only, OverlayRenderCaches,
+    push_map_overlay, push_ot_suite_only, push_swf_party_only, push_timer_only,
+    OverlayRenderCaches,
 };
 #[cfg(test)]
-pub(in crate::ui) use overlays::timer_position;
+pub(in crate::ui) use overlays::{build_ot_suite_overlay_updates, timer_position};
 pub(in crate::ui) use pages::{catalog_thumbnail, TutorialAnchors, TutorialState};
 #[cfg(test)]
 pub(in crate::ui) use pages::{reorder_priority_item, TutorialStage, TUTORIAL_STEP_COUNT};
@@ -114,9 +125,34 @@ pub enum Tab {
     StreakCrosshair,
     Pablo,
     Settings,
+    EventTimers,
+    SpinWheels,
+    WinLoss,
+    Scoreboard,
+    Scrims,
+    Tournament,
+    Broadcast,
+    EventCountdown,
+    Ladder,
 }
 
 impl Tab {
+    #[inline]
+    pub(in crate::ui) const fn is_overlay_tools_exclusive(self) -> bool {
+        matches!(
+            self,
+            Self::EventTimers
+                | Self::SpinWheels
+                | Self::WinLoss
+                | Self::Scoreboard
+                | Self::Scrims
+                | Self::Tournament
+                | Self::Broadcast
+                | Self::EventCountdown
+                | Self::Ladder
+        )
+    }
+
     pub(in crate::ui) fn is_recommended_for_profile(self, profile: ModeProfileId) -> bool {
         match profile {
             ModeProfileId::PublicSurvivor => {
@@ -226,6 +262,7 @@ pub struct DbdSuiteApp {
     confirm_profile_reset: Option<(ModeProfileId, Instant)>,
     tutorial: TutorialState,
     ui_scale: app_shell::UiScaleController,
+    topbar_tools: TopbarToolsState,
 }
 
 // Registers the Win32 menu HWND before `glass_scene::caption(cfg.ui_theme)` applies the
@@ -267,7 +304,7 @@ impl DbdSuiteApp {
         }
         cc.egui_ctx.data_mut(|data| data.remove_by_type::<egui::scroll_area::State>());
         // Load IconCatalog, BloodwebDetector, and MapCatalog in parallel to cut cold startup time!
-        let (bw_catalog, bw_detector, map_catalog) = std::thread::scope(|scope| {
+        let (bw_catalog, bw_detector, mut map_catalog) = std::thread::scope(|scope| {
             let root_ref = &root;
             let h_cat = scope.spawn(move || Arc::new(IconCatalog::load(root_ref)));
             let h_det = scope.spawn(move || Arc::new(BloodwebDetector::load(root_ref)));
@@ -278,6 +315,9 @@ impl DbdSuiteApp {
                 h_map.join().unwrap_or_else(|_| MapCatalog::load(root_ref)),
             )
         });
+        if !cfg.map_custom_dir.trim().is_empty() {
+            let _ = map_catalog.load_custom_folder(std::path::Path::new(cfg.map_custom_dir.trim()));
+        }
         // Automatically purge any removed hex-hash / perk / event icon IDs from saved priority queues,
         // but ONLY when the catalog actually loaded (never wipe user queues on missing assets folder!).
         let pruned_priorities = !bw_catalog.items.is_empty()
@@ -366,6 +406,7 @@ impl DbdSuiteApp {
             confirm_profile_reset: None,
             tutorial,
             ui_scale,
+            topbar_tools: TopbarToolsState::default(),
             shared,
             bw_catalog,
             bw_detector,

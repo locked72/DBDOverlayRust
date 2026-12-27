@@ -34,6 +34,7 @@ fn all_eight_pages_render_at_minimum_window_size_with_rebound_keys() {
         confirm_profile_reset: None,
         tutorial: TutorialState::inactive(),
         ui_scale: crate::ui::app_shell::UiScaleController::default(),
+        topbar_tools: TopbarToolsState::default(),
     };
     {
         let mut s = app.shared.write_or_recover();
@@ -163,6 +164,7 @@ fn all_eight_pages_render_in_english_for_both_themes() {
         confirm_profile_reset: None,
         tutorial: TutorialState::inactive(),
         ui_scale: crate::ui::app_shell::UiScaleController::default(),
+        topbar_tools: TopbarToolsState::default(),
     };
     let mut frame = eframe::Frame::_new_kittest();
     let size = egui::vec2(960.0, 640.0);
@@ -216,6 +218,7 @@ fn sidebar_footer_layout_has_clean_spacing_alignment_and_bottom_margin() {
         confirm_profile_reset: None,
         tutorial: TutorialState::inactive(),
         ui_scale: crate::ui::app_shell::UiScaleController::default(),
+        topbar_tools: TopbarToolsState::default(),
     };
     let mut frame = eframe::Frame::_new_kittest();
     for theme in [UiTheme::LiquidGlass, UiTheme::Graphite] {
@@ -352,6 +355,7 @@ fn bloodweb_priority_drag_reorder_handles_all_positions() {
         confirm_profile_reset: None,
         tutorial: TutorialState::inactive(),
         ui_scale: crate::ui::app_shell::UiScaleController::default(),
+        topbar_tools: TopbarToolsState::default(),
     };
     let mut frame = eframe::Frame::_new_kittest();
     let size = egui::vec2(1060.0, 710.0);
@@ -551,6 +555,7 @@ fn startup_update_modal_supports_download_later_and_dismiss_per_version() {
         confirm_profile_reset: None,
         tutorial: TutorialState::inactive(),
         ui_scale: crate::ui::app_shell::UiScaleController::default(),
+        topbar_tools: TopbarToolsState::default(),
         }
     };
 
@@ -822,6 +827,7 @@ fn settings_viewport_section_renders_cleanly_in_ru_and_en_across_modes() {
         confirm_profile_reset: None,
         tutorial: TutorialState::inactive(),
         ui_scale: crate::ui::app_shell::UiScaleController::default(),
+        topbar_tools: TopbarToolsState::default(),
     };
     let mut frame = eframe::Frame::_new_kittest();
     let size = egui::vec2(860.0, 580.0);
@@ -1634,6 +1640,7 @@ fn render_visual_redesign_previews() {
         confirm_profile_reset: None,
         tutorial: TutorialState::inactive(),
         ui_scale: crate::ui::app_shell::UiScaleController::default(),
+        topbar_tools: TopbarToolsState::default(),
     };
     let mut frame = eframe::Frame::_new_kittest();
     let mut store = TexStore(HashMap::new());
@@ -1946,6 +1953,117 @@ fn render_visual_redesign_previews() {
                 .save(out_dir.join(file))
                 .unwrap();
         }
+
+        // Visual previews for Topbar Feature Search + Reset Positions popover + Edit Mode banner
+        app.updater = crate::updater::Updater::new(crate::updater::Status::Idle);
+        #[derive(Clone, Copy)]
+        enum PreviewToolMode {
+            ResetPopover,
+            SearchQuick,
+            SearchQuery(&'static str),
+            EditBanner,
+        }
+        for (file, theme, lang, mode, bg_mode, sz_w, sz_h) in [
+            (
+                "preview_topbar_reset_min860_ru_google.png",
+                UiTheme::Graphite,
+                UiLang::Ru,
+                PreviewToolMode::ResetPopover,
+                0u8,
+                860u32,
+                580u32,
+            ),
+            (
+                "preview_topbar_reset_1200_en_glass.png",
+                UiTheme::LiquidGlass,
+                UiLang::En,
+                PreviewToolMode::ResetPopover,
+                1u8,
+                1200u32,
+                700u32,
+            ),
+            (
+                "preview_topbar_search_quick_min860_ru_google.png",
+                UiTheme::Graphite,
+                UiLang::Ru,
+                PreviewToolMode::SearchQuick,
+                0u8,
+                860u32,
+                580u32,
+            ),
+            (
+                "preview_topbar_search_query_1200_ru_glass.png",
+                UiTheme::LiquidGlass,
+                UiLang::Ru,
+                PreviewToolMode::SearchQuery("сброс"),
+                1u8,
+                1200u32,
+                700u32,
+            ),
+            (
+                "preview_topbar_search_query_min860_en_glass_bright.png",
+                UiTheme::LiquidGlass,
+                UiLang::En,
+                PreviewToolMode::SearchQuery("crosshair"),
+                2u8,
+                860u32,
+                580u32,
+            ),
+            (
+                "preview_edit_mode_banner_min860_ru_google.png",
+                UiTheme::Graphite,
+                UiLang::Ru,
+                PreviewToolMode::EditBanner,
+                0u8,
+                860u32,
+                580u32,
+            ),
+        ] {
+            app.topbar_tools.close_all();
+            app.topbar_tools.reset_feedback = None;
+            ctx.memory_mut(|m| m.stop_text_input());
+            {
+                let mut s = app.shared.write_or_recover();
+                s.cfg.ui_theme = theme;
+                s.cfg.ui_lang = lang;
+                s.cfg.show_recommendations = true;
+                let _ = s.apply_mode_profile(ModeProfileId::PublicSurvivor);
+                s.cfg.map.x = 340;
+                s.cfg.map.y = 140;
+                s.cfg.map_corner_preset = 0;
+                s.cfg.ds.x = 720;
+                s.cfg.ds.y = 280;
+                s.cfg.ds_position_mode = 2;
+                s.layout_studio_mode = false;
+                s.cfg.edit_mode = matches!(mode, PreviewToolMode::EditBanner);
+            }
+            app.tab = Tab::Map;
+            match mode {
+                PreviewToolMode::ResetPopover => app.topbar_tools.open_reset_positions(),
+                PreviewToolMode::SearchQuick => app.topbar_tools.open_search(),
+                PreviewToolMode::SearchQuery(q) => {
+                    app.topbar_tools.open_search();
+                    app.topbar_tools.search_query = q.to_owned();
+                }
+                PreviewToolMode::EditBanner => {}
+            }
+            let sz = egui::vec2(sz_w as f32, sz_h as f32);
+            for pass in 0..8 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+                    time: Some(40.0 + pass as f64 * 0.12),
+                    ..Default::default()
+                };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+                let out = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+                store.apply(&out.textures_delta);
+                last_prims = ctx.tessellate(out.shapes, 1.0);
+            }
+            rasterize(&last_prims, &store, sz_w, sz_h, bg_mode)
+                .save(out_dir.join(file))
+                .unwrap();
+        }
+        app.topbar_tools.close_all();
     }
 }
 
@@ -2057,6 +2175,7 @@ fn new_test_ui_app(cfg: Config, tab: Tab) -> DbdSuiteApp {
         confirm_profile_reset: None,
         tutorial: TutorialState::inactive(),
         ui_scale: crate::ui::app_shell::UiScaleController::default(),
+        topbar_tools: TopbarToolsState::default(),
     }
 }
 
@@ -4115,7 +4234,7 @@ fn recommended_and_setting_rows_never_overlap_or_bloat_at_min_860w() {
                 16.0,
             );
 
-            // 6. Settings: Language, Mode Profiles (with active_profile = Some!), Overlay Positions, Optical sliders
+            // 6. Settings: Language, Mode Profiles (with active_profile = Some!), Optical sliders
             app.tab = Tab::Settings;
             let _ = run(&ctx, &mut app, &mut frame, tall_min_w);
             let out = run(&ctx, &mut app, &mut frame, tall_min_w);
@@ -4134,14 +4253,6 @@ fn recommended_and_setting_rows_never_overlap_or_bloat_at_min_860w() {
                 &labels,
                 lang.t("Переключают активные", "Switch active overlays"),
                 lang.t("Сбросить профиль", "Reset Profile"),
-                14.0,
-            );
-            check_hint_vs_right(
-                &mut failures,
-                Tab::Settings,
-                &labels,
-                lang.t("Вернуть все оверлеи", "Reset all overlays"),
-                lang.t("Сбросить позиции", "Reset Positions"),
                 14.0,
             );
             if theme == UiTheme::LiquidGlass {
@@ -4263,6 +4374,7 @@ fn hud_editor_and_positions_banners_render_cleanly_and_dismiss() {
         confirm_profile_reset: None,
         tutorial: TutorialState::inactive(),
         ui_scale: crate::ui::app_shell::UiScaleController::default(),
+        topbar_tools: TopbarToolsState::default(),
     };
     let mut frame = eframe::Frame::_new_kittest();
     let size = egui::vec2(860.0, 580.0);
@@ -4467,6 +4579,15 @@ fn sidebar_recommended_labels_follow_active_mode_profile_in_ru_and_en_at_860x580
             Tab::Timer1v1 => lang.t("1v1 Таймер", "1v1 Timer"),
             Tab::StreakCrosshair => lang.t("Винстрик и прицел", "Streak & Crosshair"),
             Tab::Settings => lang.t("Настройки и бинды", "Settings & Binds"),
+            Tab::EventTimers
+            | Tab::SpinWheels
+            | Tab::WinLoss
+            | Tab::Scoreboard
+            | Tab::Scrims
+            | Tab::Tournament
+            | Tab::Broadcast
+            | Tab::EventCountdown
+            | Tab::Ladder => "",
         }
     };
 
@@ -4858,6 +4979,15 @@ fn sidebar_recommended_active_pill_settings_sync_and_banner_fit_at_860x580() {
                     Tab::Timer1v1 => lang.t("1v1 Таймер", "1v1 Timer"),
                     Tab::StreakCrosshair => lang.t("Винстрик и прицел", "Streak & Crosshair"),
                     Tab::Settings => lang.t("Настройки и бинды", "Settings & Binds"),
+                    Tab::EventTimers
+                    | Tab::SpinWheels
+                    | Tab::WinLoss
+                    | Tab::Scoreboard
+                    | Tab::Scrims
+                    | Tab::Tournament
+                    | Tab::Broadcast
+                    | Tab::EventCountdown
+                    | Tab::Ladder => "",
                 };
                 let (r, clip) = out
                     .shapes
@@ -6630,4 +6760,941 @@ fn app_ui_scale_unmaximize_and_async_resize_preserve_preferred_size() {
     app2.dirty_cfg = false;
     app3.dirty_cfg = false;
     app4.dirty_cfg = false;
+}
+
+#[test]
+fn topbar_feature_search_and_reset_positions_fit_all_widths_and_themes() {
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let mut cfg = Config::default();
+    cfg.tutorial_prompt_seen = true;
+    cfg.exclude_from_capture = true;
+    cfg.only_when_dbd_active = true;
+    cfg.edit_mode = true; // Worst-case 3 active topbar dots simultaneously!
+    let mut app = new_test_ui_app(cfg, Tab::Map);
+    let mut frame = eframe::Frame::_new_kittest();
+
+    for theme in [UiTheme::Graphite, UiTheme::LiquidGlass] {
+        for lang in [UiLang::Ru, UiLang::En] {
+            for size in [
+                egui::vec2(860.0, 580.0),
+                egui::vec2(1008.0, 640.0), // Exact non-compact boundary (full_w = 980)
+                egui::vec2(1040.0, 680.0),
+                egui::vec2(1060.0, 710.0),
+                egui::vec2(1148.0, 720.0), // Exact wide Reset-label boundary (full_w = 1120)
+                egui::vec2(1280.0, 800.0),
+            ] {
+                {
+                    let mut s = app.shared.write_or_recover();
+                    s.cfg.ui_theme = theme;
+                    s.cfg.ui_lang = lang;
+                    s.cfg.edit_mode = true;
+                    s.layout_studio_mode = false;
+                }
+                let mut out = egui::FullOutput::default();
+                for _ in 0..2 {
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        ..Default::default()
+                    };
+                    input
+                        .viewports
+                        .get_mut(&egui::ViewportId::ROOT)
+                        .unwrap()
+                        .native_pixels_per_point = Some(1.0);
+                    out = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+                }
+                let find = |needle: &str| -> egui::Rect {
+                    out.shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Text(t) if t.galley.job.text == needle => {
+                                Some(t.visual_bounding_rect())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| {
+                            panic!("missing topbar label {needle:?} at {size:?} ({theme:?}/{lang:?})")
+                        })
+                };
+                let full_w = size.x - 28.0;
+                let compact = full_w < 980.0;
+                let show_reset_label = full_w >= 1120.0;
+                let brand = find("DBD Overlay");
+                let prof_1v1 = find("1v1");
+                let studio = find(if compact {
+                    lang.t("Редактор", "Editor")
+                } else {
+                    lang.t("Редактор HUD", "HUD Editor")
+                });
+                let move_btn = find(if compact {
+                    lang.t("Позиции", "Move")
+                } else {
+                    lang.t("Позиции", "Move HUD")
+                });
+                let dbd_only = find(if compact {
+                    "DBD"
+                } else {
+                    lang.t("Только DBD", "DBD Only")
+                });
+                let search_hint = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t)
+                            if t.galley.job.text == lang.t("Поиск функций…", "Search features…")
+                                || t.galley.job.text == lang.t("Поиск…", "Search…") =>
+                        {
+                            Some(t.visual_bounding_rect())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("missing topbar search input at {size:?} ({theme:?}/{lang:?})")
+                    });
+                assert!(
+                    prof_1v1.right() + 6.0 < search_hint.left()
+                        && search_hint.right() + 6.0 < studio.left(),
+                    "search box overlaps neighbors at {size:?} ({theme:?}/{lang:?}): 1v1={prof_1v1:?}, search={search_hint:?}, studio={studio:?}"
+                );
+                assert!(
+                    (brand.center().y - search_hint.center().y).abs() <= 4.0,
+                    "search box misaligned vertically at {size:?}: brand={brand:?}, search={search_hint:?}"
+                );
+                if show_reset_label {
+                    let reset_lbl = find(lang.t("Сброс", "Reset"));
+                    assert!(
+                        move_btn.right() + 4.0 < reset_lbl.left()
+                            && reset_lbl.right() + 4.0 < dbd_only.left(),
+                        "Reset label overlaps neighbors at {size:?} ({theme:?}/{lang:?}): move={move_btn:?}, reset={reset_lbl:?}, dbd={dbd_only:?}"
+                    );
+                } else {
+                    // Compact icon button still reserves at least 26px between Move HUD and DBD Only.
+                    assert!(
+                        dbd_only.left() - move_btn.right() >= 30.0,
+                        "insufficient room for compact Reset icon button at {size:?} ({theme:?}/{lang:?}): move={move_btn:?}, dbd={dbd_only:?}"
+                    );
+                }
+
+                // Edit mode banner fits BOTH Reset Positions & Done buttons cleanly even at 860w!
+                let banner_txt = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.job.text.contains("Alt") => {
+                            Some(t.visual_bounding_rect())
+                        }
+                        _ => None,
+                    })
+                    .expect("edit_mode banner text");
+                let banner_reset = find(lang.t("По умолчанию", "Reset Positions"));
+                let banner_done = find(lang.t("Готово", "Done"));
+                assert!(
+                    banner_txt.right() + 6.0 < banner_reset.left()
+                        && banner_reset.right() + 4.0 < banner_done.left()
+                        && banner_done.right() <= size.x - 10.0,
+                    "edit_mode banner buttons collided at {size:?} ({lang:?}): txt={banner_txt:?}, reset={banner_reset:?}, done={banner_done:?}"
+                );
+            }
+        }
+    }
+    app.dirty_cfg = false;
+}
+
+#[test]
+fn topbar_reset_positions_popover_resets_single_all_and_dismisses() {
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::LiquidGlass);
+    let mut cfg = Config::default();
+    cfg.tutorial_prompt_seen = true;
+    cfg.ui_theme = UiTheme::LiquidGlass;
+    cfg.map.x = 340;
+    cfg.map.y = 140;
+    cfg.map_corner_preset = 0;
+    cfg.ds.x = 720;
+    cfg.ds.y = 290;
+    cfg.ds_position_mode = 2;
+    let mut app = new_test_ui_app(cfg, Tab::Bloodweb);
+    let mut frame = eframe::Frame::_new_kittest();
+    let size = egui::vec2(860.0, 580.0);
+
+    let run = |ctx: &egui::Context,
+               app: &mut DbdSuiteApp,
+               frame: &mut eframe::Frame,
+               events: Vec<egui::Event>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+    };
+    let click = |ctx: &egui::Context,
+                 app: &mut DbdSuiteApp,
+                 frame: &mut eframe::Frame,
+                 pt: egui::Pos2| {
+        let _ = run(
+            ctx,
+            app,
+            frame,
+            vec![
+                egui::Event::PointerMoved(pt),
+                egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run(
+            ctx,
+            app,
+            frame,
+            vec![
+                egui::Event::PointerMoved(pt),
+                egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        )
+    };
+
+    let out0 = run(&ctx, &mut app, &mut frame, vec![]);
+    let move_r = out0
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "Позиции" => Some(t.visual_bounding_rect()),
+            _ => None,
+        })
+        .expect("Move button");
+    let dbd_r = out0
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "DBD" => Some(t.visual_bounding_rect()),
+            _ => None,
+        })
+        .expect("DBD button");
+    // Reset icon button sits centered horizontally between Move and DBD buttons.
+    let reset_btn_pt = egui::pos2((move_r.right() + dbd_r.left()) * 0.5, move_r.center().y);
+    let _ = click(&ctx, &mut app, &mut frame, reset_btn_pt);
+    assert!(app.topbar_tools.reset_pos_open, "clicking reset icon must open popover");
+
+    let out_open = run(&ctx, &mut app, &mut frame, vec![]);
+    let find_text = |out: &egui::FullOutput, needle: &str| -> Option<egui::Rect> {
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == needle => Some(t.visual_bounding_rect()),
+            _ => None,
+        })
+    };
+    let header_r = find_text(&out_open, "Позиции оверлеев").expect("popover header");
+    let moved_badge = find_text(&out_open, "смещено: 2").expect("moved count badge");
+    let reset_all_r = find_text(&out_open, "Сбросить все позиции").expect("Reset All button");
+    assert!(
+        header_r.left() >= 12.0 && moved_badge.right() <= size.x - 12.0 && reset_all_r.bottom() <= size.y - 12.0,
+        "popover must fit completely inside 860x580: header={header_r:?}, badge={moved_badge:?}, all={reset_all_r:?}"
+    );
+
+    // Click the first individual "Сбросить" button (Map) -> resets ONLY Map, leaves DS moved!
+    let single_reset_r = find_text(&out_open, "Сбросить").expect("single overlay Reset button");
+    let _ = click(&ctx, &mut app, &mut frame, single_reset_r.center());
+    {
+        let s = app.shared.read_or_recover();
+        assert!(!s.cfg.is_overlay_position_custom(OverlayPosSlot::Map), "Map must be reset");
+        assert!(s.cfg.is_overlay_position_custom(OverlayPosSlot::Ds), "DS must stay moved");
+        assert_eq!(s.cfg.custom_overlay_position_count(), 1);
+    }
+    assert!(app.dirty_cfg);
+
+    // Click "Сбросить все позиции" -> resets DS as well!
+    let out_mid = run(&ctx, &mut app, &mut frame, vec![]);
+    let reset_all_r2 = find_text(&out_mid, "Сбросить все позиции").expect("Reset All button");
+    let _ = click(&ctx, &mut app, &mut frame, reset_all_r2.center());
+    assert_eq!(app.shared.read_or_recover().cfg.custom_overlay_position_count(), 0);
+    let out_done = run(&ctx, &mut app, &mut frame, vec![]);
+    assert!(find_text(&out_done, "Все позиции по умолчанию").is_some());
+
+    // Escape closes the popover cleanly.
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(!app.topbar_tools.reset_pos_open);
+
+    // Edit mode banner "По умолчанию" resets moved positions and displays confirmation!
+    {
+        let mut s = app.shared.write_or_recover();
+        s.cfg.edit_mode = true;
+        s.cfg.timer.x = 400;
+        s.cfg.timer.y = 120;
+    }
+    app.topbar_tools.reset_feedback = None;
+    let out_banner = run(&ctx, &mut app, &mut frame, vec![]);
+    let banner_reset_r = find_text(&out_banner, "По умолчанию").expect("edit_mode banner reset");
+    let _ = click(&ctx, &mut app, &mut frame, banner_reset_r.center());
+    assert_eq!(app.shared.read_or_recover().cfg.custom_overlay_position_count(), 0);
+    let out_banner_after = run(&ctx, &mut app, &mut frame, vec![]);
+    assert!(find_text(&out_banner_after, "✓ Сброшено").is_some());
+    app.dirty_cfg = false;
+}
+
+#[test]
+fn topbar_feature_search_navigates_executes_actions_and_respects_modals() {
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let mut cfg = Config::default();
+    cfg.tutorial_prompt_seen = true;
+    let mut app = new_test_ui_app(cfg, Tab::Bloodweb);
+    let mut frame = eframe::Frame::_new_kittest();
+    let size = egui::vec2(860.0, 580.0);
+
+    let run = |ctx: &egui::Context,
+               app: &mut DbdSuiteApp,
+               frame: &mut eframe::Frame,
+               events: Vec<egui::Event>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+    };
+
+    // 1. Ctrl+K (even via physical_key on non-Latin layout) opens search with Quick Access clamped inside 860x580.
+    let _ = run(&ctx, &mut app, &mut frame, vec![]);
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        vec![egui::Event::Key {
+            key: egui::Key::K,
+            physical_key: Some(egui::Key::K),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }],
+    );
+    assert!(app.topbar_tools.search_open);
+    let out_open = run(&ctx, &mut app, &mut frame, vec![]);
+    let quick_hdr = out_open
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "БЫСТРЫЙ ДОСТУП" => {
+                Some(t.visual_bounding_rect())
+            }
+            _ => None,
+        })
+        .expect("Quick Access header");
+    assert!(quick_hdr.left() >= 12.0 && quick_hdr.right() <= size.x - 12.0);
+
+    // 2. Stationary pointer hovering row 0 must NOT fight keyboard ArrowDown!
+    let first_row_r = out_open
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "Сбросить позиции оверлеев" => {
+                Some(t.visual_bounding_rect())
+            }
+            _ => None,
+        })
+        .expect("first quick-access row");
+    let _ = run(&ctx, &mut app, &mut frame, vec![egui::Event::PointerMoved(first_row_r.center())]);
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        vec![egui::Event::Key {
+            key: egui::Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert_eq!(app.topbar_tools.search_selected, 1, "ArrowDown must advance even with mouse parked over row 0");
+
+    // 3. Typing "прицел" + Enter navigates to StreakCrosshair & queues "crosshair" section scroll!
+    app.topbar_tools.search_query = "прицел".into();
+    app.topbar_tools.search_selected = 0;
+    let _ = run(&ctx, &mut app, &mut frame, vec![]);
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert_eq!(app.tab, Tab::StreakCrosshair);
+    assert!(!app.topbar_tools.search_open);
+    assert!(app.topbar_tools.search_query.is_empty());
+
+    // 4. Searching "сброс позиций" and clicking the result opens the Reset Positions popover!
+    app.topbar_tools.open_search();
+    app.topbar_tools.search_query = "сброс позиций".into();
+    let out_reset_q = run(&ctx, &mut app, &mut frame, vec![]);
+    let row_r = out_reset_q
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "Сбросить позиции оверлеев" => {
+                Some(t.visual_bounding_rect())
+            }
+            _ => None,
+        })
+        .expect("Reset Positions search hit");
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        vec![
+            egui::Event::PointerMoved(row_r.center()),
+            egui::Event::PointerButton {
+                pos: row_r.center(),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        vec![
+            egui::Event::PointerMoved(row_r.center()),
+            egui::Event::PointerButton {
+                pos: row_r.center(),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(!app.topbar_tools.search_open);
+    assert!(app.topbar_tools.reset_pos_open, "activating Reset Positions from search must open its popover");
+
+    // 5. Searching "obs" + Enter toggles exclude_from_capture directly.
+    app.topbar_tools.open_search();
+    app.topbar_tools.search_query = "obs".into();
+    app.topbar_tools.search_selected = 0;
+    assert!(!app.shared.read_or_recover().cfg.exclude_from_capture);
+    let _ = run(&ctx, &mut app, &mut frame, vec![]);
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(app.shared.read_or_recover().cfg.exclude_from_capture);
+
+    // 6. Opening Tutorial closes popovers and suppresses Ctrl+K.
+    app.topbar_tools.open_search();
+    app.start_tutorial_from_settings(&ctx);
+    assert!(!app.topbar_tools.search_open);
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        vec![egui::Event::Key {
+            key: egui::Key::K,
+            physical_key: Some(egui::Key::K),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }],
+    );
+    assert!(!app.topbar_tools.search_open, "Ctrl+K must be suppressed while Tutorial is open");
+    app.dirty_cfg = false;
+}
+
+#[test]
+fn topbar_tools_regressions_scroll_focus_hotkeys_and_armed_reset() {
+    let run_at = |ctx: &egui::Context,
+                  app: &mut DbdSuiteApp,
+                  frame: &mut eframe::Frame,
+                  size: egui::Vec2,
+                  time: f64,
+                  events: Vec<egui::Event>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+    };
+    let run = |ctx: &egui::Context,
+               app: &mut DbdSuiteApp,
+               frame: &mut eframe::Frame,
+               size: egui::Vec2,
+               events: Vec<egui::Event>| {
+        run_at(ctx, app, frame, size, 0.0, events)
+    };
+    let find_text = |out: &egui::FullOutput, needle: &str| -> Option<egui::Rect> {
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == needle => Some(t.visual_bounding_rect()),
+            _ => None,
+        })
+    };
+
+    // 1. Deep-section scroll from Feature Search works on first jump (both Enter in Google UI & Click in Liquid Glass).
+    for (theme, use_click, query, expected_tab, expected_heading) in [
+        (UiTheme::Graphite, false, "горячие клавиши", Tab::Settings, "ГОРЯЧИЕ КЛАВИШИ"),
+        (UiTheme::LiquidGlass, true, "горячие клавиши", Tab::Settings, "ГОРЯЧИЕ КЛАВИШИ"),
+        (UiTheme::Graphite, false, "разрешение", Tab::Settings, "РАЗРЕШЕНИЕ И ОБЛАСТЬ ИГРЫ"),
+        (UiTheme::Graphite, false, "масштаб hud", Tab::Settings, "Масштаб HUD в DBD"),
+        (UiTheme::LiquidGlass, true, "масштаб hud", Tab::Settings, "Масштаб HUD в DBD"),
+        (UiTheme::Graphite, false, "мини оверлей", Tab::Swf, "МИНИ-ОВЕРЛЕЙ ПАТИ"),
+        (UiTheme::Graphite, false, "авторы схем", Tab::Map, "АВТОРЫ СХЕМ И ОФФЛАЙН-КЭШ"),
+        (UiTheme::Graphite, false, "прицел", Tab::StreakCrosshair, "ПРИЦЕЛ"),
+    ] {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, theme);
+        let mut cfg = Config::default();
+        cfg.tutorial_prompt_seen = true;
+        cfg.ui_theme = theme;
+        let mut app = new_test_ui_app(cfg, Tab::Bloodweb);
+        let mut frame = eframe::Frame::_new_kittest();
+        let size = egui::vec2(860.0, 580.0);
+        let mut t = 0.0;
+        let _ = run_at(&ctx, &mut app, &mut frame, size, t, vec![]);
+        app.topbar_tools.open_search();
+        app.topbar_tools.search_query = query.into();
+        t += 0.05;
+        let _ = run_at(&ctx, &mut app, &mut frame, size, t, vec![]);
+        t += 0.05;
+        let out_q = run_at(&ctx, &mut app, &mut frame, size, t, vec![]);
+        t += 0.05;
+        if use_click {
+            let first = search_features(query, UiLang::Ru)
+                .first()
+                .copied()
+                .expect("expected search hit");
+            let hit_r = find_text(&out_q, first.title(UiLang::Ru)).unwrap_or_else(|| {
+                let texts: Vec<_> = out_q
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => Some((t.galley.job.text.clone(), t.visual_bounding_rect())),
+                        _ => None,
+                    })
+                    .collect();
+                panic!(
+                    "missing search hit row {:?} for query {:?} ({:?}); search_open={}; shapes={:?}",
+                    first.title(UiLang::Ru),
+                    query,
+                    theme,
+                    app.topbar_tools.search_open,
+                    texts.iter().filter(|(_, r)| r.top() < 260.0).collect::<Vec<_>>()
+                );
+            });
+            let _ = run_at(
+                &ctx,
+                &mut app,
+                &mut frame,
+                size,
+                t,
+                vec![
+                    egui::Event::PointerMoved(hit_r.center()),
+                    egui::Event::PointerButton {
+                        pos: hit_r.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            t += 0.05;
+            let _ = run_at(
+                &ctx,
+                &mut app,
+                &mut frame,
+                size,
+                t,
+                vec![
+                    egui::Event::PointerMoved(hit_r.center()),
+                    egui::Event::PointerButton {
+                        pos: hit_r.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        } else {
+            let _ = run_at(
+                &ctx,
+                &mut app,
+                &mut frame,
+                size,
+                t,
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        assert_eq!(app.tab, expected_tab);
+        let mut out_final = egui::FullOutput::default();
+        for _ in 0..25 {
+            t += 0.05;
+            out_final = run_at(&ctx, &mut app, &mut frame, size, t, vec![]);
+        }
+        let r = find_text(&out_final, expected_heading).unwrap_or_else(|| {
+            panic!("deep section {expected_heading:?} not scrolled into view for {query:?} ({theme:?}, click={use_click})")
+        });
+        assert!(
+            r.top() >= 46.0 && r.bottom() <= size.y,
+            "deep section {expected_heading:?} outside viewport: {r:?}"
+        );
+        app.dirty_cfg = false;
+    }
+
+    // 2. Armed profile reset ("Сбросить?" / "Reset?") + 3 active dots never hides or overlaps search across ALL boundary widths!
+    for lang in [UiLang::Ru, UiLang::En] {
+        for size in [
+            egui::vec2(860.0, 580.0),
+            egui::vec2(1008.0, 640.0),
+            egui::vec2(1058.0, 710.0),
+            egui::vec2(1148.0, 720.0),
+            egui::vec2(1188.0, 720.0),
+            egui::vec2(1280.0, 800.0),
+        ] {
+            let ctx = egui::Context::default();
+            configure_theme(&ctx, UiTheme::Graphite);
+            let mut cfg = Config::default();
+            cfg.tutorial_prompt_seen = true;
+            cfg.ui_lang = lang;
+            cfg.exclude_from_capture = true;
+            cfg.only_when_dbd_active = true;
+            cfg.edit_mode = true;
+            let mut app = new_test_ui_app(cfg, Tab::Map);
+            app.confirm_profile_reset = Some((ModeProfileId::OneVOne, Instant::now()));
+            let mut frame = eframe::Frame::_new_kittest();
+            let _ = run(&ctx, &mut app, &mut frame, size, vec![]);
+            let out = run(&ctx, &mut app, &mut frame, size, vec![]);
+            let search_r = find_text(&out, lang.t("Поиск…", "Search…"))
+                .or_else(|| find_text(&out, lang.t("Поиск функций…", "Search features…")))
+                .unwrap_or_else(|| {
+                    panic!("search box disappeared at {size:?} ({lang:?}) when profile reset armed")
+                });
+            let arm_r = find_text(&out, lang.t("Сбросить?", "Reset?")).expect("armed profile pill");
+            let studio_r = find_text(&out, lang.t("Редактор", "Editor"))
+                .or_else(|| find_text(&out, lang.t("Редактор HUD", "HUD Editor")))
+                .expect("HUD Editor pill");
+            assert!(
+                arm_r.right() + 4.0 < search_r.left() && search_r.right() + 4.0 < studio_r.left(),
+                "armed topbar overlap at {size:?} ({lang:?}): arm={arm_r:?}, search={search_r:?}, studio={studio_r:?}"
+            );
+            let _ = run(
+                &ctx,
+                &mut app,
+                &mut frame,
+                size,
+                vec![egui::Event::Key {
+                    key: egui::Key::K,
+                    physical_key: Some(egui::Key::K),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                }],
+            );
+            let out_k = run(&ctx, &mut app, &mut frame, size, vec![]);
+            assert!(app.topbar_tools.search_open);
+            assert!(
+                find_text(&out_k, lang.t("БЫСТРЫЙ ДОСТУП", "QUICK ACCESS")).is_some(),
+                "Ctrl+K popup failed to render at {size:?} ({lang:?})"
+            );
+            app.dirty_cfg = false;
+        }
+    }
+
+    // 3. Clicking empty area inside Reset popover never clicks through to underlying Map button,
+    //    and right-clicking outside dismisses the popover cleanly.
+    {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, UiTheme::Graphite);
+        let mut cfg = Config::default();
+        cfg.tutorial_prompt_seen = true;
+        cfg.map.x = 340;
+        cfg.map.y = 140;
+        cfg.map_corner_preset = 0;
+        let mut app = new_test_ui_app(cfg, Tab::Map);
+        let mut frame = eframe::Frame::_new_kittest();
+        let size = egui::vec2(860.0, 580.0);
+        let _ = run(&ctx, &mut app, &mut frame, size, vec![]);
+        let out_base = run(&ctx, &mut app, &mut frame, size, vec![]);
+        let under_btn = out_base
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text.contains("Считать сейчас") => {
+                    Some(t.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .expect("Map Detect Now button");
+        app.topbar_tools.open_reset_positions();
+        let _ = run(&ctx, &mut app, &mut frame, size, vec![]);
+        let _ = run(&ctx, &mut app, &mut frame, size, vec![]);
+        let pt = under_btn.center();
+        let _ = run(
+            &ctx,
+            &mut app,
+            &mut frame,
+            size,
+            vec![
+                egui::Event::PointerMoved(pt),
+                egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run(
+            &ctx,
+            &mut app,
+            &mut frame,
+            size,
+            vec![
+                egui::Event::PointerMoved(pt),
+                egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            !app.shared.read_or_recover().force_ocr_now,
+            "click inside Reset popover must not pass through to underlying Map button"
+        );
+        assert!(app.topbar_tools.reset_pos_open);
+
+        let out_pop = run(&ctx, &mut app, &mut frame, size, vec![]);
+        let p_1v1 = find_text(&out_pop, "1v1").expect("1v1 pill");
+        let _ = run(
+            &ctx,
+            &mut app,
+            &mut frame,
+            size,
+            vec![
+                egui::Event::PointerMoved(p_1v1.center()),
+                egui::Event::PointerButton {
+                    pos: p_1v1.center(),
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            !app.topbar_tools.reset_pos_open,
+            "right-clicking outside Reset popover must dismiss it"
+        );
+        app.dirty_cfg = false;
+    }
+
+    // 4. Clicking outside Feature Search directly into another TextEdit preserves focus on that TextEdit.
+    {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, UiTheme::Graphite);
+        let mut cfg = Config::default();
+        cfg.tutorial_prompt_seen = true;
+        cfg.swf_nick = "Nick".into();
+        let mut app = new_test_ui_app(cfg, Tab::Swf);
+        let mut frame = eframe::Frame::_new_kittest();
+        let size = egui::vec2(1280.0, 720.0);
+        let _ = run(&ctx, &mut app, &mut frame, size, vec![]);
+        let out0 = run(&ctx, &mut app, &mut frame, size, vec![]);
+        let nick_r = find_text(&out0, "Nick").expect("SWF Nick input");
+        app.topbar_tools.open_search();
+        let _ = run(&ctx, &mut app, &mut frame, size, vec![]);
+        let _ = run(&ctx, &mut app, &mut frame, size, vec![]);
+        assert!(app.shared.read_or_recover().ui_search_open);
+        let pt = nick_r.center();
+        let _ = run(
+            &ctx,
+            &mut app,
+            &mut frame,
+            size,
+            vec![
+                egui::Event::PointerMoved(pt),
+                egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run(
+            &ctx,
+            &mut app,
+            &mut frame,
+            size,
+            vec![
+                egui::Event::PointerMoved(pt),
+                egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Text("X".into()),
+            ],
+        );
+        assert_eq!(app.tab, Tab::Swf);
+        assert!(!app.topbar_tools.search_open);
+        assert!(!app.shared.read_or_recover().ui_search_open);
+        assert!(
+            app.shared.read_or_recover().cfg.swf_nick.contains('X'),
+            "clicking SWF Nick outside search must keep focus on SWF Nick"
+        );
+        app.dirty_cfg = false;
+    }
+
+    // 5. Hovering '×' clear button keeps PointingHand cursor; Ctrl+K selects existing query so typing replaces it;
+    //    ui_search_open suppresses non-emergency hotkeys while keeping emergency bw_stop active.
+    {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, UiTheme::Graphite);
+        let mut cfg = Config::default();
+        cfg.tutorial_prompt_seen = true;
+        let mut app = new_test_ui_app(cfg, Tab::Map);
+        app.topbar_tools.open_search();
+        app.topbar_tools.search_query = "прицел".into();
+        let mut frame = eframe::Frame::_new_kittest();
+        let size = egui::vec2(1060.0, 680.0);
+        let _ = run(&ctx, &mut app, &mut frame, size, vec![]);
+        let out = run(&ctx, &mut app, &mut frame, size, vec![]);
+        assert!(app.shared.read_or_recover().ui_search_open);
+        assert!(!should_dispatch_hotkey(
+            "map_toggle",
+            false,
+            app.shared.read_or_recover().ui_search_open,
+            false,
+            false,
+            false
+        ));
+        assert!(should_dispatch_hotkey(
+            "bw_stop",
+            false,
+            app.shared.read_or_recover().ui_search_open,
+            false,
+            false,
+            true
+        ));
+        let x_r = find_text(&out, "×").expect("clear button");
+        let out_hov = run(
+            &ctx,
+            &mut app,
+            &mut frame,
+            size,
+            vec![egui::Event::PointerMoved(x_r.center())],
+        );
+        assert_eq!(
+            out_hov.platform_output.cursor_icon,
+            egui::CursorIcon::PointingHand
+        );
+
+        // Dismiss keeping query, then press Ctrl+K and type "карта" -> replaces query cleanly.
+        app.topbar_tools.close_search(false);
+        let _ = run(&ctx, &mut app, &mut frame, size, vec![]);
+        assert!(!app.shared.read_or_recover().ui_search_open);
+        let _ = run(
+            &ctx,
+            &mut app,
+            &mut frame,
+            size,
+            vec![egui::Event::Key {
+                key: egui::Key::K,
+                physical_key: Some(egui::Key::K),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+        );
+        let _ = run(
+            &ctx,
+            &mut app,
+            &mut frame,
+            size,
+            vec![egui::Event::Text("карта".into())],
+        );
+        assert_eq!(app.topbar_tools.search_query, "карта");
+        app.dirty_cfg = false;
+    }
+
+    // 6. Duplicate Overlay Positions row stays removed from Settings (lives in the topbar Reset popover).
+    {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, UiTheme::Graphite);
+        let mut cfg = Config::default();
+        cfg.tutorial_prompt_seen = true;
+        cfg.timer.x = 500;
+        cfg.timer.y = 80;
+        let mut app = new_test_ui_app(cfg, Tab::Settings);
+        let mut frame = eframe::Frame::_new_kittest();
+        let size = egui::vec2(960.0, 900.0);
+        let _ = run(&ctx, &mut app, &mut frame, size, vec![]);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("glass-section-request"), "dbd_scale"));
+        let mut t = 0.0;
+        let mut out_s = egui::FullOutput::default();
+        for _ in 0..20 {
+            t += 0.05;
+            out_s = run_at(&ctx, &mut app, &mut frame, size, t, vec![]);
+        }
+        assert!(
+            find_text(&out_s, "Сбросить позиции").is_none(),
+            "duplicate Settings Reset Positions button must remain removed"
+        );
+        app.dirty_cfg = false;
+    }
 }

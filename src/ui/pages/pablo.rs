@@ -5,20 +5,57 @@ impl DbdSuiteApp {
         let palette = ui_palette(ui);
         let lang = current_lang(ui.ctx());
         let mut changed = false;
+        let mut open_hud_editor = false;
         let mut trigger_builtin_ocr_dl = false;
-        page_header(
-            ui,
-            "Pablo",
-            lang.t(
-                "Таймер твоей погони, разбивка до и после первого хита и трекер раскрытых порч",
-                "Personal chase timer with time-to-first-hit breakdown and revealed Hex tracker",
-            ),
-        );
+        if !palette.overlay_tools {
+            page_header(
+                ui,
+                "Pablo",
+                lang.t(
+                    "Таймер твоей погони, разбивка до и после первого хита и трекер раскрытых порч",
+                    "Personal chase timer with time-to-first-hit breakdown and revealed Hex tracker",
+                ),
+            );
+        }
         {
             let mut s = self.shared.write_or_recover();
 
+            glass_section(ui, "pablo_chase");
+            if palette.overlay_tools {
+                let locked = !s.any_edit_mode();
+                let hero = overlay_tools_hero_card(
+                    ui,
+                    lang.t("PABLO И ПОРЧИ", "PABLO & HEX OVERLAY"),
+                    Some("AUTO"),
+                    Some((&mut s.cfg.chase_timer.scale, 50..=180)),
+                    locked,
+                    None,
+                    lang,
+                );
+                if hero.scale_changed {
+                    changed = true;
+                }
+                if hero.toggle_lock {
+                    if s.layout_studio_mode {
+                        s.layout_studio_mode = false;
+                        s.cfg.edit_mode = false;
+                    } else {
+                        s.cfg.edit_mode = !s.cfg.edit_mode;
+                    }
+                    s.overlays_dirty = true;
+                    changed = true;
+                }
+                if hero.open_position {
+                    open_hud_editor = true;
+                }
+                ui.add_space(12.0);
+            }
+            if palette.quiet || palette.overlay_tools {
+                super::overlay_preview::draw_pablo_live_preview(ui, &s, palette, lang);
+                ui.add_space(12.0);
+            }
             section_label(ui, lang.t("ТАЙМЕР ПОГОНИ", "CHASE TIMER"));
-            surface_card(ui, |ui| {
+            settings_group(ui, |ui| {
                 let show_ms = s.cfg.timer_show_ms;
                 let cur_t = OneVOneLogic::format_time(s.chase_timer.current_sec(), show_ms);
                 if palette.glass {
@@ -30,7 +67,7 @@ impl DbdSuiteApp {
                             } else {
                                 lang.t("Текущий чейз", "Current Chase")
                             };
-                            ui.label(text_medium(state_lbl, 12.0, if s.chase_timer.running { STATUS_OK } else { palette.muted }));
+                            ui.label(text_medium(state_lbl, 12.0, if s.chase_timer.running { palette.status_ok } else { palette.muted }));
                             ui.label(text_semibold(&cur_t, 38.0, palette.text));
                             ui.horizontal_wrapped(|ui| changed |= pablo_controls(ui, &mut s, lang));
                         });
@@ -48,8 +85,8 @@ impl DbdSuiteApp {
                             ui.label(
                                 text_semibold(
                                     &cur_t,
-                                    28.0,
-                                    if s.chase_timer.running { STATUS_OK } else { palette.text },
+                                    if palette.quiet { 24.0 } else { 28.0 },
+                                    if s.chase_timer.running { palette.status_ok } else { palette.text },
                                 ),
                             );
                         });
@@ -107,15 +144,35 @@ impl DbdSuiteApp {
                     let st = crate::i18n::localize_status(&s.chase_detector.status, lang);
                     ui.label(RichText::new(st).size(11.5).color(palette.secondary));
                 }
-                row_divider(ui);
-                setting_row(ui, lang.t("Масштаб оверлея", "Overlay Scale"), None, None, |ui| {
-                    changed |= clean_slider(ui, &mut s.cfg.chase_timer.scale, 50..=180, "%", 160.0);
-                });
+                if palette.quiet {
+                    row_divider(ui);
+                    if setting_toggle_row_recommended(
+                        ui,
+                        lang.t("Приглушать и скрывать вне погони", "Dim & hide when idle"),
+                        lang.t("Рекомендуется", "Recommended"),
+                        Some(lang.t(
+                            "Скрывает таймер в покое (0:00) и мягко приглушает после погони; в Редакторе HUD и «Позициях» всегда виден",
+                            "Hides the timer when idle (0:00) and dims softly after a chase; always visible in HUD Editor / Move HUD",
+                        )),
+                        None,
+                        &mut s.cfg.pablo_dim_idle,
+                    ) {
+                        s.overlays_dirty = true;
+                        changed = true;
+                    }
+                }
+                if !palette.overlay_tools {
+                    row_divider(ui);
+                    setting_row(ui, lang.t("Масштаб оверлея", "Overlay Scale"), None, None, |ui| {
+                        changed |= clean_slider(ui, &mut s.cfg.chase_timer.scale, 50..=180, "%", 160.0);
+                    });
+                }
                 row_divider(ui);
                 setting_row(ui, lang.t("Непрозрачность", "Opacity"), None, None, |ui| {
                     changed |= clean_slider(ui, &mut s.cfg.chase_timer.opacity, 35..=100, "%", 160.0);
                 });
                 row_divider(ui);
+                glass_section(ui, "pablo_hex");
                 if setting_toggle_row_recommended(
                     ui,
                     lang.t("Показывать раскрытые порчи", "Show Revealed Hexes"),
@@ -169,6 +226,9 @@ impl DbdSuiteApp {
                     );
                 }
             });
+        }
+        if open_hud_editor {
+            self.toggle_hud_editor(ui.ctx());
         }
         if trigger_builtin_ocr_dl {
             SharedRuntime::start_builtin_ocr_download_bg(&self.shared, ui.ctx(), true);

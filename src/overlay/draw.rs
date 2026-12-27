@@ -19,6 +19,14 @@ pub struct FontBank {
 }
 
 impl FontBank {
+    pub fn digits(&self, use_square: bool) -> &FontArc {
+        if use_square {
+            &self.square
+        } else {
+            &self.ui_bold
+        }
+    }
+
     pub fn hex_font(&self, style: crate::config::HexFontStyle) -> &FontArc {
         match style {
             crate::config::HexFontStyle::Gothic => &self.hex_gothic,
@@ -298,6 +306,8 @@ fn paint_glass_plate(pm: &mut Pixmap, (x, y, w, h): (f32, f32, f32, f32), r: f32
 
 /// Decorates an overlay pixmap for Free Layout Studio mode: adds a crisp status border
 /// (emerald = active, coral red = disabled) and a compact bottom-left status badge (`● ВКЛ` / `● НЕ ВКЛ` or `● ON` / `● OFF`).
+/// For compact frameless overlays (`height < 78px`), appends a dedicated bottom strip so the
+/// studio badge never paints over the overlay's own digits or labels.
 pub fn decorate_layout_studio(
     mut pm: Pixmap,
     label: &str,
@@ -305,8 +315,6 @@ pub fn decorate_layout_studio(
     glass: bool,
     lang: crate::config::UiLang,
 ) -> Pixmap {
-    let w = pm.width() as f32;
-    let h = pm.height() as f32;
     if !enabled {
         for px in pm.data_mut().as_chunks_mut::<4>().0 {
             px[0] = ((px[0] as u16 * 184) / 255) as u8;
@@ -316,6 +324,24 @@ pub fn decorate_layout_studio(
         }
     }
 
+    let orig_h = pm.height();
+    let extra_strip = orig_h < 78;
+    if extra_strip {
+        if let Some(mut expanded) = Pixmap::new(pm.width(), orig_h + 24) {
+            expanded.draw_pixmap(
+                0,
+                0,
+                pm.as_ref(),
+                &tiny_skia::PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+            pm = expanded;
+        }
+    }
+
+    let w = pm.width() as f32;
+    let h = pm.height() as f32;
     let radius = if glass { 14.0_f32 } else { 9.0_f32 }.min(w * 0.45).min(h * 0.45);
     let border_col = if enabled { [52, 211, 153, 220] } else { [248, 113, 113, 220] };
     stroke_round_rect(&mut pm, 1.0, 1.0, (w - 2.0).max(2.0), (h - 2.0).max(2.0), radius, 1.8, border_col);
@@ -340,8 +366,12 @@ pub fn decorate_layout_studio(
         (text_w + 26.0).min(max_pill_w)
     };
     let px = 7.0_f32;
-    let py = (h - pill_h - 6.0).max(4.0);
-    fill_round_rect(&mut pm, px, py, pill_w, pill_h, pill_h * 0.5, [12, 15, 21, 228]);
+    let py = if extra_strip {
+        (orig_h as f32 + 1.0).min((h - pill_h - 3.0).max(4.0))
+    } else {
+        (h - pill_h - 6.0).max(4.0)
+    };
+    fill_round_rect(&mut pm, px, py, pill_w, pill_h, pill_h * 0.5, [17, 18, 20, 232]);
     stroke_round_rect(&mut pm, px, py, pill_w, pill_h, pill_h * 0.5, 1.0, border_col);
 
     let dot_r = 3.8_f32;
@@ -399,23 +429,89 @@ pub fn measure_text(font: &FontArc, text: &str, px: f32) -> f32 {
     w
 }
 
-/// Crisp anti-aliased text rasterizer onto a tiny-skia premultiplied RGBA Pixmap.
-/// Automatically ellipsizes (`...`) strings that exceed `max_w` so long names/titles never overflow cards!
-pub fn draw_text(
+/// Renders a smooth, borderless local dark stadium/pill scrim using a signed-distance cubic
+/// smoothstep feather so frameless white HUD typography stays legible on both dark Midwich
+/// and pure white `#FFFFFF` Mount Ormond snow without any rectangular box edge.
+pub fn fill_soft_scrim_pill(
     pm: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    feather: f32,
+    max_alpha: u8,
+) {
+    if w <= 1.0 || h <= 1.0 || max_alpha == 0 {
+        return;
+    }
+    let pw = pm.width() as i32;
+    let ph = pm.height() as i32;
+    let x0 = (x.floor() as i32).clamp(0, pw);
+    let y0 = (y.floor() as i32).clamp(0, ph);
+    let x1 = ((x + w).ceil() as i32).clamp(0, pw);
+    let y1 = ((y + h).ceil() as i32).clamp(0, ph);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let f = feather.clamp(2.0, (w * 0.49).min(h * 0.49).max(2.0));
+    let inv_f = 1.0 / f;
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    let hx = (w * 0.5 - f).max(0.0);
+    let hy = (h * 0.5 - f).max(0.0);
+    let max_a = f32::from(max_alpha);
+    let data = pm.data_mut();
+    let stride = pw as usize;
+
+    for py in y0..y1 {
+        let dy = ((py as f32 + 0.5) - cy).abs() - hy;
+        let dy_pos = dy.max(0.0);
+        if dy_pos >= f {
+            continue;
+        }
+        let dy2 = dy_pos * dy_pos;
+        let row_off = py as usize * stride;
+        for px in x0..x1 {
+            let dx = ((px as f32 + 0.5) - cx).abs() - hx;
+            let dx_pos = dx.max(0.0);
+            if dx_pos >= f {
+                continue;
+            }
+            let dist = if dx_pos == 0.0 {
+                dy_pos
+            } else if dy_pos == 0.0 {
+                dx_pos
+            } else {
+                (dx_pos * dx_pos + dy2).sqrt()
+            };
+            if dist >= f {
+                continue;
+            }
+            let t = 1.0 - dist * inv_f;
+            let smooth = t * t * (3.0 - 2.0 * t);
+            let a = (smooth * max_a + 0.5) as u32;
+            if a == 0 {
+                continue;
+            }
+            let idx = (row_off + px as usize) * 4;
+            let inv = 255 - a;
+            data[idx] = div255_round(10 * a + u32::from(data[idx]) * inv);
+            data[idx + 1] = div255_round(10 * a + u32::from(data[idx + 1]) * inv);
+            data[idx + 2] = div255_round(12 * a + u32::from(data[idx + 2]) * inv);
+            data[idx + 3] = div255_round(a * 255 + u32::from(data[idx + 3]) * inv);
+        }
+    }
+}
+
+fn fit_text_and_origin<'a>(
     font: &FontArc,
-    text: &str,
+    text: &'a str,
     x: f32,
     y: f32,
     max_w: f32,
     px: f32,
-    rgba: [u8; 4],
     align: TextAlign,
-    shadow: bool,
-) {
-    if text.is_empty() {
-        return;
-    }
+) -> (std::borrow::Cow<'a, str>, f32, f32) {
     let scaled = font.as_scaled(PxScale::from(px));
     let full_w = measure_text(font, text, px);
     let (fitted, tw): (std::borrow::Cow<'_, str>, f32) = if max_w > 12.0 && full_w > max_w {
@@ -451,9 +547,71 @@ pub fn draw_text(
         TextAlign::Right => x + max_w - tw,
     };
     let baseline = y + scaled.ascent();
+    (fitted, start_x, baseline)
+}
 
+/// Crisp anti-aliased text rasterizer onto a tiny-skia premultiplied RGBA Pixmap.
+/// Automatically ellipsizes (`...`) strings that exceed `max_w` so long names/titles never overflow cards!
+pub fn draw_text(
+    pm: &mut Pixmap,
+    font: &FontArc,
+    text: &str,
+    x: f32,
+    y: f32,
+    max_w: f32,
+    px: f32,
+    rgba: [u8; 4],
+    align: TextAlign,
+    shadow: bool,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let (fitted, start_x, baseline) = fit_text_and_origin(font, text, x, y, max_w, px, align);
     if shadow {
         draw_text_raw(pm, font, &fitted, start_x + 1.0, baseline + 1.0, px, [0, 0, 0, 190]);
+    }
+    draw_text_raw(pm, font, &fitted, start_x, baseline, px, rgba);
+}
+
+/// Crisp frameless HUD text with a 1px dark 8-direction halo + subtle drop shadow so light
+/// glyphs remain cleanly legible over both dark Midwich and pure white `#FFFFFF` Mount Ormond snow.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_outlined(
+    pm: &mut Pixmap,
+    font: &FontArc,
+    text: &str,
+    x: f32,
+    y: f32,
+    max_w: f32,
+    px: f32,
+    rgba: [u8; 4],
+    outline_rgba: [u8; 4],
+    align: TextAlign,
+) {
+    if text.is_empty() || rgba[3] == 0 {
+        return;
+    }
+    let (fitted, start_x, baseline) = fit_text_and_origin(font, text, x, y, max_w, px, align);
+    let o = (px / 18.0).clamp(0.85, 1.45);
+    let diag = o * 0.72;
+    let out_a = outline_rgba[3];
+    if out_a > 0 {
+        let shadow_col = [0, 0, 0, ((u16::from(out_a) * 140) / 255) as u8];
+        draw_text_raw(pm, font, &fitted, start_x, baseline + o * 1.45, px, shadow_col);
+
+        let diag_col = [
+            outline_rgba[0],
+            outline_rgba[1],
+            outline_rgba[2],
+            ((u16::from(out_a) * 185) / 255) as u8,
+        ];
+        for (dx, dy) in [(-diag, -diag), (diag, -diag), (-diag, diag), (diag, diag)] {
+            draw_text_raw(pm, font, &fitted, start_x + dx, baseline + dy, px, diag_col);
+        }
+        for (dx, dy) in [(-o, 0.0), (o, 0.0), (0.0, -o), (0.0, o)] {
+            draw_text_raw(pm, font, &fitted, start_x + dx, baseline + dy, px, outline_rgba);
+        }
     }
     draw_text_raw(pm, font, &fitted, start_x, baseline, px, rgba);
 }

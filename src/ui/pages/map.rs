@@ -4,22 +4,82 @@ impl DbdSuiteApp {
     pub(in crate::ui) fn ui_map(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let palette = ui_palette(ui);
         let lang = current_lang(ctx);
-        page_header(
-            ui,
-            lang.t("Карта и коллауты", "Map & Callouts"),
-            lang.t(
-                "Схемы LucaFontanot + hens333.com с автодетектом через WinRT OCR",
-                "LucaFontanot + hens333.com callout maps with WinRT OCR auto-detection",
-            ),
-        );
+        let mut open_hud_editor = false;
+        if !palette.overlay_tools {
+            page_header(
+                ui,
+                lang.t("Карта и коллауты", "Map & Callouts"),
+                lang.t(
+                    "Схемы LucaFontanot + hens333.com с автодетектом через WinRT OCR",
+                    "LucaFontanot + hens333.com callout maps with WinRT OCR auto-detection",
+                ),
+            );
+        }
         let mut changed = false;
         let mut pick_file: Option<String> = None;
         let mut refresh_index = false;
         let mut start_bulk_creator: Option<String> = None;
         let mut trigger_builtin_ocr_dl = false;
+        let mut trigger_browse_custom_dir = false;
+
+        // Apply any asynchronously picked custom folder from native Windows folder dialog
+        let picked_dir_id = egui::Id::new("map_custom_dir_picked");
+        if let Some(picked) = ctx.data_mut(|d| d.get_temp::<String>(picked_dir_id).map(|v| {
+            d.remove::<String>(picked_dir_id);
+            v
+        })) {
+            let mut s = self.shared.write_or_recover();
+            s.cfg.map_custom_dir = picked.clone();
+            match s.map_catalog.load_custom_folder(std::path::Path::new(&picked)) {
+                Ok(cnt) => {
+                    if cnt > 0 {
+                        s.cfg.map_creator = "Custom".into();
+                    }
+                    s.ocr_status = if lang.is_en() {
+                        format!("Imported {cnt} custom callout maps")
+                    } else {
+                        format!("Импортировано {cnt} пользовательских схем карт")
+                    };
+                }
+                Err(err) => {
+                    s.ocr_status = err;
+                }
+            }
+            changed = true;
+        }
 
         {
             let mut s = self.shared.write_or_recover();
+
+            if palette.overlay_tools {
+                let locked = !s.any_edit_mode();
+                let hero = overlay_tools_hero_card(
+                    ui,
+                    lang.t("КАРТА И КОЛЛАУТЫ", "MAP & CALLOUTS OVERLAY"),
+                    Some("AUTO"),
+                    Some((&mut s.cfg.map.scale, 50..=180)),
+                    locked,
+                    None,
+                    lang,
+                );
+                if hero.scale_changed {
+                    changed = true;
+                }
+                if hero.toggle_lock {
+                    if s.layout_studio_mode {
+                        s.layout_studio_mode = false;
+                        s.cfg.edit_mode = false;
+                    } else {
+                        s.cfg.edit_mode = !s.cfg.edit_mode;
+                    }
+                    s.overlays_dirty = true;
+                    changed = true;
+                }
+                if hero.open_position {
+                    open_hud_editor = true;
+                }
+                ui.add_space(12.0);
+            }
 
             // Status & quick actions bar
             surface_card(ui, |ui| {
@@ -78,7 +138,7 @@ impl DbdSuiteApp {
                     (
                         "Windows OCR",
                         lang.t("не установлен", "not installed").to_string(),
-                        STATUS_WARN,
+                        palette.status_warn,
                     )
                 } else {
                     ("Windows OCR", s.ocr_languages.join(", "), palette.secondary)
@@ -96,8 +156,9 @@ impl DbdSuiteApp {
             });
 
             ui.add_space(14.0);
+            glass_section(ui, "map_display");
             section_label(ui, lang.t("ОТОБРАЖЕНИЕ И АВТОДЕТЕКТ", "DISPLAY & AUTO-DETECT"));
-            surface_card(ui, |ui| {
+            settings_group(ui, |ui| {
                 let mut map_en = s.cfg.map.enabled;
                 if setting_toggle_row(
                     ui,
@@ -159,6 +220,26 @@ impl DbdSuiteApp {
                 row_divider(ui);
                 setting_row(
                     ui,
+                    lang.t("Стиль отображения карты", "Map Render Style"),
+                    Some(lang.t(
+                        "Прозрачный режим вырезает внешний фон схемы и оставляет чистые коллауты",
+                        "Transparent mode strips the outer backdrop canvas for clean floating callouts",
+                    )),
+                    None,
+                    |ui| {
+                        changed |= segmented(
+                            ui,
+                            &mut s.cfg.map_transparent_style,
+                            &[
+                                (lang.t("Оригинал", "Original"), false),
+                                (lang.t("Прозрачный", "Transparent"), true),
+                            ],
+                        );
+                    },
+                );
+                row_divider(ui);
+                setting_row(
+                    ui,
                     lang.t("Языки OCR", "OCR Languages"),
                     None,
                     None,
@@ -192,10 +273,12 @@ impl DbdSuiteApp {
                         ],
                     );
                 });
-                row_divider(ui);
-                setting_row(ui, lang.t("Масштаб", "Scale"), None, None, |ui| {
-                    changed |= clean_slider(ui, &mut s.cfg.map.scale, 50..=180, "%", 160.0);
-                });
+                if !palette.overlay_tools {
+                    row_divider(ui);
+                    setting_row(ui, lang.t("Масштаб", "Scale"), None, None, |ui| {
+                        changed |= clean_slider(ui, &mut s.cfg.map.scale, 50..=180, "%", 160.0);
+                    });
+                }
                 row_divider(ui);
                 setting_row(ui, lang.t("Непрозрачность", "Opacity"), None, None, |ui| {
                     changed |= clean_slider(ui, &mut s.cfg.map.opacity, 30..=100, "%", 160.0);
@@ -203,8 +286,9 @@ impl DbdSuiteApp {
             });
 
             ui.add_space(14.0);
+            glass_section(ui, "map_creators");
             section_label(ui, lang.t("АВТОРЫ СХЕМ И ОФФЛАЙН-КЭШ", "MAP CREATORS & OFFLINE CACHE"));
-            surface_card(ui, |ui| {
+            settings_group(ui, |ui| {
                 ui.label(RichText::new(lang.t("Автодетект от авторов", "Auto-detect creators")).size(12.0).color(palette.secondary));
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
@@ -279,9 +363,9 @@ impl DbdSuiteApp {
                         } else {
                             format!("Все {} карт {} в оффлайн-кэше", cr_total, cur_cr)
                         };
-                        let btn = egui::Button::new(text_medium(&cached_lbl, 12.0, SUCCESS_TEXT))
-                        .fill(SUCCESS_BG)
-                        .stroke(Stroke::new(1.0_f32, SUCCESS_BORDER))
+                        let btn = egui::Button::new(text_medium(&cached_lbl, 12.0, palette.success_text))
+                        .fill(palette.success_bg)
+                        .stroke(Stroke::new(1.0_f32, palette.success_border))
                         .corner_radius(CornerRadius::same(R_CONTROL))
                         .min_size(Vec2::new(0.0, 28.0));
                         if ui.add(btn).clicked() {
@@ -298,16 +382,87 @@ impl DbdSuiteApp {
                         }
                     }
                 });
+
+                row_divider(ui);
+                ui.label(text_medium(
+                    lang.t("Своя локальная папка схем (Custom)", "Local Custom Callout Folder"),
+                    12.4,
+                    palette.text,
+                ));
+                ui.label(
+                    RichText::new(lang.t(
+                        "Импортируйте папку с PNG/WEBP/JPG картами (плоскую или <Реалм>/<Карта>.png) — автодетект OCR также работает",
+                        "Import a local folder of PNG/WEBP/JPG callout maps (flat or <Realm>/<Map>.png) — OCR auto-detect works too",
+                    ))
+                    .size(11.2)
+                    .color(palette.muted),
+                );
+                ui.add_space(5.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    let w = (ui.available_width() - 260.0).clamp(150.0, 340.0);
+                    changed |= styled_text_input(
+                        ui,
+                        &mut s.cfg.map_custom_dir,
+                        lang.t("Путь к папке со схемами…", "Path to custom callouts folder…"),
+                        w,
+                        28.0,
+                        false,
+                        None,
+                    )
+                    .changed();
+                    if secondary_button(ui, lang.t("Обзор…", "Browse…"), Vec2::new(0.0, 28.0)).clicked() {
+                        trigger_browse_custom_dir = true;
+                    }
+                    if primary_button(ui, lang.t("Загрузить", "Import"), Vec2::new(0.0, 28.0)).clicked() {
+                        let p = s.cfg.map_custom_dir.trim().to_owned();
+                        if !p.is_empty() {
+                            match s.map_catalog.load_custom_folder(std::path::Path::new(&p)) {
+                                Ok(cnt) => {
+                                    if cnt > 0 {
+                                        s.cfg.map_creator = "Custom".into();
+                                    }
+                                    s.ocr_status = if lang.is_en() {
+                                        format!("Imported {cnt} custom callout maps")
+                                    } else {
+                                        format!("Импортировано {cnt} пользовательских схем карт")
+                                    };
+                                    changed = true;
+                                }
+                                Err(err) => {
+                                    s.ocr_status = err;
+                                }
+                            }
+                        }
+                    }
+                    if !s.cfg.map_custom_dir.trim().is_empty()
+                        && secondary_button(ui, lang.t("Очистить", "Clear"), Vec2::new(0.0, 28.0)).clicked()
+                    {
+                        s.cfg.map_custom_dir.clear();
+                        s.map_catalog.clear_custom_folder();
+                        if s.loaded_map.as_ref().is_some_and(|m| m.creator == "Custom") {
+                            s.loaded_map = None;
+                            s.map_requests.invalidate();
+                            s.overlays_dirty = true;
+                        }
+                        if s.cfg.map_creator == "Custom" {
+                            s.cfg.map_creator = "Hens333".into();
+                        }
+                        changed = true;
+                    }
+                });
             });
 
             ui.add_space(14.0);
 
             let rot = s.cfg.map_rotation;
+            let transp = s.cfg.map_transparent_style;
+            let preview_rot_key = rot + if transp { 1000 } else { 0 };
             let preview_info = s.loaded_map.as_ref().map(|map| {
                 let (frame, next) = map.picture.playback(Instant::now());
                 let need_rebuild = match &self.map_preview_tex {
                     Some((old_fp, old_md5, old_r, old_frame, _)) => {
-                        old_fp != &map.file_path || old_md5 != &map.md5 || *old_r != rot || *old_frame != frame
+                        old_fp != &map.file_path || old_md5 != &map.md5 || *old_r != preview_rot_key || *old_frame != frame
                     }
                     None => true,
                 };
@@ -417,23 +572,27 @@ impl DbdSuiteApp {
                         if let Some(rgba) = rebuild_rgba {
                             // Downscale to <=340px FIRST, then rotate (20-40x faster on 2000px maps!).
                             let small = image::DynamicImage::ImageRgba8(rgba).thumbnail(340, 340).to_rgba8();
-                            let thumb = match rot {
+                            let mut thumb = match rot {
                                 90 => image::imageops::rotate90(&small),
                                 180 => image::imageops::rotate180(&small),
                                 270 => image::imageops::rotate270(&small),
                                 _ => small,
                             };
+                            if transp {
+                                crate::map_overlay::apply_transparent_cutout(&mut thumb);
+                            }
                             let ci = ColorImage::from_rgba_unmultiplied(
                                 [thumb.width() as usize, thumb.height() as usize],
                                 thumb.as_raw(),
                             );
-                            let tex = if let Some((_, _, _, _, mut tex)) = self.map_preview_tex.take() {
-                                tex.set(ci, egui::TextureOptions::LINEAR);
-                                tex
-                            } else {
-                                ctx.load_texture("active_map_preview", ci, egui::TextureOptions::LINEAR)
+                            let tex = match self.map_preview_tex.take() {
+                                Some((_, _, _, _, mut tex)) if tex.size() == ci.size => {
+                                    tex.set(ci, egui::TextureOptions::LINEAR);
+                                    tex
+                                }
+                                _ => ctx.load_texture("active_map_preview", ci, egui::TextureOptions::LINEAR),
                             };
-                            self.map_preview_tex = Some((fp, md5, rot, frame, tex));
+                            self.map_preview_tex = Some((fp, md5, preview_rot_key, frame, tex));
                         }
                         if let Some((_, _, _, _, ref tex)) = self.map_preview_tex {
                             let sz = tex.size_vec2();
@@ -459,6 +618,23 @@ impl DbdSuiteApp {
             });
         }
 
+        if trigger_browse_custom_dir {
+            let ctx_b = ctx.clone();
+            let title = lang
+                .t("Выберите папку с пользовательскими схемами карт", "Select Custom Callouts Folder")
+                .to_owned();
+            std::thread::spawn(move || {
+                if let Some(dir) = super::browse_local_folder(&title) {
+                    ctx_b.data_mut(|d| {
+                        d.insert_temp(egui::Id::new("map_custom_dir_picked"), dir.to_string_lossy().to_string());
+                    });
+                    ctx_b.request_repaint();
+                }
+            });
+        }
+        if open_hud_editor {
+            self.toggle_hud_editor(ctx);
+        }
         if refresh_index {
             refresh_map_index(&self.shared, true);
         }

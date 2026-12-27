@@ -396,6 +396,9 @@ pub fn name_to_vk(name: &str) -> Option<i32> {
         "NUM7" => Some(0x67),
         "NUM8" => Some(0x68),
         "NUM9" => Some(0x69),
+        "MBUTTON" | "MOUSE3" | "MMB" => Some(0x04),
+        "MOUSE4" | "XBUTTON1" | "X1" | "MB4" => Some(0x05),
+        "MOUSE5" | "XBUTTON2" | "X2" | "MB5" => Some(0x06),
         _ => {
             if n.len() == 1 {
                 let b = n.as_bytes()[0];
@@ -406,6 +409,80 @@ pub fn name_to_vk(name: &str) -> Option<i32> {
             None
         }
     }
+}
+
+pub fn vk_to_name(vk: i32) -> Option<String> {
+    let s = match vk {
+        0x04 => "MButton",
+        0x05 => "Mouse4",
+        0x06 => "Mouse5",
+        0x09 => "Tab",
+        0x1B => "Esc",
+        0x20 => "Space",
+        0x21 => "PageUp",
+        0x22 => "PageDown",
+        0x23 => "End",
+        0x24 => "Home",
+        0x25 => "Left",
+        0x26 => "Up",
+        0x27 => "Right",
+        0x28 => "Down",
+        0x2D => "Insert",
+        0x2E => "Delete",
+        0x60 => "Num0",
+        0x61 => "Num1",
+        0x62 => "Num2",
+        0x63 => "Num3",
+        0x64 => "Num4",
+        0x65 => "Num5",
+        0x66 => "Num6",
+        0x67 => "Num7",
+        0x68 => "Num8",
+        0x69 => "Num9",
+        0x70 => "F1",
+        0x71 => "F2",
+        0x72 => "F3",
+        0x73 => "F4",
+        0x74 => "F5",
+        0x75 => "F6",
+        0x76 => "F7",
+        0x77 => "F8",
+        0x78 => "F9",
+        0x79 => "F10",
+        0x7A => "F11",
+        0x7B => "F12",
+        0x30..=0x39 | 0x41..=0x5A => return Some((vk as u8 as char).to_string()),
+        _ => return None,
+    };
+    Some(s.to_string())
+}
+
+pub fn format_key_combo(ctrl: bool, alt: bool, shift: bool, vk: i32) -> Option<String> {
+    let base = vk_to_name(vk)?;
+    let mut parts: Vec<&str> = Vec::with_capacity(4);
+    if ctrl {
+        parts.push("Ctrl");
+    }
+    if alt {
+        parts.push("Alt");
+    }
+    if shift {
+        parts.push("Shift");
+    }
+    parts.push(&base);
+    Some(parts.join("+"))
+}
+
+/// Checks if a recordable extra mouse button (`MButton`, `Mouse4`, `Mouse5`) is currently pressed
+/// (used by the Settings click-to-record keybind capture widget).
+#[cfg(not(test))]
+pub fn pressed_recordable_mouse_vk() -> Option<i32> {
+    for vk in [0x04_i32, 0x05_i32, 0x06_i32] {
+        if is_vk_down(vk) {
+            return Some(vk);
+        }
+    }
+    None
 }
 
 pub fn is_vk_down(vk: i32) -> bool {
@@ -518,6 +595,8 @@ impl HotkeyPoller {
         // drain stale Windows bit-0 (`0x0001`) from the Settings editor on their first poll.
         self.drained_vks.retain(|vk| self.unique_vks.contains(vk));
         self.prev_phys_down.retain(|vk| self.unique_vks.contains(vk));
+        self.prev_down
+            .retain(|id, _| self.parsed.iter().any(|(pid, _)| pid == id));
     }
 
     #[allow(dead_code)]
@@ -532,6 +611,46 @@ impl HotkeyPoller {
             let raw = unsafe { GetAsyncKeyState(vk) as u16 };
             ((raw & 0x8000) != 0, (raw & 0x0001) != 0)
         })
+    }
+
+    /// Returns `true` when the binding `id` is currently held down as of the latest poll
+    /// (used for Crosshair Hold Mode without issuing any extra `GetAsyncKeyState` syscalls).
+    /// Unmodified hold keys (e.g. `Mouse4` or `F10`) stay held while gameplay modifiers like
+    /// `Shift` (sprint) or `Ctrl` (crouch) are pressed, unless an explicit modified chord
+    /// sharing the same VK (e.g. `Ctrl+F10`) is currently active or suppressing that VK.
+    pub fn is_binding_held(&self, id: &str) -> bool {
+        let Some((_, combo)) = self.parsed.iter().find(|(pid, _)| pid == id) else {
+            return false;
+        };
+        let is_down = |vk: i32| {
+            self.vk_cache
+                .iter()
+                .find(|&&(k, _, _)| k == vk)
+                .is_some_and(|&(_, d, _)| d)
+        };
+        if !is_down(combo.vk) {
+            return false;
+        }
+        let c_down = is_down(VK_CONTROL.0 as i32);
+        let a_down = is_down(VK_MENU.0 as i32);
+        let s_down = is_down(VK_SHIFT.0 as i32);
+        let has_mod = combo.ctrl || combo.alt || combo.shift;
+        if has_mod {
+            c_down == combo.ctrl && a_down == combo.alt && s_down == combo.shift
+        } else {
+            if self.suppressed_vks.contains(&combo.vk) {
+                return false;
+            }
+            let conflicting_chord = self.parsed.iter().any(|(other_id, other)| {
+                other_id != id
+                    && other.vk == combo.vk
+                    && (other.ctrl || other.alt || other.shift)
+                    && c_down == other.ctrl
+                    && a_down == other.alt
+                    && s_down == other.shift
+            });
+            !conflicting_chord
+        }
     }
 
     #[cfg(test)]
@@ -808,5 +927,61 @@ mod tests {
         );
         let f7_tap = poller.poll_with_state(|vk| (false, vk == f10));
         assert_eq!(f7_tap, vec!["bw_start_pause".to_string()]);
+    }
+
+    #[test]
+    fn hold_binding_survives_gameplay_modifiers_while_respecting_explicit_chords() {
+        let mut poller = HotkeyPoller::new();
+        let bindings = HashMap::from([
+            ("c_toggle".into(), "Mouse4".into()),
+            ("bw_preview".into(), "Ctrl+F10".into()),
+        ]);
+        poller.sync_bindings(&bindings);
+
+        let m4 = name_to_vk("Mouse4").unwrap();
+        let shift = VK_SHIFT.0 as i32;
+        let ctrl = VK_CONTROL.0 as i32;
+
+        // Holding Mouse4 alone -> held
+        let _ = poller.poll_with(|vk| vk == m4);
+        assert!(poller.is_binding_held("c_toggle"), "bare Mouse4 must report held");
+
+        // Holding Shift (sprinting in DBD) + Mouse4 -> MUST stay held!
+        let _ = poller.poll_with(|vk| vk == m4 || vk == shift);
+        assert!(
+            poller.is_binding_held("c_toggle"),
+            "Mouse4 Hold crosshair must stay held while sprinting (Shift) in DBD"
+        );
+
+        // Holding Ctrl (crouching in DBD) + Mouse4 -> MUST stay held!
+        let _ = poller.poll_with(|vk| vk == m4 || vk == ctrl);
+        assert!(
+            poller.is_binding_held("c_toggle"),
+            "Mouse4 Hold crosshair must stay held while crouching (Ctrl) in DBD"
+        );
+
+        // Releasing Mouse4 -> not held
+        let _ = poller.poll_with(|vk| vk == shift);
+        assert!(!poller.is_binding_held("c_toggle"));
+
+        // Now bind c_toggle = F10 alongside explicit Ctrl+F10 (bw_preview):
+        // Shift+F10 must hold c_toggle, whereas Ctrl+F10 must NOT hold bare F10!
+        let bindings2 = HashMap::from([
+            ("c_toggle".into(), "F10".into()),
+            ("bw_preview".into(), "Ctrl+F10".into()),
+        ]);
+        poller.sync_bindings(&bindings2);
+        let f10 = name_to_vk("F10").unwrap();
+        let _ = poller.poll_with(|vk| vk == f10 || vk == shift);
+        assert!(
+            poller.is_binding_held("c_toggle"),
+            "Shift+F10 (unbound modifier) must hold bare F10 crosshair"
+        );
+        let _ = poller.poll_with(|_| false);
+        let _ = poller.poll_with(|vk| vk == f10 || vk == ctrl);
+        assert!(
+            !poller.is_binding_held("c_toggle"),
+            "explicit Ctrl+F10 chord must suppress bare F10 hold state"
+        );
     }
 }

@@ -5,23 +5,62 @@ impl DbdSuiteApp {
     pub(in crate::ui) fn ui_streak_crosshair(&mut self, ui: &mut egui::Ui) {
         let palette = ui_palette(ui);
         let lang = current_lang(ui.ctx());
-        page_header(
-            ui,
-            lang.t("Винстрик и прицел", "Winstreak & Crosshair"),
-            lang.t(
-                "Карточки серий побед с портретами персонажей и настраиваемый прицел по центру экрана",
-                "Win streak overlay cards with character portraits and a custom centered crosshair",
-            ),
-        );
+        let mut open_hud_editor = false;
         let mut changed = false;
         let mut reload_portrait = false;
+
+        if !palette.overlay_tools {
+            page_header(
+                ui,
+                lang.t("Винстрик и прицел", "Winstreak & Crosshair"),
+                lang.t(
+                    "Карточки серий побед с портретами персонажей и настраиваемый прицел по центру экрана",
+                    "Win streak overlay cards with character portraits and a custom centered crosshair",
+                ),
+            );
+        }
 
         {
             let mut s = self.shared.write_or_recover();
             let initial_role = s.cfg.streak_role();
             glass_section(ui, "streak");
+
+            if palette.overlay_tools {
+                let locked = !s.any_edit_mode();
+                let hero = overlay_tools_hero_card(
+                    ui,
+                    lang.t("ВИНСТРИК ОВЕРЛЕЙ", "WINSTREAK OVERLAY"),
+                    None,
+                    Some((&mut s.cfg.streak.scale, 50..=180)),
+                    locked,
+                    None,
+                    lang,
+                );
+                if hero.scale_changed {
+                    changed = true;
+                }
+                if hero.toggle_lock {
+                    if s.layout_studio_mode {
+                        s.layout_studio_mode = false;
+                        s.cfg.edit_mode = false;
+                    } else {
+                        s.cfg.edit_mode = !s.cfg.edit_mode;
+                    }
+                    s.overlays_dirty = true;
+                    changed = true;
+                }
+                if hero.open_position {
+                    open_hud_editor = true;
+                }
+                ui.add_space(12.0);
+                super::overlay_preview::draw_streak_live_preview(ui, &s, palette, lang);
+                ui.add_space(12.0);
+            } else if palette.quiet {
+                super::overlay_preview::draw_streak_live_preview(ui, &s, palette, lang);
+                ui.add_space(12.0);
+            }
             section_label(ui, lang.t("ВИНСТРИК", "WINSTREAK"));
-            surface_card(ui, |ui| {
+            settings_group(ui, |ui| {
                 changed |= setting_toggle_row(
                     ui,
                     lang.t("Показать оверлей винстрика", "Show Winstreak Overlay"),
@@ -38,7 +77,7 @@ impl DbdSuiteApp {
                     &mut s.cfg.streak_anchor_right,
                 );
                 row_divider(ui);
-                let solo = s.cfg.streak_theme == 3;
+                let solo = s.cfg.streak_theme == 3 && !palette.quiet;
                 let is_survivor = initial_role == StreakRole::Survivor;
                 if solo {
                     setting_row(ui, lang.t("Верхняя надпись", "Top Caption"), None, None, |ui| {
@@ -132,7 +171,11 @@ impl DbdSuiteApp {
                 setting_row(
                     ui,
                     lang.t("Набор портретов", "Portrait Pack"),
-                    Some(lang.t("Портрет виден в темах Classic и Solo Q", "Portraits appear in Classic and Solo Q")),
+                    Some(if palette.quiet {
+                        lang.t("Портрет виден в режиме «Портрет и метрики»", "Portrait appears in Portrait & Metrics mode")
+                    } else {
+                        lang.t("Портрет виден в темах Classic и Solo Q", "Portraits appear in Classic and Solo Q")
+                    }),
                     None,
                     |ui| {
                         if segmented(ui, &mut s.cfg.streak_portrait_set, &[
@@ -150,17 +193,150 @@ impl DbdSuiteApp {
                 let portrait_status = crate::i18n::localize_status(&s.portrait_status, lang);
                 ui.label(RichText::new(portrait_status).size(12.0).color(palette.muted));
                 row_divider(ui);
-                setting_row(ui, lang.t("Тема карточки", "Card Style"), None, None, |ui| {
-                    changed |= segmented(
-                        ui,
-                        &mut s.cfg.streak_theme,
-                        &[("Flat Dark", 0), ("Neon Border", 1), ("Classic", 2), ("Solo Q", 3)],
-                    );
-                });
+                let mut streak_mode = s.cfg.streak_mode;
+                setting_row(
+                    ui,
+                    lang.t("Режим серии", "Streak Mode"),
+                    Some(match streak_mode {
+                        StreakMode::AllKillers => lang.t(
+                            "Считает победы на каждом из 45 киллеров (X/45, %, попытки)",
+                            "Tracks unique wins across all 45 Killers (X/45, %, runs)",
+                        ),
+                        StreakMode::Copycat => lang.t(
+                            "Режим Copycat со встроенным мировым рекордом",
+                            "Copycat challenge preset with built-in world record",
+                        ),
+                        StreakMode::Standard => lang.t(
+                            "Классическая серия для выбранного киллера или выжившего",
+                            "Standard streak for the active Killer or Survivor",
+                        ),
+                    }),
+                    None,
+                    |ui| {
+                        if segmented(
+                            ui,
+                            &mut streak_mode,
+                            &[
+                                (StreakMode::Standard.label(lang), StreakMode::Standard),
+                                (StreakMode::AllKillers.label(lang), StreakMode::AllKillers),
+                                (StreakMode::Copycat.label(lang), StreakMode::Copycat),
+                            ],
+                        ) {
+                            s.cfg.set_streak_mode(streak_mode);
+                            changed = true;
+                            reload_portrait = true;
+                        }
+                    },
+                );
+                if s.cfg.streak_mode == StreakMode::AllKillers {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let done = s.cfg.all_killers_completed.len();
+                        let pct = s.cfg.all_killers_percent();
+                        let txt = if lang.is_en() {
+                            format!(
+                                "All-Killers Progress: {done}/{} ({pct}%) · Best: {}/{} · Runs: {}",
+                                crate::config::ALL_KILLERS_ROSTER_LEN,
+                                s.cfg.all_killers_best,
+                                crate::config::ALL_KILLERS_ROSTER_LEN,
+                                s.cfg.all_killers_runs,
+                            )
+                        } else {
+                            format!(
+                                "Прогресс Все киллеры: {done}/{} ({pct}%) · Рекорд: {}/{} · Попыток: {}",
+                                crate::config::ALL_KILLERS_ROSTER_LEN,
+                                s.cfg.all_killers_best,
+                                crate::config::ALL_KILLERS_ROSTER_LEN,
+                                s.cfg.all_killers_runs,
+                            )
+                        };
+                        ui.label(text_medium(&txt, 11.8, palette.status_ok));
+                    });
+                }
                 row_divider(ui);
-                let counter_hint = if s.cfg.streak_theme == 3 {
+                setting_row(
+                    ui,
+                    lang.t("Смена киллера после +1", "Cycle After +1"),
+                    Some(lang.t(
+                        "Автоматически переключает следующего киллера после каждой победы",
+                        "Automatically advances to the next killer right after +1 Win",
+                    )),
+                    None,
+                    |ui| {
+                        changed |= segmented(
+                            ui,
+                            &mut s.cfg.streak_cycle_mode,
+                            &[
+                                (StreakCycleMode::Off.label(lang), StreakCycleMode::Off),
+                                (StreakCycleMode::RosterOrder.label(lang), StreakCycleMode::RosterOrder),
+                                (StreakCycleMode::HighestFirst.label(lang), StreakCycleMode::HighestFirst),
+                            ],
+                        );
+                    },
+                );
+                row_divider(ui);
+                if palette.overlay_tools {
+                    ui.label(RichText::new(lang.t("ТЕМА ОВЕРЛЕЯ (7 СТИЛЕЙ)", "STREAK OVERLAY THEME (7 STYLES)")).size(10.5).color(palette.muted));
+                    ui.add_space(5.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        for (idx, &(ru, en)) in OT_STREAK_THEMES.iter().enumerate() {
+                            let sel = s.cfg.ot_streak_theme == idx as i32;
+                            if filter_chip(ui, sel, lang.t(ru, en)).clicked() && !sel {
+                                s.cfg.ot_streak_theme = idx as i32;
+                                changed = true;
+                            }
+                        }
+                    });
+                } else if palette.quiet {
+                    setting_row(
+                        ui,
+                        lang.t("Формат оверлея", "Overlay Layout"),
+                        Some(lang.t(
+                            "Чистая типографика без рамок · компактный режим занимает 1 строку",
+                            "Clean frameless typography · compact mode takes a single line",
+                        )),
+                        None,
+                        |ui| {
+                            changed |= segmented(
+                                ui,
+                                &mut s.cfg.streak_compact,
+                                &[
+                                    (lang.t("Портрет и метрики", "Portrait & Metrics"), false),
+                                    (lang.t("Компактный (1 строка)", "Compact (1 Line)"), true),
+                                ],
+                            );
+                        },
+                    );
+                } else {
+                    setting_row(ui, lang.t("Тема карточки", "Card Style"), None, None, |ui| {
+                        changed |= segmented(
+                            ui,
+                            &mut s.cfg.streak_theme,
+                            &[("Flat Dark", 0), ("Neon Border", 1), ("Classic", 2), ("Solo Q", 3)],
+                        );
+                    });
+                }
+                row_divider(ui);
+                let saved_killers = s.cfg.streak_by_character.len();
+                let builtin_wr = crate::config::builtin_world_record(&s.cfg.streak_character, s.cfg.streak_mode);
+                let is_all_killers = s.cfg.streak_mode == StreakMode::AllKillers;
+                let counter_hint = if is_all_killers {
+                    lang.t(
+                        "Прогресс X/45 (через +1 Победа) · Рекорд (PB) · Попытки (Runs)",
+                        "Progress X/45 (via +1 Win) · Personal Best (PB) · Runs",
+                    )
+                    .to_owned()
+                } else if solo {
                     format!("{} · {}W / {}L", lang.t("Винрейт за сессию", "Session win rate"),
                         s.cfg.session_wins, s.cfg.session_losses)
+                } else if saved_killers > 0 {
+                    format!(
+                        "{} · {}: {}",
+                        lang.t("Текущий · Рекорд (PB) · Мировой (WR)", "Current · Personal Best (PB) · World Record (WR)"),
+                        lang.t("Сохранено киллеров", "Saved killers"),
+                        saved_killers,
+                    )
                 } else {
                     lang.t("Текущий · Рекорд (PB) · Мировой (WR)", "Current · Personal Best (PB) · World Record (WR)").to_owned()
                 };
@@ -170,26 +346,92 @@ impl DbdSuiteApp {
                     Some(&counter_hint),
                     None,
                     |ui| {
-                        if s.cfg.streak_theme == 3 {
-                            ui.label(RichText::new(format!("WR {}%", s.cfg.session_win_rate())).strong());
+                        if is_all_killers {
+                            let done = s.cfg.all_killers_completed.len() as i32;
+                            if ui
+                                .add_sized(
+                                    [78.0, 24.0],
+                                    egui::DragValue::new(&mut s.cfg.all_killers_runs)
+                                        .range(1..=9999)
+                                        .prefix(lang.t("Поп. ", "Runs ")),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui
+                                .add_sized(
+                                    [76.0, 24.0],
+                                    egui::DragValue::new(&mut s.cfg.all_killers_best)
+                                        .range(done..=crate::config::ALL_KILLERS_ROSTER_LEN as i32)
+                                        .prefix("PB ")
+                                        .suffix(format!("/{}", crate::config::ALL_KILLERS_ROSTER_LEN)),
+                                )
+                                .changed()
+                            {
+                                s.cfg.streak_best = s.cfg.all_killers_best;
+                                changed = true;
+                            }
+                            ui.label(text_semibold(
+                                format!("{done}/{}", crate::config::ALL_KILLERS_ROSTER_LEN),
+                                12.5,
+                                palette.status_ok,
+                            ));
                         } else {
-                            changed |= ui
-                                .add_sized([68.0, 24.0], egui::DragValue::new(&mut s.cfg.streak_world_record).range(0..=99999).prefix("WR "))
-                                .changed();
+                            if solo {
+                                ui.label(RichText::new(format!("WR {}%", s.cfg.session_win_rate())).strong());
+                            } else {
+                                if builtin_wr > 0 && s.cfg.streak_world_record != builtin_wr {
+                                    if secondary_button(ui, &format!("↺ WR {builtin_wr}"), Vec2::new(0.0, 24.0))
+                                        .on_hover_text(lang.t(
+                                            "Сбросить WR на встроенный мировой рекорд для текущего персонажа",
+                                            "Reset WR to the built-in community world record for the selected character",
+                                        ))
+                                        .clicked()
+                                    {
+                                        s.cfg.apply_builtin_world_record();
+                                        changed = true;
+                                    }
+                                }
+                                if ui
+                                    .add_sized([68.0, 24.0], egui::DragValue::new(&mut s.cfg.streak_world_record).range(0..=99999).prefix("WR "))
+                                    .changed()
+                                {
+                                    s.cfg.sync_active_character_record();
+                                    changed = true;
+                                }
+                            }
+                            if ui
+                                .add_sized([68.0, 24.0], egui::DragValue::new(&mut s.cfg.streak_best).range(0..=99999).prefix("PB "))
+                                .changed()
+                            {
+                                s.cfg.sync_active_character_record();
+                                changed = true;
+                            }
+                            if ui
+                                .add_sized([74.0, 24.0], egui::DragValue::new(&mut s.cfg.streak_current).range(0..=99999).prefix(lang.t("Тек. ", "Cur ")))
+                                .changed()
+                            {
+                                s.cfg.streak_best = s.cfg.streak_best.max(s.cfg.streak_current);
+                                s.cfg.sync_active_character_record();
+                                changed = true;
+                            }
                         }
-                        changed |= ui
-                            .add_sized([68.0, 24.0], egui::DragValue::new(&mut s.cfg.streak_best).range(0..=99999).prefix("PB "))
-                            .changed();
-                        changed |= ui
-                            .add_sized([74.0, 24.0], egui::DragValue::new(&mut s.cfg.streak_current).range(0..=99999).prefix(lang.t("Тек. ", "Cur ")))
-                            .changed();
                     },
                 );
-                s.cfg.streak_best = s.cfg.streak_best.max(s.cfg.streak_current);
+                if is_all_killers {
+                    s.cfg.streak_current = s.cfg.all_killers_completed.len() as i32;
+                    s.cfg.all_killers_best = s.cfg.all_killers_best.max(s.cfg.streak_current);
+                    s.cfg.streak_best = s.cfg.all_killers_best;
+                } else {
+                    s.cfg.streak_best = s.cfg.streak_best.max(s.cfg.streak_current);
+                }
                 row_divider(ui);
                 ui.horizontal_wrapped(|ui| {
                     if primary_button(ui, &s.cfg.action_label("s_win", lang.t("+1 Победа", "+1 Win")), Vec2::new(0.0, 28.0)).clicked() {
-                        s.cfg.streak_win();
+                        if s.cfg.streak_win_and_cycle() {
+                            reload_portrait = true;
+                        }
                         changed = true;
                     }
                     if danger_button(ui, &s.cfg.action_label("s_loss", lang.t("Поражение", "Loss")), Vec2::new(0.0, 28.0)).clicked() {
@@ -203,11 +445,52 @@ impl DbdSuiteApp {
                         s.cfg.reset_streak_session();
                         changed = true;
                     }
+                    if (!s.cfg.streak_by_character.is_empty() || !s.cfg.all_killers_completed.is_empty())
+                        && danger_button(ui, lang.t("Сбросить всех киллеров", "Reset All Killers"), Vec2::new(0.0, 28.0)).clicked()
+                    {
+                        s.cfg.reset_all_killer_streaks();
+                        changed = true;
+                    }
                 });
                 row_divider(ui);
-                setting_row(ui, lang.t("Масштаб", "Scale"), None, None, |ui| {
-                    changed |= clean_slider(ui, &mut s.cfg.streak.scale, 50..=180, "%", 160.0);
-                });
+                // End-Game Scoreboard Screenshot capture & inline preview/viewer
+                let shot_hk = s.cfg.hotkey("s_screenshot").map(str::to_owned);
+                setting_row(
+                    ui,
+                    lang.t("Скриншот итогов матча", "End-Game Scoreboard Screenshot"),
+                    Some(lang.t(
+                        "Сохраняет PNG итоговой таблицы в папку screenshots для подтверждения серии",
+                        "Saves a PNG scoreboard screenshot into screenshots/ to verify your streak",
+                    )),
+                    shot_hk.as_deref(),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if secondary_button(ui, lang.t("Открыть папку", "Open Folder"), Vec2::new(0.0, 26.0)).clicked() {
+                            let dir = crate::ui::runtime::streak_screenshots_dir();
+                            let _ = std::fs::create_dir_all(&dir);
+                            let _ = super::open_folder_in_explorer(&dir);
+                        }
+                        if primary_button(ui, lang.t("Снять скриншот", "Capture Now"), Vec2::new(0.0, 26.0)).clicked() {
+                            s.streak_screenshot_requested = true;
+                        }
+                    },
+                );
+                if !s.streak_screenshot_status.is_empty() {
+                    ui.label(
+                        RichText::new(crate::i18n::localize_status(&s.streak_screenshot_status, lang))
+                            .size(11.2)
+                            .color(palette.status_ok),
+                    );
+                }
+                if !s.streak_screenshots.is_empty() {
+                    draw_scoreboard_screenshot_viewer(ui, &mut s, palette, lang);
+                }
+                if !palette.overlay_tools {
+                    row_divider(ui);
+                    setting_row(ui, lang.t("Масштаб", "Scale"), None, None, |ui| {
+                        changed |= clean_slider(ui, &mut s.cfg.streak.scale, 50..=180, "%", 160.0);
+                    });
+                }
             });
 
             if initial_role != s.cfg.streak_role() {
@@ -217,13 +500,47 @@ impl DbdSuiteApp {
             ui.add_space(14.0);
             glass_section(ui, "crosshair");
             section_label(ui, lang.t("ПРИЦЕЛ", "CROSSHAIR"));
-            surface_card(ui, |ui| {
+            settings_group(ui, |ui| {
                 changed |= setting_toggle_row(
                     ui,
                     lang.t("Показать прицел в центре экрана", "Show Center Crosshair"),
                     None,
                     s.cfg.hotkey("c_toggle").map(str::to_owned).as_deref(),
                     &mut s.cfg.crosshair.enabled,
+                );
+                row_divider(ui);
+                setting_row(
+                    ui,
+                    lang.t("Режим клавиши прицела", "Crosshair Hotkey Mode"),
+                    Some(if s.cfg.cross_hold_mode {
+                        lang.t(
+                            "Показывает прицел только пока зажата клавиша (удобно с Mouse4/Mouse5)",
+                            "Shows crosshair only while hotkey is held (great with Mouse4/Mouse5)",
+                        )
+                    } else {
+                        lang.t(
+                            "Нажатие клавиши включает / выключает прицел",
+                            "Pressing hotkey toggles crosshair ON / OFF",
+                        )
+                    }),
+                    None,
+                    |ui| {
+                        if segmented(
+                            ui,
+                            &mut s.cfg.cross_hold_mode,
+                            &[
+                                (lang.t("Переключение", "Toggle"), false),
+                                (lang.t("Удержание", "Hold"), true),
+                            ],
+                        ) {
+                            s.crosshair_hold_active = false;
+                            if s.cfg.cross_hold_mode {
+                                // Arm the crosshair overlay automatically so holding the hotkey works immediately.
+                                s.cfg.crosshair.enabled = true;
+                            }
+                            changed = true;
+                        }
+                    },
                 );
                 row_divider(ui);
                 draw_crosshair_live_preview(ui, &s.cfg, s.crosshair_bounds, s.dbd_running, palette, lang);
@@ -329,9 +646,83 @@ impl DbdSuiteApp {
                         }
                     });
                 });
+                row_divider(ui);
+                // Shareable Crosshair Preset Code (Encode / Copy / Paste / Apply)
+                let cur_code = encode_crosshair_preset(&s.cfg);
+                let paste_id = egui::Id::new("crosshair_preset_paste_buf");
+                let status_id = egui::Id::new("crosshair_preset_status");
+                let mut paste_buf: String = ui.ctx().data(|d| d.get_temp(paste_id)).unwrap_or_default();
+                let mut code_status: Option<(bool, String)> = ui.ctx().data(|d| d.get_temp(status_id));
+                setting_row(
+                    ui,
+                    lang.t("Код пресета прицела", "Shareable Crosshair Code"),
+                    Some(&cur_code),
+                    None,
+                    |ui| {
+                        if secondary_button(ui, lang.t("Копировать код", "Copy Code"), Vec2::new(0.0, 26.0)).clicked() {
+                            ui.ctx().copy_text(cur_code.clone());
+                            code_status = Some((
+                                false,
+                                lang.t("Код прицела скопирован в буфер", "Crosshair code copied to clipboard").into(),
+                            ));
+                        }
+                    },
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let w = (ui.available_width() - 108.0).clamp(140.0, 340.0);
+                    let resp = styled_text_input(
+                        ui,
+                        &mut paste_buf,
+                        "DBDCH1-S0-SZ12-T2-G3-D1-O1-OP90-H0-C00FF66FF",
+                        w,
+                        28.0,
+                        true,
+                        Some(96),
+                    );
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (primary_button(ui, lang.t("Применить", "Apply"), Vec2::new(96.0, 28.0)).clicked() || enter)
+                        && !paste_buf.trim().is_empty()
+                    {
+                        match decode_crosshair_preset(&paste_buf, &mut s.cfg) {
+                            Ok(()) => {
+                                paste_buf.clear();
+                                s.crosshair_hold_active = false;
+                                if s.cfg.cross_hold_mode {
+                                    s.cfg.crosshair.enabled = true;
+                                }
+                                code_status = Some((
+                                    false,
+                                    lang.t("Пресет прицела применён!", "Crosshair preset applied!").into(),
+                                ));
+                                changed = true;
+                            }
+                            Err(err) => {
+                                code_status = Some((true, err));
+                            }
+                        }
+                    }
+                });
+                if let Some((is_err, ref msg)) = code_status {
+                    ui.label(
+                        RichText::new(msg)
+                            .size(11.2)
+                            .color(if is_err { palette.danger_text } else { palette.status_ok }),
+                    );
+                }
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(paste_id, paste_buf);
+                    if let Some(st) = code_status {
+                        d.insert_temp(status_id, st);
+                    }
+                });
             });
         }
 
+        if open_hud_editor {
+            self.toggle_hud_editor(ui.ctx());
+        }
         if reload_portrait {
             reload_portrait_async(&self.shared, self.root.clone());
         }
@@ -339,6 +730,87 @@ impl DbdSuiteApp {
             self.mark_dirty();
         }
     }
+}
+
+fn draw_scoreboard_screenshot_viewer(
+    ui: &mut egui::Ui,
+    s: &mut SharedRuntime,
+    palette: UiPalette,
+    lang: UiLang,
+) {
+    let total = s.streak_screenshots.len();
+    if total == 0 {
+        return;
+    }
+    let idx_id = egui::Id::new("streak_screenshot_view_idx");
+    let mut idx = ui.ctx().data(|d| d.get_temp::<usize>(idx_id).unwrap_or(0));
+    if let Some(ref latest) = s.last_streak_screenshot {
+        if let Some(pos) = s.streak_screenshots.iter().position(|p| p == latest) {
+            if idx >= total {
+                idx = pos;
+            }
+        }
+    }
+    idx = idx.min(total - 1);
+    let active_path = s.streak_screenshots[idx].clone();
+    let fname = active_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("screenshot.png")
+        .to_owned();
+
+    ui.add_space(6.0);
+    egui::Frame::new()
+        .fill(palette.track)
+        .stroke(Stroke::new(1.0_f32, palette.border))
+        .corner_radius(CornerRadius::same(R_CONTAINER))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(text_medium(
+                    format!("{} ({}/{})", fname, idx + 1, total),
+                    11.5,
+                    palette.secondary,
+                ));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if total > 1 && secondary_button(ui, ">", Vec2::new(24.0, 22.0)).clicked() {
+                        idx = (idx + 1) % total;
+                    }
+                    if total > 1 && secondary_button(ui, "<", Vec2::new(24.0, 22.0)).clicked() {
+                        idx = if idx == 0 { total - 1 } else { idx - 1 };
+                    }
+                    if secondary_button(ui, lang.t("Обновить", "Refresh"), Vec2::new(0.0, 22.0)).clicked() {
+                        s.refresh_streak_screenshots();
+                    }
+                });
+            });
+
+            let tex_id = egui::Id::new("streak_scoreboard_thumb_tex");
+            let cached: Option<(PathBuf, TextureHandle)> = ui.ctx().data(|d| d.get_temp(tex_id));
+            let tex_opt = match cached {
+                Some((p, h)) if p == active_path => Some(h),
+                _ => image::open(&active_path).ok().map(|im| {
+                    let thumb = im.thumbnail(460, 220).to_rgba8();
+                    let ci = ColorImage::from_rgba_unmultiplied(
+                        [thumb.width() as usize, thumb.height() as usize],
+                        thumb.as_raw(),
+                    );
+                    let h = ui.ctx().load_texture("streak_scoreboard_thumb", ci, egui::TextureOptions::LINEAR);
+                    ui.ctx().data_mut(|d| d.insert_temp(tex_id, (active_path.clone(), h.clone())));
+                    h
+                }),
+            };
+            if let Some(tex) = tex_opt {
+                ui.add_space(6.0);
+                let sz = tex.size_vec2();
+                let max_w = ui.available_width().min(440.0);
+                let k = (max_w / sz.x.max(1.0)).min(180.0 / sz.y.max(1.0)).min(1.0);
+                ui.add(egui::Image::new(&tex).fit_to_exact_size(sz * k));
+            }
+        });
+    ui.ctx().data_mut(|d| d.insert_temp(idx_id, idx));
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -443,7 +915,7 @@ fn draw_crosshair_live_preview(
             p.rect_filled(
                 left_rect,
                 CornerRadius { nw: R_CONTAINER, sw: R_CONTAINER, ne: 0, se: 0 },
-                Color32::from_rgb(18, 21, 29),
+                if palette.quiet { Color32::from_rgb(18, 20, 21) } else { Color32::from_rgb(18, 21, 29) },
             );
             p.rect_filled(
                 right_rect,
@@ -485,7 +957,7 @@ fn draw_crosshair_live_preview(
             ui.spacing_mut().item_spacing.y = 3.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                status_dot(ui, if dbd_running { STATUS_OK } else { STATUS_IDLE });
+                status_dot(ui, if dbd_running { palette.status_ok } else { palette.status_idle });
                 let source = if dbd_running {
                     lang.t("Центр окна DBD", "Centered on DBD")
                 } else {

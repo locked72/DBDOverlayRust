@@ -27,6 +27,8 @@ impl UiLang {
 #[serde(rename_all = "snake_case")]
 pub enum UiTheme {
     LiquidGlass,
+    QuietGraphite,
+    OverlayTools,
     #[default]
     #[serde(other)]
     Graphite,
@@ -35,6 +37,97 @@ pub enum UiTheme {
 impl UiTheme {
     pub fn is_glass(self) -> bool {
         self == Self::LiquidGlass
+    }
+
+    pub fn is_quiet(self) -> bool {
+        self == Self::QuietGraphite
+    }
+
+    pub fn is_overlay_tools(self) -> bool {
+        self == Self::OverlayTools
+    }
+}
+
+/// 3-way OBS capture compatibility mode for gameplay overlays.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObsCaptureMode {
+    /// Per-overlay legacy HWNDs with unique human-readable window titles for OBS Window Capture.
+    WindowCapture,
+    /// Per-overlay legacy HWNDs with WS_EX_TOOLWINDOW cleared for maximum OBS discoverability.
+    MaxVisibility,
+    /// Unified single-HWND DirectComposition plane (1 MPO plane, lowest input latency).
+    #[default]
+    #[serde(other)]
+    Standard,
+}
+
+impl ObsCaptureMode {
+    pub fn short_label(self, lang: UiLang) -> &'static str {
+        match self {
+            Self::Standard => lang.t("Стандарт", "Standard"),
+            Self::WindowCapture => "OBS Window",
+            Self::MaxVisibility => lang.t("Макс. OBS", "Max OBS"),
+        }
+    }
+
+    pub fn description(self, lang: UiLang) -> &'static str {
+        match self {
+            Self::Standard => lang.t(
+                "Один аппаратный слой DirectComposition (1 MPO-плоскость, минимальная задержка мыши). Захватывается через Game/Display Capture.",
+                "Single hardware DirectComposition plane (1 MPO plane, lowest mouse latency). Captured via Game/Display Capture.",
+            ),
+            Self::WindowCapture => lang.t(
+                "Отдельное окно на каждый оверлей с понятным заголовком («DBDOverlaySuite - 1v1 Timer» и др.) для захвата окна в OBS.",
+                "Dedicated HWND per overlay with unique window titles (e.g. 'DBDOverlaySuite - 1v1 Timer') for OBS Window Capture.",
+            ),
+            Self::MaxVisibility => lang.t(
+                "Снимает флаг WS_EX_TOOLWINDOW с окон оверлеев — максимальная видимость в списке окон OBS (окна могут отображаться в Alt+Tab).",
+                "Clears WS_EX_TOOLWINDOW on overlay HWNDs for maximum OBS window picker discoverability (windows may appear in Alt+Tab).",
+            ),
+        }
+    }
+}
+
+/// Winstreak challenge mode (Standard single-character, All-Killers X/45, or Copycat).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreakMode {
+    AllKillers,
+    Copycat,
+    #[default]
+    #[serde(other)]
+    Standard,
+}
+
+impl StreakMode {
+    pub fn label(self, lang: UiLang) -> &'static str {
+        match self {
+            Self::Standard => lang.t("Обычный", "Standard"),
+            Self::AllKillers => lang.t("Все киллеры (45)", "All-Killers (45)"),
+            Self::Copycat => "Copycat",
+        }
+    }
+}
+
+/// Optional automatic killer rotation right after `+1 Win`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreakCycleMode {
+    RosterOrder,
+    HighestFirst,
+    #[default]
+    #[serde(other)]
+    Off,
+}
+
+impl StreakCycleMode {
+    pub fn label(self, lang: UiLang) -> &'static str {
+        match self {
+            Self::Off => lang.t("Выкл", "Off"),
+            Self::RosterOrder => lang.t("По списку", "Roster Order"),
+            Self::HighestFirst => lang.t("С наибольших", "Highest First"),
+        }
     }
 }
 
@@ -274,6 +367,7 @@ pub struct ModeProfileSnapshot {
     pub timer_style: i32,
     pub chase_timer: OverlayPos,
     pub pablo_auto_timer: bool,
+    pub pablo_dim_idle: bool,
     pub pablo_hex_tracker: bool,
     pub hex_x: i32,
     pub hex_y: i32,
@@ -291,6 +385,7 @@ pub struct ModeProfileSnapshot {
     pub streak_anchor_right: bool,
     pub streak_right_margin: i32,
     pub streak_theme: i32,
+    pub streak_compact: bool,
     pub crosshair: OverlayPos,
     pub exclude_from_capture: bool,
 }
@@ -318,6 +413,7 @@ impl ModeProfileSnapshot {
             timer_style: 0,
             chase_timer: OverlayPos { x: -1, y: -1, scale: 100, opacity: 96, enabled: false },
             pablo_auto_timer: true,
+            pablo_dim_idle: true,
             pablo_hex_tracker: false,
             hex_x: -1,
             hex_y: -1,
@@ -335,6 +431,7 @@ impl ModeProfileSnapshot {
             streak_anchor_right: true,
             streak_right_margin: 16,
             streak_theme: 2,
+            streak_compact: false,
             crosshair: OverlayPos { x: -1, y: -1, scale: 100, opacity: 90, enabled: false },
             exclude_from_capture: false,
         }
@@ -383,6 +480,7 @@ impl ModeProfileSnapshot {
             timer_style: cfg.timer_style,
             chase_timer: cfg.chase_timer.clone(),
             pablo_auto_timer: cfg.pablo_auto_timer,
+            pablo_dim_idle: cfg.pablo_dim_idle,
             pablo_hex_tracker: cfg.pablo_hex_tracker,
             hex_x: cfg.hex_x,
             hex_y: cfg.hex_y,
@@ -400,6 +498,7 @@ impl ModeProfileSnapshot {
             streak_anchor_right: cfg.streak_anchor_right,
             streak_right_margin: cfg.streak_right_margin,
             streak_theme: cfg.streak_theme,
+            streak_compact: cfg.streak_compact,
             crosshair: cfg.crosshair.clone(),
             exclude_from_capture: cfg.exclude_from_capture,
         }
@@ -420,6 +519,7 @@ impl ModeProfileSnapshot {
         cfg.timer_style = self.timer_style;
         cfg.chase_timer = self.chase_timer.clone();
         cfg.pablo_auto_timer = self.pablo_auto_timer;
+        cfg.pablo_dim_idle = self.pablo_dim_idle;
         cfg.pablo_hex_tracker = self.pablo_hex_tracker;
         cfg.hex_x = self.hex_x;
         cfg.hex_y = self.hex_y;
@@ -438,6 +538,7 @@ impl ModeProfileSnapshot {
         cfg.streak_anchor_right = self.streak_anchor_right;
         cfg.streak_right_margin = self.streak_right_margin;
         cfg.streak_theme = self.streak_theme;
+        cfg.streak_compact = self.streak_compact;
         cfg.crosshair = self.crosshair.clone();
         cfg.exclude_from_capture = self.exclude_from_capture;
     }

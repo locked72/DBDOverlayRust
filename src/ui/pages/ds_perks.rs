@@ -4,22 +4,58 @@ impl DbdSuiteApp {
     pub(in crate::ui) fn ui_ds(&mut self, ui: &mut egui::Ui) {
         let palette = ui_palette(ui);
         let lang = current_lang(ui.ctx());
-        page_header(
-            ui,
-            "Decisive Strike",
-            lang.t(
-                "Отсчитывает выбранное время после снятия выжившего с крюка",
-                "Counts down the configured duration after a survivor is unhooked",
-            ),
-        );
+        let mut open_hud_editor = false;
+        if !palette.overlay_tools {
+            page_header(
+                ui,
+                "Decisive Strike",
+                lang.t(
+                    "Отсчитывает выбранное время после снятия выжившего с крюка",
+                    "Counts down the configured duration after a survivor is unhooked",
+                ),
+            );
+        }
         let mut changed = false;
         {
             let mut s = self.shared.write_or_recover();
             let dur = s.cfg.ds_duration_sec;
             let disp = s.ds.display_readonly(dur);
 
+            if palette.overlay_tools {
+                let locked = !s.any_edit_mode();
+                let hero = overlay_tools_hero_card(
+                    ui,
+                    "DECISIVE STRIKE",
+                    Some("AUTO"),
+                    Some((&mut s.cfg.ds.scale, 60..=160)),
+                    locked,
+                    None,
+                    lang,
+                );
+                if hero.scale_changed {
+                    changed = true;
+                }
+                if hero.toggle_lock {
+                    if s.layout_studio_mode {
+                        s.layout_studio_mode = false;
+                        s.cfg.edit_mode = false;
+                    } else {
+                        s.cfg.edit_mode = !s.cfg.edit_mode;
+                    }
+                    s.overlays_dirty = true;
+                    changed = true;
+                }
+                if hero.open_position {
+                    open_hud_editor = true;
+                }
+                ui.add_space(12.0);
+            }
+            if palette.quiet || palette.overlay_tools {
+                super::overlay_preview::draw_ds_live_preview(ui, &s, palette, lang);
+                ui.add_space(12.0);
+            }
             section_label(ui, lang.t("ПАРАМЕТРЫ", "SETTINGS"));
-            surface_card(ui, |ui| {
+            settings_group(ui, |ui| {
                 changed |= setting_toggle_row(
                     ui,
                     lang.t("Показать DS оверлей", "Show DS Overlay"),
@@ -84,10 +120,12 @@ impl DbdSuiteApp {
                         }
                     },
                 );
-                row_divider(ui);
-                setting_row(ui, lang.t("Масштаб", "Scale"), None, None, |ui| {
-                    changed |= clean_slider(ui, &mut s.cfg.ds.scale, 60..=160, "%", 160.0);
-                });
+                if !palette.overlay_tools {
+                    row_divider(ui);
+                    setting_row(ui, lang.t("Масштаб", "Scale"), None, None, |ui| {
+                        changed |= clean_slider(ui, &mut s.cfg.ds.scale, 60..=160, "%", 160.0);
+                    });
+                }
                 row_divider(ui);
                 ui.horizontal(|ui| {
                     if secondary_button(ui, &s.cfg.action_label("ds_test", lang.t("Демо-тест 4 слотов", "Demo 4 Slots")), Vec2::new(0.0, 28.0)).clicked() {
@@ -121,9 +159,9 @@ impl DbdSuiteApp {
                                     ui.label(RichText::new(d.last_status.label_lang(lang)).size(11.3).color(palette.muted));
                                     ui.add_space(6.0);
                                     let (t, col) = if d.active && !d.expired {
-                                        (format!("{:.1}{}", d.remaining_sec, lang.t(" с", " s")), DANGER_TEXT)
+                                        (format!("{:.1}{}", d.remaining_sec, lang.t(" с", " s")), palette.danger_text)
                                     } else if d.ds_used {
-                                        (lang.t("Использован", "Used").into(), STATUS_WARN)
+                                        (lang.t("Использован", "Used").into(), palette.status_warn)
                                     } else if d.expired {
                                         (lang.t("Истёк", "Expired").into(), palette.muted)
                                     } else {
@@ -152,6 +190,9 @@ impl DbdSuiteApp {
                 });
             });
         }
+        if open_hud_editor {
+            self.toggle_hud_editor(ui.ctx());
+        }
         if changed {
             self.mark_dirty();
         }
@@ -160,19 +201,48 @@ impl DbdSuiteApp {
     pub(in crate::ui) fn ui_teammate_perks(&mut self, ui: &mut egui::Ui) {
         let palette = ui_palette(ui);
         let lang = current_lang(ui.ctx());
-        page_header(
-            ui,
-            lang.t("Перки тиммейтов", "Teammate Perks"),
-            lang.t(
-                "Считывает иконки из таблицы Tab и показывает их возле портретов тиммейтов",
-                "Reads perk icons from the Tab scoreboard and pins them beside teammate portraits",
-            ),
-        );
+        let mut open_hud_editor = false;
+        if !palette.overlay_tools {
+            page_header(
+                ui,
+                lang.t("Перки тиммейтов", "Teammate Perks"),
+                lang.t(
+                    "Считывает иконки из таблицы Tab и показывает их возле портретов тиммейтов",
+                    "Reads perk icons from the Tab scoreboard and pins them beside teammate portraits",
+                ),
+            );
+        }
         let mut changed = false;
         {
             let mut s = self.shared.write_or_recover();
+            if palette.overlay_tools {
+                let locked = !s.any_edit_mode();
+                let hero = overlay_tools_hero_card(
+                    ui,
+                    lang.t("ПЕРКИ ТИММЕЙТОВ", "TEAMMATE PERKS"),
+                    Some("AUTO"),
+                    None,
+                    locked,
+                    None,
+                    lang,
+                );
+                if hero.toggle_lock {
+                    if s.layout_studio_mode {
+                        s.layout_studio_mode = false;
+                        s.cfg.edit_mode = false;
+                    } else {
+                        s.cfg.edit_mode = !s.cfg.edit_mode;
+                    }
+                    s.overlays_dirty = true;
+                    changed = true;
+                }
+                if hero.open_position {
+                    open_hud_editor = true;
+                }
+                ui.add_space(12.0);
+            }
             section_label(ui, lang.t("ПАРАМЕТРЫ", "SETTINGS"));
-            surface_card(ui, |ui| {
+            settings_group(ui, |ui| {
                 if setting_toggle_row(
                     ui,
                     lang.t("Включить оверлей перков тиммейтов", "Enable Teammate Perks Overlay"),
@@ -248,6 +318,9 @@ impl DbdSuiteApp {
                 let tp_status = crate::i18n::localize_status(&s.tp.status, lang);
                 ui.label(RichText::new(tp_status).size(11.5).color(palette.secondary));
             });
+        }
+        if open_hud_editor {
+            self.toggle_hud_editor(ui.ctx());
         }
         if changed {
             self.mark_dirty();

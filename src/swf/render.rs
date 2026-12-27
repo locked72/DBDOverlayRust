@@ -3,7 +3,10 @@ use std::time::Instant;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
 
 use crate::config::Config;
-use crate::overlay::{draw_text, fill_round_rect, fonts, glass_plate, stroke_round_rect, TextAlign};
+use crate::overlay::{
+    draw_text, draw_text_outlined, fill_round_rect, fill_soft_scrim_pill, fonts, glass_plate,
+    measure_text, stroke_round_rect, TextAlign,
+};
 
 use super::{SwfConnState, SwfStatusSnapshot};
 
@@ -114,6 +117,111 @@ pub fn render_swf_party_overlay(
     }
 
     let scale = (cfg.swf_party.scale.clamp(70, 160) as f32) / 100.0;
+    if cfg.ui_theme.is_quiet() {
+        // Frameless Quiet Graphite SWF Party: clean `● Nick  0:24` rows, no `SWF · CODE · HOST` header or coral border
+        let fb = fonts();
+        let row_h = 26.0 * scale;
+        let pad_y = 5.0 * scale;
+        let pad_x = 14.0 * scale;
+        let dot_r = 3.2 * scale;
+        let nick_px = 12.6 * scale;
+        let time_px = 12.6 * scale;
+        let out_col = [8, 8, 10, 236];
+
+        let mut max_row_w = 108.0 * scale;
+        let quiet_rows: Vec<(String, String, bool)> = rows
+            .iter()
+            .map(|r| {
+                let compact_right = if r.in_chase {
+                    // Strip verbose "ПОГОНЯ " / "CHASE " prefix -> crisp `● Nick 0:24`
+                    r.right_text
+                        .split_whitespace()
+                        .last()
+                        .unwrap_or(&r.right_text)
+                        .to_string()
+                } else {
+                    r.right_text.clone()
+                };
+                let nw = measure_text(&fb.ui_bold, &r.nick, nick_px).min(110.0 * scale);
+                let rw = measure_text(&fb.ui_bold, &compact_right, time_px).min(80.0 * scale);
+                let needed = pad_x * 2.0 + dot_r * 2.0 + 22.0 * scale + nw + rw;
+                max_row_w = max_row_w.max(needed);
+                (r.nick.clone(), compact_right, r.in_chase)
+            })
+            .collect();
+
+        let w = max_row_w.ceil().clamp(108.0 * scale, 240.0 * scale) as u32;
+        let h = (pad_y * 2.0 + quiet_rows.len() as f32 * row_h).ceil().max(24.0) as u32;
+        let mut pm = Pixmap::new(w, h)?;
+
+        for (idx, (nick, right_txt, in_chase)) in quiet_rows.iter().enumerate() {
+            let ry = pad_y + idx as f32 * row_h;
+            fill_soft_scrim_pill(
+                &mut pm,
+                2.0 * scale,
+                ry,
+                (w as f32 - 4.0 * scale).max(20.0),
+                row_h,
+                11.0 * scale,
+                if *in_chase { 154 } else { 132 },
+            );
+
+            let dot_cx = pad_x + dot_r;
+            let dot_cy = ry + row_h * 0.50;
+            fill_circle(&mut pm, dot_cx, dot_cy, dot_r + 1.1, [8, 8, 10, 225]);
+            let dot_col = if *in_chase {
+                [78, 196, 139, 255] // calm jade
+            } else {
+                [144, 150, 160, 220]
+            };
+            fill_circle(&mut pm, dot_cx, dot_cy, dot_r, dot_col);
+
+            let nick_x = dot_cx + dot_r + 8.0 * scale;
+            let right_w = (measure_text(&fb.ui_bold, right_txt, time_px) + 6.0 * scale).min(84.0 * scale);
+            let nick_w = (w as f32 - pad_x - right_w - nick_x - 6.0 * scale).max(32.0 * scale);
+            let nick_col = if *in_chase { [237, 239, 242, 255] } else { [196, 202, 212, 235] };
+            let right_col = if *in_chase { [230, 232, 236, 255] } else { [156, 162, 172, 225] };
+            draw_text_outlined(
+                &mut pm,
+                if *in_chase { &fb.ui_bold } else { &fb.ui_regular },
+                nick,
+                nick_x,
+                ry + 5.5 * scale,
+                nick_w,
+                nick_px,
+                nick_col,
+                out_col,
+                TextAlign::Left,
+            );
+            draw_text_outlined(
+                &mut pm,
+                &fb.ui_bold,
+                right_txt,
+                w as f32 - pad_x - right_w,
+                ry + 5.5 * scale,
+                right_w,
+                time_px,
+                right_col,
+                out_col,
+                TextAlign::Right,
+            );
+        }
+
+        if cfg.edit_mode {
+            stroke_round_rect(
+                &mut pm,
+                1.0,
+                1.0,
+                w as f32 - 2.0,
+                h as f32 - 2.0,
+                10.0 * scale,
+                1.8 * scale,
+                [224, 172, 82, 235],
+            );
+        }
+        return Some(pm);
+    }
+
     let w = (242.0 * scale).round().max(170.0) as u32;
     let header_h = 30.0 * scale;
     let row_h = 24.0 * scale;
@@ -121,8 +229,9 @@ pub fn render_swf_party_overlay(
     let h = (header_h + rows.len() as f32 * row_h + pad_bottom).round() as u32;
     let mut pm = Pixmap::new(w, h)?;
 
+    let ot = cfg.ui_theme.is_overlay_tools();
     let any_chase = rows.iter().any(|r| r.in_chase);
-    let r_card = 10.0 * scale;
+    let r_card = if ot { 11.0 * scale } else { 10.0 * scale };
     if cfg.ui_theme.is_glass() {
         glass_plate(&mut pm, 1.0, 1.0, w as f32 - 2.0, h as f32 - 2.0, r_card);
         if any_chase {
@@ -137,6 +246,31 @@ pub fn render_swf_party_overlay(
                 [245, 130, 96, 175],
             );
         }
+    } else if ot {
+        fill_round_rect(
+            &mut pm,
+            1.0,
+            1.0,
+            w as f32 - 2.0,
+            h as f32 - 2.0,
+            r_card,
+            [14, 14, 18, 244],
+        );
+        let border = if any_chase {
+            [192, 118, 249, 230]
+        } else {
+            [42, 42, 50, 255]
+        };
+        stroke_round_rect(
+            &mut pm,
+            1.0,
+            1.0,
+            w as f32 - 2.0,
+            h as f32 - 2.0,
+            r_card,
+            1.0 * scale,
+            border,
+        );
     } else {
         fill_round_rect(
             &mut pm,
@@ -175,7 +309,13 @@ pub fn render_swf_party_overlay(
         7.5 * scale,
         (w as f32) * 0.62,
         12.0 * scale,
-        if any_chase {
+        if ot {
+            if any_chase {
+                [251, 148, 200, 255]
+            } else {
+                [171, 141, 255, 255]
+            }
+        } else if any_chase {
             [255, 186, 148, 255]
         } else {
             [168, 199, 250, 255]
@@ -221,6 +361,8 @@ pub fn render_swf_party_overlay(
         0.5,
         if cfg.ui_theme.is_glass() {
             [255, 255, 255, 36]
+        } else if ot {
+            [38, 38, 46, 255]
         } else {
             [168, 199, 250, 38]
         },
@@ -236,11 +378,13 @@ pub fn render_swf_party_overlay(
                 (w as f32 - 14.0 * scale).max(10.0),
                 row_h - 3.0 * scale,
                 5.0 * scale,
-                [238, 92, 68, 42],
+                if ot { [251, 122, 184, 34] } else { [238, 92, 68, 42] },
             );
         }
         let dot_col = if row.in_chase {
-            [255, 118, 86, 255]
+            if ot { [251, 122, 184, 255] } else { [255, 118, 86, 255] }
+        } else if ot {
+            [52, 199, 89, 255]
         } else {
             [110, 214, 158, 230]
         };

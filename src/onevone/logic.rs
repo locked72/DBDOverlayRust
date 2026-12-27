@@ -73,6 +73,7 @@ pub struct OneVOneLogic {
     pub survivor: usize,
     pub rounds: Vec<ChaseRound>,
     pub score: [i32; 2],
+    manual_score_offset: [i32; 2],
     started_at: Option<Instant>,
     accum: f64,
     round_started_automatically: bool,
@@ -88,8 +89,47 @@ impl OneVOneLogic {
             survivor: 0,
             rounds: Vec::new(),
             score: [0, 0],
+            manual_score_offset: [0, 0],
             started_at: None,
             accum: 0.0,
+            round_started_automatically: false,
+            auto_rearm_at: None,
+            last_stop_reason: String::new(),
+        }
+    }
+
+    /// Deterministic non-ticking snapshot for Settings live HUD previews & visual tests.
+    /// Uses `Running` with `started_at: None` so `elapsed_at()` returns `accum` without advancing
+    /// while rendering the live active-chase status indicator.
+    pub fn sample_preview(p1_sec: f64, score: [i32; 2]) -> Self {
+        Self {
+            state: OneVOneState::Running,
+            survivor: 0,
+            rounds: Vec::new(),
+            score,
+            manual_score_offset: score,
+            started_at: None,
+            accum: p1_sec.max(0.0),
+            round_started_automatically: false,
+            auto_rearm_at: None,
+            last_stop_reason: String::new(),
+        }
+    }
+
+    /// Rich preview snapshot showing a completed P1 chase and active P2 chase (with round history).
+    pub fn sample_preview_duel(p1_sec: f64, p2_sec: f64, score: [i32; 2]) -> Self {
+        Self {
+            state: OneVOneState::Running,
+            survivor: 1,
+            rounds: vec![
+                ChaseRound { survivor: 0, seconds: 51.40 },
+                ChaseRound { survivor: 1, seconds: 42.18 },
+                ChaseRound { survivor: 0, seconds: p1_sec.max(0.0) },
+            ],
+            score,
+            manual_score_offset: score,
+            started_at: None,
+            accum: p2_sec.max(0.0),
             round_started_automatically: false,
             auto_rearm_at: None,
             last_stop_reason: String::new(),
@@ -260,13 +300,60 @@ impl OneVOneLogic {
     pub fn reset_match(&mut self) {
         self.rounds.clear();
         self.score = [0, 0];
+        self.manual_score_offset = [0, 0];
         self.survivor = 0;
         self.reset_round(false);
         self.last_stop_reason.clear();
     }
 
-    pub fn rescore(&mut self, min_sec: i32) {
+    /// Manually adjusts a player's score (`+1` / `-1`) while keeping the adjustment preserved
+    /// across future `rescore()` calls and clamping displayed score at `>= 0`.
+    pub fn adjust_score(&mut self, player: usize, delta: i32) {
+        if player > 1 || delta == 0 {
+            return;
+        }
+        let prev = self.score[player];
+        let next = prev.saturating_add(delta).max(0);
+        let applied = next - prev;
+        if applied != 0 {
+            self.manual_score_offset[player] =
+                self.manual_score_offset[player].saturating_add(applied);
+            self.score[player] = next;
+        }
+    }
+
+    /// Resets both players' scores and manual offsets to `0 - 0` without disturbing an active clock.
+    pub fn reset_scores(&mut self) {
+        self.rounds.clear();
+        self.manual_score_offset = [0, 0];
         self.score = [0, 0];
+    }
+
+    /// Drops auto-scored points while preserving manual `+1/-1` offsets and recorded round history.
+    pub fn clear_auto_score(&mut self) {
+        for i in 0..2 {
+            self.score[i] = self.manual_score_offset[i].max(0);
+        }
+    }
+
+    /// Compact content hash of round history for render/preview cache keys (catches same-length mutations).
+    pub fn rounds_signature(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(&mut h, self.rounds.len() as u64);
+        let start = self.rounds.len().saturating_sub(6);
+        for r in &self.rounds[start..] {
+            mix(&mut h, r.survivor as u64);
+            mix(&mut h, (r.seconds.max(0.0) * 100.0).floor() as u64);
+        }
+        h
+    }
+
+    pub fn rescore(&mut self, min_sec: i32) {
+        let mut auto = [0i32; 2];
         let mut pending: Option<&ChaseRound> = None;
         for r in &self.rounds {
             match pending {
@@ -279,12 +366,15 @@ impl OneVOneLogic {
                         let b = (r.seconds * 100.0).floor() as i64;
                         if a != b {
                             let winner = if a > b { p.survivor } else { r.survivor };
-                            self.score[winner] += 1;
+                            auto[winner] += 1;
                         }
                     }
                     pending = None;
                 }
             }
+        }
+        for i in 0..2 {
+            self.score[i] = auto[i].saturating_add(self.manual_score_offset[i]).max(0);
         }
     }
 
@@ -331,11 +421,22 @@ impl OneVOneLogic {
     }
 
     pub fn format_time(secs: f64, show_ms: bool) -> String {
+        Self::format_time_compact(secs, show_ms, false)
+    }
+
+    /// Formats chase seconds with optional `<60s` `SS.CC` compact style (e.g. `45.12` instead of `0:45.12`).
+    pub fn format_time_compact(secs: f64, show_ms: bool, sub60_compact: bool) -> String {
         let s = if secs.is_finite() && secs >= 0.0 { secs } else { 0.0 };
         let total_cs = (s * 100.0).floor() as u64;
         let m = total_cs / 6000;
         let rem = total_cs % 6000;
-        if show_ms {
+        if sub60_compact && m == 0 {
+            if show_ms {
+                format!("{:02}.{:02}", rem / 100, rem % 100)
+            } else {
+                format!("{:02}", rem / 100)
+            }
+        } else if show_ms {
             format!("{}:{:02}.{:02}", m, rem / 100, rem % 100)
         } else {
             format!("{}:{:02}", m, rem / 100)

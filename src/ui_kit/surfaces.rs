@@ -8,22 +8,42 @@ use super::*;
 /// Clean Google Sans page header with crisp Bold title and high-legibility subtitle
 pub fn page_header(ui: &mut Ui, title: &str, subtitle: &str) {
     let palette = ui_palette(ui);
-    ui.label(text_semibold(title, if palette.glass { 26.0 } else { 24.5 }, palette.text));
-    ui.add_space(4.0);
-    ui.label(RichText::new(subtitle).size(13.2).color(palette.secondary));
-    ui.add_space(16.0);
+    if palette.overlay_tools {
+        super::overlay_tools::gradient_label(ui, &title.to_uppercase(), 20.0);
+        ui.add_space(4.0);
+        ui.label(RichText::new(subtitle).size(12.6).color(palette.secondary));
+        ui.add_space(14.0);
+        return;
+    }
+    let title_sz = if palette.glass {
+        26.0
+    } else if palette.quiet {
+        20.5
+    } else {
+        24.5
+    };
+    let sub_sz = if palette.quiet { 12.6 } else { 13.2 };
+    let sub_col = if palette.quiet { palette.muted } else { palette.secondary };
+    ui.label(text_semibold(title, title_sz, palette.text));
+    ui.add_space(if palette.quiet { 3.0 } else { 4.0 });
+    ui.label(RichText::new(subtitle).size(sub_sz).color(sub_col));
+    ui.add_space(if palette.quiet { 12.0 } else { 16.0 });
 }
 
-/// Clear Google Material 3 tinted section caption above a card
+/// Clear section caption above a settings block or card
 pub fn section_label(ui: &mut Ui, text: &str) {
     let palette = ui_palette(ui);
-    let col = if palette.glass {
+    let col = if palette.overlay_tools {
+        palette.muted
+    } else if palette.glass {
         Color32::from_rgb(196, 212, 236)
+    } else if palette.quiet {
+        palette.muted
     } else {
         Color32::from_rgb(176, 196, 224)
     };
-    ui.label(text_medium(text, 11.4, col));
-    ui.add_space(6.0);
+    ui.label(text_medium(text, if palette.quiet { 11.0 } else { 11.4 }, col));
+    ui.add_space(if palette.quiet { 4.0 } else { 6.0 });
 }
 
 /// An inset, feathered highlight. egui tessellates the underlying fill and outline.
@@ -95,24 +115,29 @@ pub(crate) fn glass_surface(ui: &Ui, rect: Rect, radius: f32) -> egui::Shape {
     egui::Shape::mesh(mesh)
 }
 
-/// Clean tonal surface card (Material 3 rounded surfaceContainer / calm Apple Liquid Glass plate)
+/// Clean tonal surface card (Material 3 rounded surfaceContainer / calm Apple Liquid Glass plate / Quiet Graphite structural panel)
 pub fn surface_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     let palette = ui_palette(ui);
     let mut material = None;
+    let radius = if palette.overlay_tools {
+        super::overlay_tools::R_OT_CARD
+    } else {
+        R_CARD
+    };
     let card = egui::Frame::new()
         .fill(palette.card)
-        .stroke(if palette.glass {
+        .stroke(if palette.glass || palette.quiet || palette.overlay_tools {
             Stroke::new(1.0_f32, palette.border)
         } else {
             Stroke::new(1.0_f32, Color32::from_rgb(33, 39, 50))
         })
-        .corner_radius(CornerRadius::same(R_CARD))
+        .corner_radius(CornerRadius::same(radius))
         .shadow(if palette.glass {
             egui::epaint::Shadow { offset: [0, 3], blur: 10, spread: 0, color: Color32::from_black_alpha(38) }
         } else {
             egui::epaint::Shadow::NONE
         })
-        .inner_margin(Margin::symmetric(16, 12))
+        .inner_margin(Margin::symmetric(16, if palette.overlay_tools { 14 } else { 12 }))
         .show(ui, |ui| {
             if palette.glass { material = Some(ui.painter().add(egui::Shape::Noop)); }
             ui.set_min_width(ui.available_width());
@@ -120,9 +145,34 @@ pub fn surface_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
         });
     if let Some(slot) = material {
         if ui.is_rect_visible(card.response.rect) {
-            ui.painter().set(slot, glass_surface(ui, card.response.rect, f32::from(R_CARD)));
+            ui.painter().set(slot, glass_surface(ui, card.response.rect, f32::from(radius)));
         }
     }
+}
+
+/// Flat structured settings group for simple tabs in Quiet Graphite (subtle top/bottom hairline
+/// dividers with zero nested card chrome), delegating identically to `surface_card` in Google UI & Liquid Glass.
+pub fn settings_group(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    let palette = ui_palette(ui);
+    if !palette.quiet {
+        surface_card(ui, add_contents);
+        return;
+    }
+    let paint_line = |ui: &mut Ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().line_segment(
+            [Pos2::new(rect.left(), rect.center().y), Pos2::new(rect.right(), rect.center().y)],
+            Stroke::new(1.0_f32, palette.divider),
+        );
+    };
+    paint_line(ui);
+    egui::Frame::NONE
+        .inner_margin(Margin::symmetric(2, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            add_contents(ui);
+        });
+    paint_line(ui);
 }
 
 /// 1px hairline divider inside a card between setting rows
@@ -171,7 +221,11 @@ pub fn recommended_badge(ui: &mut Ui, text: &str) -> Response {
         return ui.allocate_exact_size(Vec2::ZERO, Sense::hover()).1;
     }
     let palette = ui_palette(ui);
-    let (dot_col, fg) = recommended_badge_colors(palette.glass);
+    let (dot_col, fg) = if palette.quiet {
+        (palette.muted, palette.muted)
+    } else {
+        recommended_badge_colors(palette.glass)
+    };
     let font = font_medium(11.4);
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, fg);
     let dot_r = 1.65_f32;

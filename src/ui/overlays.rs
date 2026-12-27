@@ -35,6 +35,328 @@ pub(in crate::ui) struct OverlayRenderCaches {
     pub(in crate::ui) hex_render_cache: Option<HexCacheEntry>,
     pub(in crate::ui) swf_party_render_cache: Option<SwfPartyCacheEntry>,
     pub(in crate::ui) tp_render_cache: Option<TpCacheEntry>,
+    pub(in crate::ui) ot_suite_cache: HashMap<OverlayId, (u64, Option<Arc<tiny_skia::Pixmap>>, i32, i32)>,
+}
+
+fn ot_suite_hash_common<H: std::hash::Hash>(
+    id: OverlayId,
+    pos: &crate::config::OverlayPos,
+    studio: bool,
+    edit: bool,
+    lang: UiLang,
+    game: Option<WindowRect>,
+    desktop: (i32, i32, i32, i32),
+    extra: H,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    id.hash(&mut h);
+    (pos.x, pos.y, pos.scale, pos.enabled).hash(&mut h);
+    studio.hash(&mut h);
+    edit.hash(&mut h);
+    lang.hash(&mut h);
+    game.map(|g| (g.x, g.y, g.width, g.height)).hash(&mut h);
+    desktop.hash(&mut h);
+    extra.hash(&mut h);
+    h.finish()
+}
+
+/// Builds OverlayUpdate entries for all 9 Wave 2 OverlayTools-exclusive overlays.
+/// Clean Theme Isolation: whenever `cfg.ui_theme != UiTheme::OverlayTools`, ALL 9 overlays are
+/// unconditionally forced hidden (`visible: false, pixmap: None`), even in HUD Editor / Move HUD!
+pub(in crate::ui) fn build_ot_suite_overlay_updates(
+    s: &SharedRuntime,
+    caches: &mut OverlayRenderCaches,
+    allow_vis: bool,
+    game: Option<WindowRect>,
+    now: Instant,
+    now_unix: i64,
+) -> Vec<OverlayUpdate> {
+    build_ot_suite_overlay_updates_with_desktop(
+        s,
+        caches,
+        allow_vis,
+        game,
+        virtual_screen_bounds(),
+        now,
+        now_unix,
+    )
+}
+
+pub(in crate::ui) fn build_ot_suite_overlay_updates_with_desktop(
+    s: &SharedRuntime,
+    caches: &mut OverlayRenderCaches,
+    allow_vis: bool,
+    game: Option<WindowRect>,
+    desktop: (i32, i32, i32, i32),
+    now: Instant,
+    now_unix: i64,
+) -> Vec<OverlayUpdate> {
+    const OT_IDS: [OverlayId; 9] = [
+        OverlayId::EventTimers,
+        OverlayId::SpinWheel,
+        OverlayId::WinLoss,
+        OverlayId::Scoreboard,
+        OverlayId::Scrims,
+        OverlayId::Tournament,
+        OverlayId::Broadcast,
+        OverlayId::EventCountdown,
+        OverlayId::Ladder,
+    ];
+    let excl = s.cfg.exclude_from_capture;
+    let edit = s.any_edit_mode();
+    let studio = s.layout_studio_mode;
+
+    if !s.cfg.ui_theme.is_overlay_tools() {
+        caches.ot_suite_cache.clear();
+        return OT_IDS
+            .into_iter()
+            .map(|id| OverlayUpdate {
+                id,
+                visible: false,
+                x: 0,
+                y: 0,
+                opacity: 255,
+                edit_mode: false,
+                exclude_from_capture: excl,
+                surfaces: Vec::new(),
+                pixmap: None,
+            })
+            .collect();
+    }
+
+    let active_game = s.hud_window(game);
+    let bounds = game_bounds(active_game);
+    let root = crate::resolve_project_root();
+    let mut out = Vec::with_capacity(OT_IDS.len());
+
+    let mut push_one = |id: OverlayId,
+                        pos: &crate::config::OverlayPos,
+                        title_ru: &str,
+                        title_en: &str,
+                        default_xy: (i32, i32),
+                        sig: u64,
+                        render_fn: &mut dyn FnMut() -> Option<tiny_skia::Pixmap>| {
+        let want = allow_vis && (pos.enabled || studio);
+        if !want {
+            caches.ot_suite_cache.remove(&id);
+            out.push(OverlayUpdate {
+                id,
+                visible: false,
+                x: 0,
+                y: 0,
+                opacity: 255,
+                edit_mode: edit,
+                exclude_from_capture: excl,
+                surfaces: Vec::new(),
+                pixmap: None,
+            });
+            return;
+        }
+        let cache_key = ot_suite_hash_common(id, pos, studio, edit, s.cfg.ui_lang, active_game, desktop, sig);
+        if caches.ot_suite_cache.get(&id).is_none_or(|(k, ..)| *k != cache_key) {
+            let rendered = render_fn().map(|pm| {
+                if studio {
+                    crate::overlay::decorate_layout_studio(
+                        pm,
+                        s.cfg.ui_lang.t(title_ru, title_en),
+                        pos.enabled,
+                        false,
+                        s.cfg.ui_lang,
+                    )
+                } else {
+                    pm
+                }
+            });
+            let (ox, oy) = rendered.as_ref().map_or((0, 0), |pm| {
+                crate::overlay_tools::resolve_ot_overlay_position(
+                    pos,
+                    (pm.width() as i32, pm.height() as i32),
+                    bounds,
+                    desktop,
+                    default_xy,
+                )
+            });
+            caches
+                .ot_suite_cache
+                .insert(id, (cache_key, rendered.map(Arc::new), ox, oy));
+        }
+        let (_, pm, ox, oy) = caches.ot_suite_cache.get(&id).unwrap();
+        out.push(OverlayUpdate {
+            id,
+            visible: pm.is_some(),
+            x: *ox,
+            y: *oy,
+            opacity: (pos.opacity.clamp(25, 100) * 255 / 100) as u8,
+            edit_mode: edit,
+            exclude_from_capture: excl,
+            surfaces: Vec::new(),
+            pixmap: pm.as_ref().map(Arc::clone),
+        });
+    };
+
+    // 1. Event Timers
+    {
+        let pos = &s.cfg.ot_suite.event_timers.pos;
+        let preview = edit || studio;
+        let sig = s.event_timers.render_signature(&s.cfg, now, preview);
+        let mut rfn = || crate::overlay_tools::render_event_timers_overlay(&s.cfg, &s.event_timers, now, preview);
+        push_one(OverlayId::EventTimers, pos, "Таймеры событий", "Event Timers", (28, 220), sig, &mut rfn);
+    }
+
+    // 2. Spin Wheel
+    {
+        let pos = &s.cfg.ot_suite.spin_wheel.pos;
+        let sig = s.spin_wheel.render_signature(&s.cfg, now);
+        let mut rfn = || Some(crate::overlay_tools::render_spin_wheel(&root, &s.cfg, &s.spin_wheel, now, edit || studio));
+        push_one(
+            OverlayId::SpinWheel,
+            pos,
+            "Колесо персонажей",
+            "Spin Wheel",
+            ((bounds.2 - 430) / 2, (bounds.3 - 496) / 2),
+            sig,
+            &mut rfn,
+        );
+    }
+
+    // 3. Win/Loss Counter
+    {
+        let wl = &s.cfg.ot_suite.win_loss;
+        let sig = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (wl.style, &wl.title, wl.wins, wl.losses, wl.show_winrate, s.cfg.accent_index, s.cfg.use_square_font).hash(&mut h);
+            h.finish()
+        };
+        let mut rfn = || Some(crate::overlay_tools::render_win_loss_overlay(&s.cfg));
+        push_one(OverlayId::WinLoss, &wl.pos, "Счётчик Win/Loss", "Win/Loss", (bounds.2 - 332, 170), sig, &mut rfn);
+    }
+
+    // 4. Scoreboard
+    {
+        let sb = &s.cfg.ot_suite.scoreboard;
+        let sig = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (sb.style, &sb.header, &sb.win_condition, &sb.player1, &sb.player2, sb.score1, sb.score2, s.cfg.use_square_font).hash(&mut h);
+            h.finish()
+        };
+        let mut rfn = || Some(crate::overlay_tools::render_scoreboard_overlay(&s.cfg));
+        let default_xy = if studio {
+            (bounds.2 - 486, bounds.3 - 118)
+        } else {
+            ((bounds.2 - 462) / 2, 18)
+        };
+        push_one(OverlayId::Scoreboard, &sb.pos, "Табло матча", "Scoreboard", default_xy, sig, &mut rfn);
+    }
+
+    // 5. Scrims
+    {
+        let sc = &s.cfg.ot_suite.scrims;
+        let sig = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (sc.theme, sc.side_survivor, &sc.character, &sc.opponent, sc.show_ruleset, &sc.ruleset, s.cfg.accent_index).hash(&mut h);
+            h.finish()
+        };
+        let mut rfn = || Some(crate::overlay_tools::render_scrims_overlay(&root, &s.cfg));
+        push_one(OverlayId::Scrims, &sc.pos, "Скримы", "Scrims", (bounds.2 - 392, 274), sig, &mut rfn);
+    }
+
+    // 6. Tournament
+    {
+        let tm = &s.cfg.ot_suite.tournament;
+        let sig = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (tm.theme, tm.best_of, tm.current_set, &tm.title, &tm.team_a, &tm.team_b).hash(&mut h);
+            (tm.team_a_color, tm.team_b_color, tm.score_a, tm.score_b, tm.killer_side_team_b, &tm.killer_character, s.cfg.use_square_font).hash(&mut h);
+            for r in &tm.rounds {
+                (&r.killer, &r.player, &r.map, &r.result).hash(&mut h);
+            }
+            h.finish()
+        };
+        let mut rfn = || Some(crate::overlay_tools::render_tournament_overlay(&root, &s.cfg));
+        let default_xy = if studio {
+            (bounds.2 - 572, 428)
+        } else {
+            ((bounds.2 - 548) / 2, 92)
+        };
+        push_one(OverlayId::Tournament, &tm.pos, "Турнир", "Tournament", default_xy, sig, &mut rfn);
+    }
+
+    // 7. Broadcast Match
+    {
+        let bm = &s.cfg.ot_suite.broadcast;
+        let sig = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (bm.theme, bm.best_of, bm.current_set, &bm.stage_label, &bm.prev_result, &bm.team_a, &bm.team_b).hash(&mut h);
+            (bm.team_a_color, bm.team_b_color, bm.team_a_emblem, bm.team_b_emblem, bm.score_a, bm.score_b).hash(&mut h);
+            (bm.first_hooks_a, bm.total_hooks_a, bm.gens_a, bm.first_hooks_b, bm.total_hooks_b, bm.gens_b, s.cfg.use_square_font).hash(&mut h);
+            h.finish()
+        };
+        let mut rfn = || Some(crate::overlay_tools::render_broadcast_overlay(&s.cfg));
+        let default_xy = if studio {
+            (bounds.2 - 644, 578)
+        } else {
+            ((bounds.2 - 624) / 2, 18)
+        };
+        push_one(OverlayId::Broadcast, &bm.pos, "Трансляция матча", "Broadcast Match", default_xy, sig, &mut rfn);
+    }
+
+    // 8. Event Countdown
+    {
+        let cd = &s.cfg.ot_suite.countdown;
+        let rem = cd.remaining_sec(now_unix);
+        let sig = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (cd.theme, &cd.tag, &cd.title, &cd.subtitle, &cd.live_message, cd.accent_rgb, rem, cd.total_span_sec, s.cfg.use_square_font).hash(&mut h);
+            h.finish()
+        };
+        let mut rfn = || Some(crate::overlay_tools::render_countdown_overlay(&s.cfg, now_unix));
+        push_one(OverlayId::EventCountdown, &cd.pos, "Обратный отсчёт", "Event Countdown", (28, bounds.3 - 168), sig, &mut rfn);
+    }
+
+    // 9. DBDLeague Ladder
+    {
+        let ld = &s.cfg.ot_suite.ladder;
+        let sig = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (ld.theme, &ld.player_name, ld.rank, ld.elo, ld.use_pts_label, ld.winrate_pct, ld.matches, ld.streak).hash(&mut h);
+            (&ld.recent_results, ld.show_opponent, &ld.opponent_name, ld.opponent_rank, s.cfg.use_square_font).hash(&mut h);
+            h.finish()
+        };
+        let mut rfn = || Some(crate::overlay_tools::render_ladder_overlay(&s.cfg));
+        push_one(OverlayId::Ladder, &ld.pos, "Ладдер (DBDLeague)", "DBDLeague Ladder", ((bounds.2 - 648) / 2, bounds.3 - 96), sig, &mut rfn);
+    }
+
+    out
+}
+
+pub(in crate::ui) fn push_ot_suite_only(
+    shared: &Arc<RwLock<SharedRuntime>>,
+    caches: &mut OverlayRenderCaches,
+    host: &OverlayHost,
+    dbd_fg: bool,
+    game: Option<WindowRect>,
+) {
+    let updates = {
+        let s = shared.read_or_recover();
+        let allow_vis = !s.cfg.only_when_dbd_active || dbd_fg || s.any_edit_mode();
+        build_ot_suite_overlay_updates(
+            &s,
+            caches,
+            allow_vis,
+            game,
+            Instant::now(),
+            crate::overlay_tools::now_unix_sec(),
+        )
+    };
+    host.push_batch(updates);
 }
 
 pub(in crate::ui) fn build_swf_party_overlay(
@@ -213,7 +535,28 @@ pub(in crate::ui) fn pablo_overlay_update(
 ) -> OverlayUpdate {
     let optical = s.optical_active();
     let studio = s.layout_studio_mode;
+    let preview = s.any_edit_mode();
     let pos = &s.cfg.chase_timer;
+    // Quiet Graphite idle behavior (`2 давай`): cleanly hide Pablo when completely idle
+    // (not in a chase & no recorded chase yet) unless user disabled dim/hide or is in HUD Editor / Move HUD.
+    let hide_idle = s.cfg.ui_theme.is_quiet()
+        && s.cfg.pablo_dim_idle
+        && !preview
+        && !s.chase_timer.running
+        && !s.chase_timer.has_recorded_data();
+    if hide_idle {
+        return OverlayUpdate {
+            id: OverlayId::ChaseTimer,
+            visible: false,
+            x: 0,
+            y: 0,
+            opacity: 255,
+            edit_mode: preview,
+            exclude_from_capture: s.cfg.exclude_from_capture,
+            surfaces: Vec::new(),
+            pixmap: None,
+        };
+    }
     let hud_game = s.hud_window(game);
     let desktop = virtual_screen_bounds();
     let breakdown = s.chase_timer.last_breakdown_label_lang(s.cfg.timer_show_ms, s.cfg.ui_lang);
@@ -223,6 +566,8 @@ pub(in crate::ui) fn pablo_overlay_update(
         lang: s.cfg.ui_lang,
         optical,
         edit_mode: s.cfg.edit_mode,
+        preview,
+        dim_idle: s.cfg.pablo_dim_idle,
         accent_index: s.cfg.accent_index,
         use_square_font: s.cfg.use_square_font,
         scale: pos.scale,
@@ -246,18 +591,19 @@ pub(in crate::ui) fn pablo_overlay_update(
     if caches.pablo_render_cache.as_ref().is_none_or(|(cached, ..)| *cached != render_key) {
         if caches.pablo_backdrop_cache.as_ref().is_none_or(|(cached, ..)| *cached != backdrop_key) {
             let (bg_pm, surfaces) = crate::glass_scene::collect_optical(optical, || {
-                crate::memes::render_chase_timer_backdrop(&s.cfg, &s.chase_timer)
+                crate::memes::render_chase_timer_backdrop_ex(&s.cfg, &s.chase_timer, preview)
             });
             caches.pablo_backdrop_cache = Some((backdrop_key, bg_pm, surfaces));
         }
         let (_, bg_pm, surfaces) = caches.pablo_backdrop_cache.as_ref().expect("pablo backdrop cached");
         let mut pm = bg_pm.clone();
-        crate::memes::draw_chase_timer_digits(
+        crate::memes::draw_chase_timer_digits_ex(
             &mut pm,
             &s.cfg,
             s.chase_timer.running,
             render_key.backdrop.breakdown.is_some(),
             &time_text,
+            preview,
         );
         if studio {
             pm = crate::overlay::decorate_layout_studio(
@@ -315,6 +661,11 @@ pub(in crate::ui) fn timer_overlay_update(
         edit_mode: s.cfg.edit_mode,
         enabled: s.cfg.timer.enabled,
         style: s.cfg.timer_style,
+        ot_timer_theme: s.cfg.ot_timer_theme,
+        timer_name_bg: s.cfg.timer_name_bg,
+        sub60_compact: s.cfg.timer_sub60_compact,
+        show_history: s.cfg.timer_show_history,
+        rounds_sig: s.timer.rounds_signature(),
         accent_index: s.cfg.accent_index,
         use_square_font: s.cfg.use_square_font,
         show_ms: s.cfg.timer_show_ms,
@@ -839,6 +1190,7 @@ pub(in crate::ui) fn build_map_overlay(
             scale: s.cfg.map.scale,
             rotation: s.cfg.map_rotation,
             title: s.cfg.map_show_title,
+            transparent_style: s.cfg.map_transparent_style,
             editing: edit,
         };
         const MAX_ANIM_CACHE_FRAMES: usize = 32;
@@ -938,7 +1290,7 @@ pub(in crate::ui) fn push_all_overlays(
         s.overlays_dirty = false;
         s.tp_dirty = false;
     }
-    let mut batch: Vec<OverlayUpdate> = Vec::with_capacity(10);
+    let mut batch: Vec<OverlayUpdate> = Vec::with_capacity(19);
     let (ds_rects_upd, ds_expired_mask, tp_rects_upd, hex_rect_upd, swf_rect_upd, bar_rects_upd, cross_bounds_upd) = {
         let s = shared.read_or_recover();
         let studio = s.layout_studio_mode;
@@ -1063,7 +1415,7 @@ pub(in crate::ui) fn push_all_overlays(
 
         if allow_vis && (s.cfg.chase_timer.enabled || studio) {
             let upd = pablo_overlay_update(&s, caches, game);
-            if !excl {
+            if upd.visible && !excl {
                 if let Some(pm) = upd.pixmap.as_ref() {
                     bar_rects.push((upd.x, upd.y, pm.width() as i32, pm.height() as i32));
                 }
@@ -1096,6 +1448,12 @@ pub(in crate::ui) fn push_all_overlays(
                 edit_mode: s.cfg.edit_mode,
                 enabled: s.cfg.streak.enabled,
                 streak_theme: s.cfg.streak_theme,
+                ot_streak_theme: s.cfg.ot_streak_theme,
+                streak_mode: s.cfg.streak_mode,
+                all_killers_count: s.cfg.all_killers_completed.len(),
+                all_killers_best: s.cfg.all_killers_best,
+                all_killers_runs: s.cfg.all_killers_runs,
+                streak_compact: s.cfg.streak_compact,
                 character: s.cfg.streak_character.clone(),
                 title: s.cfg.streak_title.clone(),
                 solo_heading: s.cfg.streak_solo_heading.clone(),
@@ -1156,7 +1514,9 @@ pub(in crate::ui) fn push_all_overlays(
 
         // 6. Crosshair (pixel-exact centering on active DBD viewport or current monitor, cached by params)
         let mut cross_bounds_upd = None;
-        if allow_vis && s.cfg.crosshair.enabled {
+        let cross_visible_now = s.cfg.crosshair.enabled
+            && (!s.cfg.cross_hold_mode || s.crosshair_hold_active);
+        if allow_vis && cross_visible_now {
             let menu_raw = crate::glass_scene::menu_hwnd().map_or(0, |h| h.0 as isize);
             let cross_bounds = crosshair_target_bounds(active_game, menu_raw);
             if cross_bounds != s.crosshair_bounds {
@@ -1223,7 +1583,18 @@ pub(in crate::ui) fn push_all_overlays(
         } else {
             batch.push(OverlayUpdate { id: OverlayId::BloodwebPreview, visible: false, x: 0, y: 0, opacity: 255, edit_mode: false, exclude_from_capture: true, surfaces: Vec::new(), pixmap: None });
         }
+
+        // 9. Wave 2 OverlayTools v2.0 exclusive overlays (strictly auto-hidden whenever ui_theme != OverlayTools)
+        batch.extend(build_ot_suite_overlay_updates(
+            &s,
+            caches,
+            allow_vis,
+            game,
+            Instant::now(),
+            crate::overlay_tools::now_unix_sec(),
+        ));
         let bar_rects_upd = (bar_rects != s.bar_overlay_rects).then_some(bar_rects);
+        host.set_obs_capture_mode(s.cfg.obs_capture_mode);
         host.set_snap_context(
             s.cfg.ui_lang,
             active_game.map(|g| (g.x, g.y, g.width, g.height)),

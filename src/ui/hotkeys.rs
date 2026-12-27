@@ -152,7 +152,7 @@ pub(in crate::ui) fn handle_hotkey(
                     cfg_mutated = true;
                 }
                 "s_win" => {
-                    s.cfg.streak_win();
+                    reload_portrait = s.cfg.streak_win_and_cycle();
                     cfg_mutated = true;
                 }
                 "s_loss" => {
@@ -163,9 +163,56 @@ pub(in crate::ui) fn handle_hotkey(
                     handled = s.cfg.undo_streak_win();
                     cfg_mutated = handled;
                 }
+                "s_screenshot" => {
+                    s.streak_screenshot_requested = true;
+                }
                 "c_toggle" => {
-                    s.cfg.crosshair.enabled = !s.cfg.crosshair.enabled;
-                    cfg_mutated = true;
+                    if !s.cfg.cross_hold_mode {
+                        s.cfg.crosshair.enabled = !s.cfg.crosshair.enabled;
+                        cfg_mutated = true;
+                    } else {
+                        handled = false;
+                    }
+                }
+                key if key.starts_with("ot_et_b:") && s.cfg.ui_theme.is_overlay_tools() => {
+                    let k = &key["ot_et_b:".len()..];
+                    if let Some(id) = crate::overlay_tools::BuiltinEventTimerId::from_key(k) {
+                        let dur = crate::overlay_tools::effective_builtin_duration(&s.cfg, id);
+                        let slot = s.cfg.ot_suite.event_timers.slot_mut(id);
+                        if !slot.enabled {
+                            slot.enabled = true;
+                            cfg_mutated = true;
+                        }
+                        if !s.cfg.ot_suite.event_timers.pos.enabled {
+                            s.cfg.ot_suite.event_timers.pos.enabled = true;
+                            cfg_mutated = true;
+                        }
+                        s.event_timers.start_builtin(id, dur, Instant::now());
+                    } else {
+                        handled = false;
+                    }
+                }
+                key if key.starts_with("ot_et_c:") && s.cfg.ui_theme.is_overlay_tools() => {
+                    let id_str = &key["ot_et_c:".len()..];
+                    if let Ok(cid) = id_str.parse::<u64>() {
+                        if let Some(c) = s.cfg.ot_suite.event_timers.custom.iter_mut().find(|c| c.id == cid) {
+                            if !c.enabled {
+                                c.enabled = true;
+                                cfg_mutated = true;
+                            }
+                            let duration_sec = c.duration_sec;
+                            let has_end = !c.end_text.trim().is_empty();
+                            if !s.cfg.ot_suite.event_timers.pos.enabled {
+                                s.cfg.ot_suite.event_timers.pos.enabled = true;
+                                cfg_mutated = true;
+                            }
+                            s.event_timers.start_custom(cid, duration_sec, has_end, Instant::now());
+                        } else {
+                            handled = false;
+                        }
+                    } else {
+                        handled = false;
+                    }
                 }
                 _ => {
                     handled = false;

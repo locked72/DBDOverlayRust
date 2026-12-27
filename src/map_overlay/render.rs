@@ -4,7 +4,10 @@ use std::time::{Duration, Instant};
 use tiny_skia::Pixmap;
 
 use crate::config::Config;
-use crate::overlay::{draw_text, fill_round_rect, fonts, stroke_round_rect, TextAlign};
+use crate::overlay::{
+    draw_text, draw_text_outlined, fill_round_rect, fill_soft_scrim_pill, fonts, measure_text,
+    stroke_round_rect, TextAlign,
+};
 
 fn map_decode_limits() -> image::Limits {
     let mut limits = image::Limits::default();
@@ -143,6 +146,108 @@ pub struct LoadedMapImage {
     pub picture: MapPicture,
 }
 
+/// Strips an opaque outer canvas/backdrop connected to the image edges so callout maps float
+/// cleanly in Transparent cutout mode without affecting interior tiles, walls, or text.
+pub(crate) fn apply_transparent_cutout(img: &mut RgbaImage) {
+    let w = img.width() as usize;
+    let h = img.height() as usize;
+    if w < 8 || h < 8 {
+        return;
+    }
+    let corners = [
+        img.get_pixel(1, 1).0,
+        img.get_pixel((w - 2) as u32, 1).0,
+        img.get_pixel(1, (h - 2) as u32).0,
+        img.get_pixel((w - 2) as u32, (h - 2) as u32).0,
+    ];
+    let opaque_corners: Vec<[u8; 4]> = corners.into_iter().filter(|c| c[3] > 200).collect();
+    if opaque_corners.len() < 3 {
+        // Already transparent around the perimeter.
+        return;
+    }
+    // Average the opaque corner RGBs (excluding an outlier if 3 corners match closely).
+    let (mut sr, mut sg, mut sb) = (0i32, 0i32, 0i32);
+    for c in &opaque_corners {
+        sr += i32::from(c[0]);
+        sg += i32::from(c[1]);
+        sb += i32::from(c[2]);
+    }
+    let n = opaque_corners.len() as i32;
+    let bg = [(sr / n) as i32, (sg / n) as i32, (sb / n) as i32];
+
+    let raw = img.as_raw();
+    let matches_bg = |idx: usize| -> bool {
+        let off = idx * 4;
+        if raw[off + 3] < 20 {
+            return true;
+        }
+        let dr = (i32::from(raw[off]) - bg[0]).abs();
+        let dg = (i32::from(raw[off + 1]) - bg[1]).abs();
+        let db = (i32::from(raw[off + 2]) - bg[2]).abs();
+        let max_d = dr.max(dg).max(db);
+        let sum_d = dr + dg + db;
+        max_d <= 36 && sum_d <= 82
+    };
+
+    let mut visited = vec![false; w * h];
+    let mut queue = std::collections::VecDeque::with_capacity(w * 2 + h * 2);
+    for x in 0..w {
+        for y in [0usize, h - 1] {
+            let idx = y * w + x;
+            if !visited[idx] && matches_bg(idx) {
+                visited[idx] = true;
+                queue.push_back((x, y));
+            }
+        }
+    }
+    for y in 1..h.saturating_sub(1) {
+        for x in [0usize, w - 1] {
+            let idx = y * w + x;
+            if !visited[idx] && matches_bg(idx) {
+                visited[idx] = true;
+                queue.push_back((x, y));
+            }
+        }
+    }
+
+    while let Some((x, y)) = queue.pop_front() {
+        let neighbors = [
+            (x.wrapping_sub(1), y, x > 0),
+            (x + 1, y, x + 1 < w),
+            (x, y.wrapping_sub(1), y > 0),
+            (x, y + 1, y + 1 < h),
+        ];
+        for (nx, ny, ok) in neighbors {
+            if !ok {
+                continue;
+            }
+            let nidx = ny * w + nx;
+            if !visited[nidx] && matches_bg(nidx) {
+                visited[nidx] = true;
+                queue.push_back((nx, ny));
+            }
+        }
+    }
+
+    // Only apply cutout if at least 4% of pixels formed a real outer backdrop (and never wipe >92% of the map!).
+    let cleared = visited.iter().filter(|&&v| v).count();
+    let total = w * h;
+    if cleared * 25 < total || cleared * 100 > total * 92 {
+        return;
+    }
+
+    let raw_mut = img.as_mut();
+    for (idx, &is_bg) in visited.iter().enumerate() {
+        if is_bg {
+            let off = idx * 4;
+            raw_mut[off] = 0;
+            raw_mut[off + 1] = 0;
+            raw_mut[off + 2] = 0;
+            raw_mut[off + 3] = 0;
+        }
+    }
+}
+
 /// Renders the Map Callout overlay with exact 90°/180°/270° rotation and corner-hugging alignment
 pub fn render_map_overlay(cfg: &Config, loaded: Option<&LoadedMapImage>, game: Option<crate::capture::WindowRect>, frame: usize) -> (Pixmap, i32, i32) {
     let (gx, gy, sw, sh) = crate::capture::game_bounds(game);
@@ -169,12 +274,15 @@ pub fn render_map_overlay(cfg: &Config, loaded: Option<&LoadedMapImage>, game: O
         // Resize BEFORE rotating so 90°/180°/270° transposes the compact output buffer instead of full source.
         let (pre_w, pre_h) = if swapped { (dh, dw) } else { (dw, dh) };
         let resized = image::imageops::resize(rgba, pre_w, pre_h, image::imageops::FilterType::Triangle);
-        let oriented = match cfg.map_rotation {
+        let mut oriented = match cfg.map_rotation {
             90 => image::imageops::rotate90(&resized),
             180 => image::imageops::rotate180(&resized),
             270 => image::imageops::rotate270(&resized),
             _ => resized,
         };
+        if cfg.map_transparent_style {
+            apply_transparent_cutout(&mut oriented);
+        }
         (Some(oriented), dw, dh)
     } else {
         let s = ((320.0 * scale).round() as u32).clamp(1, fit_w.min(image_h));
@@ -206,6 +314,9 @@ pub fn render_map_overlay(cfg: &Config, loaded: Option<&LoadedMapImage>, game: O
     } else {
         if cfg.ui_theme.is_glass() {
             crate::overlay::glass_plate(&mut pm, 1.0, 1.0, w as f32 - 2.0, rh as f32 - 2.0, 12.0);
+        } else if cfg.ui_theme.is_quiet() {
+            fill_round_rect(&mut pm, 1.0, 1.0, w as f32 - 2.0, rh as f32 - 2.0, 8.0, [18, 19, 22, 206]);
+            stroke_round_rect(&mut pm, 1.0, 1.0, w as f32 - 2.0, rh as f32 - 2.0, 8.0, 1.0, [230, 232, 236, 36]);
         } else {
             fill_round_rect(&mut pm, 1.0, 1.0, w as f32 - 2.0, rh as f32 - 2.0, 8.0, [14, 16, 22, 225]);
             stroke_round_rect(&mut pm, 1.0, 1.0, w as f32 - 2.0, rh as f32 - 2.0, 8.0, 1.2, [44, 50, 66, 255]);
@@ -233,12 +344,6 @@ pub fn render_map_overlay(cfg: &Config, loaded: Option<&LoadedMapImage>, game: O
     if title_h > 0 {
         let bar_y = rh as f32 + 2.0;
         let bar_h = (title_h as f32 - 3.0).max(18.0);
-        if cfg.ui_theme.is_glass() {
-            crate::overlay::glass_plate(&mut pm, 0.0, bar_y, w as f32, bar_h, 8.0);
-        } else {
-            fill_round_rect(&mut pm, 0.0, bar_y, w as f32, bar_h, 6.0, [14, 16, 22, 238]);
-            stroke_round_rect(&mut pm, 0.5, bar_y, w as f32 - 1.0, bar_h, 6.0, 1.0, [44, 50, 66, 255]);
-        }
         let title = if let Some(img) = loaded {
             if cfg.map_rotation != 0 {
                 format!("{}  •  {}  •  {}°", img.title, img.creator, cfg.map_rotation)
@@ -248,18 +353,60 @@ pub fn render_map_overlay(cfg: &Config, loaded: Option<&LoadedMapImage>, game: O
         } else {
             cfg.ui_lang.t("ОВЕРЛЕЙ КАРТЫ", "MAP OVERLAY").into()
         };
-        draw_text(
-            &mut pm,
-            &fb.ui_bold,
-            &title,
-            6.0,
-            bar_y + 4.0 * scale,
-            w as f32 - 12.0,
-            12.5 * scale,
-            [236, 240, 248, 255],
-            TextAlign::Center,
-            false,
-        );
+        if cfg.map_transparent_style {
+            // Transparent cutout style: crisp floating white outlined title without solid bar chrome
+            let font_px = (12.5 * scale).max(10.0);
+            draw_text_outlined(
+                &mut pm,
+                &fb.ui_bold,
+                &title.to_uppercase(),
+                6.0,
+                bar_y + 3.0 * scale,
+                w as f32 - 12.0,
+                font_px,
+                [252, 252, 255, 255],
+                [8, 8, 12, 240],
+                TextAlign::Center,
+            );
+        } else if cfg.ui_theme.is_quiet() {
+            // Subtle frameless title directly below the map with local soft scrim (no detached bordered box)
+            let font_px = (12.0 * scale).max(9.5);
+            let tw = measure_text(&fb.ui_bold, &title, font_px).min(w as f32 - 12.0);
+            let scrim_w = (tw + 28.0 * scale).clamp(96.0 * scale, w as f32);
+            let scrim_x = (w as f32 - scrim_w) * 0.5;
+            fill_soft_scrim_pill(&mut pm, scrim_x, bar_y, scrim_w, bar_h, (9.0 * scale).max(4.0), 146);
+            draw_text_outlined(
+                &mut pm,
+                &fb.ui_bold,
+                &title,
+                6.0,
+                bar_y + 3.5 * scale,
+                w as f32 - 12.0,
+                font_px,
+                [237, 239, 242, 255],
+                [8, 8, 10, 236],
+                TextAlign::Center,
+            );
+        } else {
+            if cfg.ui_theme.is_glass() {
+                crate::overlay::glass_plate(&mut pm, 0.0, bar_y, w as f32, bar_h, 8.0);
+            } else {
+                fill_round_rect(&mut pm, 0.0, bar_y, w as f32, bar_h, 6.0, [14, 16, 22, 238]);
+                stroke_round_rect(&mut pm, 0.5, bar_y, w as f32 - 1.0, bar_h, 6.0, 1.0, [44, 50, 66, 255]);
+            }
+            draw_text(
+                &mut pm,
+                &fb.ui_bold,
+                &title,
+                6.0,
+                bar_y + 4.0 * scale,
+                w as f32 - 12.0,
+                12.5 * scale,
+                [236, 240, 248, 255],
+                TextAlign::Center,
+                false,
+            );
+        }
     }
 
     if cfg.edit_mode {
