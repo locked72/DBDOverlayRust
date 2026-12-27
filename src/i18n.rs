@@ -339,7 +339,20 @@ pub fn localize_status(msg: &str, lang: UiLang) -> String {
         "Переменная LOCALAPPDATA не определена" => {
             return "LOCALAPPDATA environment variable is not set".into();
         }
+        "Файл GameUserSettings.ini не найден (запустите DBD хотя бы один раз)" => {
+            return "GameUserSettings.ini not found (launch Dead by Daylight at least once)".into();
+        }
+        "В GameUserSettings.ini не найдены параметры Dead by Daylight" => {
+            return "No Dead by Daylight settings found inside GameUserSettings.ini".into();
+        }
+        "Перезапуск от администратора" => {
+            return "Relaunching as Administrator".into();
+        }
         _ => {}
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("Не удалось прочитать GameUserSettings.ini: ") {
+        return format!("Could not read GameUserSettings.ini: {rest}");
     }
 
     // Common dynamic prefixes produced by background workers (longest phrases first).

@@ -581,3 +581,143 @@ fn quiet_graphite_theme_and_new_fields_persist_with_legacy_compatibility() {
     prof_cfg.switch_mode_profile(ModeProfileId::PublicKiller);
     assert!(prof_cfg.streak_compact);
 }
+
+#[test]
+fn dbd_ini_parses_standard_ue5_scales_resolution_and_fullscreen() {
+    let raw = "\u{FEFF}[/Script/DeadByDaylight.DBDGameUserSettings]\r\n\
+        HUDScaleFactor=90\r\n\
+        MenuScaleFactor=105.000000\r\n\
+        ResolutionSizeX=1920\r\n\
+        ResolutionSizeY=1080\r\n\
+        FullscreenMode=0\r\n";
+    let parsed = super::parse_dbd_ini(
+        raw,
+        std::path::PathBuf::from(r"C:\Test\WindowsClient\GameUserSettings.ini"),
+        "WindowsClient".into(),
+    )
+    .expect("valid DBD GameUserSettings.ini should parse");
+    assert_eq!(parsed.hud_scale_pct, Some(90));
+    assert_eq!(parsed.ui_scale_pct, Some(105));
+    assert_eq!(parsed.effective_hud_scale(), 90);
+    assert_eq!(parsed.effective_ui_scale(), 105);
+    assert_eq!(parsed.resolution, Some((1920, 1080)));
+    assert_eq!(parsed.fullscreen_mode, Some(0));
+    let summary_ru = parsed.summary(UiLang::Ru);
+    assert!(summary_ru.contains("HUD 90%"));
+    assert!(summary_ru.contains("UI 105%"));
+    assert!(summary_ru.contains("1920×1080"));
+    assert!(summary_ru.contains("WindowsClient"));
+}
+
+#[test]
+fn dbd_ini_handles_fraction_scales_clamping_fallback_res_and_omitted_defaults() {
+    // Normalized fractions (0.85 -> 85%) + out-of-range clamping + LastUserConfirmedResolution fallback
+    let raw = "[/Script/DeadByDaylight.DBDGameUserSettings]\n\
+        hudscalefactor=0.85\n\
+        menuscalefactor=140\n\
+        ResolutionSizeX=0\n\
+        ResolutionSizeY=0\n\
+        LastUserConfirmedResolutionSizeX=1440\n\
+        LastUserConfirmedResolutionSizeY=1080\n";
+    let parsed = super::parse_dbd_ini(raw, std::path::PathBuf::from("ini"), "EGS".into()).unwrap();
+    assert_eq!(parsed.hud_scale_pct, Some(85));
+    assert_eq!(parsed.ui_scale_pct, Some(105)); // clamped to 70..=105
+    assert_eq!(parsed.resolution, Some((1440, 1080)));
+
+    // Section-recognized DBD INI with omitted HUD/UI scale defaults safely to 100%
+    let minimal = "[/Script/DeadByDaylight.DBDGameUserSettings]\nFullscreenMode=0\n";
+    let def_parsed = super::parse_dbd_ini(minimal, std::path::PathBuf::from("ini"), "WinGDK".into()).unwrap();
+    assert_eq!(def_parsed.hud_scale_pct, None);
+    assert_eq!(def_parsed.ui_scale_pct, None);
+    assert_eq!(def_parsed.effective_hud_scale(), 100);
+    assert_eq!(def_parsed.effective_ui_scale(), 100);
+
+    // DBDGameUserSettings section wins over generic Engine section even if Engine appears later
+    let multi_sec = "[/Script/DeadByDaylight.DBDGameUserSettings]\nHUDScaleFactor=82\n\
+        [/Script/Engine.GameUserSettings]\nHUDScaleFactor=99\n";
+    let sec_parsed = super::parse_dbd_ini(multi_sec, std::path::PathBuf::from("ini"), "WindowsClient".into()).unwrap();
+    assert_eq!(sec_parsed.hud_scale_pct, Some(82));
+
+    // Unrelated non-DBD INI returns None
+    let junk = "[OtherApp]\nFoo=Bar\n";
+    assert!(super::parse_dbd_ini(junk, std::path::PathBuf::from("junk.ini"), "WindowsClient".into()).is_none());
+}
+
+#[test]
+fn dbd_ini_finds_newest_across_client_variants_and_applies_without_clobbering_viewport_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_root = dir.path().join("DeadByDaylight").join("Saved").join("Config");
+    let legacy = cfg_root.join("WindowsNoEditor");
+    let egs = cfg_root.join("EGS");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::create_dir_all(&egs).unwrap();
+
+    let legacy_ini = legacy.join("GameUserSettings.ini");
+    std::fs::write(
+        &legacy_ini,
+        "[/Script/DeadByDaylight.DBDGameUserSettings]\nHUDScaleFactor=75\nMenuScaleFactor=80\n",
+    )
+    .unwrap();
+    // Ensure EGS INI has a strictly newer mtime than legacy WindowsNoEditor
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let egs_ini = egs.join("GameUserSettings.ini");
+    std::fs::write(
+        &egs_ini,
+        "[/Script/DeadByDaylight.DBDGameUserSettings]\nHUDScaleFactor=88\nMenuScaleFactor=96\nResolutionSizeX=1440\nResolutionSizeY=1080\nFullscreenMode=0\n",
+    )
+    .unwrap();
+
+    let found_dir = super::find_dbd_config_dir_in(dir.path()).unwrap();
+    assert_eq!(found_dir, egs);
+    let parsed = super::read_dbd_ini_in(dir.path()).unwrap();
+    assert_eq!(parsed.variant, "EGS");
+    assert_eq!(parsed.effective_hud_scale(), 88);
+    assert_eq!(parsed.effective_ui_scale(), 96);
+
+    let mut cfg = Config {
+        game_viewport_mode: GameViewportMode::Auto,
+        ..Config::default()
+    };
+    assert!(parsed.apply_to_config(&mut cfg));
+    assert_eq!(cfg.hud_scale_pct, 88);
+    assert_eq!(cfg.ui_scale_pct, 96);
+    assert_eq!(cfg.game_render_width, 1440);
+    assert_eq!(cfg.game_render_height, 1080);
+    assert_eq!(cfg.game_viewport_mode, GameViewportMode::Auto);
+    // Idempotent second apply returns false
+    assert!(!parsed.apply_to_config(&mut cfg));
+}
+
+#[test]
+fn dbd_ini_first_run_auto_calibration_applies_only_when_no_saved_config_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("settings.json");
+    let local_app = dir.path().join("localappdata");
+    let win_client = local_app
+        .join("DeadByDaylight")
+        .join("Saved")
+        .join("Config")
+        .join("WindowsClient");
+    std::fs::create_dir_all(&win_client).unwrap();
+    std::fs::write(
+        win_client.join("GameUserSettings.ini"),
+        "[/Script/DeadByDaylight.DBDGameUserSettings]\nHUDScaleFactor=83\nMenuScaleFactor=92\n",
+    )
+    .unwrap();
+
+    // Fresh install (no settings.json, no settings.json.bak) auto-calibrates from DBD INI
+    let fresh = Config::load_from_with_dbd_local(&cfg_path, Some(&local_app));
+    assert_eq!(fresh.hud_scale_pct, 83);
+    assert_eq!(fresh.ui_scale_pct, 92);
+
+    // Existing saved settings.json must NEVER be silently overwritten by DBD INI
+    let custom = Config {
+        hud_scale_pct: 77,
+        ui_scale_pct: 100,
+        ..Config::default()
+    };
+    custom.save_to(&cfg_path).unwrap();
+    let loaded = Config::load_from_with_dbd_local(&cfg_path, Some(&local_app));
+    assert_eq!(loaded.hud_scale_pct, 77);
+    assert_eq!(loaded.ui_scale_pct, 100);
+}

@@ -1147,8 +1147,8 @@ impl DbdSuiteApp {
                                         palette,
                                         lang.t("Права администратора", "Administrator Rights"),
                                         lang.t(
-                                            "Для кликов в DBD запускайте оверлей через run-admin.bat.",
-                                            "Launch via run-admin.bat so Auto Bloodweb clicks register in DBD.",
+                                            "Обычный запуск работает сам. Если DBD запущена от администратора — нажми «Запустить от администратора» прямо во вкладке Auto Bloodweb.",
+                                            "Standard launch works automatically. If DBD runs as Admin, click 'Relaunch as Admin' right inside Auto Bloodweb.",
                                         ),
                                         None,
                                     );
@@ -1157,20 +1157,20 @@ impl DbdSuiteApp {
                                     tutorial_bullet(
                                         ui,
                                         palette,
-                                        lang.t("Режим окна DBD", "DBD Window Mode"),
+                                        lang.t("Режим окна DBD", "DBD Display Mode"),
                                         lang.t(
-                                            "Рекомендуется Borderless / Windowed Fullscreen — стабильный захват DXGI и ReShade.",
-                                            "Borderless / Windowed Fullscreen is recommended for stable DXGI capture & ReShade.",
+                                            "Поддерживается Fullscreen (Exclusive с оптимизацией Windows) и Borderless — стабильный захват DXGI и ReShade.",
+                                            "Supports Fullscreen (Exclusive with Windows Fullscreen Optimizations) and Borderless with DXGI capture & ReShade.",
                                         ),
                                         None,
                                     );
                                     tutorial_bullet(
                                         ui,
                                         palette,
-                                        lang.t("Масштаб HUD и UI", "HUD & UI Scale"),
+                                        lang.t("Автокалибровка HUD и UI", "HUD & UI Auto-Calibration"),
                                         lang.t(
-                                            "Выставьте в «Настройки и бинды» те же проценты, что и в настройках DBD (70–100%).",
-                                            "Match your in-game DBD HUD/UI percentages (70–100%) in Settings & Binds.",
+                                            "При первом запуске масштаб подтягивается из GameUserSettings.ini автоматически. Обновить его в любой момент можно кнопкой «Синхронизировать» в «Настройках».",
+                                            "Scales auto-sync from GameUserSettings.ini on first launch. Click 'Sync from DBD' in Settings anytime to refresh.",
                                         ),
                                         None,
                                     );

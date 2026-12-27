@@ -78,6 +78,100 @@ pub(in crate::ui) fn catalog_thumbnail(image: &image::DynamicImage, rarity: &str
     thumb
 }
 
+/// Renders a compact UAC hint or escalated UIPI warning inside the Auto Bloodweb card
+/// when the app is not elevated. Returns `true` when the user clicks "Relaunch as Admin".
+pub(in crate::ui) fn draw_bloodweb_elevation_strip(
+    ui: &mut egui::Ui,
+    palette: UiPalette,
+    lang: UiLang,
+    elevated: bool,
+    elevation_blocked: bool,
+    note: Option<&(bool, String)>,
+) -> bool {
+    if elevated {
+        return false;
+    }
+    let mut clicked_relaunch = false;
+    ui.add_space(6.0);
+    if elevation_blocked {
+        egui::Frame::new()
+            .fill(palette.danger_bg)
+            .stroke(Stroke::new(1.0_f32, palette.status_warn))
+            .corner_radius(CornerRadius::same(R_CONTROL))
+            .inner_margin(egui::Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(text_semibold(
+                            lang.t(
+                                "Клики заблокированы Windows — DBD запущена от администратора",
+                                "Clicks blocked by Windows — DBD is running as Administrator",
+                            ),
+                            12.0,
+                            palette.text,
+                        ));
+                        ui.label(
+                            RichText::new(lang.t(
+                                "Перезапустите оверлей с правами администратора — run-admin.bat не нужен.",
+                                "Relaunch the overlay with Administrator rights — no run-admin.bat needed.",
+                            ))
+                            .size(11.2)
+                            .color(palette.secondary),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if primary_button(
+                            ui,
+                            lang.t("Перезапустить от администратора", "Relaunch as Admin"),
+                            Vec2::new(0.0, 28.0),
+                        )
+                        .clicked()
+                        {
+                            clicked_relaunch = true;
+                        }
+                    });
+                });
+            });
+    } else {
+        row_divider(ui);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+            ui.label(
+                RichText::new(lang.t(
+                    "Обычный режим работает без прав, если DBD не запущена от администратора. Клики не проходят?",
+                    "Standard mode works unless DBD runs as Admin. Clicks not registering?",
+                ))
+                .size(11.3)
+                .color(palette.muted),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if secondary_button(
+                    ui,
+                    lang.t("Запустить от администратора", "Relaunch as Admin"),
+                    Vec2::new(0.0, 24.0),
+                )
+                .on_hover_text(lang.t(
+                    "Перезапустить DBDOverlaySuite с правами администратора (UAC)",
+                    "Relaunch DBDOverlaySuite with Administrator rights (UAC)",
+                ))
+                .clicked()
+                {
+                    clicked_relaunch = true;
+                }
+            });
+        });
+    }
+    if let Some((is_err, msg)) = note {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(msg)
+                .size(11.2)
+                .color(if *is_err { palette.danger_text } else { palette.muted }),
+        );
+    }
+    clicked_relaunch
+}
+
 impl DbdSuiteApp {
     pub(in crate::ui) fn ui_bloodweb(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let palette = ui_palette(ui);
@@ -155,6 +249,49 @@ impl DbdSuiteApp {
                     ui.label(RichText::new(stats_line).size(11.5).color(palette.muted));
                 });
             });
+
+            let elevated = super::is_current_process_elevated();
+            let elevation_blocked = super::is_bloodweb_elevation_error(&bw_status.status_text);
+            let uac_note_id = egui::Id::new("bw_admin_relaunch_note");
+            let uac_note: Option<(bool, String)> = ui.ctx().data(|d| d.get_temp(uac_note_id));
+            if draw_bloodweb_elevation_strip(
+                ui,
+                palette,
+                lang,
+                elevated,
+                elevation_blocked,
+                uac_note.as_ref(),
+            ) {
+                self.bw_ctrl
+                    .lock_or_recover()
+                    .stop("Перезапуск от администратора");
+                self.shared.write_or_recover().save_config();
+                match super::relaunch_as_admin() {
+                    Ok(()) => {
+                        ui.ctx().data_mut(|d| d.remove::<(bool, String)>(uac_note_id));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(super::RelaunchAdminError::Cancelled) => {
+                        let msg = lang
+                            .t(
+                                "Перезапуск от администратора отменён пользователем.",
+                                "Administrator relaunch was cancelled.",
+                            )
+                            .to_owned();
+                        ui.ctx()
+                            .data_mut(|d| d.insert_temp(uac_note_id, (false, msg)));
+                    }
+                    Err(super::RelaunchAdminError::Failed(err)) => {
+                        let msg = if lang.is_en() {
+                            format!("Could not launch as Administrator ({err}). You can also use run-admin.bat.")
+                        } else {
+                            format!("Не удалось запустить от администратора ({err}). Можно использовать run-admin.bat.")
+                        };
+                        ui.ctx()
+                            .data_mut(|d| d.insert_temp(uac_note_id, (true, msg)));
+                    }
+                }
+            }
         });
 
         ui.add_space(8.0);

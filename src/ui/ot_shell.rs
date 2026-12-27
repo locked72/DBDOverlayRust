@@ -1023,8 +1023,8 @@ impl DbdSuiteApp {
                             ui.add_space(3.0);
                             ui.label(
                                 RichText::new(lang.t(
-                                    "В настройках графики DBD выберите «Полноэкранный в окне» (Borderless / Windowed Fullscreen). В Exclusive Fullscreen Windows скрывает любые внешние оверлеи.",
-                                    "Set Dead by Daylight to Windowed Fullscreen (Borderless). Exclusive Fullscreen prevents external overlays from displaying over the game.",
+                                    "Оверлей работает поверх Fullscreen Exclusive (с включённой в Windows оптимизацией во весь экран) и Borderless. Если поверх Fullscreen он не виден — проверьте, что в свойствах DeadByDaylight-Win64-Shipping.exe НЕ стоит галочка «Отключить оптимизацию во весь экран», либо временно переключите игру на Borderless.",
+                                    "Overlays work over Fullscreen Exclusive (with Windows Fullscreen Optimizations enabled) and Borderless. If hidden over Fullscreen, make sure 'Disable fullscreen optimizations' is unchecked on DeadByDaylight-Win64-Shipping.exe, or switch temporarily to Windowed Fullscreen.",
                                 ))
                                 .size(11.5)
                                 .color(palette.secondary),

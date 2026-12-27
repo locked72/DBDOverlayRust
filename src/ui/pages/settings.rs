@@ -522,10 +522,63 @@ impl DbdSuiteApp {
                 }
                 row_divider(ui);
                 glass_section(ui, "dbd_scale");
+                let dbd_sync_note_id = egui::Id::new("dbd_ini_sync_note");
+                let mut dbd_sync_note: Option<(bool, String)> =
+                    ui.ctx().data(|d| d.get_temp(dbd_sync_note_id));
+                setting_row(
+                    ui,
+                    lang.t("Автокалибровка из DBD", "Auto-Calibrate from DBD"),
+                    Some(lang.t(
+                        "Считывает масштаб HUD, UI и разрешение из GameUserSettings.ini (только чтение, Steam / EGS / Game Pass)",
+                        "Reads HUD/UI scale and resolution from GameUserSettings.ini (read-only, Steam / EGS / Game Pass)",
+                    )),
+                    None,
+                    |ui| {
+                        if secondary_button(
+                            ui,
+                            lang.t("Синхронизировать", "Sync from DBD"),
+                            Vec2::new(0.0, 26.0),
+                        )
+                        .clicked()
+                        {
+                            match crate::config::read_local_dbd_ini() {
+                                Ok(dbd) => {
+                                    if dbd.apply_to_config(&mut s.cfg) {
+                                        s.overlays_dirty = true;
+                                        changed = true;
+                                    }
+                                    let msg = if lang.is_en() {
+                                        format!("Synced: {}", dbd.summary(lang))
+                                    } else {
+                                        format!("Синхронизировано: {}", dbd.summary(lang))
+                                    };
+                                    dbd_sync_note = Some((false, msg));
+                                }
+                                Err(err) => {
+                                    dbd_sync_note = Some((true, err));
+                                }
+                            }
+                            if let Some(ref note) = dbd_sync_note {
+                                ui.ctx().data_mut(|d| {
+                                    d.insert_temp(dbd_sync_note_id, note.clone());
+                                });
+                            }
+                        }
+                    },
+                );
+                if let Some((is_err, ref note)) = dbd_sync_note {
+                    let disp = crate::i18n::localize_status(note, lang);
+                    ui.label(
+                        RichText::new(disp)
+                            .size(11.2)
+                            .color(if is_err { palette.danger_text } else { palette.status_ok }),
+                    );
+                }
+                row_divider(ui);
                 setting_row(
                     ui,
                     lang.t("Масштаб HUD в DBD", "DBD HUD Scale"),
-                    Some(lang.t("Как в настройках DBD (70–100%, есть авто-калибровка)", "Match in-game DBD scale (70–100%, auto-calibration on)")),
+                    Some(lang.t("Как в настройках DBD (70–100%, синхронизируется из конфига игры)", "Match in-game DBD scale (70–100%, synced from game config)")),
                     None,
                     |ui| {
                         changed |= clean_slider(ui, &mut s.cfg.hud_scale_pct, 70..=100, "%", 160.0);
@@ -596,8 +649,8 @@ impl DbdSuiteApp {
                     ui,
                     lang.t("Папка конфигурации DBD", "DBD Config Folder"),
                     Some(lang.t(
-                        "Быстрый доступ к GameUserSettings.ini (%LOCALAPPDATA%\\DeadByDaylight\\Saved\\Config\\WindowsClient)",
-                        "Quick access to GameUserSettings.ini (%LOCALAPPDATA%\\DeadByDaylight\\Saved\\Config\\WindowsClient)",
+                        "Быстрый доступ к GameUserSettings.ini (%LOCALAPPDATA%\\DeadByDaylight\\Saved\\Config\\WindowsClient · EGS · WinGDK)",
+                        "Quick access to GameUserSettings.ini (%LOCALAPPDATA%\\DeadByDaylight\\Saved\\Config\\WindowsClient · EGS · WinGDK)",
                     )),
                     None,
                     |ui| {
@@ -634,11 +687,11 @@ impl DbdSuiteApp {
                 ui.label(
                     RichText::new(lang.t(
                         "Полноэкранный режим и ReShade: используется DXGI Desktop Duplication (с поддержкой 10-bit/HDR и ReShade-фильтров) \
-                         и нативные окна HWND_TOPMOST. С ReShade рекомендуется Borderless / Windowed Fullscreen. \
-                         Для кликов AutoBloodWeb запускайте через run-admin.bat.",
+                         и нативные окна HWND_TOPMOST — работает поверх Fullscreen (Exclusive, с оптимизацией Windows) и Borderless. \
+                         Если DBD запущена от администратора, кнопка перезапуска с правами доступна прямо во вкладке Auto Bloodweb.",
                         "Fullscreen & ReShade: uses DXGI Desktop Duplication (with 10-bit/HDR and ReShade filter resilience) \
-                         and native HWND_TOPMOST windows. Borderless / Windowed Fullscreen is recommended when using ReShade. \
-                         Launch via run-admin.bat for AutoBloodWeb clicks.",
+                         and native HWND_TOPMOST windows — works over Fullscreen (Exclusive with Windows Fullscreen Optimizations) and Borderless. \
+                         If DBD runs elevated, a one-click Relaunch as Admin button is built into the Auto Bloodweb tab.",
                     ))
                     .size(11.5)
                     .color(palette.muted),

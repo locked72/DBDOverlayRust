@@ -25,11 +25,11 @@
 
 ## Showcase
 
-### New Designs (Beta) — v5.1.0
+### New Designs (Beta) — v5.1.1
 
 | Quiet Graphite (Beta) · Search & Reset | OverlayTools Control Panel (Beta) |
 | :---: | :---: |
-| ![DBD Overlay Suite v5.1.0 Quiet Graphite Beta theme, Feature Search Ctrl+K, and Quick Reset](docs/media/quiet-graphite-beta-en.jpg) | ![DBD Overlay Suite v5.1.0 OverlayTools Beta Obsidian control panel and Event Timers](docs/media/overlaytools-beta-en.jpg) |
+| ![DBD Overlay Suite v5.1.1 Quiet Graphite Beta theme, Feature Search Ctrl+K, and Quick Reset](docs/media/quiet-graphite-beta-en.jpg) | ![DBD Overlay Suite v5.1.1 OverlayTools Beta Obsidian control panel and Event Timers](docs/media/overlaytools-beta-en.jpg) |
 
 *Both **Quiet Graphite** and **OverlayTools** are optional new designs currently in **Beta** — switch anytime in **Settings & Keybinds → UI Theme** (**Google UI** remains the default).*
 
@@ -63,8 +63,8 @@
 | **1v1 Timer** | Tracks two players' rounds & scores with auto-arming in matches, start on `Ctrl` / `LMB`, auto-stop on survivor down/carry/hook, and lobby protection (including 21:9/32:9 ultrawide). |
 | **Decisive Strike (60s)** | Post-unhook countdown in radial **Perk Diamond** or **Capsules** style. Automatically stops when DS triggers, survivor is dropped/saved, and locks out the second hook once spent. |
 | **Winstreak & Crosshair** | 4 streak card styles (**Flat Dark**, **Neon Border**, **Classic**, **Solo Q**) with separate persistent Killer & Survivor profiles, bundled Classic & Competitive (39 portraits) packs, PB/WR & W/L%, plus a pixel-exact centered crosshair (6 shapes, outline, center dot, custom RGBA color). |
-| **Auto Bloodweb** | Visual scanner for 1,073 Killer & Survivor items/addons/offerings, drag-and-drop priority queue, weighted Dijkstra routing, center auto-buy, level-50 Auto-Prestige, level limit, scanner overlay, and `F9` / mouse-move emergency stop. |
-| **Profiles, Search, HUD Editor & Smart Guides** | Instant presets (**Public Surv / Public Killer / 1v1**), topbar **Feature Search (`Ctrl+K`)** & **Quick Reset Positions (`↺`)**, **HUD Editor** & **Move HUD** (`Ctrl+Shift+E`) with magnetic alignment guides (`Alt` disables snap), 6-step first-run tutorial, adaptive **Interface Scale** (`Auto / 90%–150%` for 2K/4K without altering Windows DPI), toggleable **Show Recommendations** labels, 3-way OBS capture compatibility (`WDA_EXCLUDEFROMCAPTURE` / window capture), and full **RU / EN** UI. |
+| **Auto Bloodweb** | Visual scanner for 1,073 Killer & Survivor items/addons/offerings, drag-and-drop priority queue, weighted Dijkstra routing, center auto-buy, level-50 Auto-Prestige, level limit, scanner overlay, built-in UAC hint with 1-click **Relaunch as Admin** when DBD runs elevated, and `F9` / mouse-move emergency stop. |
+| **Profiles, Search, Auto-Calibration & Smart Guides** | Instant presets (**Public Surv / Public Killer / 1v1**), read-only **Auto-Calibration from DBD `GameUserSettings.ini`** (Steam / EGS / Game Pass, automatic on first launch + 1-click **Sync from DBD**), topbar **Feature Search (`Ctrl+K`)** & **Quick Reset Positions (`↺`)**, **HUD Editor** & **Move HUD** (`Ctrl+Shift+E`) with magnetic alignment guides (`Alt` disables snap), 6-step first-run tutorial, adaptive **Interface Scale** (`Auto / 90%–150%` for 2K/4K without altering Windows DPI), toggleable **Show Recommendations** labels, 3-way OBS capture compatibility (`WDA_EXCLUDEFROMCAPTURE` / window capture), and full **RU / EN** UI. |
 | **Performance, Viewport, Rollback & Shortcut** | **0 Hz** settings UI when idle or behind DBD (`~0%` CPU when DBD is closed), unified single-HWND DirectComposition compositor, DXGI Desktop Duplication + GDI fallback, **Game Resolution & Viewport** (`Auto / 16:9 Bars / Native Full / Stretched / Custom`) for 4:3/5:4/16:10/HDR/ReShade, auto-updating Desktop shortcut, and SHA-256 auto-updater with 2-step **Roll Back** to the previous compatible release (`>= v4.6.0`). |
 
 > Pablo and the 1v1 timer share the top chase timer slot; enabling one automatically pauses/disables the other.
@@ -77,10 +77,10 @@
 
 1. Download [**DBDOverlaySuite-Portable.zip**](https://github.com/locked72/DBDOverlayRust/releases/latest/download/DBDOverlaySuite-Portable.zip) from the [latest release](https://github.com/locked72/DBDOverlayRust/releases/latest).
 2. Right-click the ZIP → **Extract All…** into a writable folder (keep the `assets` folder right next to `DBDOverlaySuite.exe`).
-3. Run **`DBDOverlaySuite.exe`** (or **`run-admin.bat`** if Dead by Daylight runs elevated and you need Auto Bloodweb mouse clicks).
+3. Run **`DBDOverlaySuite.exe`**. *(On first launch, DBD HUD/UI scales auto-calibrate read-only from `GameUserSettings.ini`. If DBD runs elevated and Auto Bloodweb needs admin clicks, click the built-in **Relaunch as Admin** button right inside Auto Bloodweb.)*
 4. Open **Settings & Binds** (`Настройки и бинды`):
    - Pick your interface language (**English** / **Русский**), theme (**Google UI**, **Liquid Glass**, **Quiet Graphite (Beta)**, or **OverlayTools (Beta)**), and optional **Interface Scale** (**Auto** by default for 2K/4K, or manual `90%–150%`).
-   - Match **DBD HUD Scale** (`70%–100%`) and **DBD UI Scale** (`70%–105%`) to your in-game values.
+   - Click **Auto-Calibrate from DBD → Sync from DBD** anytime after changing in-game **HUD/UI Scale** (`70%–105%`), or adjust the sliders manually.
    - Optionally click **Create Shortcut** to add an auto-updating Desktop shortcut, toggle **Show Recommendations**, or click **Overlay Tutorial → Start Tutorial** to replay the guided tour anytime.
 5. Click **HUD Editor** (or press **`Ctrl+Shift+E`** for **Move HUD**) to drag overlays with magnetic alignment guides (hold **`Alt`** for free movement), then click **Done** to lock.
 
@@ -102,7 +102,7 @@ This builds the optimized release binary `DBDOverlaySuite.exe` and packages `dis
 ### System Requirements
 
 - **Windows 10 (1903+) or Windows 11, x64** with a Direct3D 11 graphics driver (**Windows 10 2004+** required for OBS capture exclusion `WDA_EXCLUDEFROMCAPTURE`).
-- **Borderless Windowed** mode in Dead by Daylight is recommended (DX12 Fullscreen with Fullscreen Optimizations is also supported).
+- **Fullscreen (Exclusive)** (DX12 with Windows Fullscreen Optimizations) and **Borderless Windowed** modes in Dead by Daylight are supported.
 - **OCR:** Native Windows OCR language pack is recommended for maximum speed and required for non-RU/EN game languages; for **RU/EN**, a built-in offline RTen PaddleOCR fallback (`~9.8 MB`, no admin required) is downloaded automatically if Windows OCR is missing.
 - **Internet:** Used only for update/rollback checks, map index refreshes and uncached map schemes, optional built-in SWF Cloud E2EE rooms, and one-time built-in OCR model download (cached maps and local features work offline).
 
@@ -143,7 +143,7 @@ DBD Overlay Suite never injects DLLs, hooks game APIs, or reads game memory. It 
 Press **Tab** in-game (if Tab detection is enabled), press **Ctrl+F8** while the map name is visible, or pick the map manually in **Map & Callouts**.
 
 **Why is a perk slot empty or text not detected?**  
-Verify that **DBD HUD Scale**, **DBD UI Scale**, and **Game Resolution & Viewport** (`Auto / 16:9 Bars / Stretched / Custom`) in **Settings & Binds** match your game setup, and that either a Windows OCR language pack or the built-in RU/EN OCR model is available.
+Click **Auto-Calibrate from DBD → Sync from DBD** in **Settings & Binds** (or verify **DBD HUD Scale**, **DBD UI Scale**, and **Game Resolution & Viewport** (`Auto / 16:9 Bars / Stretched / Custom`) match your game setup), and confirm that either a Windows OCR language pack or the built-in RU/EN OCR model is available.
 
 ---
 
@@ -159,4 +159,4 @@ Verify that **DBD HUD Scale**, **DBD UI Scale**, and **Game Resolution & Viewpor
 DBD Overlay Suite is an independent fan project. Dead by Daylight and all game assets belong to Behaviour Interactive Inc.
 
 ---
-*Latest release: **v5.1.0** — built in Rust with Google Antigravity (Gemini).*
+*Latest release: **v5.1.1** — built in Rust with Google Antigravity (Gemini).*

@@ -403,7 +403,7 @@ fn crosshair_preset_codes_mouse_hotkeys_obs_titles_and_dbd_folder() {
         let dir = resolve_dbd_config_folder().expect("LOCALAPPDATA should resolve DBD config folder");
         let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
         assert!(
-            matches!(name, "WindowsClient" | "WindowsNoEditor" | "Config"),
+            matches!(name, "WindowsClient" | "EGS" | "WinGDK" | "WindowsNoEditor" | "Config"),
             "unexpected DBD config folder leaf: {name}"
         );
     }
@@ -2391,4 +2391,162 @@ fn wave2_review_adversarial_regressions_timers_wheels_bracket_ladder_and_hud_lay
         }
         app.dirty_cfg = false;
     }
+}
+
+#[test]
+fn bloodweb_elevation_error_detector_and_uac_banner_states() {
+    use super::super::pages::{draw_bloodweb_elevation_strip, is_bloodweb_elevation_error};
+
+    // Pure detector catches real UIPI / missing-admin errors and ignores normal status messages
+    assert!(!is_bloodweb_elevation_error("Готов — откройте паутину крови в DBD"));
+    assert!(!is_bloodweb_elevation_error("Остановлено: обнаружено движение мыши пользователя"));
+    assert!(!is_bloodweb_elevation_error("Остановлено: недостаточно Bloodpoints"));
+    assert!(is_bloodweb_elevation_error("Ошибка клика: SendInput failed (запустите приложение от имени администратора)"));
+    assert!(is_bloodweb_elevation_error("Ошибка клика: SetPhysicalCursorPos failed (нужны права администратора для клика в DBD)"));
+    assert!(is_bloodweb_elevation_error("Остановлено: не удалось купить узел (закончились Bloodpoints или нет прав администратора)"));
+    assert!(is_bloodweb_elevation_error("Input blocked: run via run-admin.bat"));
+
+    let collect_texts = |elevated: bool, blocked: bool, lang: UiLang| -> Vec<String> {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, UiTheme::Graphite);
+        let palette = theme_palette(UiTheme::Graphite);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 260.0))),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_bloodweb_elevation_strip(ui, palette, lang, elevated, blocked, None);
+            });
+        });
+        out.shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Elevated process shows zero UAC banner clutter
+    assert!(collect_texts(true, false, UiLang::Ru).is_empty());
+    assert!(collect_texts(true, true, UiLang::En).is_empty());
+
+    // Non-elevated idle shows compact subtle strip with secondary button
+    let idle_ru = collect_texts(false, false, UiLang::Ru).join(" | ");
+    assert!(idle_ru.contains("Запустить от администратора"), "missing idle RU UAC button: {idle_ru}");
+    assert!(!idle_ru.contains("Клики заблокированы"), "idle state must not show alarm: {idle_ru}");
+
+    // Non-elevated after UIPI click block escalates to clear warning + primary button
+    let blocked_ru = collect_texts(false, true, UiLang::Ru).join(" | ");
+    assert!(blocked_ru.contains("Клики заблокированы Windows"), "missing RU UIPI warning: {blocked_ru}");
+    assert!(blocked_ru.contains("Перезапустить от администратора"), "missing RU primary relaunch button: {blocked_ru}");
+
+    let blocked_en = collect_texts(false, true, UiLang::En).join(" | ");
+    assert!(blocked_en.contains("Clicks blocked by Windows"), "missing EN UIPI warning: {blocked_en}");
+    assert!(blocked_en.contains("Relaunch as Admin"), "missing EN primary relaunch button: {blocked_en}");
+}
+
+#[test]
+fn settings_auto_calibrate_from_dbd_ini_button_syncs_and_updates_ui() {
+    struct EnvRestore(Option<std::ffi::OsString>);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("DBD_OVERLAY_TEST_DBD_LOCALAPPDATA", v),
+                None => std::env::remove_var("DBD_OVERLAY_TEST_DBD_LOCALAPPDATA"),
+            }
+        }
+    }
+
+    let temp_local = tempfile::tempdir().unwrap();
+    let ini_dir = temp_local
+        .path()
+        .join("DeadByDaylight")
+        .join("Saved")
+        .join("Config")
+        .join("WindowsClient");
+    std::fs::create_dir_all(&ini_dir).unwrap();
+    std::fs::write(
+        ini_dir.join("GameUserSettings.ini"),
+        "[/Script/DeadByDaylight.DBDGameUserSettings]\n\
+         HUDScaleFactor=86\n\
+         MenuScaleFactor=94\n\
+         ResolutionSizeX=1920\n\
+         ResolutionSizeY=1080\n\
+         FullscreenMode=0\n",
+    )
+    .unwrap();
+    let _restore = EnvRestore(std::env::var_os("DBD_OVERLAY_TEST_DBD_LOCALAPPDATA"));
+    std::env::set_var("DBD_OVERLAY_TEST_DBD_LOCALAPPDATA", temp_local.path());
+
+    let mut cfg = Config {
+        ui_theme: UiTheme::Graphite,
+        ui_lang: UiLang::Ru,
+        hud_scale_pct: 100,
+        ui_scale_pct: 100,
+        ..Config::default()
+    };
+    cfg.fix();
+    let mut app = make_test_app(cfg, Tab::Settings);
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let mut frame = eframe::Frame::_new_kittest();
+    let size = egui::vec2(1200.0, 1400.0);
+    let mut sim_time = 0.0_f64;
+
+    let mut step = |app: &mut DbdSuiteApp, events: Vec<egui::Event>| -> egui::FullOutput {
+        sim_time += 0.04;
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            time: Some(sim_time),
+            events,
+            ..Default::default()
+        };
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| {
+            eframe::App::update(app, ctx, &mut frame);
+        })
+    };
+
+    let _ = step(&mut app, Vec::new());
+    let out = step(&mut app, Vec::new());
+    let sync_btn = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "Синхронизировать" => {
+                Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
+            }
+            _ => None,
+        })
+        .next()
+        .expect("find 'Синхронизировать' Auto-Calibrate button in Settings");
+    let pos = sync_btn.center();
+    let _ = step(&mut app, vec![egui::Event::PointerMoved(pos)]);
+    let _ = step(&mut app, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+    let _ = step(&mut app, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+    let after = step(&mut app, Vec::new());
+
+    {
+        let s = app.shared.read_or_recover();
+        assert_eq!(s.cfg.hud_scale_pct, 86);
+        assert_eq!(s.cfg.ui_scale_pct, 94);
+        assert_eq!(s.cfg.game_render_width, 1920);
+        assert_eq!(s.cfg.game_render_height, 1080);
+    }
+    let rendered = after
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(
+        rendered.contains("Синхронизировано: HUD 86% · UI 94% · 1920×1080 · Fullscreen (WindowsClient)"),
+        "expected synced summary readout in Settings UI, got: {rendered}"
+    );
+    app.dirty_cfg = false;
 }

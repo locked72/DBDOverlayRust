@@ -1,5 +1,9 @@
+mod dbd_ini;
 mod profiles;
 mod streak;
+pub use dbd_ini::{find_dbd_config_dir, read_local_dbd_ini};
+#[cfg(test)]
+pub use dbd_ini::{find_dbd_config_dir_in, parse_dbd_ini, read_dbd_ini_in};
 pub use streak::{
     builtin_world_record, is_individual_killer, CharacterStreakRecord, StoredStreak, StreakRole,
     ALL_KILLERS_ROSTER_LEN,
@@ -731,6 +735,11 @@ impl Config {
     }
 
     pub fn load_from(path: &Path) -> Self {
+        let local = dbd_ini::effective_dbd_local_appdata();
+        Self::load_from_with_dbd_local(path, local.as_deref())
+    }
+
+    pub(crate) fn load_from_with_dbd_local(path: &Path, dbd_local_appdata: Option<&Path>) -> Self {
         let bak_path = Self::sidecar_path(path, ".bak");
         let try_backup = |reason: &str| -> Config {
             crate::log_step(&format!("CONFIG LOAD RECOVERY ({reason}): trying backup {:?}", bak_path));
@@ -760,7 +769,18 @@ impl Config {
                 if bak_path.exists() {
                     try_backup("main settings.json missing")
                 } else {
-                    Config::default()
+                    let mut fresh = Config::default();
+                    if let Some(local) = dbd_local_appdata {
+                        if let Ok(dbd) = dbd_ini::read_dbd_ini_in(local) {
+                            if dbd.apply_to_config(&mut fresh) {
+                                crate::log_step(&format!(
+                                    "FIRST-RUN DBD INI AUTO-CALIBRATION: {}",
+                                    dbd.summary(UiLang::En)
+                                ));
+                            }
+                        }
+                    }
+                    fresh
                 }
             }
             Err(e) => try_backup(&format!("io error: {e}")),

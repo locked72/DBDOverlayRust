@@ -15,7 +15,7 @@ mod updates;
 
 pub(in crate::ui) use bloodweb::catalog_thumbnail;
 #[cfg(test)]
-pub(in crate::ui) use bloodweb::reorder_priority_item;
+pub(in crate::ui) use bloodweb::{draw_bloodweb_elevation_strip, reorder_priority_item};
 #[cfg(test)]
 pub(in crate::ui) use settings::capture_hotkey_input;
 #[cfg(test)]
@@ -36,23 +36,105 @@ pub(super) fn open_windows_language_settings() {
         .spawn();
 }
 
-/// Resolves `%LOCALAPPDATA%\DeadByDaylight\Saved\Config\WindowsClient` (with fallback to
-/// `WindowsNoEditor` or `Saved\Config`) for quick Borderless Fullscreen / GameUserSettings access.
+/// Resolves `%LOCALAPPDATA%\DeadByDaylight\Saved\Config\{WindowsClient,EGS,WinGDK,WindowsNoEditor}`
+/// preferring the client folder containing the newest `GameUserSettings.ini`.
 pub(in crate::ui) fn resolve_dbd_config_folder() -> Option<std::path::PathBuf> {
-    let local_app = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())?;
-    let base = local_app.join("DeadByDaylight").join("Saved").join("Config");
-    for cand in [
-        base.join("WindowsClient"),
-        base.join("WindowsNoEditor"),
-        base.clone(),
-    ] {
-        if cand.is_dir() {
-            return Some(cand);
+    crate::config::find_dbd_config_dir()
+}
+
+/// Returns `true` when the current overlay process has an elevated (Administrator) Win32 token.
+/// Cached once because process elevation never changes after startup.
+pub(in crate::ui) fn is_current_process_elevated() -> bool {
+    static ELEVATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ELEVATED.get_or_init(|| {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::Security::{
+            GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        unsafe {
+            let mut token = HANDLE::default();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+                return false;
+            }
+            let mut elev = TOKEN_ELEVATION::default();
+            let mut ret_len = 0u32;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            )
+            .is_ok();
+            let _ = CloseHandle(token);
+            ok && elev.TokenIsElevated != 0
         }
+    })
+}
+
+/// Detects whether an Auto Bloodweb status string indicates a Windows UIPI / missing-admin click failure.
+pub(in crate::ui) fn is_bloodweb_elevation_error(status: &str) -> bool {
+    let lower = status.to_lowercase();
+    lower.contains("sendinput failed")
+        || lower.contains("setphysicalcursorpos failed")
+        || lower.contains("прав администратора")
+        || lower.contains("от имени администратора")
+        || lower.contains("run-admin.bat")
+        || lower.contains("missing admin rights")
+        || lower.contains("input blocked")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::ui) enum RelaunchAdminError {
+    Cancelled,
+    Failed(String),
+}
+
+/// Launches a fresh elevated copy of the current executable via UAC (`ShellExecuteW("runas")`)
+/// with `--relaunch-admin` so the new instance waits cleanly for this instance to release its
+/// single-instance mutex. Only close the current app when this returns `Ok(())`.
+pub(in crate::ui) fn relaunch_as_admin() -> Result<(), RelaunchAdminError> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{GetLastError, ERROR_CANCELLED};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let exe = std::env::current_exe()
+        .map_err(|e| RelaunchAdminError::Failed(format!("current_exe: {e}")))?;
+    let to_wide = |s: &std::ffi::OsStr| -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    };
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let file_w = to_wide(exe.as_os_str());
+    let params_w: Vec<u16> = "--relaunch-admin\0".encode_utf16().collect();
+    let dir_w = exe.parent().map(|p| to_wide(p.as_os_str()));
+    let dir_ptr = dir_w
+        .as_ref()
+        .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
+
+    let hinst = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file_w.as_ptr()),
+            PCWSTR(params_w.as_ptr()),
+            dir_ptr,
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = hinst.0 as isize;
+    if code > 32 {
+        return Ok(());
     }
-    Some(base.join("WindowsClient"))
+    let last_err = unsafe { GetLastError() };
+    if last_err == ERROR_CANCELLED || code == 5 {
+        return Err(RelaunchAdminError::Cancelled);
+    }
+    Err(RelaunchAdminError::Failed(format!(
+        "ShellExecuteW error {code} (Win32 {last_err:?})"
+    )))
 }
 
 pub(in crate::ui) fn open_folder_in_explorer(dir: &std::path::Path) -> Result<(), String> {

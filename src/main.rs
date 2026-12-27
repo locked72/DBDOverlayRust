@@ -210,16 +210,26 @@ impl Drop for SingleInstanceGuard {
 }
 
 fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    acquire_single_instance_with_wait(std::time::Duration::ZERO)
+}
+
+fn acquire_single_instance_with_wait(max_wait: std::time::Duration) -> Option<SingleInstanceGuard> {
     let name: Vec<u16> = "Local\\DBDOverlaySuite_SingleInstance_v4\0"
         .encode_utf16()
         .collect();
-    unsafe {
-        let handle = CreateMutexW(None, false, PCWSTR(name.as_ptr())).ok()?;
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+    let started = std::time::Instant::now();
+    loop {
+        unsafe {
+            let handle = CreateMutexW(None, false, PCWSTR(name.as_ptr())).ok()?;
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                return Some(SingleInstanceGuard(handle));
+            }
             let _ = CloseHandle(handle);
+        }
+        if started.elapsed() >= max_wait {
             return None;
         }
-        Some(SingleInstanceGuard(handle))
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 
@@ -243,7 +253,13 @@ fn main() -> eframe::Result<()> {
     if updater::maybe_run_helper() {
         return Ok(());
     }
-    let _instance_guard = match acquire_single_instance() {
+    let relaunch_admin = std::env::args().any(|a| a == "--relaunch-admin");
+    let instance_wait = if relaunch_admin {
+        std::time::Duration::from_secs(8)
+    } else {
+        std::time::Duration::ZERO
+    };
+    let _instance_guard = match acquire_single_instance_with_wait(instance_wait) {
         Some(g) => g,
         None => {
             log_step("EXIT: Another instance of DBDOverlaySuite is already running.");
