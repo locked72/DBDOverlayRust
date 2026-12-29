@@ -400,6 +400,27 @@ impl ConfigSaver {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui) enum PositionUndoKind {
+    Move,
+    Reset,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::ui) enum PositionUndoPayload {
+    Move(Vec<crate::config::SingleOverlayPosState>),
+    Reset {
+        target: super::feature_search::PendingPositionReset,
+        snapshot: crate::config::OverlayPositionsSnapshot,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::ui) struct PositionUndoRecord {
+    pub(in crate::ui) profile: Option<ModeProfileId>,
+    pub(in crate::ui) payload: PositionUndoPayload,
+}
+
 pub struct SharedRuntime {
     pub cfg: Config,
     pub(in crate::ui) config_saver: ConfigSaver,
@@ -471,6 +492,7 @@ pub struct SharedRuntime {
     pub(in crate::ui) diag_compat_legacy_mode: bool,
     pub(in crate::ui) diag_test_overlay_until: Option<Instant>,
     pub(in crate::ui) diag_host_telemetry: crate::overlay::OverlayHostTelemetry,
+    pub(in crate::ui) position_undo_stack: Vec<PositionUndoRecord>,
     pub overlays_dirty: bool,
     pub(in crate::ui) tp_dirty: bool,
 }
@@ -560,6 +582,7 @@ impl SharedRuntime {
             diag_compat_legacy_mode: false,
             diag_test_overlay_until: None,
             diag_host_telemetry: crate::overlay::OverlayHostTelemetry::default(),
+            position_undo_stack: Vec::new(),
             overlays_dirty: true,
             tp_dirty: false,
         }
@@ -628,6 +651,234 @@ impl SharedRuntime {
 
     pub(in crate::ui) fn any_edit_mode(&self) -> bool {
         self.cfg.edit_mode || self.layout_studio_mode
+    }
+
+    /// Applies dragged overlay coordinates from HUD Editor / Move HUD, recording ONLY the
+    /// affected widgets' pre-move state onto the unified `position_undo_stack` so Ctrl+Z never
+    /// overwrites unrelated widgets or reverses off-screen recovery on other overlays.
+    pub(in crate::ui) fn apply_overlay_moves(&mut self, moved: &[(OverlayId, i32, i32)]) -> bool {
+        if moved.is_empty() {
+            return false;
+        }
+        let mut before_slots: Vec<crate::config::SingleOverlayPosState> = Vec::new();
+        for &(id, _, _) in moved {
+            if let Some(slot) = crate::config::OverlayPosSlot::from_overlay_id(id) {
+                if !before_slots.iter().any(|s| s.slot == slot) {
+                    before_slots.push(self.cfg.capture_overlay_pos_slot(slot));
+                }
+            }
+        }
+        let safe_coord = |v: i32| if v == -1 { -2 } else { v };
+        for &(id, x, y) in moved {
+            let (sx, sy) = (safe_coord(x), safe_coord(y));
+            match id {
+                OverlayId::Timer => { self.cfg.timer.x = sx; self.cfg.timer.y = sy; }
+                OverlayId::ChaseTimer => { self.cfg.chase_timer.x = sx; self.cfg.chase_timer.y = sy; }
+                OverlayId::Map => { self.cfg.map.x = sx; self.cfg.map.y = sy; self.cfg.map_corner_preset = 0; }
+                OverlayId::Ds => { self.cfg.ds.x = sx; self.cfg.ds.y = sy; self.cfg.ds_position_mode = 2; }
+                OverlayId::TeammatePerks => { self.cfg.teammate_perks.x = sx; self.cfg.teammate_perks.y = sy; }
+                OverlayId::Streak => { self.cfg.streak.x = sx; self.cfg.streak.y = sy; self.cfg.streak_anchor_right = false; }
+                OverlayId::HexTracker => { self.cfg.hex_x = sx; self.cfg.hex_y = sy; }
+                OverlayId::SwfParty => { self.cfg.swf_party.x = sx; self.cfg.swf_party.y = sy; }
+                OverlayId::EventTimers => { self.cfg.ot_suite.event_timers.pos.x = sx; self.cfg.ot_suite.event_timers.pos.y = sy; }
+                OverlayId::SpinWheel => { self.cfg.ot_suite.spin_wheel.pos.x = sx; self.cfg.ot_suite.spin_wheel.pos.y = sy; }
+                OverlayId::WinLoss => { self.cfg.ot_suite.win_loss.pos.x = sx; self.cfg.ot_suite.win_loss.pos.y = sy; }
+                OverlayId::Scoreboard => { self.cfg.ot_suite.scoreboard.pos.x = sx; self.cfg.ot_suite.scoreboard.pos.y = sy; }
+                OverlayId::Scrims => { self.cfg.ot_suite.scrims.pos.x = sx; self.cfg.ot_suite.scrims.pos.y = sy; }
+                OverlayId::Tournament => { self.cfg.ot_suite.tournament.pos.x = sx; self.cfg.ot_suite.tournament.pos.y = sy; }
+                OverlayId::Broadcast => { self.cfg.ot_suite.broadcast.pos.x = sx; self.cfg.ot_suite.broadcast.pos.y = sy; }
+                OverlayId::EventCountdown => { self.cfg.ot_suite.countdown.pos.x = sx; self.cfg.ot_suite.countdown.pos.y = sy; }
+                OverlayId::Ladder => { self.cfg.ot_suite.ladder.pos.x = sx; self.cfg.ot_suite.ladder.pos.y = sy; }
+                OverlayId::Crosshair | OverlayId::BloodwebPreview | OverlayId::DiagTest => {}
+            }
+        }
+        before_slots.retain(|prev| self.cfg.capture_overlay_pos_slot(prev.slot) != *prev);
+        if before_slots.is_empty() {
+            return false;
+        }
+        self.push_position_undo(PositionUndoPayload::Move(before_slots));
+        self.cfg.sync_active_profile_snapshot();
+        crate::overlay::placement::invalidate_recorded_placements();
+        self.overlays_dirty = true;
+        self.save_config();
+        true
+    }
+
+    fn push_position_undo(&mut self, payload: PositionUndoPayload) {
+        const MAX_POSITION_UNDO: usize = 32;
+        self.position_undo_stack.push(PositionUndoRecord {
+            profile: self.cfg.active_profile,
+            payload,
+        });
+        if self.position_undo_stack.len() > MAX_POSITION_UNDO {
+            let drop_n = self.position_undo_stack.len() - MAX_POSITION_UNDO;
+            self.position_undo_stack.drain(0..drop_n);
+        }
+    }
+
+    pub(in crate::ui) fn push_reset_undo(
+        &mut self,
+        target: super::feature_search::PendingPositionReset,
+        snapshot: crate::config::OverlayPositionsSnapshot,
+    ) {
+        self.push_position_undo(PositionUndoPayload::Reset { target, snapshot });
+    }
+
+    pub(in crate::ui) fn has_hud_move_undo(&self) -> bool {
+        self.position_undo_stack
+            .iter()
+            .any(|r| r.profile == self.cfg.active_profile)
+    }
+
+    pub(in crate::ui) fn has_reset_undo_for(&self, profile: Option<ModeProfileId>) -> bool {
+        self.position_undo_stack.iter().any(|r| {
+            r.profile == profile && matches!(r.payload, PositionUndoPayload::Reset { .. })
+        })
+    }
+
+    pub(in crate::ui) fn reset_undo_restores_slot(
+        &self,
+        profile: Option<ModeProfileId>,
+        slot: crate::config::OverlayPosSlot,
+    ) -> bool {
+        self.position_undo_stack
+            .iter()
+            .rev()
+            .find_map(|r| match (&r.payload, r.profile == profile) {
+                (PositionUndoPayload::Reset { target, snapshot }, true) => Some((target, snapshot)),
+                _ => None,
+            })
+            .is_some_and(|(target, snapshot)| {
+                *target == super::feature_search::PendingPositionReset::Single(slot)
+                    || snapshot.differs_on_slot(&self.cfg, slot)
+            })
+    }
+
+    pub(in crate::ui) fn undo_last_position_action(&mut self) -> Option<PositionUndoKind> {
+        #[cfg(not(test))]
+        let monitors = crate::overlay::placement::cached_monitor_rects();
+        #[cfg(test)]
+        let monitors: Vec<crate::capture::MonitorSnap> = Vec::new();
+        let target_rect = game_bounds(self.last_dbd_window);
+        self.undo_last_position_action_with_monitors(&monitors, target_rect)
+    }
+
+    pub(in crate::ui) fn undo_last_position_action_with_monitors(
+        &mut self,
+        monitors: &[crate::capture::MonitorSnap],
+        target_rect: (i32, i32, i32, i32),
+    ) -> Option<PositionUndoKind> {
+        let active = self.cfg.active_profile;
+        while let Some(idx) = self
+            .position_undo_stack
+            .iter()
+            .rposition(|r| r.profile == active)
+        {
+            let record = self.position_undo_stack.remove(idx);
+            match record.payload {
+                PositionUndoPayload::Move(states) => {
+                    let mut changed = false;
+                    let mut slots: Vec<crate::config::OverlayPosSlot> = Vec::with_capacity(states.len());
+                    for st in &states {
+                        if self.cfg.restore_overlay_pos_slot(st) {
+                            changed = true;
+                            slots.push(st.slot);
+                        }
+                    }
+                    if changed {
+                        if !monitors.is_empty() {
+                            let recorded = crate::overlay::placement::recorded_placements_snapshot();
+                            let _ = crate::overlay::placement::recover_offscreen_overlay_positions_for_slots(
+                                &mut self.cfg,
+                                monitors,
+                                target_rect,
+                                &recorded,
+                                Some(&slots),
+                            );
+                        }
+                        self.cfg.sync_active_profile_snapshot();
+                        crate::overlay::placement::invalidate_recorded_placements();
+                        self.overlays_dirty = true;
+                        self.save_config();
+                        return Some(PositionUndoKind::Move);
+                    }
+                }
+                PositionUndoPayload::Reset { snapshot, .. } => {
+                    if self.cfg.restore_overlay_positions(&snapshot) {
+                        if !monitors.is_empty() {
+                            let recorded = crate::overlay::placement::recorded_placements_snapshot();
+                            let _ = crate::overlay::placement::recover_offscreen_overlay_positions_with_recorded(
+                                &mut self.cfg,
+                                monitors,
+                                target_rect,
+                                &recorded,
+                            );
+                        }
+                        self.cfg.sync_active_profile_snapshot();
+                        crate::overlay::placement::invalidate_recorded_placements();
+                        self.overlays_dirty = true;
+                        self.save_config();
+                        return Some(PositionUndoKind::Reset);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Restores the most recent confirmed Reset Positions snapshot for the active profile
+    /// (removing that Reset entry and any later moves stacked above it for the same profile).
+    pub(in crate::ui) fn restore_last_reset_positions(&mut self) -> bool {
+        #[cfg(not(test))]
+        let monitors = crate::overlay::placement::cached_monitor_rects();
+        #[cfg(test)]
+        let monitors: Vec<crate::capture::MonitorSnap> = Vec::new();
+        let target_rect = game_bounds(self.last_dbd_window);
+        self.restore_last_reset_positions_with_monitors(&monitors, target_rect)
+    }
+
+    pub(in crate::ui) fn restore_last_reset_positions_with_monitors(
+        &mut self,
+        monitors: &[crate::capture::MonitorSnap],
+        target_rect: (i32, i32, i32, i32),
+    ) -> bool {
+        let active = self.cfg.active_profile;
+        while let Some(idx) = self.position_undo_stack.iter().rposition(|r| {
+            r.profile == active && matches!(r.payload, PositionUndoPayload::Reset { .. })
+        }) {
+            let record = self.position_undo_stack.remove(idx);
+            let mut i = idx;
+            while i < self.position_undo_stack.len() {
+                if self.position_undo_stack[i].profile == active {
+                    self.position_undo_stack.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            if let PositionUndoPayload::Reset { snapshot, .. } = record.payload {
+                if self.cfg.restore_overlay_positions(&snapshot) {
+                    if !monitors.is_empty() {
+                        let recorded = crate::overlay::placement::recorded_placements_snapshot();
+                        let _ = crate::overlay::placement::recover_offscreen_overlay_positions_with_recorded(
+                            &mut self.cfg,
+                            monitors,
+                            target_rect,
+                            &recorded,
+                        );
+                    }
+                    self.cfg.sync_active_profile_snapshot();
+                    crate::overlay::placement::invalidate_recorded_placements();
+                    self.overlays_dirty = true;
+                    self.save_config();
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(in crate::ui) fn clear_position_undo_for(&mut self, profile: Option<ModeProfileId>) {
+        self.position_undo_stack.retain(|r| r.profile != profile);
     }
 
     pub(in crate::ui) fn schedule_pablo_post_match_clear(&mut self, now: Instant) {
@@ -1046,6 +1297,20 @@ impl SharedRuntime {
         let was_hex = self.cfg.pablo_hex_tracker;
 
         self.cfg.switch_mode_profile(target);
+        #[cfg(not(test))]
+        {
+            let monitors = crate::capture::all_monitor_rects();
+            if !monitors.is_empty() {
+                if crate::overlay::placement::recover_offscreen_overlay_positions(
+                    &mut self.cfg,
+                    &monitors,
+                    game_bounds(self.last_dbd_window),
+                ) > 0
+                {
+                    crate::overlay::placement::invalidate_recorded_placements();
+                }
+            }
+        }
         self.sync_runtime_after_profile_change(was_pablo, was_1v1, was_tp, was_hex);
         let role_changed = role != self.cfg.streak_role();
         if role_changed {
@@ -1062,6 +1327,7 @@ impl SharedRuntime {
         let was_hex = self.cfg.pablo_hex_tracker;
 
         self.cfg.reset_mode_profile(target);
+        self.clear_position_undo_for(Some(target));
         if self.cfg.active_profile == Some(target) {
             self.sync_runtime_after_profile_change(was_pablo, was_1v1, was_tp, was_hex);
         }

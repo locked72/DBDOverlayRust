@@ -5,3 +5,4 @@ mod audit;
 mod quiet_graphite;
 mod overlay_tools;
 mod diagnostics_ui;
+mod ux_improvements;

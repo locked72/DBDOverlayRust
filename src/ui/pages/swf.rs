@@ -1383,7 +1383,7 @@ impl DbdSuiteApp {
         );
         settings_group(ui, |ui| {
 
-            if setting_toggle_row(
+            if setting_toggle_row_reset(
                 ui,
                 lang.t("Карта и коллауты", "Map & Callouts"),
                 Some(lang.t(
@@ -1392,11 +1392,12 @@ impl DbdSuiteApp {
                 )),
                 None,
                 &mut swf_sync_map,
+                true,
             ) {
                 changed_cfg = true;
             }
             row_divider(ui);
-            if setting_toggle_row(
+            if setting_toggle_row_reset(
                 ui,
                 lang.t("Раскрытые порчи (Hex)", "Revealed Hexes"),
                 Some(lang.t(
@@ -1405,11 +1406,12 @@ impl DbdSuiteApp {
                 )),
                 None,
                 &mut swf_sync_hex,
+                true,
             ) {
                 changed_cfg = true;
             }
             row_divider(ui);
-            if setting_toggle_row(
+            if setting_toggle_row_reset(
                 ui,
                 lang.t("Перки тиммейтов (Tab)", "Teammate Perks (Tab)"),
                 Some(lang.t(
@@ -1418,11 +1420,12 @@ impl DbdSuiteApp {
                 )),
                 None,
                 &mut swf_sync_perks,
+                true,
             ) {
                 changed_cfg = true;
             }
             row_divider(ui);
-            if setting_toggle_row(
+            if setting_toggle_row_reset(
                 ui,
                 lang.t("Статус погони пати (Pablo)", "Party Chase Status (Pablo)"),
                 Some(lang.t(
@@ -1431,11 +1434,12 @@ impl DbdSuiteApp {
                 )),
                 None,
                 &mut swf_sync_chase,
+                true,
             ) {
                 changed_cfg = true;
             }
             row_divider(ui);
-            if setting_toggle_row(
+            if setting_toggle_row_reset(
                 ui,
                 lang.t(
                     "Эконом-режим гостя (0% OCR Карты и Порч)",
@@ -1447,6 +1451,7 @@ impl DbdSuiteApp {
                 )),
                 None,
                 &mut swf_economy_mode,
+                false,
             ) {
                 changed_cfg = true;
             }
@@ -1541,7 +1546,7 @@ impl DbdSuiteApp {
                 changed_cfg = true;
             }
             row_divider(ui);
-            if setting_toggle_row_recommended(
+            if setting_toggle_row_recommended_reset(
                 ui,
                 lang.t("Показывать только во время погони", "Show only during active chase"),
                 lang.t("Рекомендуется", "Recommended"),
@@ -1551,20 +1556,25 @@ impl DbdSuiteApp {
                 )),
                 None,
                 &mut swf_party_only_in_chase,
+                true,
             ) {
                 overlays_dirty = true;
                 changed_cfg = true;
             }
             row_divider(ui);
             setting_row(ui, lang.t("Масштаб", "Scale"), None, None, |ui| {
-                if clean_slider(ui, &mut swf_party_scale, 70..=160, "%", 160.0) {
+                if clean_slider(ui, &mut swf_party_scale, 70..=160, "%", 160.0)
+                    | reset_value_button(ui, &mut swf_party_scale, 100, "100%")
+                {
                     overlays_dirty = true;
                     changed_cfg = true;
                 }
             });
             row_divider(ui);
             setting_row(ui, lang.t("Прозрачность", "Opacity"), None, None, |ui| {
-                if clean_slider(ui, &mut swf_party_opacity, 35..=100, "%", 160.0) {
+                if clean_slider(ui, &mut swf_party_opacity, 35..=100, "%", 160.0)
+                    | reset_value_button(ui, &mut swf_party_opacity, 95, "95%")
+                {
                     overlays_dirty = true;
                     changed_cfg = true;
                 }
@@ -1574,11 +1584,7 @@ impl DbdSuiteApp {
                 let s = self.shared.read_or_recover();
                 (
                     s.cfg.is_overlay_position_custom(OverlayPosSlot::SwfParty),
-                    self.topbar_tools.undo_restores_slot(
-                        s.cfg.active_profile,
-                        &s.cfg,
-                        OverlayPosSlot::SwfParty,
-                    ),
+                    s.reset_undo_restores_slot(s.cfg.active_profile, OverlayPosSlot::SwfParty),
                 )
             };
             let confirming_swf_pos = !self.topbar_tools.reset_pos_open

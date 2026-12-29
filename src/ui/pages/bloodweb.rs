@@ -334,7 +334,7 @@ impl DbdSuiteApp {
                                     popup_w,
                                 );
                                 ui.add_space(6.0);
-                                let q_k = self.bw_killer_search.trim().to_lowercase();
+                                let q_k = self.bw_killer_search.trim().to_owned();
                                 let mut shown = 0usize;
                                 egui::ScrollArea::vertical()
                                     .id_salt("bw_killer_popup_scroll")
@@ -347,8 +347,8 @@ impl DbdSuiteApp {
                                         for k in &self.bw_catalog.killers {
                                             let disp = crate::i18n::format_killer_slug(k, lang);
                                             if !q_k.is_empty()
-                                                && !k.to_lowercase().contains(&q_k)
-                                                && !disp.to_lowercase().contains(&q_k)
+                                                && !search_text_matches_with_layout(k, &q_k)
+                                                && !search_text_matches_with_layout(&disp, &q_k)
                                             {
                                                 continue;
                                             }
@@ -496,6 +496,7 @@ impl DbdSuiteApp {
                     if ui.add_sized([54.0, 24.0], dv).changed() {
                         changed = true;
                     }
+                    changed |= reset_value_button(ui, &mut s.cfg.bw_stop_after_levels, 0, "0");
                     ui.add_space(10.0);
                     ui.label(RichText::new(lang.t("Удержание клика:", "Click hold:")).size(12.0).color(palette.secondary))
                         .on_hover_text(lang.t(
@@ -503,7 +504,9 @@ impl DbdSuiteApp {
                             "How long LMB is held to buy a node (recommended: ~420 ms; raise if DBD misses purchases)",
                         ));
                     let mut h = s.cfg.bw_hold_ms as i32;
-                    if clean_slider(ui, &mut h, 180..=750, lang.t(" мс", " ms"), hold_track_w) {
+                    if clean_slider(ui, &mut h, 180..=750, lang.t(" мс", " ms"), hold_track_w)
+                        | reset_value_button(ui, &mut h, 420, lang.t("420 мс", "420 ms"))
+                    {
                         s.cfg.bw_hold_ms = h as u64;
                         changed = true;
                     }
@@ -1045,14 +1048,33 @@ impl DbdSuiteApp {
                             ui.set_width(ui.available_width());
                             ui.set_min_height((avail_h - 24.0).max(200.0));
 
-                            let q = normalize_catalog_search(&self.bw_search);
+                            let token_groups: Vec<Vec<String>> = self
+                                .bw_search
+                                .split_whitespace()
+                                .filter_map(|raw| {
+                                    let mut vars = Vec::with_capacity(3);
+                                    for cand in [
+                                        normalize_catalog_search(raw),
+                                        normalize_catalog_search(&swap_en_to_ru(raw)),
+                                        normalize_catalog_search(&swap_ru_to_en(raw)),
+                                    ] {
+                                        let trimmed = cand.trim();
+                                        if !trimmed.is_empty() && !vars.iter().any(|v| v == trimmed) {
+                                            vars.push(trimmed.to_owned());
+                                        }
+                                    }
+                                    (!vars.is_empty()).then_some(vars)
+                                })
+                                .collect();
                             let catalog = Arc::clone(&self.bw_catalog);
                             let all_matching: Vec<_> = catalog
                                 .filter(&role, &character)
                                 .into_iter()
                                 .filter(|it| {
                                     (self.bw_cat_filter == "all" || it.category == self.bw_cat_filter)
-                                        && it.matches_search(&q)
+                                        && token_groups.iter().all(|vars| {
+                                            vars.iter().any(|v| it.matches_search(v))
+                                        })
                                 })
                                 .collect();
 

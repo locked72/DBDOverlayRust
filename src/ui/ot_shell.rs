@@ -209,7 +209,6 @@ impl DbdSuiteApp {
                             self.apply_profile_action(ctx, id);
                         } else if let Some(id) = reset_id {
                             self.topbar_tools.close_popovers();
-                            self.topbar_tools.clear_undo_for(Some(id));
                             surrender_topbar_search_focus(ctx);
                             self.shared.write_or_recover().reset_mode_profile(id);
                             *topbar_changed = true;
@@ -223,7 +222,7 @@ impl DbdSuiteApp {
                             cur_dbd_only,
                             cur_studio,
                             custom_pos_count,
-                            active_profile,
+                            has_undo_pos,
                         ) = {
                             let s = self.shared.read_or_recover();
                             (
@@ -232,7 +231,7 @@ impl DbdSuiteApp {
                                 s.cfg.only_when_dbd_active,
                                 s.layout_studio_mode,
                                 s.cfg.custom_overlay_position_count(),
-                                s.cfg.active_profile,
+                                s.has_reset_undo_for(s.cfg.active_profile),
                             )
                         };
                         let mut toggle_lang = false;
@@ -277,7 +276,6 @@ impl DbdSuiteApp {
                                 toggle_dbd_only = true;
                             }
 
-                            let has_undo_pos = self.topbar_tools.has_undo_for(active_profile);
                             let reset_tip = if custom_pos_count == 0 && has_undo_pos {
                                 lang.t(
                                     "Позиции по умолчанию · можно вернуть предыдущую раскладку",
@@ -1035,13 +1033,15 @@ impl DbdSuiteApp {
         let mut confirm_reset_all = false;
         let mut cancel_reset_all = false;
         let mut restore_undo = false;
-        let (help_profile, any_custom_help) = {
+        let (has_undo_help, any_custom_help) = {
             let s = self.shared.read_or_recover();
-            (s.cfg.active_profile, s.cfg.custom_overlay_position_count() > 0)
+            (
+                s.has_reset_undo_for(s.cfg.active_profile),
+                s.cfg.custom_overlay_position_count() > 0,
+            )
         };
         let confirming_help = !self.topbar_tools.reset_pos_open
             && self.topbar_tools.pending_reset_confirm == Some(PendingPositionReset::All);
-        let has_undo_help = self.topbar_tools.has_undo_for(help_profile);
         let reset_note_help = self.topbar_tools.active_reset_feedback().map(str::to_owned);
 
         egui::Area::new(egui::Id::new("ot_help_dialog"))

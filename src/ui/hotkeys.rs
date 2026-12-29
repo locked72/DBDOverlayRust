@@ -231,3 +231,142 @@ pub(in crate::ui) fn handle_hotkey(
         }
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::ui) struct HotkeyConflict {
+    pub(in crate::ui) action_id: String,
+    pub(in crate::ui) label: String,
+}
+
+/// Finds all OTHER active actions in `cfg` already bound to the same canonical `KeyCombo`
+/// as `candidate`. Ignores empty/invalid combos and never self-conflicts with `editing_action_id`.
+pub(in crate::ui) fn find_hotkey_conflicts(
+    cfg: &Config,
+    editing_action_id: &str,
+    candidate: &str,
+    lang: UiLang,
+) -> Vec<HotkeyConflict> {
+    let Some(target) = KeyCombo::parse(candidate.trim()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for &(id, _, _) in HOTKEY_LIST {
+        if id == editing_action_id {
+            continue;
+        }
+        if let Some(cur) = cfg.hotkey(id) {
+            if KeyCombo::parse(cur) == Some(target) {
+                out.push(HotkeyConflict {
+                    action_id: id.to_owned(),
+                    label: crate::i18n::hotkey_title(id, lang).to_owned(),
+                });
+            }
+        }
+    }
+    if cfg.ui_theme.is_overlay_tools() {
+        for id in crate::overlay_tools::BuiltinEventTimerId::ALL {
+            let full_id = format!("ot_et_b:{}", id.key());
+            if full_id == editing_action_id {
+                continue;
+            }
+            if let Some(slot) = cfg.ot_suite.event_timers.builtins.get(id.key()) {
+                if KeyCombo::parse(slot.hotkey.trim()) == Some(target) {
+                    out.push(HotkeyConflict {
+                        action_id: full_id,
+                        label: format!(
+                            "{} ({})",
+                            lang.t(id.name_ru(), id.name_en()),
+                            lang.t("Таймеры событий", "Event Timers")
+                        ),
+                    });
+                }
+            }
+        }
+        for c in &cfg.ot_suite.event_timers.custom {
+            let full_id = format!("ot_et_c:{}", c.id);
+            if full_id == editing_action_id {
+                continue;
+            }
+            if KeyCombo::parse(c.hotkey.trim()) == Some(target) {
+                let name = if c.name.trim().is_empty() {
+                    lang.t("Свой таймер", "Custom Timer")
+                } else {
+                    c.name.trim()
+                };
+                out.push(HotkeyConflict {
+                    action_id: full_id,
+                    label: format!(
+                        "{} ({})",
+                        name,
+                        lang.t("Таймеры событий", "Event Timers")
+                    ),
+                });
+            }
+        }
+    }
+    out
+}
+
+pub(in crate::ui) fn format_conflict_labels(conflicts: &[HotkeyConflict]) -> String {
+    conflicts
+        .iter()
+        .map(|c| c.label.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_hotkey_conflicts_detects_canonical_duplicates_ignores_self_and_respects_theme() {
+        let mut cfg = Config::default();
+        cfg.ui_theme = UiTheme::Graphite;
+
+        // Assigning F6 (default t_toggle) to c_toggle conflicts with t_toggle in both languages.
+        let ru = find_hotkey_conflicts(&cfg, "c_toggle", "F6", UiLang::Ru);
+        assert_eq!(ru.len(), 1);
+        assert_eq!(ru[0].action_id, "t_toggle");
+        assert!(ru[0].label.contains("1v1"));
+
+        let en = find_hotkey_conflicts(&cfg, "c_toggle", "f6", UiLang::En);
+        assert_eq!(en.len(), 1);
+        assert_eq!(en[0].action_id, "t_toggle");
+        assert!(en[0].label.contains("1v1 Timer"));
+
+        // Re-assigning F6 to t_toggle itself must NOT self-conflict.
+        assert!(find_hotkey_conflicts(&cfg, "t_toggle", "F6", UiLang::Ru).is_empty());
+
+        // Canonical modifier order, spacing, and aliases all match the same KeyCombo.
+        let ctrl_f5 = find_hotkey_conflicts(&cfg, "c_toggle", "control + f5", UiLang::En);
+        assert_eq!(ctrl_f5.len(), 1);
+        assert_eq!(ctrl_f5[0].action_id, "t_pause");
+
+        let alt_ctrl = find_hotkey_conflicts(&cfg, "c_toggle", "Alt+Ctrl+Up", UiLang::En);
+        assert_eq!(alt_ctrl.len(), 1);
+        assert_eq!(alt_ctrl[0].action_id, "s_win");
+
+        // Invalid or empty input returns no conflicts.
+        assert!(find_hotkey_conflicts(&cfg, "c_toggle", "", UiLang::En).is_empty());
+        assert!(find_hotkey_conflicts(&cfg, "c_toggle", "NotAKey+123", UiLang::En).is_empty());
+
+        // Multiple actions sharing the same combo are all listed.
+        cfg.hotkeys.insert("map_toggle".into(), "F6".into());
+        let multi = find_hotkey_conflicts(&cfg, "c_toggle", "F6", UiLang::En);
+        assert_eq!(multi.len(), 2);
+        assert!(multi.iter().any(|c| c.action_id == "t_toggle"));
+        assert!(multi.iter().any(|c| c.action_id == "map_toggle"));
+
+        // OverlayTools event timer binds only conflict under OverlayTools theme.
+        cfg.ot_suite
+            .event_timers
+            .slot_mut(crate::overlay_tools::BuiltinEventTimerId::BorrowedTime)
+            .hotkey = "Mouse4".into();
+        assert!(find_hotkey_conflicts(&cfg, "c_toggle", "X1", UiLang::En).is_empty());
+        cfg.ui_theme = UiTheme::OverlayTools;
+        let ot_conf = find_hotkey_conflicts(&cfg, "c_toggle", "X1", UiLang::En);
+        assert_eq!(ot_conf.len(), 1);
+        assert_eq!(ot_conf[0].action_id, "ot_et_b:borrowed_time");
+    }
+}

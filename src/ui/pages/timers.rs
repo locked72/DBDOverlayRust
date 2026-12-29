@@ -112,13 +112,14 @@ impl DbdSuiteApp {
                     changed = true;
                 }
                 row_divider(ui);
-                changed |= setting_toggle_row_recommended(
+                changed |= setting_toggle_row_recommended_reset(
                     ui,
                     lang.t("Авто-старт (Ctrl / ЛКМ) и авто-стоп по падению", "Auto-start (Ctrl / LMB) & auto-stop on down"),
                     lang.t("Рекомендуется", "Recommended"),
                     Some(lang.t("Принимает Ctrl и ЛКМ только при видимом HUD матча. Останавливается при падении сурва.", "Accepts Ctrl and LMB only while match HUD is visible. Stops when survivor is downed.")),
                     None,
                     &mut s.cfg.timer_auto_mode,
+                    true,
                 );
                 row_divider(ui);
                 setting_row(ui, lang.t("Имена игроков", "Player Names"), None, None, |ui| {
@@ -145,14 +146,16 @@ impl DbdSuiteApp {
                         [("Flat Dark Modern", 0), ("Digital Banner", 1)]
                     };
                     changed |= segmented(ui, &mut s.cfg.timer_style, &style_opts);
+                    changed |= reset_value_button(ui, &mut s.cfg.timer_style, 0, style_opts[0].0);
                 });
                 row_divider(ui);
-                changed |= setting_toggle_row(
+                changed |= setting_toggle_row_reset(
                     ui,
                     lang.t("Показывать миллисекунды", "Show Milliseconds"),
                     None,
                     None,
                     &mut s.cfg.timer_show_ms,
+                    true,
                 );
                 row_divider(ui);
                 let mut score_cfg_changed = false;
@@ -167,8 +170,20 @@ impl DbdSuiteApp {
                             changed = true;
                             score_cfg_changed = true;
                         }
+                        if !s.cfg.auto_score_enabled && reset_default_button(ui, lang.t("Вкл", "On")) {
+                            s.cfg.auto_score_enabled = true;
+                            changed = true;
+                            score_cfg_changed = true;
+                        }
                         if s.cfg.auto_score_enabled {
                             ui.add_space(6.0);
+                            if s.cfg.auto_score_threshold_sec != 25
+                                && reset_default_button(ui, lang.t("25 с", "25 s"))
+                            {
+                                s.cfg.auto_score_threshold_sec = 25;
+                                changed = true;
+                                score_cfg_changed = true;
+                            }
                             let dv = egui::DragValue::new(&mut s.cfg.auto_score_threshold_sec)
                                 .range(0..=180)
                                 .suffix(lang.t(" с", " s"));
@@ -193,10 +208,12 @@ impl DbdSuiteApp {
                 row_divider(ui);
                 setting_row(ui, lang.t("Масштаб оверлея", "Overlay Scale"), None, None, |ui| {
                     changed |= clean_slider(ui, &mut s.cfg.timer.scale, 50..=180, "%", 160.0);
+                    changed |= reset_value_button(ui, &mut s.cfg.timer.scale, 100, "100%");
                 });
                 row_divider(ui);
                 setting_row(ui, lang.t("Непрозрачность", "Opacity"), None, None, |ui| {
                     changed |= clean_slider(ui, &mut s.cfg.timer.opacity, 35..=100, "%", 160.0);
+                    changed |= reset_value_button(ui, &mut s.cfg.timer.opacity, 96, "96%");
                 });
                 if !palette.quiet {
                     row_divider(ui);
@@ -261,13 +278,14 @@ impl DbdSuiteApp {
                         auto_badge(ui, "CV AUTO");
                     });
                     ui.add_space(8.0);
-                    changed |= setting_toggle_row_recommended(
+                    changed |= setting_toggle_row_recommended_reset(
                         ui,
                         lang.t("Авто-старт (Ctrl / ЛКМ) и авто-стоп по падению", "Auto-start (Ctrl / LMB) & auto-stop on down"),
                         lang.t("Рекомендуется", "Recommended"),
                         Some(lang.t("Принимает Ctrl и ЛКМ только при видимом HUD матча. Останавливается при падении сурва.", "Accepts Ctrl and LMB only while match HUD is visible. Stops when survivor is downed.")),
                         None,
                         &mut s.cfg.timer_auto_mode,
+                        true,
                     );
                     row_divider(ui);
                     let mut score_cfg_changed = false;
@@ -282,8 +300,20 @@ impl DbdSuiteApp {
                                 changed = true;
                                 score_cfg_changed = true;
                             }
+                            if !s.cfg.auto_score_enabled && reset_default_button(ui, lang.t("Вкл", "On")) {
+                                s.cfg.auto_score_enabled = true;
+                                changed = true;
+                                score_cfg_changed = true;
+                            }
                             if s.cfg.auto_score_enabled {
                                 ui.add_space(6.0);
+                                if s.cfg.auto_score_threshold_sec != 25
+                                    && reset_default_button(ui, lang.t("25 с", "25 s"))
+                                {
+                                    s.cfg.auto_score_threshold_sec = 25;
+                                    changed = true;
+                                    score_cfg_changed = true;
+                                }
                                 let dv = egui::DragValue::new(&mut s.cfg.auto_score_threshold_sec)
                                     .range(0..=180)
                                     .suffix(lang.t(" с", " s"));
@@ -529,6 +559,12 @@ impl DbdSuiteApp {
                                     (lang.t("Белый", "White"), 2),
                                 ],
                             );
+                            changed |= reset_value_button(
+                                ui,
+                                &mut s.cfg.timer_name_bg,
+                                0,
+                                lang.t("Стандарт", "Default"),
+                            );
                         });
                     });
                 });
@@ -547,32 +583,36 @@ impl DbdSuiteApp {
 
                 ui.add_space(10.0);
                 row_divider(ui);
-                changed |= setting_toggle_row(
+                changed |= setting_toggle_row_reset(
                     ui,
                     lang.t("Компактный формат <60с (45.12)", "Compact <60s Format (45.12)"),
                     Some(lang.t("До минуты показывает SS.CC вместо 0:SS.CC", "Displays SS.CC under 60 seconds instead of 0:SS.CC")),
                     None,
                     &mut s.cfg.timer_sub60_compact,
+                    true,
                 );
                 row_divider(ui);
-                changed |= setting_toggle_row(
+                changed |= setting_toggle_row_reset(
                     ui,
                     lang.t("Полоса истории раундов на оверлее", "On-Overlay Round History Strip"),
                     Some(lang.t("Показывает последние 3 пары раундов под таймером", "Displays the last 3 round pairs beneath the timer")),
                     None,
                     &mut s.cfg.timer_show_history,
+                    false,
                 );
                 row_divider(ui);
-                changed |= setting_toggle_row(
+                changed |= setting_toggle_row_reset(
                     ui,
                     lang.t("Показывать сотые доли (миллисекунды)", "Show Centiseconds"),
                     None,
                     None,
                     &mut s.cfg.timer_show_ms,
+                    true,
                 );
                 row_divider(ui);
                 setting_row(ui, lang.t("Непрозрачность", "Opacity"), None, None, |ui| {
                     changed |= clean_slider(ui, &mut s.cfg.timer.opacity, 35..=100, "%", 160.0);
+                    changed |= reset_value_button(ui, &mut s.cfg.timer.opacity, 96, "96%");
                 });
             });
         }

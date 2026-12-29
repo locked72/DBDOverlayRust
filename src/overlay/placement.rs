@@ -1,9 +1,11 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::capture::{
     all_monitor_rects, is_game_window_fullscreen_like, MonitorSnap, WindowRect,
 };
+use crate::config::OverlayPosSlot;
 use crate::overlay::OverlayId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +81,12 @@ struct MonitorCache {
 
 static MONITOR_CACHE: Mutex<Option<MonitorCache>> = Mutex::new(None);
 static LAST_PLACEMENTS: Mutex<Vec<RecordedPlacement>> = Mutex::new(Vec::new());
+static RECORDED_PLACEMENTS_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub fn recorded_placements_seq() -> u64 {
+    RECORDED_PLACEMENTS_SEQ.load(Ordering::Acquire)
+}
 
 /// Returns connected physical monitors, refreshed immediately on display/DPI change
 /// and otherwise cached for 2 seconds to avoid redundant `EnumDisplayMonitors` calls.
@@ -102,6 +110,18 @@ pub fn cached_monitor_rects() -> Vec<MonitorSnap> {
     monitors
 }
 
+/// Immediately refreshes the cached physical monitor list (called on live topology changes).
+pub fn refresh_monitor_cache(monitors: Vec<MonitorSnap>) {
+    let gen = crate::overlay::display_change_generation();
+    if let Ok(mut guard) = MONITOR_CACHE.lock() {
+        *guard = Some(MonitorCache {
+            gen,
+            fetched_at: Instant::now(),
+            monitors,
+        });
+    }
+}
+
 pub fn record_overlay_placement(
     id: OverlayId,
     status: PlacementStatus,
@@ -119,10 +139,16 @@ pub fn record_overlay_placement(
         size_sig,
     };
     if let Ok(mut list) = LAST_PLACEMENTS.lock() {
-        if let Some(existing) = list.iter_mut().find(|e| e.id == id) {
+        let changed = if let Some(existing) = list.iter_mut().find(|e| e.id == id) {
+            let diff = *existing != entry;
             *existing = entry;
+            diff
         } else {
             list.push(entry);
+            true
+        };
+        if changed {
+            RECORDED_PLACEMENTS_SEQ.fetch_add(1, Ordering::Release);
         }
     }
 }
@@ -415,6 +441,383 @@ pub fn resolve_custom_overlay_position_live(
     resolved
 }
 
+/// Automatically pulls ONLY off-screen / barely-peeking custom widget positions back
+/// into the visible physical monitor area after a resolution change or monitor disconnect,
+/// while preserving the exact positions of every widget that is already visible on any
+/// connected monitor (and preserving `-1` automatic default sentinels).
+/// Returns the number of widgets recovered.
+pub fn recover_offscreen_overlay_positions(
+    cfg: &mut crate::config::Config,
+    monitors: &[MonitorSnap],
+    target_rect: (i32, i32, i32, i32),
+) -> usize {
+    recover_offscreen_overlay_positions_for_slots(cfg, monitors, target_rect, &[], None)
+}
+
+/// Live variant of `recover_offscreen_overlay_positions` that uses fresh rendered overlay
+/// dimensions (when `size_sig` matches the current config) for exact clipping checks.
+pub fn recover_offscreen_overlay_positions_live(
+    cfg: &mut crate::config::Config,
+    monitors: &[MonitorSnap],
+    target_rect: (i32, i32, i32, i32),
+) -> usize {
+    let recorded = recorded_placements_snapshot();
+    recover_offscreen_overlay_positions_for_slots(cfg, monitors, target_rect, &recorded, None)
+}
+
+pub fn recover_offscreen_overlay_positions_with_recorded(
+    cfg: &mut crate::config::Config,
+    monitors: &[MonitorSnap],
+    target_rect: (i32, i32, i32, i32),
+    recorded: &[RecordedPlacement],
+) -> usize {
+    recover_offscreen_overlay_positions_for_slots(cfg, monitors, target_rect, recorded, None)
+}
+
+/// Reconciles ONLY overlays whose actual rendered dimensions are now known (`recorded` with matching
+/// `overlay_size_signature`). Rescues widgets that were severely clipped at cold start / profile
+/// switch (when the conservative cold-start check couldn't know their exact rendered size yet)
+/// without ever shifting unrendered or legitimately placed near-edge widgets.
+pub fn reconcile_recorded_clipped_placements(
+    cfg: &mut crate::config::Config,
+    monitors: &[MonitorSnap],
+    target_rect: (i32, i32, i32, i32),
+    recorded: &[RecordedPlacement],
+) -> usize {
+    let mut slots: Vec<OverlayPosSlot> = Vec::new();
+    for rec in recorded {
+        if rec.size.0 >= 16
+            && rec.size.1 >= 16
+            && rec.size_sig != 0
+            && rec.size_sig == overlay_size_signature(cfg, rec.id)
+        {
+            if let Some(slot) = OverlayPosSlot::from_overlay_id(rec.id) {
+                if !slots.contains(&slot) {
+                    slots.push(slot);
+                }
+            }
+        }
+    }
+    if slots.is_empty() {
+        return 0;
+    }
+    recover_offscreen_overlay_positions_for_slots(cfg, monitors, target_rect, recorded, Some(&slots))
+}
+
+pub fn recover_offscreen_overlay_positions_for_slots(
+    cfg: &mut crate::config::Config,
+    monitors: &[MonitorSnap],
+    target_rect: (i32, i32, i32, i32),
+    recorded: &[RecordedPlacement],
+    only_slots: Option<&[OverlayPosSlot]>,
+) -> usize {
+    let allow_slot = |slot: OverlayPosSlot| -> bool {
+        only_slots.is_none_or(|list| list.contains(&slot))
+    };
+    let valid_monitors: Vec<MonitorSnap> = monitors
+        .iter()
+        .copied()
+        .filter(|m| m.width > 0 && m.height > 0)
+        .collect();
+    if valid_monitors.is_empty() {
+        return 0;
+    }
+
+    let vis_target = visible_game_rect(target_rect, &valid_monitors);
+    let (gx, gy, gw, gh) = vis_target;
+    let safe_coord = |v: i32| if v == -1 { -2 } else { v };
+    let mut moved = 0usize;
+
+    // Precompute `(visibility_check_size, clamp_size)` before taking mutable borrows on fields.
+    // When fresh live rendered dimensions exist for the current config signature, check exact
+    // containment; otherwise use a conservative anchor footprint so legitimately placed near-edge
+    // widgets narrower/shorter than worst-case estimates are NEVER falsely shifted.
+    let size_entry = |id: OverlayId| -> (OverlayId, (i32, i32), (i32, i32)) {
+        let est = crate::diagnostics::estimated_overlay_size(cfg, id);
+        let est = (est.0.max(16), est.1.max(16));
+        let sig = overlay_size_signature(cfg, id);
+        if let Some(rec) = recorded.iter().find(|r| r.id == id && r.size_sig == sig) {
+            if rec.size.0 >= 16 && rec.size.1 >= 16 {
+                return (id, rec.size, rec.size);
+            }
+        }
+        let check = (
+            (est.0 / 2).clamp(48, 96).min(est.0),
+            (est.1 / 2).clamp(32, 64).min(est.1),
+        );
+        (id, check, est)
+    };
+    let sizes: [(OverlayId, (i32, i32), (i32, i32)); 17] = [
+        size_entry(OverlayId::Map),
+        size_entry(OverlayId::Timer),
+        size_entry(OverlayId::ChaseTimer),
+        size_entry(OverlayId::Ds),
+        size_entry(OverlayId::TeammatePerks),
+        size_entry(OverlayId::Streak),
+        size_entry(OverlayId::HexTracker),
+        size_entry(OverlayId::SwfParty),
+        size_entry(OverlayId::EventTimers),
+        size_entry(OverlayId::SpinWheel),
+        size_entry(OverlayId::WinLoss),
+        size_entry(OverlayId::Scoreboard),
+        size_entry(OverlayId::Scrims),
+        size_entry(OverlayId::Tournament),
+        size_entry(OverlayId::Broadcast),
+        size_entry(OverlayId::EventCountdown),
+        size_entry(OverlayId::Ladder),
+    ];
+    let size_of = |id: OverlayId| -> ((i32, i32), (i32, i32)) {
+        sizes
+            .iter()
+            .find(|(sid, _, _)| *sid == id)
+            .map_or(((96, 50), (240, 100)), |(_, chk, cl)| (*chk, *cl))
+    };
+
+    let recover_pair = |x_ref: &mut i32,
+                        y_ref: &mut i32,
+                        check_size: (i32, i32),
+                        clamp_size: (i32, i32),
+                        default_xy: (i32, i32),
+                        moved: &mut usize| {
+        if *x_ref == -1 && *y_ref == -1 {
+            return;
+        }
+        let sx = if *x_ref != -1 { *x_ref } else { default_xy.0 };
+        let sy = if *y_ref != -1 { *y_ref } else { default_xy.1 };
+        if all_corners_on_monitors((sx, sy), check_size, &valid_monitors) {
+            return;
+        }
+        let (nx, ny) =
+            if let Some(mon) = best_overlapping_monitor((sx, sy), clamp_size, &valid_monitors) {
+                clamp_into_rect((sx, sy), clamp_size, (mon.x, mon.y, mon.width, mon.height))
+            } else {
+                clamp_into_visible_game((sx, sy), clamp_size, vis_target, &valid_monitors)
+            };
+        let mut slot_changed = false;
+        if *x_ref != -1 {
+            let cx = safe_coord(nx);
+            if *x_ref != cx {
+                *x_ref = cx;
+                slot_changed = true;
+            }
+        }
+        if *y_ref != -1 {
+            let cy = safe_coord(ny);
+            if *y_ref != cy {
+                *y_ref = cy;
+                slot_changed = true;
+            }
+        }
+        if slot_changed {
+            *moved += 1;
+        }
+    };
+
+    if allow_slot(OverlayPosSlot::Map) && cfg.map_corner_preset == 0 {
+        let (chk, sz) = size_of(OverlayId::Map);
+        recover_pair(&mut cfg.map.x, &mut cfg.map.y, chk, sz, (gx, gy), &mut moved);
+    }
+    if allow_slot(OverlayPosSlot::Timer) {
+        let (chk, sz) = size_of(OverlayId::Timer);
+        recover_pair(
+            &mut cfg.timer.x,
+            &mut cfg.timer.y,
+            chk,
+            sz,
+            (gx + (gw - sz.0) / 2, gy + 14),
+            &mut moved,
+        );
+    }
+    if allow_slot(OverlayPosSlot::ChaseTimer) {
+        let (chk, sz) = size_of(OverlayId::ChaseTimer);
+        recover_pair(
+            &mut cfg.chase_timer.x,
+            &mut cfg.chase_timer.y,
+            chk,
+            sz,
+            (gx + (gw - sz.0) / 2, gy + 32),
+            &mut moved,
+        );
+    }
+    if allow_slot(OverlayPosSlot::Ds) && cfg.ds_position_mode == 2 {
+        let (chk, sz) = size_of(OverlayId::Ds);
+        recover_pair(
+            &mut cfg.ds.x,
+            &mut cfg.ds.y,
+            chk,
+            sz,
+            (gx + 16, gy + gh / 3),
+            &mut moved,
+        );
+    }
+    if allow_slot(OverlayPosSlot::TeammatePerks) {
+        let (chk, sz) = size_of(OverlayId::TeammatePerks);
+        recover_pair(
+            &mut cfg.teammate_perks.x,
+            &mut cfg.teammate_perks.y,
+            chk,
+            sz,
+            (gx + 180, gy + gh / 3),
+            &mut moved,
+        );
+    }
+    if allow_slot(OverlayPosSlot::Streak) {
+        let (chk, sz) = size_of(OverlayId::Streak);
+        if !cfg.streak_anchor_right {
+            recover_pair(
+                &mut cfg.streak.x,
+                &mut cfg.streak.y,
+                chk,
+                sz,
+                (gx + (gw - sz.0 - 16).max(0), gy + 16),
+                &mut moved,
+            );
+        } else if cfg.streak.y != -1 {
+            // Right-anchored streak uses target X automatically, but a custom Y can still drift off-screen.
+            let anchored_x = gx + (gw - sz.0 - cfg.streak_right_margin).max(0);
+            if !all_corners_on_monitors((anchored_x, cfg.streak.y), chk, &valid_monitors) {
+                let (_, ny) = clamp_into_visible_game(
+                    (anchored_x, cfg.streak.y),
+                    sz,
+                    vis_target,
+                    &valid_monitors,
+                );
+                let cy = safe_coord(ny);
+                if cfg.streak.y != cy {
+                    cfg.streak.y = cy;
+                    moved += 1;
+                }
+            }
+        }
+    }
+    if allow_slot(OverlayPosSlot::HexTracker) {
+        let (chk, sz) = size_of(OverlayId::HexTracker);
+        recover_pair(
+            &mut cfg.hex_x,
+            &mut cfg.hex_y,
+            chk,
+            sz,
+            (gx + (gw - sz.0 - 16).max(0), gy + gh / 3),
+            &mut moved,
+        );
+    }
+    if allow_slot(OverlayPosSlot::SwfParty) {
+        let (chk, sz) = size_of(OverlayId::SwfParty);
+        recover_pair(
+            &mut cfg.swf_party.x,
+            &mut cfg.swf_party.y,
+            chk,
+            sz,
+            (gx + 16, gy + 16),
+            &mut moved,
+        );
+    }
+    if allow_slot(OverlayPosSlot::EventTimers) {
+        let (chk, sz) = size_of(OverlayId::EventTimers);
+        recover_pair(
+            &mut cfg.ot_suite.event_timers.pos.x,
+            &mut cfg.ot_suite.event_timers.pos.y,
+            chk,
+            sz,
+            (gx + 28, gy + 220),
+            &mut moved,
+        );
+    }
+    if allow_slot(OverlayPosSlot::SpinWheel) {
+        let (chk, sz) = size_of(OverlayId::SpinWheel);
+        recover_pair(
+            &mut cfg.ot_suite.spin_wheel.pos.x,
+            &mut cfg.ot_suite.spin_wheel.pos.y,
+            chk,
+            sz,
+            (gx + (gw - sz.0) / 2, gy + (gh - sz.1) / 2),
+            &mut moved,
+        );
+    }
+    if allow_slot(OverlayPosSlot::WinLoss) {
+        let (chk, sz) = size_of(OverlayId::WinLoss);
+        recover_pair(
+            &mut cfg.ot_suite.win_loss.pos.x,
+            &mut cfg.ot_suite.win_loss.pos.y,
+            chk,
+            sz,
+            (gx + (gw - sz.0 - 16).max(0), gy + 170),
+            &mut moved,
+        );
+    }
+    if allow_slot(OverlayPosSlot::Scoreboard) {
+        let (chk, sz) = size_of(OverlayId::Scoreboard);
+        recover_pair(
+            &mut cfg.ot_suite.scoreboard.pos.x,
+            &mut cfg.ot_suite.scoreboard.pos.y,
+            chk,
+            sz,
+            (gx + (gw - sz.0) / 2, gy + 18),
+            &mut moved,
+        );
+    }
+    if allow_slot(OverlayPosSlot::Scrims) {
+        let (chk, sz) = size_of(OverlayId::Scrims);
+        recover_pair(
+            &mut cfg.ot_suite.scrims.pos.x,
+            &mut cfg.ot_suite.scrims.pos.y,
+            chk,
+            sz,
+            (gx + (gw - sz.0 - 16).max(0), gy + 274),
+            &mut moved,
+        );
+    }
+    if allow_slot(OverlayPosSlot::Tournament) {
+        let (chk, sz) = size_of(OverlayId::Tournament);
+        recover_pair(
+            &mut cfg.ot_suite.tournament.pos.x,
+            &mut cfg.ot_suite.tournament.pos.y,
+            chk,
+            sz,
+            (gx + (gw - sz.0) / 2, gy + 92),
+            &mut moved,
+        );
+    }
+    if allow_slot(OverlayPosSlot::Broadcast) {
+        let (chk, sz) = size_of(OverlayId::Broadcast);
+        recover_pair(
+            &mut cfg.ot_suite.broadcast.pos.x,
+            &mut cfg.ot_suite.broadcast.pos.y,
+            chk,
+            sz,
+            (gx + (gw - sz.0) / 2, gy + 18),
+            &mut moved,
+        );
+    }
+    if allow_slot(OverlayPosSlot::EventCountdown) {
+        let (chk, sz) = size_of(OverlayId::EventCountdown);
+        recover_pair(
+            &mut cfg.ot_suite.countdown.pos.x,
+            &mut cfg.ot_suite.countdown.pos.y,
+            chk,
+            sz,
+            (gx + 28, gy + (gh - sz.1 - 16).max(0)),
+            &mut moved,
+        );
+    }
+    if allow_slot(OverlayPosSlot::Ladder) {
+        let (chk, sz) = size_of(OverlayId::Ladder);
+        recover_pair(
+            &mut cfg.ot_suite.ladder.pos.x,
+            &mut cfg.ot_suite.ladder.pos.y,
+            chk,
+            sz,
+            (gx + (gw - sz.0 - 16).max(0), gy + 120),
+            &mut moved,
+        );
+    }
+
+    if moved > 0 {
+        cfg.sync_active_profile_snapshot();
+    }
+    moved
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -642,5 +1045,116 @@ mod tests {
         );
         assert!(sliver_res.x >= 0 && sliver_res.x + 300 <= 1280);
         assert!(sliver_res.y >= 0 && sliver_res.y + 120 <= 720);
+    }
+
+    #[test]
+    fn recover_offscreen_overlay_positions_returns_lost_widgets_and_preserves_visible_ones() {
+        let mut cfg = crate::config::Config::default();
+        // Widget 1: Map on secondary monitor (2200, 140) -> off-screen after disconnect!
+        cfg.map_corner_preset = 0;
+        cfg.map.x = 2200;
+        cfg.map.y = 140;
+        // Widget 2: Timer safely inside primary 1280x720 -> MUST stay untouched!
+        cfg.timer.x = 120;
+        cfg.timer.y = 48;
+        // Widget 3: Hex on negative left monitor (-1700, 200) -> off-screen after disconnect!
+        cfg.hex_x = -1700;
+        cfg.hex_y = 200;
+        // Widget 4: Right-anchored Streak with Y=1200 after 1440p -> 720p shrink!
+        cfg.streak_anchor_right = true;
+        cfg.streak.y = 1200;
+        // Widget 5: Pablo at default sentinel (-1, -1) -> MUST stay (-1, -1)!
+        cfg.chase_timer.x = -1;
+        cfg.chase_timer.y = -1;
+
+        // While all 3 monitors exist, nothing moves.
+        let three_mons = [
+            mon(-1920, 0, 1920, 1080, false),
+            mon(0, 0, 2560, 1440, true),
+            mon(2560, 0, 1920, 1080, false),
+        ];
+        // Map at 2200+348=2548<=2560, Streak at 1200+120=1320<=1440, Hex on left monitor.
+        assert_eq!(
+            recover_offscreen_overlay_positions(&mut cfg, &three_mons, (0, 0, 2560, 1440)),
+            0
+        );
+
+        // Empty monitor list (e.g. standby/TDR) MUST never touch saved positions.
+        assert_eq!(
+            recover_offscreen_overlay_positions(&mut cfg, &[], (0, 0, 1280, 720)),
+            0
+        );
+        assert_eq!((cfg.map.x, cfg.map.y), (2200, 140));
+
+        // Disconnect side monitors AND shrink primary to 1280x720!
+        let single_720 = [mon(0, 0, 1280, 720, true)];
+        let recovered =
+            recover_offscreen_overlay_positions(&mut cfg, &single_720, (0, 0, 1280, 720));
+        assert_eq!(recovered, 3, "expected Map, Hex, and Streak Y to be recovered");
+
+        // Lost widgets are now cleanly inside 1280x720:
+        assert!(cfg.map.x >= 0 && cfg.map.x + 320 <= 1280, "map.x={}", cfg.map.x);
+        assert!(cfg.map.y >= 0 && cfg.map.y + 348 <= 720, "map.y={}", cfg.map.y);
+        assert!(cfg.hex_x >= 0 && cfg.hex_x + 240 <= 1280, "hex_x={}", cfg.hex_x);
+        assert!(cfg.hex_y >= 0 && cfg.hex_y + 160 <= 720, "hex_y={}", cfg.hex_y);
+        assert!(cfg.streak.y >= 0 && cfg.streak.y + 120 <= 720, "streak.y={}", cfg.streak.y);
+        assert!(cfg.streak_anchor_right, "right-anchor mode must be preserved");
+
+        // Healthy on-screen widget & automatic sentinel widget are 100% preserved:
+        assert_eq!((cfg.timer.x, cfg.timer.y), (120, 48));
+        assert_eq!((cfg.chase_timer.x, cfg.chase_timer.y), (-1, -1));
+
+        // Second pass is idempotent (0 moved).
+        assert_eq!(
+            recover_offscreen_overlay_positions(&mut cfg, &single_720, (0, 0, 1280, 720)),
+            0
+        );
+    }
+
+    #[test]
+    fn recover_offscreen_preserves_near_edge_visible_widgets_and_uses_live_recorded_sizes() {
+        let mon_1080 = [mon(0, 0, 1920, 1080, true)];
+        let mut cfg = crate::config::Config::default();
+        // Legitimate near-edge placements for widgets narrower/shorter than worst-case estimates:
+        // e.g. 240x240 map at (1660, 820), 220x76 Nano timer at (1680, 100), 80px streak at y=980.
+        cfg.map_corner_preset = 0;
+        cfg.map.x = 1660;
+        cfg.map.y = 820;
+        cfg.timer.x = 1680;
+        cfg.timer.y = 100;
+        cfg.streak_anchor_right = true;
+        cfg.streak.y = 980;
+        // Barely-peeking / ungrabbable Hex widget on right edge (only 10px visible) MUST be rescued!
+        cfg.hex_x = 1910;
+        cfg.hex_y = 500;
+
+        let moved = recover_offscreen_overlay_positions(&mut cfg, &mon_1080, (0, 0, 1920, 1080));
+        assert_eq!(moved, 1, "only barely-peeking Hex should move, preserving near-edge visible widgets");
+        assert_eq!((cfg.map.x, cfg.map.y), (1660, 820));
+        assert_eq!((cfg.timer.x, cfg.timer.y), (1680, 100));
+        assert_eq!(cfg.streak.y, 980);
+        assert!(cfg.hex_x >= 0 && cfg.hex_x + 240 <= 1920, "hex_x={}", cfg.hex_x);
+
+        // When exact live rendered dimensions are recorded (220x76 Timer), (1680, 100) stays untouched
+        // while a genuinely clipped (1800, 100) timer is nudged cleanly to (1700, 100).
+        let sig = overlay_size_signature(&cfg, OverlayId::Timer);
+        let rec = [RecordedPlacement {
+            id: OverlayId::Timer,
+            status: PlacementStatus::Normal,
+            saved_xy: (1680, 100),
+            resolved_xy: (1680, 100),
+            size: (220, 76),
+            size_sig: sig,
+        }];
+        assert_eq!(
+            recover_offscreen_overlay_positions_with_recorded(&mut cfg, &mon_1080, (0, 0, 1920, 1080), &rec),
+            0
+        );
+        cfg.timer.x = 1800;
+        assert_eq!(
+            recover_offscreen_overlay_positions_with_recorded(&mut cfg, &mon_1080, (0, 0, 1920, 1080), &rec),
+            1
+        );
+        assert_eq!((cfg.timer.x, cfg.timer.y), (1700, 100));
     }
 }

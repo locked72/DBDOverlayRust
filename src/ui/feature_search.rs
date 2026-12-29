@@ -575,27 +575,377 @@ pub(in crate::ui) fn normalize_search_text(input: &str) -> String {
         .replace('ё', "е")
 }
 
+/// Converts text typed on a US QWERTY layout into the corresponding Russian ЙЦУКЕН characters.
+pub(crate) fn swap_en_to_ru(input: &str) -> String {
+    input
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            '`' | '~' => 'ё',
+            'q' => 'й',
+            'w' => 'ц',
+            'e' => 'у',
+            'r' => 'к',
+            't' => 'е',
+            'y' => 'н',
+            'u' => 'г',
+            'i' => 'ш',
+            'o' => 'щ',
+            'p' => 'з',
+            '[' | '{' => 'х',
+            ']' | '}' => 'ъ',
+            'a' => 'ф',
+            's' => 'ы',
+            'd' => 'в',
+            'f' => 'а',
+            'g' => 'п',
+            'h' => 'р',
+            'j' => 'о',
+            'k' => 'л',
+            'l' => 'д',
+            ';' | ':' => 'ж',
+            '\'' | '"' => 'э',
+            'z' => 'я',
+            'x' => 'ч',
+            'c' => 'с',
+            'v' => 'м',
+            'b' => 'и',
+            'n' => 'т',
+            'm' => 'ь',
+            ',' | '<' => 'б',
+            '.' | '>' => 'ю',
+            other => other,
+        })
+        .collect()
+}
+
+/// Converts text typed on a Russian ЙЦУКЕН layout into the corresponding US QWERTY characters.
+pub(crate) fn swap_ru_to_en(input: &str) -> String {
+    input
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'ё' => '`',
+            'й' => 'q',
+            'ц' => 'w',
+            'у' => 'e',
+            'к' => 'r',
+            'е' => 't',
+            'н' => 'y',
+            'г' => 'u',
+            'ш' => 'i',
+            'щ' => 'o',
+            'з' => 'p',
+            'х' => '[',
+            'ъ' => ']',
+            'ф' => 'a',
+            'ы' => 's',
+            'в' => 'd',
+            'а' => 'f',
+            'п' => 'g',
+            'р' => 'h',
+            'о' => 'j',
+            'л' => 'k',
+            'д' => 'l',
+            'ж' => ';',
+            'э' => '\'',
+            'я' => 'z',
+            'ч' => 'x',
+            'с' => 'c',
+            'м' => 'v',
+            'и' => 'b',
+            'т' => 'n',
+            'ь' => 'm',
+            'б' => ',',
+            'ю' => '.',
+            other => other,
+        })
+        .collect()
+}
+
+/// Bidirectional RU/EN layout-aware substring match against an already-lowercase (or raw) haystack.
+pub(crate) fn search_text_matches_with_layout(haystack: &str, raw_query: &str) -> bool {
+    let q = normalize_search_text(raw_query);
+    if q.is_empty() {
+        return true;
+    }
+    let hay = normalize_search_text(haystack);
+    if hay.contains(&q) {
+        return true;
+    }
+    let en_ru = normalize_search_text(&swap_en_to_ru(raw_query));
+    if !en_ru.is_empty() && en_ru != q && hay.contains(&en_ru) {
+        return true;
+    }
+    let ru_en = normalize_search_text(&swap_ru_to_en(raw_query));
+    !ru_en.is_empty() && ru_en != q && hay.contains(&ru_en)
+}
+
 fn has_word_prefix(haystack: &str, token: &str) -> bool {
     haystack
         .split(|c: char| !c.is_alphanumeric() && c != ':' && c != '+')
         .any(|word| !word.is_empty() && word.starts_with(token))
 }
 
-/// Returns matching app features/actions ranked by relevance (bilingual RU + EN, `ё`-insensitive).
+#[derive(Debug, Clone)]
+pub(in crate::ui) struct FeatureSearchResult {
+    pub(in crate::ui) entry: &'static FeatureEntry,
+    /// `(combo_display, localized_action_title)` when the query matched an active keybind.
+    pub(in crate::ui) matched_hotkey: Option<(String, String)>,
+}
+
+fn hotkey_action_feature_id(action_id: &str) -> &'static str {
+    match action_id {
+        "edit" => "move_hud",
+        "profile_next" => "hotkeys",
+        "bw_start_pause" | "bw_stop" | "bw_preview" => "bloodweb",
+        "map_toggle" | "map_rotate" | "map_detect_now" => "map_display",
+        "map_next_creator" => "map_creators",
+        "ds_toggle" | "ds_test" => "ds",
+        "tp_toggle" => "teammate_perks",
+        "t_toggle"
+        | "t_main"
+        | "t_pause"
+        | "t_reset_round"
+        | "t_undo"
+        | "t_swap"
+        | "t_reset_match" => "timer_1v1",
+        "s_toggle" | "s_win" | "s_loss" | "s_undo" | "s_screenshot" => "streak",
+        "c_toggle" => "crosshair",
+        k if k.starts_with("ot_et_") => "ot_event_timers",
+        _ => "hotkeys",
+    }
+}
+
+fn feature_enabled_in_config(entry_id: &str, cfg: &Config) -> bool {
+    match entry_id {
+        "map_display" | "map_creators" => cfg.map.enabled,
+        "ds" => cfg.ds.enabled,
+        "teammate_perks" => cfg.tp_enabled,
+        "timer_1v1" => cfg.timer.enabled,
+        "pablo_chase" => cfg.chase_timer.enabled,
+        "pablo_hex" => cfg.pablo_hex_tracker,
+        "streak" => cfg.streak.enabled,
+        "crosshair" => cfg.crosshair.enabled,
+        "swf_room" | "swf_overlay" => cfg.swf_party.enabled,
+        "ot_event_timers" => cfg.ui_theme.is_overlay_tools() && cfg.ot_suite.event_timers.pos.enabled,
+        _ => false,
+    }
+}
+
+fn combo_query_variants(raw_query: &str) -> (Option<KeyCombo>, Vec<Vec<String>>) {
+    let trimmed = raw_query.trim();
+    let swapped = swap_ru_to_en(trimmed);
+    let parse_any = |s: &str| -> Option<KeyCombo> {
+        KeyCombo::parse(s).or_else(|| {
+            if s.contains(' ') && !s.contains('+') {
+                let joined = s.split_whitespace().collect::<Vec<_>>().join("+");
+                KeyCombo::parse(&joined)
+            } else {
+                None
+            }
+        })
+    };
+    let parsed = parse_any(trimmed).or_else(|| parse_any(&swapped));
+    let split_parts = |s: &str| -> Vec<String> {
+        s.split(|c: char| c == '+' || c.is_whitespace())
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .map(|p| if p == "control" { "ctrl".to_owned() } else { p })
+            .collect()
+    };
+    let mut part_sets = Vec::with_capacity(2);
+    let p1 = split_parts(trimmed);
+    if !p1.is_empty() {
+        part_sets.push(p1);
+    }
+    let p2 = split_parts(&swapped);
+    if !p2.is_empty() && part_sets.first() != Some(&p2) {
+        part_sets.push(p2);
+    }
+    (parsed, part_sets)
+}
+
+fn score_bind_match(
+    query_combo: Option<KeyCombo>,
+    query_part_sets: &[Vec<String>],
+    bind_str: &str,
+) -> i32 {
+    let trimmed = bind_str.trim();
+    let Some(bind_combo) = KeyCombo::parse(trimmed) else {
+        return 0;
+    };
+    if let Some(qc) = query_combo {
+        if qc == bind_combo {
+            let has_mod = bind_combo.ctrl || bind_combo.alt || bind_combo.shift;
+            let is_single_alnum = !has_mod
+                && crate::input::vk_to_name(bind_combo.vk)
+                    .is_some_and(|n| n.len() == 1);
+            return if is_single_alnum { 200 } else { 260 };
+        }
+    }
+    let split_bind = |s: &str| -> Vec<String> {
+        s.split('+')
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .map(|p| if p == "control" { "ctrl".to_owned() } else { p })
+            .collect()
+    };
+    let raw_parts = split_bind(trimmed);
+    if raw_parts.is_empty() {
+        return 0;
+    }
+    let canon_parts = crate::input::format_key_combo(
+        bind_combo.ctrl,
+        bind_combo.alt,
+        bind_combo.shift,
+        bind_combo.vk,
+    )
+    .map(|c| split_bind(&c))
+    .filter(|p| p != &raw_parts);
+
+    let score_against = |bind_parts: &[String]| -> i32 {
+        let mut best = 0_i32;
+        for q_parts in query_part_sets {
+            if q_parts.is_empty() || q_parts.len() > bind_parts.len() {
+                continue;
+            }
+            // Avoid noisy single-letter hits like "s" matching "Ctrl+Alt+S" when typing normal words.
+            if q_parts.len() == 1 && q_parts[0].chars().count() < 2 {
+                continue;
+            }
+            let mut used = vec![false; bind_parts.len()];
+            let mut exact_parts = 0usize;
+            let mut all_ok = true;
+            for qp in q_parts {
+                if let Some(idx) = bind_parts
+                    .iter()
+                    .enumerate()
+                    .position(|(i, bp)| !used[i] && bp == qp)
+                {
+                    used[idx] = true;
+                    exact_parts += 1;
+                } else if qp.len() >= 2 {
+                    if let Some(idx) = bind_parts
+                        .iter()
+                        .enumerate()
+                        .position(|(i, bp)| !used[i] && bp.starts_with(qp))
+                    {
+                        used[idx] = true;
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                let s = if exact_parts == q_parts.len() {
+                    if q_parts.len() == bind_parts.len() {
+                        250
+                    } else {
+                        95 + (q_parts.len() as i32 * 10)
+                    }
+                } else {
+                    72 + (q_parts.len() as i32 * 8)
+                };
+                best = best.max(s);
+            }
+        }
+        best
+    };
+
+    let mut best = score_against(&raw_parts);
+    if let Some(ref cp) = canon_parts {
+        best = best.max(score_against(cp));
+    }
+    best
+}
+
+fn collect_active_binds(cfg: &Config, lang: UiLang) -> Vec<(&'static str, String, String)> {
+    let mut out = Vec::with_capacity(HOTKEY_LIST.len() + 16);
+    for &(id, _, _) in HOTKEY_LIST {
+        if let Some(combo) = cfg.hotkey(id) {
+            out.push((
+                hotkey_action_feature_id(id),
+                combo.to_owned(),
+                crate::i18n::hotkey_title(id, lang).to_owned(),
+            ));
+        }
+    }
+    if cfg.ui_theme.is_overlay_tools() {
+        for id in crate::overlay_tools::BuiltinEventTimerId::ALL {
+            if let Some(slot) = cfg.ot_suite.event_timers.builtins.get(id.key()) {
+                let hk = slot.hotkey.trim();
+                if !hk.is_empty() {
+                    out.push((
+                        "ot_event_timers",
+                        hk.to_owned(),
+                        format!(
+                            "{}: {}",
+                            lang.t("Таймер события", "Event Timer"),
+                            lang.t(id.name_ru(), id.name_en())
+                        ),
+                    ));
+                }
+            }
+        }
+        for c in &cfg.ot_suite.event_timers.custom {
+            let hk = c.hotkey.trim();
+            if !hk.is_empty() {
+                let name = if c.name.trim().is_empty() {
+                    lang.t("Свой таймер", "Custom Timer")
+                } else {
+                    c.name.trim()
+                };
+                out.push((
+                    "ot_event_timers",
+                    hk.to_owned(),
+                    format!("{}: {}", lang.t("Таймер события", "Event Timer"), name),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Returns matching app features/actions ranked by relevance (bilingual RU + EN, `ё`-insensitive,
+/// RU↔EN wrong-layout resilient, and keybind-aware).
 /// When `query` is empty, returns curated quick-access items for immediate discovery.
 #[cfg(test)]
 pub(in crate::ui) fn search_features(query: &str, lang: UiLang) -> Vec<&'static FeatureEntry> {
     search_features_for_theme(query, lang, UiTheme::OverlayTools)
 }
 
-/// Theme-aware feature search: hides OverlayTools-exclusive modules when another UI theme is active.
+/// Theme-aware feature search (uses default keybinds when no `Config` is provided).
+#[cfg(test)]
 pub(in crate::ui) fn search_features_for_theme(
     query: &str,
     lang: UiLang,
     theme: UiTheme,
 ) -> Vec<&'static FeatureEntry> {
+    let mut cfg = Config::default();
+    cfg.ui_theme = theme;
+    search_features_with_config(query, lang, &cfg)
+        .into_iter()
+        .map(|r| r.entry)
+        .collect()
+}
+
+/// Full config-aware feature search:
+/// - Bilingual RU + EN + `ё`↔`е`
+/// - Bidirectional RU↔EN wrong-keyboard-layout matching (`ghbwtk` → «Прицел», `скщыырфшк` → `Crosshair`)
+/// - Keybind search against active profile bindings (`F6`, `Ctrl+F5`, `Mouse4`, rebound keys, OT timer binds)
+/// - Theme isolation (hides OverlayTools-exclusive modules outside OverlayTools theme)
+pub(in crate::ui) fn search_features_with_config(
+    query: &str,
+    lang: UiLang,
+    cfg: &Config,
+) -> Vec<FeatureSearchResult> {
     const MAX_RESULTS: usize = 10;
-    let allow_ot = theme.is_overlay_tools();
+    let allow_ot = cfg.ui_theme.is_overlay_tools();
     let allowed = |e: &FeatureEntry| -> bool {
         allow_ot
             || !matches!(
@@ -609,14 +959,66 @@ pub(in crate::ui) fn search_features_for_theme(
             .iter()
             .filter(|e| e.quick_access && allowed(e))
             .take(MAX_RESULTS)
+            .map(|entry| FeatureSearchResult {
+                entry,
+                matched_hotkey: None,
+            })
             .collect();
     }
-    let tokens: Vec<&str> = norm.split_whitespace().filter(|t| !t.is_empty()).collect();
-    if tokens.is_empty() {
+    let raw_tokens: Vec<&str> = query.split_whitespace().filter(|t| !t.is_empty()).collect();
+    if raw_tokens.is_empty() {
         return Vec::new();
     }
 
-    let mut scored: Vec<(i32, usize, &'static FeatureEntry)> = Vec::new();
+    let token_variants: Vec<Vec<(String, bool)>> = raw_tokens
+        .iter()
+        .map(|&raw| {
+            let direct = normalize_search_text(raw);
+            let en_ru = normalize_search_text(&swap_en_to_ru(raw));
+            let ru_en = normalize_search_text(&swap_ru_to_en(raw));
+            let mut vars = Vec::with_capacity(3);
+            if !direct.is_empty() {
+                vars.push((direct, true));
+            }
+            if !en_ru.is_empty() && !vars.iter().any(|(v, _)| v == &en_ru) {
+                vars.push((en_ru, false));
+            }
+            if !ru_en.is_empty() && !vars.iter().any(|(v, _)| v == &ru_en) {
+                vars.push((ru_en, false));
+            }
+            vars
+        })
+        .collect();
+
+    let norm_en_ru = normalize_search_text(&swap_en_to_ru(query));
+    let norm_ru_en = normalize_search_text(&swap_ru_to_en(query));
+    let full_variants: Vec<(&str, bool)> = {
+        let mut v = vec![(norm.as_str(), true)];
+        if !norm_en_ru.is_empty() && norm_en_ru != norm {
+            v.push((norm_en_ru.as_str(), false));
+        }
+        if !norm_ru_en.is_empty() && norm_ru_en != norm && norm_ru_en != norm_en_ru {
+            v.push((norm_ru_en.as_str(), false));
+        }
+        v
+    };
+
+    // Pre-score all active keybinds in the current config/profile, keeping each matching action
+    // distinct so duplicate binds on the same feature and multi-action partial queries never collide.
+    let (query_combo, query_part_sets) = combo_query_variants(query);
+    let active_binds = collect_active_binds(cfg, lang);
+    let mut bind_hits: HashMap<&'static str, Vec<(i32, usize, String, String)>> = HashMap::new();
+    for (bind_idx, (feat_id, combo, action_label)) in active_binds.into_iter().enumerate() {
+        let bs = score_bind_match(query_combo, &query_part_sets, &combo);
+        if bs > 0 {
+            bind_hits
+                .entry(feat_id)
+                .or_default()
+                .push((bs, bind_idx, combo, action_label));
+        }
+    }
+
+    let mut scored: Vec<(i32, usize, usize, FeatureSearchResult)> = Vec::new();
     for (idx, entry) in FEATURE_CATALOG.iter().enumerate() {
         if !allowed(entry) {
             continue;
@@ -646,10 +1048,8 @@ pub(in crate::ui) fn search_features_for_theme(
         });
         let kw = normalize_search_text(entry.keywords);
 
-        let mut score = 0_i32;
-        let mut all_matched = true;
-        for &tok in &tokens {
-            let tok_score = if title_cur.starts_with(tok) {
+        let score_token = |tok: &str| -> i32 {
+            if title_cur.starts_with(tok) {
                 64
             } else if has_word_prefix(&title_cur, tok) {
                 48
@@ -671,33 +1071,96 @@ pub(in crate::ui) fn search_features_for_theme(
                 10
             } else {
                 0
-            };
-            if tok_score == 0 {
+            }
+        };
+
+        let mut text_score = 0_i32;
+        let mut all_matched = true;
+        for vars in &token_variants {
+            let mut best_tok = 0_i32;
+            for (cand, is_direct) in vars {
+                let raw_s = score_token(cand);
+                if raw_s > 0 {
+                    // Slight preference for direct layout match so real words win ties.
+                    let adj = if *is_direct { raw_s } else { (raw_s - 2).max(1) };
+                    best_tok = best_tok.max(adj);
+                }
+            }
+            if best_tok == 0 {
                 all_matched = false;
                 break;
             }
-            score += tok_score;
+            text_score += best_tok;
         }
-        if !all_matched {
-            continue;
+        if all_matched {
+            let mut phrase_bonus = 0_i32;
+            for &(cand, is_direct) in &full_variants {
+                let b = if title_cur.starts_with(cand) {
+                    120
+                } else if title_cur.contains(cand) {
+                    65
+                } else if title_alt.starts_with(cand) {
+                    90
+                } else if title_alt.contains(cand) {
+                    45
+                } else {
+                    0
+                };
+                if b > 0 {
+                    let adj = if is_direct { b } else { b - 4 };
+                    phrase_bonus = phrase_bonus.max(adj);
+                }
+            }
+            text_score += phrase_bonus;
+        } else {
+            text_score = 0;
         }
-        if title_cur.starts_with(&norm) {
-            score += 120;
-        } else if title_cur.contains(&norm) {
-            score += 65;
-        } else if title_alt.starts_with(&norm) {
-            score += 90;
-        } else if title_alt.contains(&norm) {
-            score += 45;
+
+        let feature_bind_hits: Vec<(i32, usize, String, String)> = bind_hits
+            .remove(entry.id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(bs, _, _, _)| *bs > 0 && (*bs >= text_score || text_score == 0))
+            .collect();
+        if !feature_bind_hits.is_empty() {
+            let enabled_bonus = if feature_enabled_in_config(entry.id, cfg) {
+                5
+            } else {
+                0
+            };
+            for (bs, bind_idx, combo, label) in feature_bind_hits {
+                scored.push((
+                    bs.max(text_score) + enabled_bonus,
+                    idx,
+                    bind_idx,
+                    FeatureSearchResult {
+                        entry,
+                        matched_hotkey: Some((combo, label)),
+                    },
+                ));
+            }
+        } else if text_score > 0 {
+            scored.push((
+                text_score,
+                idx,
+                0,
+                FeatureSearchResult {
+                    entry,
+                    matched_hotkey: None,
+                },
+            ));
         }
-        scored.push((score, idx, entry));
     }
 
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
     scored
         .into_iter()
         .take(MAX_RESULTS)
-        .map(|(_, _, entry)| entry)
+        .map(|(_, _, _, res)| res)
         .collect()
 }
 
@@ -705,13 +1168,6 @@ pub(in crate::ui) fn search_features_for_theme(
 pub(in crate::ui) enum PendingPositionReset {
     All,
     Single(OverlayPosSlot),
-}
-
-#[derive(Clone, Debug)]
-pub(in crate::ui) struct PositionUndoEntry {
-    pub(in crate::ui) profile: Option<ModeProfileId>,
-    pub(in crate::ui) target: PendingPositionReset,
-    pub(in crate::ui) snapshot: crate::config::OverlayPositionsSnapshot,
 }
 
 #[derive(Default)]
@@ -725,7 +1181,6 @@ pub(in crate::ui) struct TopbarToolsState {
     pub(in crate::ui) reset_pos_open: bool,
     pub(in crate::ui) reset_pos_just_opened: bool,
     pub(in crate::ui) pending_reset_confirm: Option<PendingPositionReset>,
-    pub(in crate::ui) undo_positions_stack: Vec<PositionUndoEntry>,
     pub(in crate::ui) reset_feedback: Option<(String, Instant)>,
 }
 
@@ -775,60 +1230,6 @@ impl TopbarToolsState {
         self.close_popovers();
         self.search_query.clear();
         self.search_selected = 0;
-    }
-
-    #[cfg(test)]
-    pub(in crate::ui) fn has_undo_positions(&self) -> bool {
-        !self.undo_positions_stack.is_empty()
-    }
-
-    pub(in crate::ui) fn top_undo_for(
-        &self,
-        profile: Option<ModeProfileId>,
-    ) -> Option<&PositionUndoEntry> {
-        self.undo_positions_stack
-            .iter()
-            .rev()
-            .find(|e| e.profile == profile)
-    }
-
-    pub(in crate::ui) fn has_undo_for(&self, profile: Option<ModeProfileId>) -> bool {
-        self.top_undo_for(profile).is_some()
-    }
-
-    pub(in crate::ui) fn undo_restores_slot(
-        &self,
-        profile: Option<ModeProfileId>,
-        cfg: &Config,
-        slot: OverlayPosSlot,
-    ) -> bool {
-        self.top_undo_for(profile).is_some_and(|e| {
-            e.target == PendingPositionReset::Single(slot) || e.snapshot.differs_on_slot(cfg, slot)
-        })
-    }
-
-    pub(in crate::ui) fn push_undo(&mut self, entry: PositionUndoEntry) {
-        const MAX_UNDO_ENTRIES: usize = 16;
-        self.undo_positions_stack.push(entry);
-        if self.undo_positions_stack.len() > MAX_UNDO_ENTRIES {
-            let drop_n = self.undo_positions_stack.len() - MAX_UNDO_ENTRIES;
-            self.undo_positions_stack.drain(0..drop_n);
-        }
-    }
-
-    pub(in crate::ui) fn pop_undo_for(
-        &mut self,
-        profile: Option<ModeProfileId>,
-    ) -> Option<PositionUndoEntry> {
-        let idx = self
-            .undo_positions_stack
-            .iter()
-            .rposition(|e| e.profile == profile)?;
-        Some(self.undo_positions_stack.remove(idx))
-    }
-
-    pub(in crate::ui) fn clear_undo_for(&mut self, profile: Option<ModeProfileId>) {
-        self.undo_positions_stack.retain(|e| e.profile != profile);
     }
 
     pub(in crate::ui) fn note_reset_feedback(&mut self, msg: String) {
@@ -1205,9 +1606,10 @@ impl DbdSuiteApp {
             return None;
         }
         let pointer_moved = ctx.input(|i| i.pointer.delta().length_sq() > 0.25);
-        let active_theme = self.shared.read_or_recover().cfg.ui_theme;
-        let results =
-            search_features_for_theme(&self.topbar_tools.search_query, lang, active_theme);
+        let results = {
+            let s = self.shared.read_or_recover();
+            search_features_with_config(&self.topbar_tools.search_query, lang, &s.cfg)
+        };
         if results.is_empty() {
             self.topbar_tools.search_selected = 0;
         } else {
@@ -1281,8 +1683,8 @@ impl DbdSuiteApp {
                                 ui.add_space(3.0);
                                 ui.label(
                                     RichText::new(lang.t(
-                                        "Попробуйте: сброс позиций, прицел, карта, 4:3, бинды, OBS",
-                                        "Try: reset positions, crosshair, map, 4:3, hotkeys, OBS",
+                                        "Попробуйте: сброс позиций, прицел, карта, 4:3, F6, Ctrl+F5",
+                                        "Try: reset positions, crosshair, map, 4:3, F6, Ctrl+F5",
                                     ))
                                     .size(11.0)
                                     .color(palette.muted),
@@ -1304,12 +1706,13 @@ impl DbdSuiteApp {
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.spacing_mut().item_spacing.y = 3.0;
-                                    for (idx, &entry) in results.iter().enumerate() {
+                                    for (idx, res) in results.iter().enumerate() {
+                                        let entry = res.entry;
                                         let selected = idx == self.topbar_tools.search_selected;
                                         let live_badge = self.feature_live_badge(entry.target, palette, lang);
                                         let row_w = ui.available_width().max(120.0);
                                         let (rect, resp) = ui
-                                            .push_id(entry.id, |ui| {
+                                            .push_id((entry.id, idx), |ui| {
                                                 ui.allocate_exact_size(
                                                     Vec2::new(row_w, 42.0),
                                                     egui::Sense::click(),
@@ -1380,20 +1783,52 @@ impl DbdSuiteApp {
                                                 );
                                             }
 
-                                            let (badge_txt, badge_bg, badge_fg) =
-                                                live_badge.unwrap_or_else(|| {
+                                            let (badge_txt, badge_bg, badge_fg, badge_mono) =
+                                                if let Some((ref combo, _)) = res.matched_hotkey {
+                                                    (
+                                                        combo.clone(),
+                                                        if selected {
+                                                            Color32::from_rgba_unmultiplied(
+                                                                palette.accent.r(),
+                                                                palette.accent.g(),
+                                                                palette.accent.b(),
+                                                                44,
+                                                            )
+                                                        } else {
+                                                            palette.active
+                                                        },
+                                                        palette.accent_on_container,
+                                                        true,
+                                                    )
+                                                } else if let Some((txt, bg, fg)) = live_badge {
+                                                    (txt, bg, fg, false)
+                                                } else {
                                                     (
                                                         entry.category(lang).to_owned(),
                                                         palette.track,
                                                         palette.muted,
+                                                        false,
                                                     )
-                                                });
-                                            let badge_galley = painter.layout_no_wrap(
+                                                };
+                                            let badge_font = if badge_mono {
+                                                egui::FontId::monospace(10.0)
+                                            } else {
+                                                font_medium(10.0)
+                                            };
+                                            let badge_max_text_w = (row_w * 0.42 - 12.0).max(48.0);
+                                            let mut badge_job = egui::text::LayoutJob::single_section(
                                                 badge_txt,
-                                                font_medium(10.0),
-                                                badge_fg,
+                                                egui::TextFormat::simple(badge_font, badge_fg),
                                             );
-                                            let badge_w = badge_galley.size().x + 12.0;
+                                            badge_job.wrap = egui::text::TextWrapping {
+                                                max_width: badge_max_text_w,
+                                                max_rows: 1,
+                                                break_anywhere: true,
+                                                overflow_character: Some('…'),
+                                            };
+                                            let badge_galley = painter.layout_job(badge_job);
+                                            let badge_w =
+                                                badge_galley.size().x.min(badge_max_text_w) + 12.0;
                                             let badge_rect = egui::Rect::from_min_size(
                                                 egui::Pos2::new(
                                                     rect.right() - badge_w - 8.0,
@@ -1442,8 +1877,12 @@ impl DbdSuiteApp {
                                                 font_medium(12.4),
                                                 title_col,
                                             );
+                                            let sub_text = res
+                                                .matched_hotkey
+                                                .as_ref()
+                                                .map_or(entry.subtitle(lang), |(_, act)| act.as_str());
                                             let sub_galley = layout_single(
-                                                entry.subtitle(lang),
+                                                sub_text,
                                                 egui::FontId::proportional(10.8),
                                                 palette.muted,
                                             );
@@ -1531,8 +1970,8 @@ impl DbdSuiteApp {
 
     #[cfg(test)]
     pub(in crate::ui) fn has_undo_positions_for_active_profile(&self) -> bool {
-        let active_profile = self.shared.read_or_recover().cfg.active_profile;
-        self.topbar_tools.has_undo_for(active_profile)
+        let s = self.shared.read_or_recover();
+        s.has_reset_undo_for(s.cfg.active_profile)
     }
 
     pub(in crate::ui) fn request_position_reset(
@@ -1570,9 +2009,8 @@ impl DbdSuiteApp {
         let Some(target) = self.topbar_tools.pending_reset_confirm.take() else {
             return false;
         };
-        let (profile, before, changed) = {
+        let changed = {
             let mut s = self.shared.write_or_recover();
-            let profile = s.cfg.active_profile;
             let before = s.cfg.snapshot_overlay_positions();
             match target {
                 PendingPositionReset::All => {
@@ -1586,17 +2024,13 @@ impl DbdSuiteApp {
             }
             let changed = s.cfg.snapshot_overlay_positions() != before;
             if changed {
+                s.push_reset_undo(target, before);
                 s.overlays_dirty = true;
             }
-            (profile, before, changed)
+            changed
         };
         if changed {
             crate::overlay::placement::invalidate_recorded_placements();
-            self.topbar_tools.push_undo(PositionUndoEntry {
-                profile,
-                target,
-                snapshot: before,
-            });
             self.mark_dirty();
             let msg = match target {
                 PendingPositionReset::All => {
@@ -1621,22 +2055,12 @@ impl DbdSuiteApp {
         ctx: &egui::Context,
         lang: UiLang,
     ) -> bool {
-        let active_profile = self.shared.read_or_recover().cfg.active_profile;
-        let Some(entry) = self.topbar_tools.pop_undo_for(active_profile) else {
-            return false;
-        };
         self.topbar_tools.pending_reset_confirm = None;
-        let restored = {
-            let mut s = self.shared.write_or_recover();
-            let did = s.cfg.restore_overlay_positions(&entry.snapshot);
-            if did {
-                s.overlays_dirty = true;
-            }
-            did
-        };
+        let restored = self
+            .shared
+            .write_or_recover()
+            .restore_last_reset_positions();
         if restored {
-            crate::overlay::placement::invalidate_recorded_placements();
-            self.mark_dirty();
             self.topbar_tools.note_reset_feedback(
                 lang.t("Предыдущая раскладка возвращена", "Previous layout restored")
                     .to_owned(),
@@ -1666,10 +2090,10 @@ impl DbdSuiteApp {
             (anchor.bottom() + 6.0).min((screen.bottom() - 220.0).max(screen.top() + 8.0));
         let (card_fill, card_stroke) = popover_card_chrome(palette);
 
-        let (active_profile, slot_states): (Option<ModeProfileId>, Vec<(OverlayPosSlot, bool)>) = {
+        let (has_undo, slot_states): (bool, Vec<(OverlayPosSlot, bool)>) = {
             let s = self.shared.read_or_recover();
             (
-                s.cfg.active_profile,
+                s.has_reset_undo_for(s.cfg.active_profile),
                 OverlayPosSlot::slots_for_theme(s.cfg.ui_theme)
                     .iter()
                     .map(|&slot| (slot, s.cfg.is_overlay_position_custom(slot)))
@@ -1678,7 +2102,6 @@ impl DbdSuiteApp {
         };
         let custom_count = slot_states.iter().filter(|(_, custom)| *custom).count();
         let pending_confirm = self.topbar_tools.pending_reset_confirm;
-        let has_undo = self.topbar_tools.has_undo_for(active_profile);
         let extra_footer_h = if pending_confirm.is_some() {
             96.0
         } else if has_undo {
@@ -2016,5 +2439,191 @@ mod tests {
         // Non-matching query returns empty without panic.
         assert!(search_features("zzz_no_such_feature_999", UiLang::Ru).is_empty());
         assert!(search_features("   ", UiLang::En).len() == quick.len());
+    }
+
+    #[test]
+    fn search_features_handles_wrong_keyboard_layout_ru_en_both_directions() {
+        // EN layout typed while intending Russian:
+        // "ghbwtk" == "прицел"
+        let crosshair_en_as_ru = search_features("ghbwtk", UiLang::Ru);
+        assert_eq!(
+            crosshair_en_as_ru.first().map(|e| e.id),
+            Some("crosshair"),
+            "'ghbwtk' (wrong layout for 'прицел') must find crosshair first"
+        );
+        // "rfhnf" == "карта"
+        let map_en_as_ru = search_features("rfhnf", UiLang::Ru);
+        assert_eq!(map_en_as_ru.first().map(|e| e.id), Some("map_display"));
+        // "[trc" == "хекс" (punctuation key '[' -> 'х')
+        let hex_en_as_ru = search_features("[trc", UiLang::Ru);
+        assert!(
+            hex_en_as_ru.iter().any(|e| e.id == "pablo_hex"),
+            "'[trc' (wrong layout for 'хекс') must find pablo_hex"
+        );
+        // ",byls" == "бинды" (punctuation key ',' -> 'б')
+        let binds_en_as_ru = search_features(",byls", UiLang::Ru);
+        assert_eq!(binds_en_as_ru.first().map(|e| e.id), Some("hotkeys"));
+        // Mixed multi-token: "4:3 hfcnzyenjt" -> "4:3 растянутое"
+        let mixed = search_features("4:3 hfcnzyenjt", UiLang::Ru);
+        assert_eq!(mixed.first().map(|e| e.id), Some("resolution"));
+
+        // RU layout typed while intending English:
+        // "скщыырфшк" == "crosshair"
+        let crosshair_ru_as_en = search_features("скщыырфшк", UiLang::En);
+        assert_eq!(
+            crosshair_ru_as_en.first().map(|e| e.id),
+            Some("crosshair"),
+            "'скщыырфшк' (wrong layout for 'crosshair') must find crosshair first"
+        );
+        // "идщщвцуи" == "bloodweb"
+        let bw_ru_as_en = search_features("идщщвцуи", UiLang::En);
+        assert_eq!(bw_ru_as_en.first().map(|e| e.id), Some("bloodweb"));
+        // "ьфз" == "map"
+        let map_ru_as_en = search_features("ьфз", UiLang::Ru);
+        assert!(map_ru_as_en.iter().any(|e| e.id == "map_display"));
+    }
+
+    #[test]
+    fn search_features_finds_functions_by_keybind_in_default_profile() {
+        let f6_hits = search_features("F6", UiLang::Ru);
+        assert_eq!(
+            f6_hits.first().map(|e| e.id),
+            Some("timer_1v1"),
+            "searching 'F6' must rank 1v1 Timer first"
+        );
+        let ctrl_f5_hits = search_features("Ctrl+F5", UiLang::Ru);
+        assert_eq!(
+            ctrl_f5_hits.first().map(|e| e.id),
+            Some("timer_1v1"),
+            "searching 'Ctrl+F5' must find 1v1 Timer (Pause/Resume)"
+        );
+        let f10_hits = search_features("f10", UiLang::En);
+        assert_eq!(
+            f10_hits.first().map(|e| e.id),
+            Some("crosshair"),
+            "searching 'f10' must find Crosshair"
+        );
+    }
+
+    #[test]
+    fn search_features_with_config_reflects_rebound_hotkeys_wrong_layout_and_ot_timers() {
+        let mut cfg = Config::default();
+        cfg.ui_theme = UiTheme::Graphite;
+
+        // Exact F6 -> 1v1 Timer first (with matched_hotkey metadata), DS (Ctrl+F6 / Alt+F6) also listed.
+        let f6 = search_features_with_config("F6", UiLang::Ru, &cfg);
+        assert_eq!(f6.first().map(|r| r.entry.id), Some("timer_1v1"));
+        assert_eq!(
+            f6[0].matched_hotkey.as_ref().map(|(c, _)| c.as_str()),
+            Some("F6")
+        );
+        assert!(f6.iter().any(|r| r.entry.id == "ds"));
+
+        // Exact Ctrl+F5 (and spaced/lowercase/wrong-layout variants) -> 1v1 Timer Pause/Resume.
+        for q in ["Ctrl+F5", "ctrl + f5", "ctrl f5", "секд+а5"] {
+            let res = search_features_with_config(q, UiLang::Ru, &cfg);
+            assert_eq!(
+                res.first().map(|r| r.entry.id),
+                Some("timer_1v1"),
+                "query {q:?} must find 1v1 Timer"
+            );
+            assert_eq!(
+                res[0].matched_hotkey.as_ref().map(|(c, _)| c.as_str()),
+                Some("Ctrl+F5")
+            );
+        }
+        // Wrong layout single function key: "а6" -> "f6"
+        let ru_f6 = search_features_with_config("а6", UiLang::Ru, &cfg);
+        assert_eq!(ru_f6.first().map(|r| r.entry.id), Some("timer_1v1"));
+
+        // Rebind Crosshair to Mouse4 and Map toggle to F6 (sharing F6 with 1v1 Timer!).
+        cfg.hotkeys.insert("c_toggle".into(), "Mouse4".into());
+        cfg.hotkeys.insert("map_toggle".into(), "F6".into());
+        let m4 = search_features_with_config("mouse4", UiLang::En, &cfg);
+        assert_eq!(m4.first().map(|r| r.entry.id), Some("crosshair"));
+        assert_eq!(
+            m4[0].matched_hotkey.as_ref().map(|(c, _)| c.as_str()),
+            Some("Mouse4")
+        );
+        let shared_f6 = search_features_with_config("F6", UiLang::Ru, &cfg);
+        let top_ids: Vec<&str> = shared_f6.iter().take(2).map(|r| r.entry.id).collect();
+        assert!(
+            top_ids.contains(&"timer_1v1") && top_ids.contains(&"map_display"),
+            "shared F6 bind must surface both bound features at the top, got {top_ids:?}"
+        );
+
+        // Rebinding t_toggle away from F6 to F7 updates search immediately.
+        cfg.hotkeys.insert("t_toggle".into(), "F7".into());
+        let f7 = search_features_with_config("F7", UiLang::Ru, &cfg);
+        assert_eq!(f7.first().map(|r| r.entry.id), Some("timer_1v1"));
+
+        // OverlayTools event timer hotkey only matches under OverlayTools theme.
+        cfg.ot_suite
+            .event_timers
+            .slot_mut(crate::overlay_tools::BuiltinEventTimerId::BorrowedTime)
+            .hotkey = "Alt+1".into();
+        assert!(
+            !search_features_with_config("Alt+1", UiLang::En, &cfg)
+                .iter()
+                .any(|r| r.entry.id == "ot_event_timers"),
+            "OT event timer binds must stay hidden outside OverlayTools theme"
+        );
+        cfg.ui_theme = UiTheme::OverlayTools;
+        let ot_hit = search_features_with_config("Alt+1", UiLang::En, &cfg);
+        assert_eq!(ot_hit.first().map(|r| r.entry.id), Some("ot_event_timers"));
+        assert_eq!(
+            ot_hit[0].matched_hotkey.as_ref().map(|(c, _)| c.as_str()),
+            Some("Alt+1")
+        );
+
+        // Layout-aware generic text matcher works in both directions.
+        assert!(search_text_matches_with_layout("The Blight (Мор)", "vjh"));
+        assert!(search_text_matches_with_layout("The Blight (Мор)", "идшпре"));
+        assert!(search_text_matches_with_layout("Прицел", "ghbwtk"));
+        assert!(!search_text_matches_with_layout("Прицел", "zzz999"));
+
+        // Duplicate binds on the SAME feature must BOTH appear (never silently dropped).
+        let mut dup_cfg = Config::default();
+        dup_cfg.ui_theme = UiTheme::OverlayTools;
+        dup_cfg.hotkeys.insert("t_toggle".into(), "F6".into());
+        dup_cfg.hotkeys.insert("t_pause".into(), "F6".into());
+        let dup_hits = search_features_with_config("F6", UiLang::Ru, &dup_cfg);
+        let timer_f6: Vec<&str> = dup_hits
+            .iter()
+            .filter(|r| r.entry.id == "timer_1v1")
+            .filter_map(|r| r.matched_hotkey.as_ref().map(|(_, lbl)| lbl.as_str()))
+            .collect();
+        assert_eq!(
+            timer_f6.len(),
+            2,
+            "both actions sharing F6 on 1v1 Timer must be listed, got {timer_f6:?}"
+        );
+        assert!(timer_f6.iter().any(|l| l.contains("Показать")));
+        assert!(timer_f6.iter().any(|l| l.contains("Пауза")));
+
+        // Partial query matching multiple binds on Streak emits crisp per-action rows (never concatenating 4 combos).
+        let ctrl_alt = search_features_with_config("Ctrl+Alt", UiLang::Ru, &dup_cfg);
+        let streak_hits: Vec<&str> = ctrl_alt
+            .iter()
+            .filter(|r| r.entry.id == "streak")
+            .filter_map(|r| r.matched_hotkey.as_ref().map(|(c, _)| c.as_str()))
+            .collect();
+        assert_eq!(
+            streak_hits.len(),
+            4,
+            "Ctrl+Alt must list all 4 Streak actions individually, got {streak_hits:?}"
+        );
+        assert!(
+            streak_hits.iter().all(|c| !c.contains(" / ")),
+            "each hotkey badge must stay a single combo without concatenation: {streak_hits:?}"
+        );
+
+        // Partial alias query: bind stored as "X1" matches partial "Mouse" via canonical Mouse4 name.
+        dup_cfg.hotkeys.insert("c_toggle".into(), "X1".into());
+        let mouse_partial = search_features_with_config("Mouse", UiLang::En, &dup_cfg);
+        assert!(
+            mouse_partial.iter().any(|r| r.entry.id == "crosshair"),
+            "partial 'Mouse' query must match canonical Mouse4 alias stored as 'X1'"
+        );
     }
 }

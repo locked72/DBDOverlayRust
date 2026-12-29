@@ -141,7 +141,7 @@ impl DbdSuiteApp {
                                 popup_w,
                             );
                             ui.add_space(6.0);
-                            let q_inner = self.streak_char_search.trim().to_lowercase();
+                            let q_inner = self.streak_char_search.trim().to_owned();
                             let mut shown = 0usize;
                             egui::ScrollArea::vertical()
                                 .id_salt(("streak_char_popup_scroll", current_role as u8))
@@ -154,8 +154,8 @@ impl DbdSuiteApp {
                                     for ch in streak_characters_for_role(current_role) {
                                         let disp = format_role_character(ch, current_role, lang);
                                         if !q_inner.is_empty()
-                                            && !ch.to_lowercase().contains(&q_inner)
-                                            && !disp.to_lowercase().contains(&q_inner)
+                                            && !search_text_matches_with_layout(ch, &q_inner)
+                                            && !search_text_matches_with_layout(disp, &q_inner)
                                         {
                                             continue;
                                         }
@@ -205,7 +205,12 @@ impl DbdSuiteApp {
                         if segmented(ui, &mut s.cfg.streak_portrait_set, &[
                             ("Classic", StreakPortraitSet::Classic),
                             ("Competitive", StreakPortraitSet::Competitive),
-                        ]) {
+                        ]) | reset_value_button(
+                            ui,
+                            &mut s.cfg.streak_portrait_set,
+                            StreakPortraitSet::Classic,
+                            "Classic",
+                        ) {
                             changed = true;
                             reload_portrait = true;
                         }
@@ -245,6 +250,11 @@ impl DbdSuiteApp {
                                 (StreakMode::AllKillers.label(lang), StreakMode::AllKillers),
                                 (StreakMode::Copycat.label(lang), StreakMode::Copycat),
                             ],
+                        ) | reset_value_button(
+                            ui,
+                            &mut streak_mode,
+                            StreakMode::Standard,
+                            StreakMode::Standard.label(lang),
                         ) {
                             s.cfg.set_streak_mode(streak_mode);
                             changed = true;
@@ -296,6 +306,12 @@ impl DbdSuiteApp {
                                 (StreakCycleMode::HighestFirst.label(lang), StreakCycleMode::HighestFirst),
                             ],
                         );
+                        changed |= reset_value_button(
+                            ui,
+                            &mut s.cfg.streak_cycle_mode,
+                            StreakCycleMode::Off,
+                            StreakCycleMode::Off.label(lang),
+                        );
                     },
                 );
                 row_divider(ui);
@@ -330,6 +346,12 @@ impl DbdSuiteApp {
                                     (lang.t("Компактный (1 строка)", "Compact (1 Line)"), true),
                                 ],
                             );
+                            changed |= reset_value_button(
+                                ui,
+                                &mut s.cfg.streak_compact,
+                                false,
+                                lang.t("Портрет и метрики", "Portrait & Metrics"),
+                            );
                         },
                     );
                 } else {
@@ -339,6 +361,7 @@ impl DbdSuiteApp {
                             &mut s.cfg.streak_theme,
                             &[("Flat Dark", 0), ("Neon Border", 1), ("Classic", 2), ("Solo Q", 3)],
                         );
+                        changed |= reset_value_button(ui, &mut s.cfg.streak_theme, 2, "Classic");
                     });
                 }
                 row_divider(ui);
@@ -513,6 +536,7 @@ impl DbdSuiteApp {
                     row_divider(ui);
                     setting_row(ui, lang.t("Масштаб", "Scale"), None, None, |ui| {
                         changed |= clean_slider(ui, &mut s.cfg.streak.scale, 50..=180, "%", 160.0);
+                        changed |= reset_value_button(ui, &mut s.cfg.streak.scale, 100, "100%");
                     });
                 }
             });
@@ -556,6 +580,11 @@ impl DbdSuiteApp {
                                 (lang.t("Переключение", "Toggle"), false),
                                 (lang.t("Удержание", "Hold"), true),
                             ],
+                        ) | reset_value_button(
+                            ui,
+                            &mut s.cfg.cross_hold_mode,
+                            false,
+                            lang.t("Переключение", "Toggle"),
                         ) {
                             s.crosshair_hold_active = false;
                             if s.cfg.cross_hold_mode {
@@ -583,42 +612,54 @@ impl DbdSuiteApp {
                         changed |= segmented(ui, &mut s.cfg.cross_style, &shapes[0..3]);
                         changed |= segmented(ui, &mut s.cfg.cross_style, &shapes[3..6]);
                     });
+                    changed |= reset_value_button(
+                        ui,
+                        &mut s.cfg.cross_style,
+                        0,
+                        lang.t("Крест", "Cross"),
+                    );
                 });
                 row_divider(ui);
                 setting_row(ui, lang.t("Размер", "Size"), None, None, |ui| {
                     changed |= clean_slider(ui, &mut s.cfg.cross_size, 3..=45, " px", 160.0);
+                    changed |= reset_value_button(ui, &mut s.cfg.cross_size, 12, "12 px");
                 });
                 row_divider(ui);
                 setting_row(ui, lang.t("Толщина линий", "Thickness"), None, None, |ui| {
                     changed |= clean_slider(ui, &mut s.cfg.cross_thickness, 1..=6, " px", 160.0);
+                    changed |= reset_value_button(ui, &mut s.cfg.cross_thickness, 2, "2 px");
                 });
                 if !matches!(s.cfg.cross_style, 1 | 3) {
                     row_divider(ui);
                     setting_row(ui, lang.t("Зазор в центре", "Center Gap"), None, None, |ui| {
                         changed |= clean_slider(ui, &mut s.cfg.cross_gap, 0..=16, " px", 160.0);
+                        changed |= reset_value_button(ui, &mut s.cfg.cross_gap, 3, "3 px");
                     });
                 }
                 row_divider(ui);
                 setting_row(ui, lang.t("Непрозрачность", "Opacity"), None, None, |ui| {
                     changed |= clean_slider(ui, &mut s.cfg.crosshair.opacity, 25..=100, "%", 160.0);
+                    changed |= reset_value_button(ui, &mut s.cfg.crosshair.opacity, 90, "90%");
                 });
                 if s.cfg.cross_style != 1 {
                     row_divider(ui);
-                    changed |= setting_toggle_row(
+                    changed |= setting_toggle_row_reset(
                         ui,
                         lang.t("Точка в центре", "Center Dot"),
                         None,
                         None,
                         &mut s.cfg.cross_center_dot,
+                        true,
                     );
                 }
                 row_divider(ui);
-                changed |= setting_toggle_row(
+                changed |= setting_toggle_row_reset(
                     ui,
                     lang.t("Контрастная обводка", "Contrast Outline"),
                     Some(lang.t("Тонкий чёрный контур — прицел отлично виден на снегу и ярких картах", "Thin dark rim keeps the crosshair readable on bright maps")),
                     None,
                     &mut s.cfg.cross_outline,
+                    true,
                 );
                 row_divider(ui);
                 setting_row(ui, lang.t("Цвет прицела", "Color"), None, None, |ui| {
@@ -669,6 +710,12 @@ impl DbdSuiteApp {
                             changed = true;
                         }
                     });
+                    changed |= reset_value_button(
+                        ui,
+                        &mut s.cfg.cross_color,
+                        [0, 255, 102, 255],
+                        lang.t("Неон-зелёный (#00FF66)", "Neon Green (#00FF66)"),
+                    );
                 });
                 row_divider(ui);
                 // Shareable Crosshair Preset Code (Encode / Copy / Paste / Apply)

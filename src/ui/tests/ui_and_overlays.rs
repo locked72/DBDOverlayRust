@@ -7168,7 +7168,7 @@ fn topbar_reset_positions_popover_resets_single_all_and_dismisses() {
         }],
     );
     assert!(!app.topbar_tools.reset_pos_open);
-    assert!(app.topbar_tools.has_undo_positions());
+    assert!(app.has_undo_positions_for_active_profile());
 
     // Reopen popover and click 1-click Undo -> restores BOTH Map and DS completely!
     let _ = click(&ctx, &mut app, &mut frame, reset_btn_pt);

@@ -356,8 +356,11 @@ pub fn overlay_tools_hero_card(
                         ui.painter().line_segment([c, Pos2::new(c.x + 3.2, c.y - 2.6)], st);
                     }
                     ui.label(text_medium(lang.t("Масштаб", "Scale"), 12.6, palette.secondary));
-                    let slider_w = (ui.available_width() - 285.0).clamp(88.0, 180.0);
+                    let slider_w = (ui.available_width() - 310.0).clamp(84.0, 176.0);
                     if clean_slider(ui, scale_ref, range, "%", slider_w) {
+                        actions.scale_changed = true;
+                    }
+                    if super::reset_value_button(ui, scale_ref, 100, "100%") {
                         actions.scale_changed = true;
                     }
 

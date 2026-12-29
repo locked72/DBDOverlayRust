@@ -505,6 +505,11 @@ pub fn is_any_modifier_other_than_ctrl_down() -> bool {
     is_vk_down(VK_MENU.0 as i32) || is_vk_down(VK_SHIFT.0 as i32)
 }
 
+/// True when Ctrl+Z (physical VK `0x5A`, works on both EN and RU layouts) is held without Alt/Shift.
+pub fn is_ctrl_z_only_down() -> bool {
+    is_ctrl_down() && is_vk_down(b'Z' as i32) && !is_any_modifier_other_than_ctrl_down()
+}
+
 #[allow(dead_code)]
 pub fn is_tab_down() -> bool {
     is_vk_down(VK_TAB.0 as i32)

@@ -598,9 +598,17 @@ impl eframe::App for DbdSuiteApp {
             } else {
                 false
             };
+            let cur_tab_key = self.tab.as_key();
+            let saved_last_tab = if s.cfg.last_tab != cur_tab_key {
+                s.cfg.last_tab = cur_tab_key.to_owned();
+                true
+            } else {
+                false
+            };
             let pending = s.config_saver.has_pending_or_inflight();
             let (saver, cfg) = s.clone_saver_and_cfg();
             let needs_flush = marked_tutorial
+                || saved_last_tab
                 || self.dirty_cfg
                 || pending
                 || s.config_save_error.is_some()
@@ -782,6 +790,10 @@ impl eframe::App for DbdSuiteApp {
             self.editing_hotkey = None;
             self.hotkey_just_opened = false;
             self.shared.write_or_recover().hotkey_editing = false;
+            ctx.data_mut(|d| {
+                d.remove::<(String, String)>(egui::Id::new("hk_pending_conflict"));
+                d.remove::<(String, String)>(egui::Id::new("ot_hk_pending_conflict"));
+            });
         }
         if minimized {
             crate::glass_scene::save_normal_window_geometry_if_dirty();
@@ -843,9 +855,60 @@ impl eframe::App for DbdSuiteApp {
                 ctx.request_repaint();
             }
 
+            // Ctrl+Z undoes recent widget moves (and layout resets in chronological order) while
+            // HUD Editor / Move HUD is active (suppressed while typing or popovers/confirmations are open).
+            let any_edit_mode_now = self.shared.read_or_recover().any_edit_mode();
+            if any_edit_mode_now
+                && !self.topbar_tools.search_open
+                && !self.topbar_tools.reset_pos_open
+                && self.topbar_tools.pending_reset_confirm.is_none()
+                && !ctx.wants_keyboard_input()
+            {
+                let ctrl_z = ctx.input(|i| {
+                    i.events.iter().any(|ev| {
+                        matches!(
+                            ev,
+                            egui::Event::Key {
+                                key,
+                                physical_key,
+                                pressed: true,
+                                modifiers,
+                                ..
+                            } if (modifiers.command || modifiers.ctrl)
+                                && !modifiers.alt
+                                && !modifiers.shift
+                                && (*key == egui::Key::Z || *physical_key == Some(egui::Key::Z))
+                        )
+                    })
+                });
+                if ctrl_z {
+                    ctx.input_mut(|i| {
+                        i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z);
+                    });
+                    if let Some(kind) = self
+                        .shared
+                        .write_or_recover()
+                        .undo_last_position_action()
+                    {
+                        let msg = match kind {
+                            super::runtime::PositionUndoKind::Move => {
+                                lang.t("Перемещение отменено", "Widget move undone")
+                            }
+                            super::runtime::PositionUndoKind::Reset => {
+                                lang.t("Предыдущая раскладка возвращена", "Previous layout restored")
+                            }
+                        };
+                        self.topbar_tools.note_reset_feedback(msg.to_owned());
+                        ctx.request_repaint();
+                    }
+                }
+            }
+
             if self.topbar_tools.search_open {
-                let preview_results =
-                    search_features_for_theme(&self.topbar_tools.search_query, lang, theme);
+                let preview_results = {
+                    let s = self.shared.read_or_recover();
+                    search_features_with_config(&self.topbar_tools.search_query, lang, &s.cfg)
+                };
                 if preview_results.is_empty() {
                     self.topbar_tools.search_selected = 0;
                 } else {
@@ -901,8 +964,8 @@ impl eframe::App for DbdSuiteApp {
                     ctx.input_mut(|i| {
                         i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
                     });
-                    if let Some(&entry) = preview_results.get(self.topbar_tools.search_selected) {
-                        search_activate = Some(entry);
+                    if let Some(res) = preview_results.get(self.topbar_tools.search_selected) {
+                        search_activate = Some(res.entry);
                     }
                 }
             } else if (self.topbar_tools.reset_pos_open
@@ -1098,7 +1161,6 @@ impl eframe::App for DbdSuiteApp {
                             self.apply_profile_action(ctx, id);
                         } else if let Some(id) = reset_id {
                             self.topbar_tools.close_popovers();
-                            self.topbar_tools.clear_undo_for(Some(id));
                             surrender_topbar_search_focus(ctx);
                             self.shared.write_or_recover().reset_mode_profile(id);
                             topbar_changed = true;
@@ -1116,7 +1178,7 @@ impl eframe::App for DbdSuiteApp {
                             cur_studio,
                             edit_hk,
                             custom_pos_count,
-                            active_profile,
+                            has_undo_pos,
                         ) = {
                             let s = self.shared.read_or_recover();
                             (
@@ -1127,7 +1189,7 @@ impl eframe::App for DbdSuiteApp {
                                 s.layout_studio_mode,
                                 s.cfg.hotkey("edit").map(str::to_owned),
                                 s.cfg.custom_overlay_position_count(),
-                                s.cfg.active_profile,
+                                s.has_reset_undo_for(s.cfg.active_profile),
                             )
                         };
                         let mut toggle_lang = false;
@@ -1219,7 +1281,6 @@ impl eframe::App for DbdSuiteApp {
 
                             // 4. Reset Overlay Positions companion button right next to Move HUD / Позиции
                             let reset_lbl = show_reset_label.then(|| lang.t("Сброс", "Reset"));
-                            let has_undo_pos = self.topbar_tools.has_undo_for(active_profile);
                             let reset_tip = if custom_pos_count > 0 {
                                 if lang.is_en() {
                                     format!("Reset overlay positions ({custom_pos_count} moved manually)")
@@ -1363,22 +1424,23 @@ impl eframe::App for DbdSuiteApp {
         };
 
         // Contextual HUD Editor / Positions bar (shown while either drag mode is active)
-        let (layout_studio_active, edit_mode_active, any_custom_pos, banner_profile) = {
+        let (layout_studio_active, edit_mode_active, any_custom_pos, banner_has_undo, banner_has_move_undo) = {
             let s = self.shared.read_or_recover();
             (
                 s.layout_studio_mode,
                 s.cfg.edit_mode,
                 s.cfg.custom_overlay_position_count() > 0,
-                s.cfg.active_profile,
+                s.has_reset_undo_for(s.cfg.active_profile),
+                s.has_hud_move_undo(),
             )
         };
         let mut banner_req_reset = false;
         let mut banner_confirm_reset = false;
         let mut banner_cancel_reset = false;
         let mut banner_restore_undo = false;
+        let mut banner_undo_move = false;
         let banner_confirming = !self.topbar_tools.reset_pos_open
             && self.topbar_tools.pending_reset_confirm == Some(PendingPositionReset::All);
-        let banner_has_undo = self.topbar_tools.has_undo_for(banner_profile);
         let banner_wide = ctx.screen_rect().width() >= 980.0;
         if layout_studio_active {
             let (fill, stroke) = if banner_confirming {
@@ -1425,13 +1487,13 @@ impl eframe::App for DbdSuiteApp {
                             status_dot(ui, palette.status_ok);
                             let studio_hint = if banner_wide {
                                 lang.t(
-                                    "Редактор HUD · ЛКМ — двигать с выравниванием · Alt — без привязки · ПКМ — вкл/выкл",
-                                    "HUD Editor · LMB drags with smart guides · Hold Alt to disable snap · RMB toggles ON/OFF",
+                                    "Редактор HUD · ЛКМ — двигать · Alt — без привязки · ПКМ — вкл/выкл · Ctrl+Z — отмена",
+                                    "HUD Editor · LMB drag · Alt free move · RMB toggle · Ctrl+Z undo",
                                 )
                             } else {
                                 lang.t(
-                                    "Редактор HUD · ЛКМ — двигать · Alt — без привязки · ПКМ — вкл/выкл",
-                                    "HUD Editor · LMB drag · Alt free move · RMB toggle",
+                                    "Редактор HUD · ЛКМ · Alt — без привязки · ПКМ · Ctrl+Z",
+                                    "HUD Editor · LMB · Alt free · RMB · Ctrl+Z",
                                 )
                             };
                             ui.label(text_medium(studio_hint, 12.0, palette.success_text));
@@ -1473,6 +1535,17 @@ impl eframe::App for DbdSuiteApp {
                                         {
                                             banner_restore_undo = true;
                                         }
+                                    }
+                                }
+                                if banner_has_move_undo && !banner_has_undo {
+                                    if topbar_pill_button(ui, "↩ Ctrl+Z", SidebarBtnTone::ActiveAccent, 22.0, false)
+                                        .on_hover_text(lang.t(
+                                            "Отменить последнее перемещение виджета (Ctrl+Z)",
+                                            "Undo last widget move (Ctrl+Z)",
+                                        ))
+                                        .clicked()
+                                    {
+                                        banner_undo_move = true;
                                     }
                                 }
                             });
@@ -1524,13 +1597,13 @@ impl eframe::App for DbdSuiteApp {
                             status_dot(ui, palette.status_warn);
                             let move_hint = if banner_wide {
                                 lang.t(
-                                    "Позиции · двигайте активные оверлеи с выравниванием · Alt — без привязки",
-                                    "Move HUD · drag active overlays with smart guides · Hold Alt to disable snap",
+                                    "Позиции · двигайте активные оверлеи · Alt — без привязки · Ctrl+Z — отмена",
+                                    "Move HUD · drag active overlays · Hold Alt for free move · Ctrl+Z undo",
                                 )
                             } else {
                                 lang.t(
-                                    "Позиции · двигайте оверлеи · Alt — без привязки",
-                                    "Move HUD · drag overlays · Hold Alt for free move",
+                                    "Позиции · двигайте оверлеи · Alt — без привязки · Ctrl+Z",
+                                    "Move HUD · drag · Alt free · Ctrl+Z",
                                 )
                             };
                             ui.label(text_medium(move_hint, 12.0, palette.status_warn));
@@ -1575,6 +1648,17 @@ impl eframe::App for DbdSuiteApp {
                                         }
                                     }
                                 }
+                                if banner_has_move_undo && !banner_has_undo {
+                                    if topbar_pill_button(ui, "↩ Ctrl+Z", SidebarBtnTone::ActiveAccent, 22.0, false)
+                                        .on_hover_text(lang.t(
+                                            "Отменить последнее перемещение виджета (Ctrl+Z)",
+                                            "Undo last widget move (Ctrl+Z)",
+                                        ))
+                                        .clicked()
+                                    {
+                                        banner_undo_move = true;
+                                    }
+                                }
                             });
                         }
                     });
@@ -1585,6 +1669,23 @@ impl eframe::App for DbdSuiteApp {
         } else if banner_cancel_reset {
             self.cancel_position_reset();
             ctx.request_repaint();
+        } else if banner_undo_move {
+            if let Some(kind) = self
+                .shared
+                .write_or_recover()
+                .undo_last_position_action()
+            {
+                let msg = match kind {
+                    super::runtime::PositionUndoKind::Move => {
+                        lang.t("Перемещение отменено", "Widget move undone")
+                    }
+                    super::runtime::PositionUndoKind::Reset => {
+                        lang.t("Предыдущая раскладка возвращена", "Previous layout restored")
+                    }
+                };
+                self.topbar_tools.note_reset_feedback(msg.to_owned());
+                ctx.request_repaint();
+            }
         } else if banner_restore_undo {
             self.restore_previous_overlay_positions(ctx, lang);
         } else if banner_req_reset {
@@ -1602,6 +1703,7 @@ impl eframe::App for DbdSuiteApp {
         // Clean Theme Isolation: never strand the user on an OverlayTools-exclusive page under another theme
         if !palette.overlay_tools && self.tab.is_overlay_tools_exclusive() {
             self.tab = Tab::Timer1v1;
+            self.shared.write_or_recover().cfg.last_tab = Tab::Timer1v1.as_key().to_owned();
         }
 
         // Clean Breathable Left Navigation Rail (or OverlayTools live toggleable sidebar module cards)
@@ -1889,6 +1991,15 @@ impl DbdSuiteApp {
             self.shared.write_or_recover().hotkey_editing = false;
         }
         self.tab = tab;
+        {
+            let mut s = self.shared.write_or_recover();
+            let key = tab.as_key();
+            if s.cfg.last_tab != key {
+                s.cfg.last_tab = key.to_owned();
+                self.dirty_cfg = true;
+                self.save_err_retries = 0;
+            }
+        }
         if let Some(family) = super::ot_shell::OtOverlayFamily::for_tab(tab) {
             super::ot_shell::set_ot_family_expanded(ctx, family, true);
         }

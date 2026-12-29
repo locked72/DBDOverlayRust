@@ -138,6 +138,10 @@ pub(super) struct EngineState {
     pub(super) last_alt_down_at: Option<Instant>,
     pub(super) last_cross_inputs: Option<(Option<WindowRect>, isize, u64)>,
     pub(super) seen_display_change_gen: u64,
+    pub(super) seen_recorded_placements_seq: u64,
+    pub(super) last_monitor_poll: Instant,
+    pub(super) last_monitor_rects: Vec<(i32, i32, i32, i32)>,
+    pub(super) prev_hud_undo_chord: bool,
     pub(super) no_dbd_since: Option<Instant>,
     pub(super) idle_capture_released: bool,
     pub(super) last_valid_dbd_win: Option<(WindowRect, Instant)>,
@@ -281,6 +285,11 @@ impl EngineState {
         let (preview_tx, preview_rx) = spawn_bw_preview_worker(bw_detector.clone(), bw_catalog.clone());
 
         let seen_display_change_gen = host.display_change_generation();
+        let mut last_monitor_rects: Vec<(i32, i32, i32, i32)> = crate::capture::all_monitor_rects()
+            .into_iter()
+            .map(|m| (m.x, m.y, m.width, m.height))
+            .collect();
+        last_monitor_rects.sort_unstable();
         let now = Instant::now();
         let past = now - Duration::from_secs(5);
         Self {
@@ -304,6 +313,10 @@ impl EngineState {
             last_alt_down_at: None,
             last_cross_inputs: None,
             seen_display_change_gen,
+            seen_recorded_placements_seq: crate::overlay::placement::recorded_placements_seq(),
+            last_monitor_poll: now,
+            last_monitor_rects,
+            prev_hud_undo_chord: false,
             no_dbd_since: Some(now),
             idle_capture_released: false,
             last_valid_dbd_win: None,

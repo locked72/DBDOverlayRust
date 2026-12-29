@@ -136,13 +136,14 @@ impl DbdSuiteApp {
                     changed = true;
                 }
                 row_divider(ui);
-                if setting_toggle_row_recommended(
+                if setting_toggle_row_recommended_reset(
                     ui,
                     lang.t("Авто-старт и авто-стоп при твоей погоне", "Auto-start & auto-stop on your chase"),
                     lang.t("Рекомендуется", "Recommended"),
                     Some(lang.t("Для лучшей точности укажи масштаб HUD из игры в «Настройках»", "Set your in-game HUD scale in Settings for best accuracy")),
                     None,
                     &mut s.cfg.pablo_auto_timer,
+                    true,
                 ) {
                     s.overlays_dirty |= s.stop_pablo_detection();
                     changed = true;
@@ -153,7 +154,7 @@ impl DbdSuiteApp {
                 }
                 if palette.quiet {
                     row_divider(ui);
-                    if setting_toggle_row_recommended(
+                    if setting_toggle_row_recommended_reset(
                         ui,
                         lang.t("Приглушать и скрывать вне погони", "Dim & hide when idle"),
                         lang.t("Рекомендуется", "Recommended"),
@@ -163,6 +164,7 @@ impl DbdSuiteApp {
                         )),
                         None,
                         &mut s.cfg.pablo_dim_idle,
+                        true,
                     ) {
                         s.overlays_dirty = true;
                         changed = true;
@@ -172,11 +174,13 @@ impl DbdSuiteApp {
                     row_divider(ui);
                     setting_row(ui, lang.t("Масштаб оверлея", "Overlay Scale"), None, None, |ui| {
                         changed |= clean_slider(ui, &mut s.cfg.chase_timer.scale, 50..=180, "%", 160.0);
+                        changed |= reset_value_button(ui, &mut s.cfg.chase_timer.scale, 100, "100%");
                     });
                 }
                 row_divider(ui);
                 setting_row(ui, lang.t("Непрозрачность", "Opacity"), None, None, |ui| {
                     changed |= clean_slider(ui, &mut s.cfg.chase_timer.opacity, 35..=100, "%", 160.0);
+                    changed |= reset_value_button(ui, &mut s.cfg.chase_timer.opacity, 96, "96%");
                 });
                 row_divider(ui);
                 glass_section(ui, "pablo_hex");
@@ -210,18 +214,22 @@ impl DbdSuiteApp {
                             (crate::config::HexFontStyle::Modern.label(lang), crate::config::HexFontStyle::Modern),
                             (crate::config::HexFontStyle::Mono.label(lang), crate::config::HexFontStyle::Mono),
                         ];
-                        if segmented(ui, &mut s.cfg.hex_font_style, &opts) {
+                        if segmented(ui, &mut s.cfg.hex_font_style, &opts)
+                            | reset_value_button(
+                                ui,
+                                &mut s.cfg.hex_font_style,
+                                crate::config::HexFontStyle::Gothic,
+                                crate::config::HexFontStyle::Gothic.label(lang),
+                            )
+                        {
                             s.overlays_dirty = true;
                             changed = true;
                         }
                     },
                 );
                 let hex_custom = s.cfg.hex_x != -1 || s.cfg.hex_y != -1;
-                let show_hex_undo = self.topbar_tools.undo_restores_slot(
-                    s.cfg.active_profile,
-                    &s.cfg,
-                    OverlayPosSlot::HexTracker,
-                );
+                let show_hex_undo =
+                    s.reset_undo_restores_slot(s.cfg.active_profile, OverlayPosSlot::HexTracker);
                 if hex_custom || show_hex_undo {
                     row_divider(ui);
                     let hex_hint = if confirming_hex_pos {

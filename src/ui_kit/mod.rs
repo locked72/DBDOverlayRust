@@ -53,9 +53,10 @@ pub const SUCCESS_TEXT: Color32 = Color32::from_rgb(126, 224, 174);
 
 pub use controls::{
     clean_slider, compact_segmented, danger_button, draw_reset_arrow_icon, filter_chip,
-    primary_button, secondary_button, segmented, segmented_str, setting_row,
-    setting_row_recommended, setting_toggle_row, setting_toggle_row_recommended, toggle_switch,
-    topbar_ghost_button, topbar_pill_button, topbar_reset_button, SidebarBtnTone,
+    primary_button, reset_default_button, reset_value_button, secondary_button, segmented,
+    segmented_str, setting_row, setting_row_recommended, setting_toggle_row,
+    setting_toggle_row_recommended, setting_toggle_row_recommended_reset, setting_toggle_row_reset,
+    toggle_switch, topbar_ghost_button, topbar_pill_button, topbar_reset_button, SidebarBtnTone,
 };
 pub use nav_icons::{
     draw_brand_emblem, draw_nav_icon_scaled, sidebar_nav_grouped, NavIcon, SidebarNavItem,

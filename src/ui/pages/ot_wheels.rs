@@ -100,6 +100,12 @@ impl DbdSuiteApp {
                         "%",
                         150.0,
                     );
+                    changed |= reset_value_button(
+                        ui,
+                        &mut s.cfg.ot_suite.spin_wheel.pos.opacity,
+                        96,
+                        "96%",
+                    );
                 });
                 row_divider(ui);
                 setting_row(
@@ -267,7 +273,7 @@ impl DbdSuiteApp {
                     }
                 });
                 ui.add_space(6.0);
-                let q = wheel_search.trim().to_lowercase();
+                let q = wheel_search.trim();
                 let master: Vec<&'static str> = match active_kind {
                     WheelKind::Killer => all_killer_roster(),
                     WheelKind::Survivor => all_survivor_roster(),
@@ -283,8 +289,8 @@ impl DbdSuiteApp {
                                 let disp = crate::i18n::format_character_name(ch, lang);
                                 let clean = disp.strip_prefix("Surv: ").unwrap_or(disp);
                                 if !q.is_empty()
-                                    && !ch.to_lowercase().contains(&q)
-                                    && !clean.to_lowercase().contains(&q)
+                                    && !search_text_matches_with_layout(ch, q)
+                                    && !search_text_matches_with_layout(clean, q)
                                 {
                                     continue;
                                 }

@@ -883,12 +883,19 @@ impl MapCatalog {
     }
 
     pub fn unschematized_maps_matching(&self, query: &str) -> Vec<String> {
-        let query = fold(query);
-        if query.is_empty() {
+        let q_direct = fold(query);
+        if q_direct.is_empty() {
             return Vec::new();
         }
+        let q_en_ru = fold(&crate::ui::swap_en_to_ru(query));
+        let q_ru_en = fold(&crate::ui::swap_ru_to_en(query));
         self.translations.iter().filter(|map| {
-            map.all_names.iter().any(|name| fold(name).contains(&query))
+            map.all_names.iter().any(|name| {
+                let folded = fold(name);
+                folded.contains(&q_direct)
+                    || (!q_en_ru.is_empty() && folded.contains(&q_en_ru))
+                    || (!q_ru_en.is_empty() && folded.contains(&q_ru_en))
+            })
                 && !self.entries.iter().any(|entry| {
                     entry.all_names.iter().any(|name| map.all_names.contains(name))
                 })

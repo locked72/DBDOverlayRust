@@ -134,6 +134,19 @@ impl OverlayPositionsSnapshot {
     }
 }
 
+/// Pre-drag state of a single movable overlay slot (used for per-widget Ctrl+Z undo so
+/// undoing a drag NEVER overwrites unrelated widgets or reverses off-screen recovery on others).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SingleOverlayPosState {
+    pub slot: OverlayPosSlot,
+    pub xy: (i32, i32),
+    pub map_corner_preset: i32,
+    pub ds_position_mode: i32,
+    pub tp_position_mode: i32,
+    pub streak_anchor_right: bool,
+    pub streak_right_margin: i32,
+}
+
 /// Movable overlay windows whose screen coordinates can be customized via drag or reset to defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayPosSlot {
@@ -196,6 +209,30 @@ impl OverlayPosSlot {
             &Self::ALL_WITH_OT
         } else {
             &Self::ALL
+        }
+    }
+
+    pub const fn from_overlay_id(id: crate::overlay::OverlayId) -> Option<Self> {
+        use crate::overlay::OverlayId;
+        match id {
+            OverlayId::Map => Some(Self::Map),
+            OverlayId::Timer => Some(Self::Timer),
+            OverlayId::ChaseTimer => Some(Self::ChaseTimer),
+            OverlayId::HexTracker => Some(Self::HexTracker),
+            OverlayId::Ds => Some(Self::Ds),
+            OverlayId::TeammatePerks => Some(Self::TeammatePerks),
+            OverlayId::Streak => Some(Self::Streak),
+            OverlayId::SwfParty => Some(Self::SwfParty),
+            OverlayId::EventTimers => Some(Self::EventTimers),
+            OverlayId::SpinWheel => Some(Self::SpinWheel),
+            OverlayId::WinLoss => Some(Self::WinLoss),
+            OverlayId::Scoreboard => Some(Self::Scoreboard),
+            OverlayId::Scrims => Some(Self::Scrims),
+            OverlayId::Tournament => Some(Self::Tournament),
+            OverlayId::Broadcast => Some(Self::Broadcast),
+            OverlayId::EventCountdown => Some(Self::EventCountdown),
+            OverlayId::Ladder => Some(Self::Ladder),
+            OverlayId::Crosshair | OverlayId::BloodwebPreview | OverlayId::DiagTest => None,
         }
     }
 
@@ -385,6 +422,9 @@ pub struct Config {
     // First-run onboarding tutorial prompt state (persists permanently across restarts & updates)
     pub tutorial_prompt_seen: bool,
 
+    // Remembers the last active UI tab across app restarts (empty = default Bloodweb tab)
+    pub last_tab: String,
+
     // One-click mode profiles (auto-saves per-mode overlay states & positions)
     pub active_profile: Option<ModeProfileId>,
     pub mode_profiles: HashMap<ModeProfileId, ModeProfileSnapshot>,
@@ -558,6 +598,7 @@ impl Default for Config {
 
             dismissed_update_version: String::new(),
             tutorial_prompt_seen: false,
+            last_tab: String::new(),
 
             active_profile: None,
             mode_profiles: HashMap::new(),
@@ -1492,6 +1533,128 @@ impl Config {
         ) = snap.ot_countdown;
         (self.ot_suite.ladder.pos.x, self.ot_suite.ladder.pos.y) = snap.ot_ladder;
         self.sync_active_profile_snapshot();
+        true
+    }
+
+    pub fn capture_overlay_pos_slot(&self, slot: OverlayPosSlot) -> SingleOverlayPosState {
+        let xy = match slot {
+            OverlayPosSlot::Map => (self.map.x, self.map.y),
+            OverlayPosSlot::Timer => (self.timer.x, self.timer.y),
+            OverlayPosSlot::ChaseTimer => (self.chase_timer.x, self.chase_timer.y),
+            OverlayPosSlot::HexTracker => (self.hex_x, self.hex_y),
+            OverlayPosSlot::Ds => (self.ds.x, self.ds.y),
+            OverlayPosSlot::TeammatePerks => (self.teammate_perks.x, self.teammate_perks.y),
+            OverlayPosSlot::Streak => (self.streak.x, self.streak.y),
+            OverlayPosSlot::SwfParty => (self.swf_party.x, self.swf_party.y),
+            OverlayPosSlot::EventTimers => (
+                self.ot_suite.event_timers.pos.x,
+                self.ot_suite.event_timers.pos.y,
+            ),
+            OverlayPosSlot::SpinWheel => (
+                self.ot_suite.spin_wheel.pos.x,
+                self.ot_suite.spin_wheel.pos.y,
+            ),
+            OverlayPosSlot::WinLoss => (self.ot_suite.win_loss.pos.x, self.ot_suite.win_loss.pos.y),
+            OverlayPosSlot::Scoreboard => (
+                self.ot_suite.scoreboard.pos.x,
+                self.ot_suite.scoreboard.pos.y,
+            ),
+            OverlayPosSlot::Scrims => (self.ot_suite.scrims.pos.x, self.ot_suite.scrims.pos.y),
+            OverlayPosSlot::Tournament => (
+                self.ot_suite.tournament.pos.x,
+                self.ot_suite.tournament.pos.y,
+            ),
+            OverlayPosSlot::Broadcast => (
+                self.ot_suite.broadcast.pos.x,
+                self.ot_suite.broadcast.pos.y,
+            ),
+            OverlayPosSlot::EventCountdown => (
+                self.ot_suite.countdown.pos.x,
+                self.ot_suite.countdown.pos.y,
+            ),
+            OverlayPosSlot::Ladder => (self.ot_suite.ladder.pos.x, self.ot_suite.ladder.pos.y),
+        };
+        SingleOverlayPosState {
+            slot,
+            xy,
+            map_corner_preset: self.map_corner_preset,
+            ds_position_mode: self.ds_position_mode,
+            tp_position_mode: self.tp_position_mode,
+            streak_anchor_right: self.streak_anchor_right,
+            streak_right_margin: self.streak_right_margin,
+        }
+    }
+
+    pub fn restore_overlay_pos_slot(&mut self, state: &SingleOverlayPosState) -> bool {
+        let cur = self.capture_overlay_pos_slot(state.slot);
+        let changed = match state.slot {
+            OverlayPosSlot::Map => {
+                cur.xy != state.xy || cur.map_corner_preset != state.map_corner_preset
+            }
+            OverlayPosSlot::Ds => cur.xy != state.xy || cur.ds_position_mode != state.ds_position_mode,
+            OverlayPosSlot::TeammatePerks => {
+                cur.xy != state.xy || cur.tp_position_mode != state.tp_position_mode
+            }
+            OverlayPosSlot::Streak => {
+                cur.xy != state.xy
+                    || cur.streak_anchor_right != state.streak_anchor_right
+                    || cur.streak_right_margin != state.streak_right_margin
+            }
+            _ => cur.xy != state.xy,
+        };
+        if !changed {
+            return false;
+        }
+        match state.slot {
+            OverlayPosSlot::Map => {
+                (self.map.x, self.map.y) = state.xy;
+                self.map_corner_preset = state.map_corner_preset;
+            }
+            OverlayPosSlot::Timer => (self.timer.x, self.timer.y) = state.xy,
+            OverlayPosSlot::ChaseTimer => (self.chase_timer.x, self.chase_timer.y) = state.xy,
+            OverlayPosSlot::HexTracker => (self.hex_x, self.hex_y) = state.xy,
+            OverlayPosSlot::Ds => {
+                (self.ds.x, self.ds.y) = state.xy;
+                self.ds_position_mode = state.ds_position_mode;
+            }
+            OverlayPosSlot::TeammatePerks => {
+                (self.teammate_perks.x, self.teammate_perks.y) = state.xy;
+                self.tp_position_mode = state.tp_position_mode;
+            }
+            OverlayPosSlot::Streak => {
+                (self.streak.x, self.streak.y) = state.xy;
+                self.streak_anchor_right = state.streak_anchor_right;
+                self.streak_right_margin = state.streak_right_margin;
+            }
+            OverlayPosSlot::SwfParty => (self.swf_party.x, self.swf_party.y) = state.xy,
+            OverlayPosSlot::EventTimers => {
+                (self.ot_suite.event_timers.pos.x, self.ot_suite.event_timers.pos.y) = state.xy;
+            }
+            OverlayPosSlot::SpinWheel => {
+                (self.ot_suite.spin_wheel.pos.x, self.ot_suite.spin_wheel.pos.y) = state.xy;
+            }
+            OverlayPosSlot::WinLoss => {
+                (self.ot_suite.win_loss.pos.x, self.ot_suite.win_loss.pos.y) = state.xy;
+            }
+            OverlayPosSlot::Scoreboard => {
+                (self.ot_suite.scoreboard.pos.x, self.ot_suite.scoreboard.pos.y) = state.xy;
+            }
+            OverlayPosSlot::Scrims => {
+                (self.ot_suite.scrims.pos.x, self.ot_suite.scrims.pos.y) = state.xy;
+            }
+            OverlayPosSlot::Tournament => {
+                (self.ot_suite.tournament.pos.x, self.ot_suite.tournament.pos.y) = state.xy;
+            }
+            OverlayPosSlot::Broadcast => {
+                (self.ot_suite.broadcast.pos.x, self.ot_suite.broadcast.pos.y) = state.xy;
+            }
+            OverlayPosSlot::EventCountdown => {
+                (self.ot_suite.countdown.pos.x, self.ot_suite.countdown.pos.y) = state.xy;
+            }
+            OverlayPosSlot::Ladder => {
+                (self.ot_suite.ladder.pos.x, self.ot_suite.ladder.pos.y) = state.xy;
+            }
+        }
         true
     }
 

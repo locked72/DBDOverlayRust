@@ -176,46 +176,51 @@ impl DbdSuiteApp {
                     changed = true;
                 }
                 row_divider(ui);
-                changed |= setting_toggle_row_recommended(
+                changed |= setting_toggle_row_recommended_reset(
                     ui,
                     lang.t("Автодетект карты (WinRT OCR)", "Map Auto-Detect (WinRT OCR)"),
                     lang.t("Рекомендуется", "Recommended"),
                     Some(lang.t("Автоматически определяет карту при загрузке матча", "Automatically identifies the map during match loading")),
                     None,
                     &mut s.cfg.map_auto_detect,
+                    true,
                 );
                 row_divider(ui);
-                changed |= setting_toggle_row(
+                changed |= setting_toggle_row_reset(
                     ui,
                     lang.t("Определять карту по Tab", "Detect Map on Tab"),
                     Some(lang.t("Считывает название из меню матча", "Reads map title from the in-match Tab screen")),
                     None,
                     &mut s.cfg.map_detect_on_tab,
+                    true,
                 );
                 row_divider(ui);
-                changed |= setting_toggle_row(
+                changed |= setting_toggle_row_reset(
                     ui,
                     lang.t("Авто-показать при новой карте", "Auto-show on New Map"),
                     Some(lang.t("Автоматически показывает оверлей при определении новой карты", "Automatically reveals the overlay when the next match map is detected")),
                     None,
                     &mut s.cfg.map_auto_show_on_detect,
+                    true,
                 );
                 row_divider(ui);
-                changed |= setting_toggle_row_recommended(
+                changed |= setting_toggle_row_recommended_reset(
                     ui,
                     lang.t("Авто-скрыть в эндгейме", "Auto-hide on Endgame"),
                     lang.t("Рекомендуется", "Recommended"),
                     Some(lang.t("Скрывает схему при появлении кнопки ПРОДОЛЖИТЬ / CONTINUE", "Hides the map when the CONTINUE endgame button appears")),
                     None,
                     &mut s.cfg.map_auto_hide_endgame,
+                    true,
                 );
                 row_divider(ui);
-                changed |= setting_toggle_row(
+                changed |= setting_toggle_row_reset(
                     ui,
                     lang.t("Подпись названия на оверлее", "Show Map Title Bar"),
                     None,
                     None,
                     &mut s.cfg.map_show_title,
+                    true,
                 );
                 row_divider(ui);
                 setting_row(
@@ -235,6 +240,12 @@ impl DbdSuiteApp {
                                 (lang.t("Прозрачный", "Transparent"), true),
                             ],
                         );
+                        changed |= reset_value_button(
+                            ui,
+                            &mut s.cfg.map_transparent_style,
+                            false,
+                            lang.t("Оригинал", "Original"),
+                        );
                     },
                 );
                 row_divider(ui);
@@ -249,6 +260,12 @@ impl DbdSuiteApp {
                             &mut s.cfg.map_ocr_lang_mode,
                             &[(lang.t("Все", "All"), 0), ("RU + EN", 1), ("EN", 2), ("RU", 3)],
                         );
+                        changed |= reset_value_button(
+                            ui,
+                            &mut s.cfg.map_ocr_lang_mode,
+                            0,
+                            lang.t("Все", "All"),
+                        );
                     },
                 );
                 row_divider(ui);
@@ -258,6 +275,7 @@ impl DbdSuiteApp {
                         &mut s.cfg.map_rotation,
                         &[("0°", 0), ("90°", 90), ("180°", 180), ("270°", 270)],
                     );
+                    changed |= reset_value_button(ui, &mut s.cfg.map_rotation, 0, "0°");
                 });
                 row_divider(ui);
                 setting_row(ui, lang.t("Угол экрана", "Screen Corner"), None, None, |ui| {
@@ -272,16 +290,24 @@ impl DbdSuiteApp {
                             (lang.t("Прав. низ", "Bottom-Right"), 4),
                         ],
                     );
+                    changed |= reset_value_button(
+                        ui,
+                        &mut s.cfg.map_corner_preset,
+                        1,
+                        lang.t("Лев. верх", "Top-Left"),
+                    );
                 });
                 if !palette.overlay_tools {
                     row_divider(ui);
                     setting_row(ui, lang.t("Масштаб", "Scale"), None, None, |ui| {
                         changed |= clean_slider(ui, &mut s.cfg.map.scale, 50..=180, "%", 160.0);
+                        changed |= reset_value_button(ui, &mut s.cfg.map.scale, 100, "100%");
                     });
                 }
                 row_divider(ui);
                 setting_row(ui, lang.t("Непрозрачность", "Opacity"), None, None, |ui| {
                     changed |= clean_slider(ui, &mut s.cfg.map.opacity, 30..=100, "%", 160.0);
+                    changed |= reset_value_button(ui, &mut s.cfg.map.opacity, 92, "92%");
                 });
             });
 
@@ -470,19 +496,19 @@ impl DbdSuiteApp {
                 (map.file_path.clone(), map.md5.clone(), frame, next, rgba)
             });
 
-            let q = self.map_search.to_lowercase();
+            let q_raw = self.map_search.trim();
             let active_creator = s.cfg.map_creator.clone();
             let filtered: Vec<(String, String, String)> = s
                 .map_catalog
                 .entries
                 .iter()
                 .filter(|e| {
-                    if !q.is_empty() {
-                        e.name_en.to_lowercase().contains(&q)
-                            || e.name_ru.to_lowercase().contains(&q)
-                            || e.realm.to_lowercase().contains(&q)
-                            || e.realm_ru.to_lowercase().contains(&q)
-                            || e.creator.to_lowercase().contains(&q)
+                    if !q_raw.is_empty() {
+                        search_text_matches_with_layout(&e.name_en, q_raw)
+                            || search_text_matches_with_layout(&e.name_ru, q_raw)
+                            || search_text_matches_with_layout(&e.realm, q_raw)
+                            || search_text_matches_with_layout(&e.realm_ru, q_raw)
+                            || search_text_matches_with_layout(&e.creator, q_raw)
                     } else {
                         e.creator == active_creator
                     }
@@ -497,7 +523,7 @@ impl DbdSuiteApp {
                 s.map_catalog.status.clone()
             };
             let cat_status = crate::i18n::localize_status(&cat_status_raw, lang);
-            let unavailable = s.map_catalog.unschematized_maps_matching(&q);
+            let unavailable = s.map_catalog.unschematized_maps_matching(q_raw);
             // Release `shared` mutex BEFORE rendering map lists, thumbnailing, rotating, and uploading GL textures!
             drop(s);
 

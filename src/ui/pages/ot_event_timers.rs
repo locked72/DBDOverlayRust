@@ -36,6 +36,7 @@ impl DbdSuiteApp {
     pub(in crate::ui) fn ui_ot_event_timers(&mut self, ui: &mut egui::Ui) {
         let palette = ui_palette(ui);
         let lang = current_lang(ui.ctx());
+        let had_kb_focus = ui.ctx().wants_keyboard_input();
         let now = Instant::now();
         let mut changed = false;
         let mut open_hud_editor = false;
@@ -122,6 +123,12 @@ impl DbdSuiteApp {
                         "%",
                         150.0,
                     );
+                    changed |= reset_value_button(
+                        ui,
+                        &mut s.cfg.ot_suite.event_timers.pos.opacity,
+                        96,
+                        "96%",
+                    );
                 });
                 row_divider(ui);
                 ui.horizontal_wrapped(|ui| {
@@ -197,6 +204,12 @@ impl DbdSuiteApp {
                             &mut s.cfg.ot_suite.event_timers.oni_addon_bonus_sec,
                             &[("Base 45s", 0), ("+6s", 6), ("+8s", 8), ("+10s", 10)],
                         );
+                        changed |= reset_value_button(
+                            ui,
+                            &mut s.cfg.ot_suite.event_timers.oni_addon_bonus_sec,
+                            0,
+                            "Base 45s",
+                        );
                     },
                 );
                 row_divider(ui);
@@ -215,6 +228,12 @@ impl DbdSuiteApp {
                                     .suffix("s"),
                             )
                             .changed();
+                        changed |= reset_value_button(
+                            ui,
+                            &mut s.cfg.ot_suite.event_timers.oni_down_deduct_sec,
+                            5,
+                            "-5s",
+                        );
                     },
                 );
                 for id in [
@@ -230,6 +249,7 @@ impl DbdSuiteApp {
                         &mut self.hotkey_just_opened,
                         id,
                         now,
+                        had_kb_focus,
                         palette,
                         lang,
                     );
@@ -266,6 +286,7 @@ impl DbdSuiteApp {
                         &mut self.hotkey_just_opened,
                         id,
                         now,
+                        had_kb_focus,
                         palette,
                         lang,
                     );
@@ -377,6 +398,10 @@ impl DbdSuiteApp {
                 for idx in 0..s.cfg.ot_suite.event_timers.custom.len() {
                     row_divider(ui);
                     let cid = s.cfg.ot_suite.event_timers.custom[idx].id;
+                    let hk_key = format!("ot_et_c:{cid}");
+                    let existing_hk = s.cfg.ot_suite.event_timers.custom[idx].hotkey.clone();
+                    let existing_conflicts = find_hotkey_conflicts(&s.cfg, &hk_key, &existing_hk, lang);
+                    let mut captured_candidate: Option<String> = None;
                     let live = s.event_timers.custom_state(cid, now);
                     let c = &mut s.cfg.ot_suite.event_timers.custom[idx];
                     let row_w = ui.available_width();
@@ -392,11 +417,13 @@ impl DbdSuiteApp {
                                 4.0,
                                 Color32::from_rgb(c.accent_rgb[0], c.accent_rgb[1], c.accent_rgb[2]),
                             );
-                            let name_w = (row_w - 436.0).clamp(88.0, 150.0);
+                            let has_hk_reset = !c.hotkey.trim().is_empty();
+                            let reserve_w = if has_hk_reset { 464.0 } else { 436.0 };
+                            let name_w = (row_w - reserve_w).clamp(76.0, 150.0);
                             changed |= ui
                                 .add(egui::TextEdit::singleline(&mut c.name).desired_width(name_w))
                                 .changed();
-                            let end_w = (row_w - 436.0 - name_w + 90.0).clamp(64.0, 110.0);
+                            let end_w = (row_w - reserve_w - name_w + 90.0).clamp(58.0, 110.0);
                             changed |= ui
                                 .add(
                                     egui::TextEdit::singleline(&mut c.end_text)
@@ -423,16 +450,19 @@ impl DbdSuiteApp {
                                 if ot_outlined_button(ui, &btn_lbl, Vec2::new(78.0, 24.0)).clicked() {
                                     toggle_run_idx = Some(idx);
                                 }
-                                let hk_key = format!("ot_et_c:{cid}");
-                                changed |= draw_ot_hotkey_recorder(
+                                let rec = draw_ot_hotkey_recorder(
                                     ui,
                                     &hk_key,
                                     &mut c.hotkey,
+                                    "",
+                                    &existing_conflicts,
                                     &mut self.editing_hotkey,
                                     &mut self.hotkey_just_opened,
                                     palette,
                                     lang,
                                 );
+                                changed |= rec.cleared;
+                                captured_candidate = rec.captured;
                                 changed |= ui
                                     .add_sized(
                                         [66.0, 24.0],
@@ -444,6 +474,22 @@ impl DbdSuiteApp {
                             });
                         },
                     );
+                    if let Some(combo) = handle_ot_hotkey_conflict(
+                        ui,
+                        &s.cfg,
+                        &hk_key,
+                        captured_candidate,
+                        &mut self.editing_hotkey,
+                        &mut self.hotkey_just_opened,
+                        had_kb_focus,
+                        palette,
+                        lang,
+                    ) {
+                        if let Some(cm) = s.cfg.ot_suite.event_timers.custom.get_mut(idx) {
+                            cm.hotkey = combo;
+                        }
+                        changed = true;
+                    }
                 }
                 if let Some(idx) = toggle_run_idx {
                     if let Some(c) = s.cfg.ot_suite.event_timers.custom.get(idx).cloned() {
@@ -461,6 +507,9 @@ impl DbdSuiteApp {
                     if self.editing_hotkey.as_deref() == Some(format!("ot_et_c:{cid}").as_str()) {
                         self.editing_hotkey = None;
                         self.hotkey_just_opened = false;
+                        ui.ctx().data_mut(|d| {
+                            d.remove::<(String, String)>(egui::Id::new(OT_HK_PENDING_CONFLICT_KEY));
+                        });
                     }
                     s.cfg.ot_suite.event_timers.custom.retain(|c| c.id != cid);
                     s.event_timers.stop_custom(cid);
@@ -497,24 +546,156 @@ impl DbdSuiteApp {
     }
 }
 
+struct OtHotkeyRecordResult {
+    cleared: bool,
+    captured: Option<String>,
+}
+
+const OT_HK_PENDING_CONFLICT_KEY: &str = "ot_hk_pending_conflict";
+
+#[allow(clippy::too_many_arguments)]
+fn handle_ot_hotkey_conflict(
+    ui: &mut egui::Ui,
+    cfg: &Config,
+    hk_key: &str,
+    captured: Option<String>,
+    editing_hotkey: &mut Option<String>,
+    hotkey_just_opened: &mut bool,
+    had_kb_focus: bool,
+    palette: UiPalette,
+    lang: UiLang,
+) -> Option<String> {
+    let pending_id = egui::Id::new(OT_HK_PENDING_CONFLICT_KEY);
+    let mut pending: Option<(String, String)> =
+        ui.ctx().data(|d| d.get_temp::<(String, String)>(pending_id));
+    if pending
+        .as_ref()
+        .is_some_and(|(k, _)| editing_hotkey.as_deref() != Some(k.as_str()))
+    {
+        pending = None;
+    }
+    let mut commit_combo: Option<String> = None;
+    if let Some(combo) = captured {
+        let conflicts = find_hotkey_conflicts(cfg, hk_key, &combo, lang);
+        if conflicts.is_empty() {
+            commit_combo = Some(combo);
+            *editing_hotkey = None;
+            *hotkey_just_opened = false;
+            pending = None;
+        } else {
+            pending = Some((hk_key.to_owned(), combo));
+            ui.ctx().request_repaint();
+        }
+    } else if pending
+        .as_ref()
+        .is_some_and(|(k, _)| k == hk_key)
+    {
+        let pcombo = pending.as_ref().unwrap().1.clone();
+        let conflicts = find_hotkey_conflicts(cfg, hk_key, &pcombo, lang);
+        let names = format_conflict_labels(&conflicts);
+        let msg = if lang.is_en() {
+            format!("⚠ \"{pcombo}\" is already used by: {names}")
+        } else {
+            format!("⚠ «{pcombo}» уже используется: {names}")
+        };
+        let typing_elsewhere = had_kb_focus || ui.ctx().wants_keyboard_input();
+        let enter_confirm = !typing_elsewhere && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let esc_cancel = !typing_elsewhere && ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut do_save = enter_confirm;
+        let mut do_cancel = esc_cancel;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            ui.label(RichText::new(msg).size(11.0).color(palette.status_warn));
+            if primary_button(
+                ui,
+                lang.t("Сохранить всё равно", "Save Anyway"),
+                Vec2::new(0.0, 22.0),
+            )
+            .clicked()
+            {
+                do_save = true;
+            }
+            if ot_outlined_button(ui, lang.t("Отмена", "Cancel"), Vec2::new(0.0, 22.0)).clicked() {
+                do_cancel = true;
+            }
+        });
+        if do_save {
+            if enter_confirm {
+                ui.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                });
+            }
+            commit_combo = Some(pcombo);
+            *editing_hotkey = None;
+            *hotkey_just_opened = false;
+            pending = None;
+        } else if do_cancel {
+            if esc_cancel {
+                ui.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+                });
+            }
+            *editing_hotkey = None;
+            *hotkey_just_opened = false;
+            pending = None;
+        }
+    }
+    ui.ctx().data_mut(|d| {
+        if let Some(pair) = pending {
+            d.insert_temp::<(String, String)>(pending_id, pair);
+        } else {
+            d.remove::<(String, String)>(pending_id);
+        }
+    });
+    commit_combo
+}
+
 /// Click-to-record + validated per-timer hotkey button (reuses Settings' keyboard + Mouse4/Mouse5 capture
 /// and sets `hotkey_editing` so pressing keys never misfires global hotkeys while binding).
+#[allow(clippy::too_many_arguments)]
 fn draw_ot_hotkey_recorder(
     ui: &mut egui::Ui,
     edit_id: &str,
     hotkey: &mut String,
+    default_hotkey: &str,
+    existing_conflicts: &[crate::ui::hotkeys::HotkeyConflict],
     editing_hotkey: &mut Option<String>,
     hotkey_just_opened: &mut bool,
     palette: UiPalette,
     lang: UiLang,
-) -> bool {
-    let mut changed = false;
+) -> OtHotkeyRecordResult {
+    let mut cleared = false;
+    let mut captured = None;
+    let pending_id = egui::Id::new(OT_HK_PENDING_CONFLICT_KEY);
+    let pending_for_this: Option<String> = ui.ctx().data(|d| {
+        d.get_temp::<(String, String)>(pending_id)
+            .and_then(|(k, c)| (k == edit_id).then_some(c))
+    });
     let is_editing = editing_hotkey.as_deref() == Some(edit_id);
     if is_editing {
+        if let Some(pcombo) = pending_for_this {
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 22))
+                .stroke(Stroke::new(1.0_f32, palette.status_warn))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(egui::Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("⚠ {pcombo}"))
+                            .monospace()
+                            .size(11.0)
+                            .color(palette.status_warn),
+                    );
+                });
+            return OtHotkeyRecordResult { cleared, captured };
+        }
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            });
             *editing_hotkey = None;
             *hotkey_just_opened = false;
-            return false;
+            return OtHotkeyRecordResult { cleared, captured };
         }
         egui::Frame::new()
             .fill(palette.active)
@@ -530,13 +711,10 @@ fn draw_ot_hotkey_recorder(
             });
         if *hotkey_just_opened {
             *hotkey_just_opened = false;
-        } else if let Some(captured) = super::settings::capture_hotkey_input(ui.ctx()) {
-            *hotkey = captured;
-            *editing_hotkey = None;
-            *hotkey_just_opened = false;
-            changed = true;
+        } else if let Some(cap) = super::settings::capture_hotkey_input(ui.ctx()) {
+            captured = Some(cap);
         }
-        if editing_hotkey.is_some() {
+        if editing_hotkey.is_some() && captured.is_none() {
             ui.ctx().request_repaint_after(Duration::from_millis(24));
         }
         if !hotkey.trim().is_empty()
@@ -547,45 +725,62 @@ fn draw_ot_hotkey_recorder(
             hotkey.clear();
             *editing_hotkey = None;
             *hotkey_just_opened = false;
-            changed = true;
+            cleared = true;
         }
-        return changed;
+        return OtHotkeyRecordResult { cleared, captured };
     }
 
     let trimmed = hotkey.trim();
     let valid = trimmed.is_empty() || KeyCombo::parse(trimmed).is_some();
+    let has_conflict = !trimmed.is_empty() && valid && !existing_conflicts.is_empty();
     let lbl = if trimmed.is_empty() {
-        lang.t("Биндить…", "Bind…")
+        lang.t("Биндить…", "Bind…").to_owned()
+    } else if has_conflict {
+        format!("⚠ {trimmed}")
     } else {
-        trimmed
+        trimmed.to_owned()
     };
     let txt_col = if trimmed.is_empty() {
         palette.muted
-    } else if valid {
-        palette.text
-    } else {
+    } else if !valid {
         palette.danger_text
-    };
-    let stroke_col = if valid {
-        palette.border
+    } else if has_conflict {
+        palette.status_warn
     } else {
+        palette.text
+    };
+    let stroke_col = if !valid {
         palette.danger_border
+    } else if has_conflict {
+        palette.status_warn
+    } else {
+        palette.border
     };
     let tip = if !valid {
         lang.t(
             "Неизвестная клавиша — кликните, чтобы записать заново",
             "Invalid hotkey — click to record a valid key or mouse button",
         )
+        .to_owned()
+    } else if has_conflict {
+        let names = format_conflict_labels(existing_conflicts);
+        if lang.is_en() {
+            format!("⚠ Keybind conflict with: {names}\nClick to rebind (Right-click to clear)")
+        } else {
+            format!("⚠ Конфликт клавиши с: {names}\nКликните для смены (ПКМ — очистить)")
+        }
     } else if trimmed.is_empty() {
         lang.t(
             "Кликните и нажмите клавишу или Mouse4/Mouse5 (Esc — отмена)",
             "Click then press any key or Mouse4/Mouse5 (Esc to cancel)",
         )
+        .to_owned()
     } else {
         lang.t(
             "Кликните, чтобы перезаписать (ПКМ — очистить)",
             "Click to rebind (Right-click to clear)",
         )
+        .to_owned()
     };
     let resp = ui
         .add_sized(
@@ -600,12 +795,33 @@ fn draw_ot_hotkey_recorder(
     if resp.clicked() {
         *editing_hotkey = Some(edit_id.to_owned());
         *hotkey_just_opened = true;
+        ui.ctx().data_mut(|d| {
+            d.remove::<(String, String)>(pending_id);
+        });
         ui.ctx().request_repaint();
     } else if resp.secondary_clicked() && !hotkey.is_empty() {
         hotkey.clear();
-        changed = true;
+        cleared = true;
     }
-    changed
+    let def_trimmed = default_hotkey.trim();
+    if hotkey.trim() != def_trimmed {
+        let def_label = if def_trimmed.is_empty() {
+            lang.t("Нет", "None")
+        } else {
+            def_trimmed
+        };
+        if reset_default_button(ui, def_label) {
+            if def_trimmed.is_empty() {
+                hotkey.clear();
+                cleared = true;
+            } else {
+                *editing_hotkey = Some(edit_id.to_owned());
+                *hotkey_just_opened = false;
+                captured = Some(def_trimmed.to_owned());
+            }
+        }
+    }
+    OtHotkeyRecordResult { cleared, captured }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -616,6 +832,7 @@ fn draw_builtin_timer_row(
     hotkey_just_opened: &mut bool,
     id: BuiltinEventTimerId,
     now: Instant,
+    had_kb_focus: bool,
     palette: UiPalette,
     lang: UiLang,
 ) -> bool {
@@ -623,13 +840,24 @@ fn draw_builtin_timer_row(
     let live = s.event_timers.remaining_builtin(id, now);
     let accent = id.accent_rgb();
     let eff_dur = effective_builtin_duration(&s.cfg, id);
+    let hk_key = format!("ot_et_b:{}", id.key());
+    let existing_hk = s
+        .cfg
+        .ot_suite
+        .event_timers
+        .builtins
+        .get(id.key())
+        .map(|sl| sl.hotkey.clone())
+        .unwrap_or_default();
+    let existing_conflicts = find_hotkey_conflicts(&s.cfg, &hk_key, &existing_hk, lang);
+    let mut captured_candidate: Option<String> = None;
     let slot = s.cfg.ot_suite.event_timers.slot_mut(id);
     let mut toggle_run = false;
 
     let row_w = ui.available_width().max(280.0);
-    // Right-pinned fixed-width columns (Duration 66 + Bind 94 + Start/Stop 82 + gaps) eliminate zigzag alignment.
-    let right_cols_w = 266.0_f32;
-    let label_w = (row_w - right_cols_w - 64.0).max(96.0);
+    // Right-pinned fixed-width columns (Duration 66 + Bind 94 [+ ↺ 26] + Start/Stop 82 + gaps) eliminate zigzag alignment.
+    let right_cols_w = if !slot.hotkey.trim().is_empty() { 294.0_f32 } else { 266.0_f32 };
+    let label_w = (row_w - right_cols_w - 64.0).max(88.0);
 
     ui.allocate_ui_with_layout(
         Vec2::new(row_w, 28.0),
@@ -670,16 +898,19 @@ fn draw_builtin_timer_row(
                 if ot_outlined_button(ui, &btn_lbl, Vec2::new(82.0, 24.0)).clicked() {
                     toggle_run = true;
                 }
-                let hk_key = format!("ot_et_b:{}", id.key());
-                changed |= draw_ot_hotkey_recorder(
+                let rec = draw_ot_hotkey_recorder(
                     ui,
                     &hk_key,
                     &mut slot.hotkey,
+                    "",
+                    &existing_conflicts,
                     editing_hotkey,
                     hotkey_just_opened,
                     palette,
                     lang,
                 );
+                changed |= rec.cleared;
+                captured_candidate = rec.captured;
                 changed |= ui
                     .add_sized(
                         [66.0, 24.0],
@@ -691,6 +922,21 @@ fn draw_builtin_timer_row(
             });
         },
     );
+
+    if let Some(combo) = handle_ot_hotkey_conflict(
+        ui,
+        &s.cfg,
+        &hk_key,
+        captured_candidate,
+        editing_hotkey,
+        hotkey_just_opened,
+        had_kb_focus,
+        palette,
+        lang,
+    ) {
+        s.cfg.ot_suite.event_timers.slot_mut(id).hotkey = combo;
+        changed = true;
+    }
 
     if toggle_run {
         let d = effective_builtin_duration(&s.cfg, id);

@@ -64,21 +64,23 @@ impl DbdSuiteApp {
                     &mut s.cfg.ds.enabled,
                 );
                 row_divider(ui);
-                changed |= setting_toggle_row_recommended(
+                changed |= setting_toggle_row_recommended_reset(
                     ui,
                     lang.t("Автодетект Осколка (HUD)", "Auto-detect DS (HUD)"),
                     lang.t("Рекомендуется", "Recommended"),
                     Some(lang.t("Запуск при снятии с крюка, остановка при проке/сбросе/спасении и блок 2-го повеса после прока", "Starts on unhook, stops on DS proc/drop/save, and skips 2nd hook once DS is spent")),
                     None,
                     &mut s.cfg.ds_auto_detect,
+                    true,
                 );
                 row_divider(ui);
-                changed |= setting_toggle_row(
+                changed |= setting_toggle_row_reset(
                     ui,
                     lang.t("Показывать слоты всегда", "Always Show All Slots"),
                     Some(lang.t("Слоты появляются сами только во время отсчёта", "Slots appear automatically only while counting down")),
                     None,
                     &mut s.cfg.ds_always_show_slots,
+                    false,
                 );
                 row_divider(ui);
                 setting_row(ui, lang.t("Стиль оверлея", "Overlay Style"), None, None, |ui| {
@@ -86,6 +88,12 @@ impl DbdSuiteApp {
                         ui,
                         &mut s.cfg.ds_style,
                         &[(lang.t("Ромб перка", "Perk Diamond"), 0), (lang.t("Капсулы", "Capsules"), 1)],
+                    );
+                    changed |= reset_value_button(
+                        ui,
+                        &mut s.cfg.ds_style,
+                        0,
+                        lang.t("Ромб перка", "Perk Diamond"),
                     );
                 });
                 row_divider(ui);
@@ -104,6 +112,12 @@ impl DbdSuiteApp {
                                 (lang.t("Свободно", "Free"), 2),
                             ],
                         );
+                        changed |= reset_value_button(
+                            ui,
+                            &mut s.cfg.ds_position_mode,
+                            0,
+                            lang.t("Слева от портретов", "Left of Portraits"),
+                        );
                     },
                 );
                 row_divider(ui);
@@ -113,7 +127,9 @@ impl DbdSuiteApp {
                     None,
                     None,
                     |ui| {
-                        if clean_slider(ui, &mut s.cfg.ds_duration_sec, 30..=90, lang.t(" с", " s"), 160.0) {
+                        let dur_changed = clean_slider(ui, &mut s.cfg.ds_duration_sec, 30..=90, lang.t(" с", " s"), 160.0)
+                            | reset_value_button(ui, &mut s.cfg.ds_duration_sec, 60, lang.t("60 с", "60 s"));
+                        if dur_changed {
                             let next_dur = s.cfg.ds_duration_sec;
                             s.ds.set_duration_sec(next_dur);
                             changed = true;
@@ -124,6 +140,7 @@ impl DbdSuiteApp {
                     row_divider(ui);
                     setting_row(ui, lang.t("Масштаб", "Scale"), None, None, |ui| {
                         changed |= clean_slider(ui, &mut s.cfg.ds.scale, 60..=160, "%", 160.0);
+                        changed |= reset_value_button(ui, &mut s.cfg.ds.scale, 100, "100%");
                     });
                 }
                 row_divider(ui);
@@ -265,13 +282,37 @@ impl DbdSuiteApp {
                     Some(lang.t("В ряд — крупнее и без наложения между слотами", "Horizontal row is larger and avoids overlap between slots")),
                     None,
                     |ui| {
-                        if segmented(
+                        let layout_changed = segmented(
                             ui,
                             &mut s.cfg.tp_layout_mode,
                             &[(lang.t("В ряд (4 перка)", "Row (4 Perks)"), 0), (lang.t("Ромбом 2×2", "2×2 Diamond"), 1)],
-                        ) {
+                        );
+                        let layout_reset = reset_value_button(
+                            ui,
+                            &mut s.cfg.tp_layout_mode,
+                            0,
+                            lang.t("В ряд (4 перка)", "Row (4 Perks)"),
+                        );
+                        if layout_changed {
                             s.cfg.teammate_perks.x = -1;
                             s.cfg.teammate_perks.y = -1;
+                            changed = true;
+                        } else if layout_reset {
+                            // Resetting Layout preserves custom HUD coordinates, clamping only if the
+                            // resized widget now exceeds physical screen bounds.
+                            if s.cfg.teammate_perks.x != -1 || s.cfg.teammate_perks.y != -1 {
+                                let monitors = crate::overlay::placement::cached_monitor_rects();
+                                if !monitors.is_empty() {
+                                    let bounds = game_bounds(s.last_dbd_window);
+                                    let _ = crate::overlay::placement::recover_offscreen_overlay_positions_for_slots(
+                                        &mut s.cfg,
+                                        &monitors,
+                                        bounds,
+                                        &[],
+                                        Some(&[OverlayPosSlot::TeammatePerks]),
+                                    );
+                                }
+                            }
                             changed = true;
                         }
                     },
@@ -282,6 +323,12 @@ impl DbdSuiteApp {
                         ui,
                         &mut s.cfg.tp_size_mode,
                         &[(lang.t("Средний", "Medium"), 0), (lang.t("Крупный", "Large"), 1), (lang.t("Очень крупный", "Extra Large"), 2)],
+                    );
+                    changed |= reset_value_button(
+                        ui,
+                        &mut s.cfg.tp_size_mode,
+                        1,
+                        lang.t("Крупный", "Large"),
                     );
                 });
                 row_divider(ui);
@@ -295,6 +342,11 @@ impl DbdSuiteApp {
                             ui,
                             &mut s.cfg.tp_position_mode,
                             &[(lang.t("Слева от портретов", "Left of Portraits"), 0), (lang.t("Справа от ников", "Right of Names"), 1)],
+                        ) | reset_value_button(
+                            ui,
+                            &mut s.cfg.tp_position_mode,
+                            1,
+                            lang.t("Справа от ников", "Right of Names"),
                         ) {
                             s.cfg.teammate_perks.x = -1;
                             s.cfg.teammate_perks.y = -1;

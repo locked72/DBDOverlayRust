@@ -7,36 +7,13 @@ impl EngineState {
             self.last_map_index_refresh = Instant::now();
             refresh_map_index(&self.shared, false);
         }
-        // 1. Apply any user overlay drags from Edit Mode
+        // 1. Apply any user overlay drags from Edit Mode / HUD Editor (records Ctrl+Z undo snapshot)
         let moved = self.host.take_moved();
         if !moved.is_empty() {
-            let mut s = self.shared.write_or_recover();
-            let safe_coord = |v: i32| if v == -1 { -2 } else { v };
-            for (id, x, y) in moved {
-                let (sx, sy) = (safe_coord(x), safe_coord(y));
-                match id {
-                    OverlayId::Timer => { s.cfg.timer.x = sx; s.cfg.timer.y = sy; }
-                    OverlayId::ChaseTimer => { s.cfg.chase_timer.x = sx; s.cfg.chase_timer.y = sy; }
-                    OverlayId::Map => { s.cfg.map.x = sx; s.cfg.map.y = sy; s.cfg.map_corner_preset = 0; }
-                    OverlayId::Ds => { s.cfg.ds.x = sx; s.cfg.ds.y = sy; s.cfg.ds_position_mode = 2; }
-                    OverlayId::TeammatePerks => { s.cfg.teammate_perks.x = sx; s.cfg.teammate_perks.y = sy; }
-                    OverlayId::Streak => { s.cfg.streak.x = sx; s.cfg.streak.y = sy; s.cfg.streak_anchor_right = false; }
-                    OverlayId::HexTracker => { s.cfg.hex_x = sx; s.cfg.hex_y = sy; }
-                    OverlayId::SwfParty => { s.cfg.swf_party.x = sx; s.cfg.swf_party.y = sy; }
-                    OverlayId::EventTimers => { s.cfg.ot_suite.event_timers.pos.x = sx; s.cfg.ot_suite.event_timers.pos.y = sy; }
-                    OverlayId::SpinWheel => { s.cfg.ot_suite.spin_wheel.pos.x = sx; s.cfg.ot_suite.spin_wheel.pos.y = sy; }
-                    OverlayId::WinLoss => { s.cfg.ot_suite.win_loss.pos.x = sx; s.cfg.ot_suite.win_loss.pos.y = sy; }
-                    OverlayId::Scoreboard => { s.cfg.ot_suite.scoreboard.pos.x = sx; s.cfg.ot_suite.scoreboard.pos.y = sy; }
-                    OverlayId::Scrims => { s.cfg.ot_suite.scrims.pos.x = sx; s.cfg.ot_suite.scrims.pos.y = sy; }
-                    OverlayId::Tournament => { s.cfg.ot_suite.tournament.pos.x = sx; s.cfg.ot_suite.tournament.pos.y = sy; }
-                    OverlayId::Broadcast => { s.cfg.ot_suite.broadcast.pos.x = sx; s.cfg.ot_suite.broadcast.pos.y = sy; }
-                    OverlayId::EventCountdown => { s.cfg.ot_suite.countdown.pos.x = sx; s.cfg.ot_suite.countdown.pos.y = sy; }
-                    OverlayId::Ladder => { s.cfg.ot_suite.ladder.pos.x = sx; s.cfg.ot_suite.ladder.pos.y = sy; }
-                    OverlayId::Crosshair | OverlayId::BloodwebPreview | OverlayId::DiagTest => {}
-                }
+            let applied = self.shared.write_or_recover().apply_overlay_moves(&moved);
+            if applied {
+                request_ui_repaint_if_visible(&self.egui_ctx);
             }
-            s.overlays_dirty = true;
-            s.save_config();
         }
         let toggled = self.host.take_toggled();
         if !toggled.is_empty() {
@@ -333,6 +310,29 @@ impl EngineState {
             request_ui_repaint_if_visible(&self.egui_ctx);
         }
 
+        // Ctrl+Z widget move Undo while HUD Editor / Move HUD is active over focused DBD
+        // (when the settings window is focused instead, egui handles Ctrl+Z directly).
+        let ctrl_z_phys = is_ctrl_z_only_down();
+        if ctrl_z_phys
+            && !self.prev_hud_undo_chord
+            && any_edit_mode
+            && dbd_fg
+            && !hk_editing
+            && !(ui_modal_or_search && !dbd_fg)
+            && !is_lmb_down()
+        {
+            let undone = self
+                .shared
+                .write_or_recover()
+                .undo_last_position_action()
+                .is_some();
+            if undone {
+                any_hotkey_fired = true;
+                request_ui_repaint_if_visible(&self.egui_ctx);
+            }
+        }
+        self.prev_hud_undo_chord = ctrl_z_phys;
+
         // Crosshair Hold Mode: update live held visibility without re-triggering toggle state.
         let (cross_hold_mode, prev_hold_active, want_screenshot, screenshot_char, screenshot_cur) = {
             let s = self.shared.read_or_recover();
@@ -504,14 +504,31 @@ impl EngineState {
             }
         }
 
-        // O(1) memoized check OUTSIDE `shared` lock: only queries Win32 monitor bounds when DBD
-        // window, menu HWND, or OS display topology changes, keeping Crosshair & overlays aligned!
+        // O(1) memoized check OUTSIDE `shared` lock: reacts immediately to OS display changes
+        // AND periodically checks physical monitors (catches monitor disconnects / resolution
+        // changes in ALL overlay modes, including HUD Editor, OBS WindowCapture, and Legacy).
         let cur_display_gen = self.host.display_change_generation();
         let display_topology_changed = cur_display_gen != self.seen_display_change_gen;
-        if display_topology_changed {
-            self.seen_display_change_gen = cur_display_gen;
-            self.last_cross_inputs = None;
-            self.overlay_caches.clear_all();
+        let mut monitor_topology_reconcile: Option<Vec<crate::capture::MonitorSnap>> = None;
+        if display_topology_changed || self.last_monitor_poll.elapsed() >= Duration::from_secs(2) {
+            self.last_monitor_poll = now_sync;
+            let live_monitors = crate::capture::all_monitor_rects();
+            let mut live_rects: Vec<(i32, i32, i32, i32)> = live_monitors
+                .iter()
+                .map(|m| (m.x, m.y, m.width, m.height))
+                .collect();
+            live_rects.sort_unstable();
+            let rects_changed = !live_rects.is_empty() && live_rects != self.last_monitor_rects;
+            if display_topology_changed || rects_changed {
+                self.seen_display_change_gen = cur_display_gen;
+                if !live_rects.is_empty() {
+                    self.last_monitor_rects = live_rects;
+                    crate::overlay::placement::refresh_monitor_cache(live_monitors.clone());
+                    monitor_topology_reconcile = Some(live_monitors);
+                }
+                self.last_cross_inputs = None;
+                self.overlay_caches.clear_all();
+            }
         }
         let menu_epoch = hud_w_for_cross
             .is_none()
@@ -647,6 +664,7 @@ impl EngineState {
 
         let need_shared_write = core_status_changed
             || display_topology_changed
+            || monitor_topology_reconcile.is_some()
             || cross_bounds_update.is_some()
             || opt_status_changed
             || overlay_err_differs
@@ -664,6 +682,19 @@ impl EngineState {
                 let mut s = self.shared.write_or_recover();
                 if display_topology_changed {
                     s.overlays_dirty = true;
+                }
+                if let Some(monitors) = monitor_topology_reconcile {
+                    let moved = crate::overlay::placement::recover_offscreen_overlay_positions_live(
+                        &mut s.cfg,
+                        &monitors,
+                        game_bounds(dbd_win),
+                    );
+                    s.overlays_dirty = true;
+                    if moved > 0 {
+                        crate::overlay::placement::invalidate_recorded_placements();
+                        s.save_config();
+                        repaint_after = true;
+                    }
                 }
                 if core_status_changed {
                     s.dbd_running = dbd_running_now;
@@ -700,6 +731,7 @@ impl EngineState {
                 }
                 if geom_changed {
                     s.hud_view = None;
+                    s.overlays_dirty = true;
                     if let Some(geom) = game_rect {
                         s.log_capture_geometry(geom.client, geom.dpi);
                     }

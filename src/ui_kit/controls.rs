@@ -236,6 +236,69 @@ pub fn setting_toggle_row_recommended(
     changed
 }
 
+/// Toggle setting row with an inline `↺` reset-to-default icon button when `*val != default_val`.
+pub fn setting_toggle_row_reset(
+    ui: &mut Ui,
+    label: &str,
+    hint: Option<&str>,
+    hotkey: Option<&str>,
+    val: &mut bool,
+    default_val: bool,
+) -> bool {
+    let mut changed = false;
+    let reserve = if *val != default_val { 78.0 } else { 54.0 };
+    setting_row_inner(ui, label, None, hint, hotkey, reserve, |ui| {
+        if toggle_switch(ui, val).changed() {
+            changed = true;
+        }
+        if *val != default_val {
+            let lang = current_lang(ui.ctx());
+            let def_lbl = if default_val {
+                lang.t("Вкл", "On")
+            } else {
+                lang.t("Выкл", "Off")
+            };
+            if reset_default_button(ui, def_lbl) {
+                *val = default_val;
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+/// Recommended toggle setting row with an inline `↺` reset-to-default icon button when `*val != default_val`.
+pub fn setting_toggle_row_recommended_reset(
+    ui: &mut Ui,
+    label: &str,
+    recommended: &str,
+    hint: Option<&str>,
+    hotkey: Option<&str>,
+    val: &mut bool,
+    default_val: bool,
+) -> bool {
+    let mut changed = false;
+    let reserve = if *val != default_val { 78.0 } else { 54.0 };
+    setting_row_inner(ui, label, Some(recommended), hint, hotkey, reserve, |ui| {
+        if toggle_switch(ui, val).changed() {
+            changed = true;
+        }
+        if *val != default_val {
+            let lang = current_lang(ui.ctx());
+            let def_lbl = if default_val {
+                lang.t("Вкл", "On")
+            } else {
+                lang.t("Выкл", "Off")
+            };
+            if reset_default_button(ui, def_lbl) {
+                *val = default_val;
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
 /// Compact toggle row for sidebars (left label, right switch) with guaranteed height and vertical centering
 #[allow(dead_code)]
 pub fn compact_toggle_row(ui: &mut Ui, label: &str, val: &mut bool) -> bool {
@@ -458,7 +521,10 @@ pub fn topbar_ghost_button(
 
 /// Crisp vector counter-clockwise reset arrow (DPI-independent, no font glyph fallbacks).
 pub fn draw_reset_arrow_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
-    let r = 4.6_f32;
+    draw_reset_arrow_icon_sized(painter, center, color, 4.6);
+}
+
+fn draw_reset_arrow_icon_sized(painter: &egui::Painter, center: Pos2, color: Color32, r: f32) {
     let start = 2.15_f32; // ~7 o'clock
     let end = -2.40_f32;  // ~10:30 (261 deg counter-clockwise sweep)
     const STEPS: usize = 14;
@@ -469,7 +535,8 @@ pub fn draw_reset_arrow_icon(painter: &egui::Painter, center: Pos2, color: Color
             Pos2::new(center.x + r * a.cos(), center.y + r * a.sin())
         })
         .collect();
-    let stroke = Stroke::new(1.45_f32, color);
+    let scale = (r / 4.6).clamp(0.7, 1.25);
+    let stroke = Stroke::new((1.45_f32 * scale).max(1.15), color);
     painter.add(egui::Shape::line(pts, stroke));
 
     let tip = Pos2::new(center.x + r * end.cos(), center.y + r * end.sin());
@@ -478,10 +545,61 @@ pub fn draw_reset_arrow_icon(painter: &egui::Painter, center: Pos2, color: Color
     let wing = |angle_rad: f32| {
         let (s, c) = angle_rad.sin_cos();
         let dir = Vec2::new(back.x * c - back.y * s, back.x * s + back.y * c);
-        tip + dir * 3.1
+        tip + dir * (3.1 * scale)
     };
     painter.line_segment([tip, wing(0.55)], stroke);
     painter.line_segment([tip, wing(-0.85)], stroke);
+}
+
+/// Quiet compact `↺` reset button for an individual modified setting.
+/// Hovering shows the setting's default value in the active UI language.
+pub fn reset_default_button(ui: &mut Ui, default_display: &str) -> bool {
+    let palette = ui_palette(ui);
+    let lang = current_lang(ui.ctx());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let pressed = resp.is_pointer_button_down_on();
+        let fill = if pressed {
+            palette.active
+        } else if hovered {
+            palette.hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        if fill != Color32::TRANSPARENT {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(R_MICRO), fill);
+        }
+        let icon_col = if hovered || pressed {
+            palette.text
+        } else {
+            palette.muted
+        };
+        draw_reset_arrow_icon_sized(ui.painter(), rect.center(), icon_col, 3.8);
+    }
+    let tip = if lang.is_en() {
+        format!("Reset to default ({default_display})")
+    } else {
+        format!("Сбросить к стандартному ({default_display})")
+    };
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip)
+        .clicked()
+}
+
+/// Shows a compact `↺` button strictly when `*val != default_val`; clicking restores `default_val`.
+pub fn reset_value_button<T: PartialEq>(
+    ui: &mut Ui,
+    val: &mut T,
+    default_val: T,
+    default_display: &str,
+) -> bool {
+    if *val != default_val && reset_default_button(ui, default_display) {
+        *val = default_val;
+        return true;
+    }
+    false
 }
 
 /// Compact topbar Reset Positions button (icon-only on tight widths, icon + label when wide)
@@ -988,23 +1106,262 @@ pub fn clean_slider(
         }
     };
 
+    let mut track_changed = false;
+    let val_state_id = ui.auto_id_with("clean_slider_val");
+
+    let draw_value_box = |ui: &mut Ui, val: &mut i32, changed: &mut bool| {
+        clean_slider_value_box(ui, val_state_id, val, min, max, suffix, palette, changed);
+    };
+
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         if rtl {
-            let dv = egui::DragValue::new(val).range(range).suffix(suffix).speed(0.5);
-            if ui.add_sized([58.0, 24.0], dv).changed() {
-                changed = true;
-            }
-            draw_track(ui, val, &mut changed);
+            draw_value_box(ui, val, &mut changed);
+            draw_track(ui, val, &mut track_changed);
         } else {
-            draw_track(ui, val, &mut changed);
-            let dv = egui::DragValue::new(val).range(range).suffix(suffix).speed(0.5);
-            if ui.add_sized([58.0, 24.0], dv).changed() {
-                changed = true;
-            }
+            draw_track(ui, val, &mut track_changed);
+            draw_value_box(ui, val, &mut changed);
         }
     });
+    if track_changed {
+        changed = true;
+        // Cancel any open numeric keyboard edit when the user clicks or drags the slider track.
+        ui.ctx()
+            .data_mut(|d| d.remove::<SliderEditState>(val_state_id));
+    }
     changed
+}
+
+#[derive(Clone, Debug)]
+struct SliderEditState {
+    buf: String,
+    original: i32,
+    just_opened: bool,
+}
+
+/// Parses keyboard input entered into a slider's value box, optionally stripping a matching suffix
+/// (e.g. `"85%"`, `"420 ms"`, `"16 px"`), accepting integer or finite decimal input (`.` or `,`),
+/// and clamping into `min..=max`.
+pub(crate) fn parse_slider_input(raw: &str, suffix: &str, min: i32, max: i32) -> Option<i32> {
+    let mut s = raw.trim();
+    let suf = suffix.trim();
+    if !suf.is_empty() && s.len() >= suf.len() {
+        let split_at = s.len() - suf.len();
+        if s.is_char_boundary(split_at) && s[split_at..].eq_ignore_ascii_case(suf) {
+            s = s[..split_at].trim();
+        }
+    }
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(v) = s.parse::<i32>() {
+        return Some(v.clamp(min, max));
+    }
+    if s.chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '+'))
+    {
+        if let Ok(f) = s.replace(',', ".").parse::<f64>() {
+            if f.is_finite() {
+                let rounded = f.round().clamp(f64::from(min), f64::from(max)) as i32;
+                return Some(rounded.clamp(min, max));
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clean_slider_value_box(
+    ui: &mut Ui,
+    state_id: egui::Id,
+    val: &mut i32,
+    min: i32,
+    max: i32,
+    suffix: &str,
+    palette: UiPalette,
+    changed: &mut bool,
+) {
+    let te_id = state_id.with("te");
+    let drag_acc_id = state_id.with("drag_acc");
+    let mut edit_state: Option<SliderEditState> = ui.ctx().data(|d| d.get_temp(state_id));
+    // If value changed externally (e.g. via Reset button), close stale edit buffer cleanly.
+    if edit_state.as_ref().is_some_and(|st| st.original != *val) {
+        edit_state = None;
+        ui.ctx().data_mut(|d| d.remove::<SliderEditState>(state_id));
+    }
+
+    if let Some(mut st) = edit_state {
+        let esc_pressed = !st.just_opened && ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let enter_pressed = !st.just_opened && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let valid_now = parse_slider_input(&st.buf, suffix, min, max).is_some();
+        let stroke_col = if valid_now {
+            palette.accent
+        } else {
+            palette.danger_border
+        };
+
+        let box_sz = Vec2::new(58.0, 24.0);
+        let bg_slot = ui.painter().add(egui::Shape::Noop);
+        let te_out = ui
+            .allocate_ui_with_layout(
+                box_sz,
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_min_size(box_sz);
+                    ui.set_max_size(box_sz);
+                    ui.add_space(4.0);
+                    let mut te = egui::TextEdit::singleline(&mut st.buf)
+                        .id(te_id)
+                        .frame(false)
+                        .margin(Margin::ZERO)
+                        .desired_width(50.0)
+                        .clip_text(true)
+                        .horizontal_align(Align::Center)
+                        .vertical_align(Align::Center)
+                        .font(egui::FontId::monospace(12.0));
+                    if !palette.glass {
+                        te = te.text_color(palette.text);
+                    }
+                    te.show(ui)
+                },
+            );
+        let frame_rect = te_out.response.rect;
+        if ui.is_rect_visible(frame_rect) {
+            ui.painter().set(
+                bg_slot,
+                egui::Shape::Rect(egui::epaint::RectShape::new(
+                    frame_rect,
+                    CornerRadius::same(R_CONTROL),
+                    palette.track,
+                    Stroke::new(1.3_f32, stroke_col),
+                    StrokeKind::Inside,
+                )),
+            );
+        }
+
+        let mut te_inner = te_out.inner;
+        if st.just_opened {
+            te_inner.response.request_focus();
+            let char_len = st.buf.chars().count();
+            te_inner.state.cursor.set_char_range(Some(
+                egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(char_len),
+                ),
+            ));
+            te_inner.state.store(ui.ctx(), te_inner.response.id);
+            st.just_opened = false;
+            ui.ctx().data_mut(|d| d.insert_temp(state_id, st));
+        } else if esc_pressed {
+            ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            });
+            ui.ctx().memory_mut(|m| m.surrender_focus(te_id));
+            *val = st.original;
+            ui.ctx().data_mut(|d| d.remove::<SliderEditState>(state_id));
+        } else if enter_pressed {
+            ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            });
+            ui.ctx().memory_mut(|m| m.surrender_focus(te_id));
+            if let Some(parsed) = parse_slider_input(&st.buf, suffix, min, max) {
+                if parsed != *val {
+                    *val = parsed;
+                    *changed = true;
+                }
+            }
+            ui.ctx().data_mut(|d| d.remove::<SliderEditState>(state_id));
+        } else if te_inner.response.lost_focus() {
+            if let Some(parsed) = parse_slider_input(&st.buf, suffix, min, max) {
+                if parsed != *val {
+                    *val = parsed;
+                    *changed = true;
+                }
+            }
+            ui.ctx().data_mut(|d| d.remove::<SliderEditState>(state_id));
+        } else if !te_inner.response.has_focus() {
+            // Stale edit session after switching tabs / scrolling out of view without a focus-loss frame.
+            ui.ctx().data_mut(|d| d.remove::<SliderEditState>(state_id));
+            ui.ctx().request_repaint();
+        } else {
+            ui.ctx().data_mut(|d| d.insert_temp(state_id, st));
+        }
+        return;
+    }
+
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(58.0, 24.0), Sense::click_and_drag());
+    if resp.double_clicked() {
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                state_id,
+                SliderEditState {
+                    buf: val.to_string(),
+                    original: *val,
+                    just_opened: true,
+                },
+            );
+            d.remove::<f32>(drag_acc_id);
+        });
+        ui.ctx().request_repaint();
+    } else if resp.dragged() {
+        let mut acc: f32 = ui.ctx().data(|d| d.get_temp(drag_acc_id)).unwrap_or(0.0);
+        acc += resp.drag_delta().x * 0.5;
+        let step = acc.trunc() as i32;
+        if step != 0 {
+            acc -= step as f32;
+            let next = (*val + step).clamp(min, max);
+            if next != *val {
+                *val = next;
+                *changed = true;
+                resp.mark_changed();
+            }
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(drag_acc_id, acc));
+    } else if resp.drag_stopped() {
+        ui.ctx().data_mut(|d| d.remove::<f32>(drag_acc_id));
+    }
+
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered() || resp.dragged();
+        let stroke = if hovered {
+            Stroke::new(1.0_f32, palette.strong_border)
+        } else {
+            Stroke::new(1.0_f32, palette.border)
+        };
+        let fill = if palette.overlay_tools {
+            super::overlay_tools::OT_RECESSED_INPUT
+        } else {
+            palette.track
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(R_CONTROL),
+            fill,
+            stroke,
+            StrokeKind::Inside,
+        );
+        if palette.glass {
+            crate::glass_scene::control(ui, rect, f32::from(R_CONTROL));
+        }
+        let disp = format!("{}{}", *val, suffix);
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            disp,
+            egui::FontId::monospace(11.8),
+            palette.text,
+        );
+    }
+    let cursor = if resp.dragged() {
+        egui::CursorIcon::ResizeHorizontal
+    } else {
+        egui::CursorIcon::Text
+    };
+    let lang = current_lang(ui.ctx());
+    resp.on_hover_cursor(cursor).on_hover_text(lang.t(
+        "Двойной клик для точного ввода",
+        "Double-click for exact input",
+    ));
 }
 
 /// Primary filled action button (crisp 6px desktop geometry, Linear / Vercel / macOS style)

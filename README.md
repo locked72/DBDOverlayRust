@@ -25,11 +25,11 @@
 
 ## Showcase
 
-### New Designs (Beta) — v5.3.0
+### New Designs (Beta) — v5.4.0
 
 | Quiet Graphite (Beta) · Search & Reset | OverlayTools Control Panel (Beta) |
 | :---: | :---: |
-| ![DBD Overlay Suite v5.3.0 Quiet Graphite Beta theme, Feature Search Ctrl+K, and Quick Reset](docs/media/quiet-graphite-beta-en.jpg) | ![DBD Overlay Suite v5.3.0 OverlayTools Beta Obsidian control panel and Event Timers](docs/media/overlaytools-beta-en.jpg) |
+| ![DBD Overlay Suite v5.4.0 Quiet Graphite Beta theme, Feature Search Ctrl+K, and Quick Reset](docs/media/quiet-graphite-beta-en.jpg) | ![DBD Overlay Suite v5.4.0 OverlayTools Beta Obsidian control panel and Event Timers](docs/media/overlaytools-beta-en.jpg) |
 
 *Both **Quiet Graphite** and **OverlayTools** are optional new designs currently in **Beta** — switch anytime in **Settings & Keybinds → UI Theme** (**Google UI** remains the default).*
 
@@ -64,8 +64,8 @@
 | **Decisive Strike (60s)** | Clean post-unhook countdown in radial **Perk Diamond** or **Capsules** style (appears only after unhook, with no pre-unhook label or glow). Automatically stops when DS triggers, survivor is dropped/saved, and locks out the second hook once spent. |
 | **Winstreak & Crosshair** | 4 streak card styles (**Flat Dark**, **Neon Border**, **Classic**, **Solo Q**) with separate persistent Killer & Survivor profiles and role-filtered character lists, bundled Classic & Competitive (39 portraits) packs, PB/WR & W/L%, plus a pixel-exact centered crosshair (6 shapes, outline, center dot, custom RGBA color). |
 | **Auto Bloodweb** | Visual scanner for 1,073 Killer & Survivor items/addons/offerings, drag-and-drop priority queue, weighted Dijkstra routing, center auto-buy, level-50 Auto-Prestige, level limit, scanner overlay, built-in UAC hint with 1-click **Relaunch as Admin** when DBD runs elevated, and `F9` / mouse-move emergency stop. |
-| **Profiles, Search, Auto-Calibration & Smart Guides** | Instant presets (**Public Surv / Public Killer / 1v1**), read-only **Auto-Calibration from DBD `GameUserSettings.ini`** (Steam / EGS / Game Pass, automatic on first launch + 1-click **Sync from DBD**), topbar **Feature Search (`Ctrl+K`)** & **Quick Reset Positions (`↺`)** with confirmation warning and **1-click full-layout Undo**, **HUD Editor** & **Move HUD** (`Ctrl+Shift+E`) with magnetic alignment guides (`Alt` disables snap), 6-step first-run tutorial, adaptive **Interface Scale** (`Auto / 90%–150%` for 2K/4K without altering Windows DPI), toggleable **Show Recommendations** labels, 3-way OBS capture compatibility (`WDA_EXCLUDEFROMCAPTURE` / window capture), and full **RU / EN** UI. |
-| **Stability, Diagnostics, Viewport & Rollback** | **0 Hz** settings UI when idle or behind DBD (`~0%` CPU when DBD is closed), unified single-HWND DirectComposition compositor with multi-level auto-recovery, physical-monitor/1280×720 coordinate auto-containment (without overwriting saved settings), built-in **Diagnostics & Auto-Repair** (Windows FSO check & 1-click DBD repair, 6s **Test Overlay**, session **Compatibility Mode**, and privacy-safe support report export), DXGI Desktop Duplication + GDI fallback, **Game Resolution & Viewport** (`Auto / 16:9 Bars / Native Full / Stretched / Custom`) for 4:3/5:4/16:10/HDR/ReShade, auto-updating Desktop shortcut, and SHA-256 auto-updater with 2-step **Roll Back** (`>= v4.6.0`). |
+| **Profiles, Search, Auto-Calibration & Smart Guides** | Instant presets (**Public Surv / Public Killer / 1v1**), read-only **Auto-Calibration from DBD `GameUserSettings.ini`** (Steam / EGS / Game Pass, automatic on first launch + 1-click **Sync from DBD**), topbar **Feature Search (`Ctrl+K`)** with **RU↔EN keyboard-layout awareness** & **live keybind search** (`F6`, `Ctrl+F5`, `Mouse4`), **keybind conflict warnings** with **Save Anyway**, **Quick Reset Positions (`↺`)** with warning and **1-click full-layout Undo**, **HUD Editor** & **Move HUD** (`Ctrl+Shift+E`) with magnetic alignment guides (`Alt` disables snap) and **`Ctrl+Z` widget-move undo**, **per-setting `↺` reset buttons** (with default-value tooltips), **double-click exact numeric input** on sliders (`Enter`/`Escape`), **last-tab persistence** across restarts, 6-step first-run tutorial, adaptive **Interface Scale** (`Auto / 90%–150%` for 2K/4K), toggleable **Show Recommendations** labels, 3-way OBS capture compatibility, and full **RU / EN** UI. |
+| **Stability, Diagnostics, Viewport & Rollback** | **0 Hz** settings UI when idle or behind DBD (`~0%` CPU when DBD is closed), unified single-HWND DirectComposition compositor with multi-level auto-recovery, automatic off-screen widget recovery after resolution changes or monitor disconnects (preserving visible widgets and clamping only lost ones), built-in **Diagnostics & Auto-Repair** (Windows FSO check & 1-click DBD repair, 6s **Test Overlay**, session **Compatibility Mode**, and privacy-safe support report export), DXGI Desktop Duplication + GDI fallback, **Game Resolution & Viewport** (`Auto / 16:9 Bars / Native Full / Stretched / Custom`) for 4:3/5:4/16:10/HDR/ReShade, auto-updating Desktop shortcut, and SHA-256 auto-updater with 2-step **Roll Back** (`>= v4.6.0`). |
 
 > Pablo and the 1v1 timer share the top chase timer slot; enabling one automatically pauses/disables the other.
 
@@ -162,4 +162,4 @@ Open **Settings & Binds → Diagnostics & Auto-Repair** (or **Overlay Not Showin
 DBD Overlay Suite is an independent fan project. Dead by Daylight and all game assets belong to Behaviour Interactive Inc.
 
 ---
-*Latest release: **v5.3.0** — built in Rust with Google Antigravity (Gemini).*
+*Latest release: **v5.4.0** — built in Rust with Google Antigravity (Gemini).*

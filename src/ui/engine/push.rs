@@ -332,6 +332,32 @@ impl EngineState {
             }
         }
 
+        // Reconcile severely clipped saved custom placements once actual rendered dimensions
+        // become available after startup or profile switching (zero overhead in steady state).
+        let rec_seq = crate::overlay::placement::recorded_placements_seq();
+        if rec_seq != self.seen_recorded_placements_seq {
+            self.seen_recorded_placements_seq = rec_seq;
+            if !self.shared.read_or_recover().any_edit_mode() {
+                let monitors = crate::overlay::placement::cached_monitor_rects();
+                let recorded = crate::overlay::placement::recorded_placements_snapshot();
+                if !monitors.is_empty() && !recorded.is_empty() {
+                    let mut s = self.shared.write_or_recover();
+                    let moved = crate::overlay::placement::reconcile_recorded_clipped_placements(
+                        &mut s.cfg,
+                        &monitors,
+                        game_bounds(tick.dbd_win),
+                        &recorded,
+                    );
+                    if moved > 0 {
+                        crate::overlay::placement::invalidate_recorded_placements();
+                        s.overlays_dirty = true;
+                        s.save_config();
+                        request_ui_repaint_if_visible(&self.egui_ctx);
+                    }
+                }
+            }
+        }
+
         let (enabled, excluded, material, active_tick, diag_enabled) = {
             let s = self.shared.read_or_recover();
             let active_tick = (s.cfg.timer.enabled && s.timer.state == OneVOneState::Running)

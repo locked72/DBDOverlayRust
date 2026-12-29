@@ -4,8 +4,9 @@ mod rendering_tests {
     use egui::{Color32, Pos2, Rect, Vec2};
 
     use super::super::controls::{
-        clean_slider, glass_switch_colors, quiet_switch_colors, secondary_button, segmented,
-        setting_row, setting_row_recommended, setting_toggle_row_recommended, toggle_switch,
+        clean_slider, glass_switch_colors, parse_slider_input, quiet_switch_colors,
+        reset_value_button, secondary_button, segmented, setting_row, setting_row_recommended,
+        setting_toggle_row_recommended, setting_toggle_row_reset, toggle_switch,
     };
     use super::super::nav_icons::{
         sidebar_nav_grouped, sidebar_nav_grouped_with_gl_lens, NavIcon, SidebarNavItem,
@@ -15,10 +16,10 @@ mod rendering_tests {
         search_input, settings_group, styled_text_input,
     };
     use super::super::theme::{
-        cached_ui_fonts, configure_theme, font_medium, font_semibold, set_show_recommendations,
-        sync_frame_font_weights, theme_palette,
+        cached_ui_fonts, configure_theme, font_medium, font_semibold, set_lang,
+        set_show_recommendations, sync_frame_font_weights, theme_palette,
     };
-    use crate::config::UiTheme;
+    use crate::config::{UiLang, UiTheme};
 
 
     #[test]
@@ -2138,5 +2139,488 @@ mod rendering_tests {
             !sf2 && nf2,
             "single Tab from empty search_input must jump directly to styled_text_input (no phantom Tab stop)"
         );
+    }
+
+    #[test]
+    fn clean_slider_double_click_exact_input_enter_commits_escape_cancels_and_clamps() {
+        // 1. Pure parser covers suffixes, whitespace, clamping, and invalid text.
+        assert_eq!(parse_slider_input("85", "%", 70, 100), Some(85));
+        assert_eq!(parse_slider_input(" 85% ", "%", 70, 100), Some(85));
+        assert_eq!(parse_slider_input("999", "%", 70, 100), Some(100));
+        assert_eq!(parse_slider_input("10", "%", 70, 100), Some(70));
+        assert_eq!(parse_slider_input("420 ms", " ms", 180, 750), Some(420));
+        assert_eq!(parse_slider_input("420 мс", " мс", 180, 750), Some(420));
+        assert_eq!(parse_slider_input("16 px", " px", 4, 36), Some(16));
+        assert_eq!(parse_slider_input("85.0", "%", 70, 100), Some(85));
+        assert_eq!(parse_slider_input("85,5%", "%", 70, 100), Some(86));
+        assert_eq!(parse_slider_input("", "%", 70, 100), None);
+        assert_eq!(parse_slider_input("NaN", "%", 70, 100), None);
+        assert_eq!(parse_slider_input("inf", "%", 70, 100), None);
+        assert_eq!(parse_slider_input("1e2", "%", 70, 100), None);
+        assert_eq!(parse_slider_input("abc", "%", 70, 100), None);
+        assert_eq!(parse_slider_input("85abc", "%", 70, 100), None);
+
+        // 2. Full egui double-click / Enter / Escape / clamp / invalid cycle across all 4 themes.
+        for theme in [
+            UiTheme::Graphite,
+            UiTheme::LiquidGlass,
+            UiTheme::QuietGraphite,
+            UiTheme::OverlayTools,
+        ] {
+            let ctx = egui::Context::default();
+            configure_theme(&ctx, theme);
+            set_lang(&ctx, UiLang::Ru);
+            let mut val = 90_i32;
+            let mut t = 0.0_f64;
+
+            let run = |ctx: &egui::Context,
+                       t: &mut f64,
+                       events: Vec<egui::Event>,
+                       val: &mut i32|
+             -> (egui::FullOutput, bool) {
+                *t += 0.04;
+                let mut changed = false;
+                let mut input = egui::RawInput {
+                    time: Some(*t),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 120.0))),
+                    events,
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(1.0);
+                let out = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        changed = clean_slider(ui, val, 70..=100, "%", 160.0);
+                    });
+                });
+                (out, changed)
+            };
+
+            let find_text_rect = |out: &egui::FullOutput, needle: &str| -> Option<Rect> {
+                fn walk(s: &egui::Shape, needle: &str, found: &mut Option<Rect>) {
+                    match s {
+                        egui::Shape::Text(t) if t.galley.job.text == needle => {
+                            *found = Some(t.visual_bounding_rect());
+                        }
+                        egui::Shape::Vec(v) => {
+                            for c in v {
+                                walk(c, needle, found);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut found = None;
+                for cs in &out.shapes {
+                    walk(&cs.shape, needle, &mut found);
+                }
+                found
+            };
+
+            let dbl_click = |ctx: &egui::Context, t: &mut f64, pt: Pos2, val: &mut i32| {
+                for _ in 0..2 {
+                    let _ = run(
+                        ctx,
+                        t,
+                        vec![
+                            egui::Event::PointerMoved(pt),
+                            egui::Event::PointerButton {
+                                pos: pt,
+                                button: egui::PointerButton::Primary,
+                                pressed: true,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        val,
+                    );
+                    let _ = run(
+                        ctx,
+                        t,
+                        vec![
+                            egui::Event::PointerMoved(pt),
+                            egui::Event::PointerButton {
+                                pos: pt,
+                                button: egui::PointerButton::Primary,
+                                pressed: false,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        val,
+                    );
+                }
+            };
+
+            // Initial display shows "90%"
+            let (out0, _) = run(&ctx, &mut t, vec![], &mut val);
+            let pill_pt = find_text_rect(&out0, "90%")
+                .expect("slider readout pill must render '90%'")
+                .center();
+
+            // Single click must NOT enter edit mode (typing must not mutate val)
+            let _ = run(
+                &ctx,
+                &mut t,
+                vec![
+                    egui::Event::PointerMoved(pill_pt),
+                    egui::Event::PointerButton {
+                        pos: pill_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut val,
+            );
+            let _ = run(
+                &ctx,
+                &mut t,
+                vec![
+                    egui::Event::PointerMoved(pill_pt),
+                    egui::Event::PointerButton {
+                        pos: pill_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut val,
+            );
+            t += 0.5; // exceed double-click window
+            assert!(!ctx.wants_keyboard_input(), "single click must not open keyboard edit ({theme:?})");
+
+            // Double-click -> frame to focus & select all -> type "85" (val stays 90 mid-typing) -> Enter commits 85!
+            dbl_click(&ctx, &mut t, pill_pt, &mut val);
+            let _ = run(&ctx, &mut t, vec![], &mut val);
+            assert!(ctx.wants_keyboard_input(), "double-click must focus exact input ({theme:?})");
+            let (_, ch_mid) = run(&ctx, &mut t, vec![egui::Event::Text("85".into())], &mut val);
+            assert!(!ch_mid && val == 90, "typing must not commit before Enter ({theme:?})");
+            let (_, ch_enter) = run(
+                &ctx,
+                &mut t,
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                &mut val,
+            );
+            assert!(ch_enter && val == 85, "Enter must commit exact value 85 ({theme:?}), got {val}");
+            assert!(!ctx.wants_keyboard_input(), "Enter must close exact input ({theme:?})");
+
+            // Double-click -> type "98" -> Escape cancels and preserves 85!
+            t += 0.5;
+            let (out_85, _) = run(&ctx, &mut t, vec![], &mut val);
+            let pt_85 = find_text_rect(&out_85, "85%").expect("85% pill").center();
+            dbl_click(&ctx, &mut t, pt_85, &mut val);
+            let _ = run(&ctx, &mut t, vec![], &mut val);
+            assert!(ctx.wants_keyboard_input(), "2nd double-click must open exact input ({theme:?})");
+            let _ = run(&ctx, &mut t, vec![egui::Event::Text("98".into())], &mut val);
+            let (_, ch_esc) = run(
+                &ctx,
+                &mut t,
+                vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                &mut val,
+            );
+            assert!(!ch_esc && val == 85, "Escape must cancel exact input and preserve 85 ({theme:?}), got {val}");
+            assert!(!ctx.wants_keyboard_input(), "Escape must close exact input ({theme:?})");
+
+            // Double-click -> type "999" -> Enter clamps cleanly to 100!
+            t += 0.5;
+            let (out_85b, _) = run(&ctx, &mut t, vec![], &mut val);
+            let pt_85b = find_text_rect(&out_85b, "85%").expect("85% pill again").center();
+            dbl_click(&ctx, &mut t, pt_85b, &mut val);
+            let _ = run(&ctx, &mut t, vec![], &mut val);
+            assert!(ctx.wants_keyboard_input(), "3rd double-click must open exact input ({theme:?})");
+            let _ = run(&ctx, &mut t, vec![egui::Event::Text("999".into())], &mut val);
+            let (_, ch_clamp) = run(
+                &ctx,
+                &mut t,
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                &mut val,
+            );
+            assert!(ch_clamp && val == 100, "Enter must clamp out-of-range value to 100 ({theme:?}), got {val}");
+            assert!(!ctx.wants_keyboard_input(), "Enter after clamp must close exact input ({theme:?})");
+
+            // Double-click -> type invalid "xyz" -> Enter safely reverts to 100!
+            t += 0.5;
+            let (out_100, _) = run(&ctx, &mut t, vec![], &mut val);
+            let pt_100 = find_text_rect(&out_100, "100%").expect("100% pill").center();
+            dbl_click(&ctx, &mut t, pt_100, &mut val);
+            let _ = run(&ctx, &mut t, vec![], &mut val);
+            assert!(ctx.wants_keyboard_input(), "4th double-click must open exact input ({theme:?})");
+            let _ = run(&ctx, &mut t, vec![egui::Event::Text("xyz".into())], &mut val);
+            let (_, ch_inv) = run(
+                &ctx,
+                &mut t,
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                &mut val,
+            );
+            assert!(!ch_inv && val == 100, "invalid text on Enter must revert to 100 ({theme:?}), got {val}");
+            assert!(!ctx.wants_keyboard_input(), "Enter after invalid text must close exact input ({theme:?})");
+        }
+    }
+
+    #[test]
+    fn reset_default_button_appears_only_when_modified_shows_default_tooltip_and_restores_value() {
+        for lang in [UiLang::Ru, UiLang::En] {
+            let ctx = egui::Context::default();
+            configure_theme(&ctx, UiTheme::QuietGraphite);
+            set_lang(&ctx, lang);
+            let mut val = 100_i32;
+            let mut flag = true;
+            let mut t = 0.0_f64;
+
+            let run = |ctx: &egui::Context,
+                       t: &mut f64,
+                       events: Vec<egui::Event>,
+                       val: &mut i32,
+                       flag: &mut bool|
+             -> (egui::FullOutput, bool, bool, Option<Rect>) {
+                *t += 0.4;
+                let mut val_changed = false;
+                let mut flag_changed = false;
+                let mut val_reset_rect = None;
+                let mut input = egui::RawInput {
+                    time: Some(*t),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 200.0))),
+                    events,
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(1.0);
+                let out = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        setting_row(ui, "HUD Scale", None, None, |ui| {
+                            val_changed |= clean_slider(ui, val, 70..=100, "%", 160.0);
+                            if *val != 100 {
+                                let r = ui.scope(|ui| {
+                                    if reset_value_button(ui, val, 100, "100%") {
+                                        val_changed = true;
+                                    }
+                                });
+                                val_reset_rect = Some(r.response.rect);
+                            }
+                        });
+                        flag_changed = setting_toggle_row_reset(ui, "Auto Detect", None, None, flag, true);
+                    });
+                });
+                (out, val_changed, flag_changed, val_reset_rect)
+            };
+
+            // At defaults: no reset button rendered!
+            let (_, _, _, vr0) = run(&ctx, &mut t, vec![], &mut val, &mut flag);
+            assert!(vr0.is_none(), "reset button must NOT appear when value matches default");
+
+            // Modify both values: reset button appears, hovering shows default value in tooltip, clicking resets!
+            val = 80;
+            flag = false;
+            let (_, _, _, vr1) = run(&ctx, &mut t, vec![], &mut val, &mut flag);
+            let btn_rect = vr1.expect("reset button must appear when value differs from default");
+
+            // Hover reset button and verify tooltip displays the default value "100%".
+            let _ = run(&ctx, &mut t, vec![egui::Event::PointerMoved(btn_rect.center())], &mut val, &mut flag);
+            let (out_hover, _, _, _) =
+                run(&ctx, &mut t, vec![egui::Event::PointerMoved(btn_rect.center())], &mut val, &mut flag);
+            let mut texts = Vec::new();
+            fn collect(s: &egui::Shape, out: &mut Vec<String>) {
+                match s {
+                    egui::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                    egui::Shape::Vec(v) => v.iter().for_each(|c| collect(c, out)),
+                    _ => {}
+                }
+            }
+            for cs in &out_hover.shapes {
+                collect(&cs.shape, &mut texts);
+            }
+            let joined = texts.join(" ");
+            let expected_tip = if lang.is_en() {
+                "Reset to default (100%)"
+            } else {
+                "Сбросить к стандартному (100%)"
+            };
+            assert!(
+                joined.contains(expected_tip),
+                "hovering ↺ must show default value tooltip {expected_tip:?}, got {joined:?}"
+            );
+
+            // Click reset button -> restores val to 100 and disappears!
+            let _ = run(
+                &ctx,
+                &mut t,
+                vec![
+                    egui::Event::PointerMoved(btn_rect.center()),
+                    egui::Event::PointerButton {
+                        pos: btn_rect.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut val,
+                &mut flag,
+            );
+            let (_, vc, _, _) = run(
+                &ctx,
+                &mut t,
+                vec![
+                    egui::Event::PointerMoved(btn_rect.center()),
+                    egui::Event::PointerButton {
+                        pos: btn_rect.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut val,
+                &mut flag,
+            );
+            assert!(vc && val == 100, "clicking ↺ must restore default 100, got {val}");
+            let (_, _, _, vr_after) = run(&ctx, &mut t, vec![], &mut val, &mut flag);
+            assert!(vr_after.is_none(), "reset button must vanish once restored to default");
+        }
+    }
+
+    #[test]
+    fn clean_slider_closes_stale_edit_after_tab_switch_and_isolates_sibling_ids() {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, UiTheme::QuietGraphite);
+        set_lang(&ctx, UiLang::Ru);
+        let mut val_a = 90_i32;
+        let mut val_b = 80_i32;
+        let mut show_sliders = true;
+        let mut t = 0.0_f64;
+
+        let run = |ctx: &egui::Context,
+                   t: &mut f64,
+                   events: Vec<egui::Event>,
+                   show: bool,
+                   a: &mut i32,
+                   b: &mut i32|
+         -> egui::FullOutput {
+            *t += 0.04;
+            let mut input = egui::RawInput {
+                time: Some(*t),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 180.0))),
+                events,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(1.0);
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if show {
+                        let _ = clean_slider(ui, a, 70..=100, "%", 140.0);
+                        let _ = clean_slider(ui, b, 70..=100, "%", 140.0);
+                    } else {
+                        ui.label("Other tab");
+                    }
+                });
+            })
+        };
+
+        let find_text = |out: &egui::FullOutput, needle: &str| -> Option<Rect> {
+            fn walk(s: &egui::Shape, needle: &str, found: &mut Option<Rect>) {
+                match s {
+                    egui::Shape::Text(t) if t.galley.job.text == needle => {
+                        *found = Some(t.visual_bounding_rect());
+                    }
+                    egui::Shape::Vec(v) => v.iter().for_each(|c| walk(c, needle, found)),
+                    _ => {}
+                }
+            }
+            let mut found = None;
+            for cs in &out.shapes {
+                walk(&cs.shape, needle, &mut found);
+            }
+            found
+        };
+
+        let out0 = run(&ctx, &mut t, vec![], show_sliders, &mut val_a, &mut val_b);
+        let pill_a = find_text(&out0, "90%").expect("slider A pill");
+        assert!(find_text(&out0, "80%").is_some(), "slider B pill");
+
+        // Double-click slider A -> ONLY slider A opens edit; slider B stays "80%"!
+        for _ in 0..2 {
+            let _ = run(
+                &ctx,
+                &mut t,
+                vec![
+                    egui::Event::PointerMoved(pill_a.center()),
+                    egui::Event::PointerButton {
+                        pos: pill_a.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                show_sliders,
+                &mut val_a,
+                &mut val_b,
+            );
+            let _ = run(
+                &ctx,
+                &mut t,
+                vec![
+                    egui::Event::PointerMoved(pill_a.center()),
+                    egui::Event::PointerButton {
+                        pos: pill_a.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                show_sliders,
+                &mut val_a,
+                &mut val_b,
+            );
+        }
+        let out_edit = run(&ctx, &mut t, vec![], show_sliders, &mut val_a, &mut val_b);
+        assert!(ctx.wants_keyboard_input(), "slider A must enter text edit");
+        assert!(
+            find_text(&out_edit, "80%").is_some(),
+            "sibling slider B must NOT open edit mode when slider A is double-clicked"
+        );
+
+        // Simulate switching tabs (sliders unmounted for 2 frames) then returning:
+        show_sliders = false;
+        let _ = run(&ctx, &mut t, vec![], show_sliders, &mut val_a, &mut val_b);
+        let _ = run(&ctx, &mut t, vec![], show_sliders, &mut val_a, &mut val_b);
+        show_sliders = true;
+        let _ = run(&ctx, &mut t, vec![], show_sliders, &mut val_a, &mut val_b);
+        let out_back = run(&ctx, &mut t, vec![], show_sliders, &mut val_a, &mut val_b);
+        assert!(
+            !ctx.wants_keyboard_input() && find_text(&out_back, "90%").is_some(),
+            "returning from another tab must cleanly exit stale slider edit mode back to '90%'"
+        );
+        assert_eq!(val_a, 90);
     }
 }

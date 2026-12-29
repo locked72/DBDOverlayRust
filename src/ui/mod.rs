@@ -39,8 +39,8 @@ use crate::diag_log::{DiagLog, TabDiagEntry, TabOutcome};
 use crate::ds_tracker::{DsTracker, HudGlyphDetector, SurvivorHudStatus};
 use crate::hex_tracker::{hex_notice_region, hex_overlay_position, hex_strip_width, usable_hex_strip, HexDetector, HexSignal, HexTracker};
 use crate::input::{
-    is_alt_down, is_any_modifier_other_than_ctrl_down, is_ctrl_down, is_lmb_down, poll_tab_state,
-    HotkeyPoller, KeyCombo,
+    is_alt_down, is_any_modifier_other_than_ctrl_down, is_ctrl_down, is_ctrl_z_only_down,
+    is_lmb_down, poll_tab_state, HotkeyPoller, KeyCombo,
 };
 use crate::map_overlay::{is_endgame_ocr, render_map_overlay_ex, LoadedMapImage, MapCatalog, MapEntry};
 #[cfg(test)]
@@ -71,9 +71,11 @@ use crate::ui_kit::{
     configured_theme, current_lang, danger_button, draw_brand_emblem, filter_chip, font_medium,
     font_semibold, gradient_label, kbd, list_box, list_item_row, ot_card_heading,
     ot_outlined_button, ot_subcard, overlay_tools_hero_card, page_header, paint_gradient_text,
-    primary_button, recommended_badge, row_divider, search_input, secondary_button, section_label,
-    segmented, segmented_str, set_lang, set_show_recommendations, setting_row,
-    setting_row_recommended, setting_toggle_row, setting_toggle_row_recommended, settings_group,
+    primary_button, recommended_badge, reset_default_button, reset_value_button, row_divider,
+    search_input, secondary_button, section_label, segmented, segmented_str, set_lang,
+    set_show_recommendations, setting_row, setting_row_recommended, setting_toggle_row,
+    setting_toggle_row_recommended, setting_toggle_row_recommended_reset, setting_toggle_row_reset,
+    settings_group,
     show_recommendations, sidebar_nav_grouped, status_dot, stepper_button, styled_text_input,
     surface_card, sync_frame_font_weights, text_medium, text_semibold, theme_palette,
     toggle_switch, topbar_ghost_button, topbar_pill_button, topbar_reset_button, ui_palette,
@@ -86,13 +88,18 @@ use crate::vision::WinOcr;
 
 
 pub(in crate::ui) use engine::run_engine_loop;
+pub(crate) use feature_search::{
+    search_text_matches_with_layout, swap_en_to_ru, swap_ru_to_en,
+};
 pub(in crate::ui) use feature_search::{
-    search_features_for_theme, surrender_topbar_search_focus, FeatureEntry, PendingPositionReset,
+    search_features_with_config, surrender_topbar_search_focus, FeatureEntry, PendingPositionReset,
     TopbarToolsState,
 };
 #[cfg(test)]
-pub(in crate::ui) use feature_search::search_features;
-pub(in crate::ui) use hotkeys::{handle_hotkey, should_dispatch_hotkey};
+pub(in crate::ui) use feature_search::{search_features, search_features_for_theme};
+pub(in crate::ui) use hotkeys::{
+    find_hotkey_conflicts, format_conflict_labels, handle_hotkey, should_dispatch_hotkey,
+};
 pub(in crate::ui) use overlays::{
     build_ds_overlay, build_teammate_perks_overlay, push_all_overlays, push_chase_timer_only,
     push_map_overlay, push_ot_suite_only, push_swf_party_only, push_timer_only,
@@ -142,6 +149,65 @@ pub enum Tab {
 }
 
 impl Tab {
+    pub(in crate::ui) const fn as_key(self) -> &'static str {
+        match self {
+            Self::Bloodweb => "bloodweb",
+            Self::Timer1v1 => "timer_1v1",
+            Self::Map => "map",
+            Self::Ds => "ds",
+            Self::TeammatePerks => "teammate_perks",
+            Self::Swf => "swf",
+            Self::StreakCrosshair => "streak_crosshair",
+            Self::Pablo => "pablo",
+            Self::Settings => "settings",
+            Self::EventTimers => "event_timers",
+            Self::SpinWheels => "spin_wheels",
+            Self::WinLoss => "win_loss",
+            Self::Scoreboard => "scoreboard",
+            Self::Scrims => "scrims",
+            Self::Tournament => "tournament",
+            Self::Broadcast => "broadcast",
+            Self::EventCountdown => "event_countdown",
+            Self::Ladder => "ladder",
+        }
+    }
+
+    pub(in crate::ui) fn from_key(key: &str) -> Option<Self> {
+        match key.trim() {
+            "bloodweb" => Some(Self::Bloodweb),
+            "timer_1v1" => Some(Self::Timer1v1),
+            "map" => Some(Self::Map),
+            "ds" => Some(Self::Ds),
+            "teammate_perks" => Some(Self::TeammatePerks),
+            "swf" => Some(Self::Swf),
+            "streak_crosshair" => Some(Self::StreakCrosshair),
+            "pablo" => Some(Self::Pablo),
+            "settings" => Some(Self::Settings),
+            "event_timers" => Some(Self::EventTimers),
+            "spin_wheels" => Some(Self::SpinWheels),
+            "win_loss" => Some(Self::WinLoss),
+            "scoreboard" => Some(Self::Scoreboard),
+            "scrims" => Some(Self::Scrims),
+            "tournament" => Some(Self::Tournament),
+            "broadcast" => Some(Self::Broadcast),
+            "event_countdown" => Some(Self::EventCountdown),
+            "ladder" => Some(Self::Ladder),
+            _ => None,
+        }
+    }
+
+    pub(in crate::ui) fn resolve_for_startup(cfg: &Config, after_update_startup: bool) -> Self {
+        if after_update_startup {
+            return Self::Settings;
+        }
+        let restored = Self::from_key(&cfg.last_tab).unwrap_or(Self::Bloodweb);
+        if !cfg.ui_theme.is_overlay_tools() && restored.is_overlay_tools_exclusive() {
+            Self::Timer1v1
+        } else {
+            restored
+        }
+    }
+
     #[inline]
     pub(in crate::ui) const fn is_overlay_tools_exclusive(self) -> bool {
         matches!(
@@ -331,11 +397,26 @@ impl DbdSuiteApp {
         let after_update = update_startup.as_ref().is_some_and(|s| !s.is_rolled_back());
         let (tutorial, tutorial_migrated) =
             TutorialState::for_startup(&mut cfg, update_startup.is_some());
-        let migration_error = if pruned_priorities || tutorial_migrated {
-            cfg.save().err()
-        } else {
-            None
-        };
+        // Automatically return any custom-positioned widgets that ended up off all connected
+        // monitors (e.g. after unplugging a monitor or lowering resolution) while preserving the rest.
+        let startup_monitors = crate::overlay::placement::cached_monitor_rects();
+        let recovered_offscreen = crate::overlay::placement::recover_offscreen_overlay_positions(
+            &mut cfg,
+            &startup_monitors,
+            game_bounds(find_dbd_window()),
+        ) > 0;
+        let initial_tab = Tab::resolve_for_startup(&cfg, update_startup.is_some());
+        if cfg.ui_theme.is_overlay_tools() {
+            if let Some(family) = ot_shell::OtOverlayFamily::for_tab(initial_tab) {
+                ot_shell::set_ot_family_expanded(&cc.egui_ctx, family, true);
+            }
+        }
+        let migration_error =
+            if pruned_priorities || tutorial_migrated || (recovered_offscreen && !cfg.save_inhibited_read_error) {
+                cfg.save().err()
+            } else {
+                None
+            };
         let bw_ctrl = Arc::new(Mutex::new(BloodwebController::new()));
 
         let initial_entry = map_catalog.find_same_map_for_creator(&cfg.map_last_key, &cfg.map_creator)
@@ -404,7 +485,7 @@ impl DbdSuiteApp {
 
         Self {
             root,
-            tab: if update_startup.is_some() { Tab::Settings } else { Tab::Bloodweb },
+            tab: initial_tab,
             updater,
             update_startup,
             update_prompt_deferred: false,
