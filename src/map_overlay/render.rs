@@ -249,7 +249,21 @@ pub(crate) fn apply_transparent_cutout(img: &mut RgbaImage) {
 }
 
 /// Renders the Map Callout overlay with exact 90°/180°/270° rotation and corner-hugging alignment
+#[cfg(test)]
 pub fn render_map_overlay(cfg: &Config, loaded: Option<&LoadedMapImage>, game: Option<crate::capture::WindowRect>, frame: usize) -> (Pixmap, i32, i32) {
+    render_map_overlay_ex(cfg, loaded, game, frame, cfg.edit_mode, false)
+}
+
+/// Renders the Map Callout overlay with explicit edit-mode (`edit_mode || layout_studio_mode`)
+/// and placement-recording flags so UI previews/tests never pollute live Diagnostics records.
+pub fn render_map_overlay_ex(
+    cfg: &Config,
+    loaded: Option<&LoadedMapImage>,
+    game: Option<crate::capture::WindowRect>,
+    frame: usize,
+    allow_outside_game: bool,
+    record_placement: bool,
+) -> (Pixmap, i32, i32) {
     let (gx, gy, sw, sh) = crate::capture::game_bounds(game);
     let (fit_w, fit_h) = (sw.max(16) as u32, sh.max(16) as u32);
     let scale = (cfg.map.scale as f32 / 100.0).clamp(0.4, 2.0).min(fit_w as f32 / 220.0);
@@ -413,19 +427,53 @@ pub fn render_map_overlay(cfg: &Config, loaded: Option<&LoadedMapImage>, game: O
         stroke_round_rect(&mut pm, 1.0, 1.0, w as f32 - 2.0, h as f32 - 2.0, 6.0, 2.0, [245, 158, 11, 255]);
     }
 
-    let (vx, vy, vw, vh) = crate::capture::virtual_screen_bounds();
     let right = gx + (sw - w as i32).max(0);
     let bottom = gy + (sh - h as i32).max(0);
     let (ox, oy) = match cfg.map_corner_preset {
-        1 => (gx, gy),
-        2 => (right, gy),
-        3 => (gx, bottom),
-        4 => (right, bottom),
-        _ if cfg.map.x == -1 && cfg.map.y == -1 => (gx, gy),
-        _ => (
-            cfg.map.x.clamp(vx, (vx + vw - w as i32).max(vx)),
-            cfg.map.y.clamp(vy, (vy + vh - h as i32).max(vy)),
-        ),
+        1 => {
+            if record_placement {
+                crate::overlay::clear_overlay_placement(crate::overlay::OverlayId::Map);
+            }
+            (gx, gy)
+        }
+        2 => {
+            if record_placement {
+                crate::overlay::clear_overlay_placement(crate::overlay::OverlayId::Map);
+            }
+            (right, gy)
+        }
+        3 => {
+            if record_placement {
+                crate::overlay::clear_overlay_placement(crate::overlay::OverlayId::Map);
+            }
+            (gx, bottom)
+        }
+        4 => {
+            if record_placement {
+                crate::overlay::clear_overlay_placement(crate::overlay::OverlayId::Map);
+            }
+            (right, bottom)
+        }
+        _ if cfg.map.x == -1 && cfg.map.y == -1 => {
+            if record_placement {
+                crate::overlay::clear_overlay_placement(crate::overlay::OverlayId::Map);
+            }
+            (gx, gy)
+        }
+        _ => {
+            let saved_x = if cfg.map.x != -1 { cfg.map.x } else { gx };
+            let saved_y = if cfg.map.y != -1 { cfg.map.y } else { gy };
+            let res = crate::overlay::resolve_custom_overlay_position_live(
+                record_placement.then_some(crate::overlay::OverlayId::Map),
+                (saved_x, saved_y),
+                (w as i32, h as i32),
+                crate::overlay::overlay_size_signature(cfg, crate::overlay::OverlayId::Map),
+                (gx, gy, sw, sh),
+                game,
+                allow_outside_game,
+            );
+            (res.x, res.y)
+        }
     };
 
     (pm, ox, oy)

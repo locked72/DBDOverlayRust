@@ -561,7 +561,10 @@ impl DbdSuiteApp {
 
         let mut changed_cfg = false;
         let mut overlays_dirty = false;
-        let mut reset_pos = false;
+        let mut swf_pos_req = false;
+        let mut swf_pos_confirm = false;
+        let mut swf_pos_cancel = false;
+        let mut swf_pos_restore = false;
         let mut pending_action: Option<SwfUiAction> = None;
         // On fatal room errors (`room_full` / `wrong_code` / `version_mismatch`), return to the
         // join/create form immediately alongside the error banner instead of trapping the user!
@@ -1567,22 +1570,76 @@ impl DbdSuiteApp {
                 }
             });
             row_divider(ui);
+            let (swf_pos_custom, show_swf_undo) = {
+                let s = self.shared.read_or_recover();
+                (
+                    s.cfg.is_overlay_position_custom(OverlayPosSlot::SwfParty),
+                    self.topbar_tools.undo_restores_slot(
+                        s.cfg.active_profile,
+                        &s.cfg,
+                        OverlayPosSlot::SwfParty,
+                    ),
+                )
+            };
+            let confirming_swf_pos = !self.topbar_tools.reset_pos_open
+                && self.topbar_tools.pending_reset_confirm
+                    == Some(PendingPositionReset::Single(OverlayPosSlot::SwfParty));
+            let swf_pos_hint = if confirming_swf_pos {
+                Some(lang.t(
+                    "Сбросить позицию мини-оверлея? Предыдущую раскладку можно вернуть в 1 клик.",
+                    "Reset mini-overlay position? You can restore the previous layout in 1 click.",
+                ))
+            } else if !swf_pos_custom && show_swf_undo {
+                Some(lang.t(
+                    "Позиция сброшена — можно вернуть всю предыдущую раскладку",
+                    "Position reset — you can restore the full previous layout",
+                ))
+            } else {
+                None
+            };
             setting_row(
                 ui,
                 lang.t("Позиция мини-оверлея", "Mini-Overlay Position"),
-                None,
+                swf_pos_hint,
                 None,
                 |ui| {
-                    if secondary_button(
-                        ui,
-                        lang.t("Сбросить позицию", "Reset Pos"),
-                        Vec2::new(0.0, 26.0),
-                    )
-                    .clicked()
-                    {
-                        reset_pos = true;
-                        overlays_dirty = true;
-                        changed_cfg = true;
+                    if confirming_swf_pos {
+                        if secondary_button(ui, lang.t("Отмена", "Cancel"), Vec2::new(0.0, 26.0))
+                            .clicked()
+                        {
+                            swf_pos_cancel = true;
+                        }
+                        if danger_button(ui, lang.t("Подтвердить", "Confirm"), Vec2::new(0.0, 26.0))
+                            .clicked()
+                        {
+                            swf_pos_confirm = true;
+                        }
+                    } else if !swf_pos_custom && show_swf_undo {
+                        if secondary_button(
+                            ui,
+                            lang.t("↩ Вернуть раскладку", "↩ Restore Layout"),
+                            Vec2::new(0.0, 26.0),
+                        )
+                        .clicked()
+                        {
+                            swf_pos_restore = true;
+                        }
+                    } else {
+                        ui.add_enabled_ui(swf_pos_custom, |ui| {
+                            if secondary_button(
+                                ui,
+                                lang.t("Сбросить позицию", "Reset Pos"),
+                                Vec2::new(0.0, 26.0),
+                            )
+                            .on_disabled_hover_text(lang.t(
+                                "Позиция уже по умолчанию",
+                                "Position is already at default",
+                            ))
+                            .clicked()
+                            {
+                                swf_pos_req = true;
+                            }
+                        });
                     }
                 },
             );
@@ -1747,10 +1804,6 @@ impl DbdSuiteApp {
                 s.cfg.swf_party_only_in_chase = swf_party_only_in_chase;
                 s.cfg.swf_party.scale = swf_party_scale;
                 s.cfg.swf_party.opacity = swf_party_opacity;
-                if reset_pos {
-                    s.cfg.swf_party.x = -1;
-                    s.cfg.swf_party.y = -1;
-                }
             }
             if overlays_dirty {
                 s.overlays_dirty = true;
@@ -1855,6 +1908,20 @@ impl DbdSuiteApp {
         });
         if changed_cfg {
             self.mark_dirty();
+        }
+        if swf_pos_confirm {
+            self.confirm_position_reset(ctx, lang);
+        } else if swf_pos_cancel {
+            self.cancel_position_reset();
+            ctx.request_repaint();
+        } else if swf_pos_restore {
+            self.restore_previous_overlay_positions(ctx, lang);
+        } else if swf_pos_req {
+            self.request_position_reset(
+                PendingPositionReset::Single(OverlayPosSlot::SwfParty),
+                lang,
+            );
+            ctx.request_repaint();
         }
     }
 }

@@ -1,4 +1,5 @@
 mod bloodweb;
+mod diagnostics;
 mod ds_perks;
 mod map;
 mod ot_competitive;
@@ -16,6 +17,8 @@ mod updates;
 pub(in crate::ui) use bloodweb::catalog_thumbnail;
 #[cfg(test)]
 pub(in crate::ui) use bloodweb::{draw_bloodweb_elevation_strip, reorder_priority_item};
+#[cfg(test)]
+pub(in crate::ui) use overlay_preview::build_teammate_perks_preview_pixmap;
 #[cfg(test)]
 pub(in crate::ui) use settings::capture_hotkey_input;
 #[cfg(test)]

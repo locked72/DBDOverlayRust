@@ -1,6 +1,15 @@
 use crate::config::StreakRole;
 use crate::ui::*;
 
+fn format_role_character(raw: &str, role: StreakRole, lang: UiLang) -> &str {
+    let base = crate::i18n::format_character_name(raw, lang);
+    if role == StreakRole::Survivor {
+        base.strip_prefix("Surv: ").unwrap_or(base)
+    } else {
+        base
+    }
+}
+
 impl DbdSuiteApp {
     pub(in crate::ui) fn ui_streak_crosshair(&mut self, ui: &mut egui::Ui) {
         let palette = ui_palette(ui);
@@ -103,7 +112,8 @@ impl DbdSuiteApp {
                 });
                 row_divider(ui);
                 setting_row(ui, lang.t("Роль и портрет", "Role & Portrait"), None, None, |ui| {
-                    let selected_char_disp = crate::i18n::format_character_name(&s.cfg.streak_character, lang);
+                    let current_role = s.cfg.streak_role();
+                    let selected_char_disp = format_role_character(&s.cfg.streak_character, current_role, lang);
                     let combo = egui::ComboBox::from_id_salt("streak_char")
                         .selected_text(selected_char_disp)
                         .width(240.0)
@@ -113,26 +123,36 @@ impl DbdSuiteApp {
                             let popup_w = 248.0;
                             ui.set_min_width(popup_w);
                             ui.set_max_width(popup_w);
-                            // Pinned search bar stays visible while scrolling through 70+ characters!
+                            let search_hint = match current_role {
+                                StreakRole::Killer => lang.t(
+                                    "Поиск убийцы (Мор, Вескер...)",
+                                    "Search killer (Blight, Wesker...)",
+                                ),
+                                StreakRole::Survivor => lang.t(
+                                    "Поиск выжившего (Нэнси, Дуайт...)",
+                                    "Search survivor (Nancy, Dwight...)",
+                                ),
+                            };
+                            // Pinned search bar stays visible while scrolling through the active role's roster.
                             search_input(
                                 ui,
                                 &mut self.streak_char_search,
-                                lang.t("Поиск (Nancy, Нэнси, Вескер...)", "Search (Blight, Nancy, Wesker...)"),
+                                search_hint,
                                 popup_w,
                             );
                             ui.add_space(6.0);
                             let q_inner = self.streak_char_search.trim().to_lowercase();
                             let mut shown = 0usize;
                             egui::ScrollArea::vertical()
-                                .id_salt("streak_char_popup_scroll")
+                                .id_salt(("streak_char_popup_scroll", current_role as u8))
                                 .max_height(266.0)
                                 .auto_shrink([false, true])
                                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.spacing_mut().item_spacing.y = 2.0;
-                                    for &ch in POPULAR_CHARACTERS {
-                                        let disp = crate::i18n::format_character_name(ch, lang);
+                                    for ch in streak_characters_for_role(current_role) {
+                                        let disp = format_role_character(ch, current_role, lang);
                                         if !q_inner.is_empty()
                                             && !ch.to_lowercase().contains(&q_inner)
                                             && !disp.to_lowercase().contains(&q_inner)
@@ -141,7 +161,7 @@ impl DbdSuiteApp {
                                         }
                                         shown += 1;
                                         let sel = s.cfg.streak_character == ch;
-                                        if list_item_row(ui, sel, &disp, None).clicked() {
+                                        if list_item_row(ui, sel, disp, None).clicked() {
                                             s.cfg.select_streak_character(ch);
                                             self.streak_char_search.clear();
                                             changed = true;
@@ -151,7 +171,11 @@ impl DbdSuiteApp {
                                     }
                                     if shown == 0 {
                                         ui.add_space(6.0);
-                                        ui.label(RichText::new(lang.t("Никого не найдено", "No character found")).size(12.0).color(palette.muted));
+                                        let empty_msg = match current_role {
+                                            StreakRole::Killer => lang.t("Убийца не найден", "No killer found"),
+                                            StreakRole::Survivor => lang.t("Выживший не найден", "No survivor found"),
+                                        };
+                                        ui.label(RichText::new(empty_msg).size(12.0).color(palette.muted));
                                     }
                                 });
                         });

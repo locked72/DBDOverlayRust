@@ -439,24 +439,38 @@ pub(crate) fn draw_neon_text(
     draw_text(pm, font, text, x, y, max_w, px, core_rgba, align, false);
 }
 
-/// Computes clamped screen position for an OverlayTools overlay using its `OverlayPos` and a default anchor.
+/// Computes screen position for an OverlayTools overlay using physical monitor bounds
+/// and automatic off-screen / single-monitor recovery without mutating saved user settings.
 pub(crate) fn resolve_ot_overlay_position(
+    id: crate::overlay::OverlayId,
     pos: &OverlayPos,
     size: (i32, i32),
     game: (i32, i32, i32, i32),
-    desktop: (i32, i32, i32, i32),
+    game_win: Option<crate::capture::WindowRect>,
     default_xy: (i32, i32),
+    allow_outside_game: bool,
 ) -> (i32, i32) {
-    let (vx, vy, vw, vh) = desktop;
-    let (x, y) = if pos.x != -1 || pos.y != -1 {
-        (pos.x, pos.y)
+    if pos.x != -1 || pos.y != -1 {
+        let saved_x = if pos.x != -1 { pos.x } else { game.0 + default_xy.0 };
+        let saved_y = if pos.y != -1 { pos.y } else { game.1 + default_xy.1 };
+        let res = crate::overlay::resolve_custom_overlay_position_live(
+            Some(id),
+            (saved_x, saved_y),
+            size,
+            (pos.scale.clamp(1, 1000) as u32).max(1),
+            game,
+            game_win,
+            allow_outside_game,
+        );
+        (res.x, res.y)
     } else {
-        (game.0 + default_xy.0, game.1 + default_xy.1)
-    };
-    (
-        x.clamp(vx, (vx + vw - size.0).max(vx)),
-        y.clamp(vy, (vy + vh - size.1).max(vy)),
-    )
+        crate::overlay::clear_overlay_placement(id);
+        crate::overlay::resolve_default_overlay_position(
+            (game.0 + default_xy.0, game.1 + default_xy.1),
+            size,
+            game,
+        )
+    }
 }
 
 /// Formats a canonical `"The Blight (Мор)"` / `"Surv: Meg Thomas (Мэг)"` key into a clean

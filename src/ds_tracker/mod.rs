@@ -656,14 +656,9 @@ impl DsTracker {
             .any(|s| s.is_some_and(|st| st.elapsed().as_secs_f64() < cutoff))
     }
 
-    /// True if DS currently has ANY visible runtime state (active timer OR a Hooked survivor badge).
+    /// True if DS currently has ANY visible runtime state (active timer).
     pub fn has_visible_state(&self) -> bool {
         self.any_active()
-            || self
-                .stable
-                .iter()
-                .enumerate()
-                .any(|(i, s)| *s == Some(SurvivorHudStatus::Hooked) && !self.ds_used[i])
     }
 
     /// True if DS carries ANY per-match state that should be wiped on Lobby/Endgame

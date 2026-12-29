@@ -282,7 +282,7 @@ pub fn render_ds_overlay_vp(
 ) -> Option<(Pixmap, i32, i32)> {
     let any_show = always_show_slots
         || edit_override
-        || slots.iter().any(|s| s.active || (s.last_status == SurvivorHudStatus::Hooked && !s.ds_used));
+        || slots.iter().any(|s| s.active);
     if !any_show {
         return None;
     }
@@ -293,7 +293,7 @@ pub fn render_ds_overlay_vp(
         let (x, y, w, h) = crate::capture::game_bounds(None);
         (x, y, w, h, w, h)
     };
-    let (vx, vy, vw, vh) = crate::capture::virtual_screen_bounds();
+    let game_win = vp.map(|v| v.phys);
     let sx = gw.max(1) as f32 / lw.max(1) as f32;
     let sy = sh.max(1) as f32 / lh.max(1) as f32;
     let res_k = crate::cv_util::ui_ref_scale(lw as f32, lh as f32);
@@ -336,9 +336,28 @@ pub fn render_ds_overlay_vp(
         };
         let default_y = (slot0_y - diamond_margin_top).round().max(4.0) as i32;
         let custom = cfg.ds_position_mode == 2 && !(cfg.ds.x == -1 && cfg.ds.y == -1);
-        let x = if custom { cfg.ds.x } else { gx + default_x };
-        let y = if custom { cfg.ds.y } else { gy + default_y };
-        (w, h, x.clamp(vx, (vx + vw - w as i32).max(vx)), y.clamp(vy, (vy + vh - h as i32).max(vy)))
+        let (ox, oy) = if custom {
+            let saved_x = if cfg.ds.x != -1 { cfg.ds.x } else { gx + default_x };
+            let saved_y = if cfg.ds.y != -1 { cfg.ds.y } else { gy + default_y };
+            let res = crate::overlay::resolve_custom_overlay_position_live(
+                Some(crate::overlay::OverlayId::Ds),
+                (saved_x, saved_y),
+                (w as i32, h as i32),
+                crate::overlay::overlay_size_signature(cfg, crate::overlay::OverlayId::Ds),
+                (gx, gy, gw, sh),
+                game_win,
+                edit_override,
+            );
+            (res.x, res.y)
+        } else {
+            crate::overlay::clear_overlay_placement(crate::overlay::OverlayId::Ds);
+            crate::overlay::resolve_default_overlay_position(
+                (gx + default_x, gy + default_y),
+                (w as i32, h as i32),
+                (gx, gy, gw, sh),
+            )
+        };
+        (w, h, ox, oy)
     } else {
         // Modern HUD Capsules with embedded Decisive Strike icon (keep clear of survivor nicknames `x=178..286`!)
         let w = (192.0 * hud_k * user_k).ceil().max(134.0) as u32;
@@ -349,9 +368,28 @@ pub fn render_ds_overlay_vp(
         };
         let default_y = (slot0_y - cap_margin).round().max(4.0) as i32;
         let custom = cfg.ds_position_mode == 2 && !(cfg.ds.x == -1 && cfg.ds.y == -1);
-        let x = if custom { cfg.ds.x } else { gx + default_x };
-        let y = if custom { cfg.ds.y } else { gy + default_y };
-        (w, h, x.clamp(vx, (vx + vw - w as i32).max(vx)), y.clamp(vy, (vy + vh - h as i32).max(vy)))
+        let (ox, oy) = if custom {
+            let saved_x = if cfg.ds.x != -1 { cfg.ds.x } else { gx + default_x };
+            let saved_y = if cfg.ds.y != -1 { cfg.ds.y } else { gy + default_y };
+            let res = crate::overlay::resolve_custom_overlay_position_live(
+                Some(crate::overlay::OverlayId::Ds),
+                (saved_x, saved_y),
+                (w as i32, h as i32),
+                crate::overlay::overlay_size_signature(cfg, crate::overlay::OverlayId::Ds),
+                (gx, gy, gw, sh),
+                game_win,
+                edit_override,
+            );
+            (res.x, res.y)
+        } else {
+            crate::overlay::clear_overlay_placement(crate::overlay::OverlayId::Ds);
+            crate::overlay::resolve_default_overlay_position(
+                (gx + default_x, gy + default_y),
+                (w as i32, h as i32),
+                (gx, gy, gw, sh),
+            )
+        };
+        (w, h, ox, oy)
     };
 
     let mut pm = Pixmap::new(w.max(16), h.max(16))?;
@@ -369,8 +407,7 @@ pub fn render_ds_overlay_vp(
 
     for i in 0..4 {
         let s = slots[i];
-        let show_hooked = s.last_status == SurvivorHudStatus::Hooked && !s.ds_used;
-        if !s.active && !always_show_slots && !edit_override && !show_hooked {
+        if !s.active && !always_show_slots && !edit_override {
             continue;
         }
         let cy = if cfg.ds_style == 0 {
@@ -404,8 +441,6 @@ pub fn render_ds_overlay_vp(
                     ([74, 38, 96, a], [38, 20, 52, a])
                 } else if s.active {
                     ([122, 60, 158, 242], [60, 29, 82, 248])
-                } else if s.last_status == SurvivorHudStatus::Hooked {
-                    ([92, 46, 120, 232], [46, 22, 64, 240])
                 } else {
                     ([52, 28, 68, 206], [28, 16, 38, 218])
                 };
@@ -426,8 +461,6 @@ pub fn render_ds_overlay_vp(
                     0.96
                 } else if s.expired {
                     (0.68 * s.progress_fraction as f32).clamp(0.0, 1.0)
-                } else if s.last_status == SurvivorHudStatus::Hooked {
-                    0.82
                 } else {
                     0.46
                 };
@@ -460,7 +493,7 @@ pub fn render_ds_overlay_vp(
                 let mut bone_rim = Paint::default();
                 let bone_a = if s.expired {
                     (130.0 * s.progress_fraction as f32) as u8
-                } else if s.active || s.last_status == SurvivorHudStatus::Hooked {
+                } else if s.active {
                     155
                 } else {
                     95
@@ -544,20 +577,6 @@ pub fn render_ds_overlay_vp(
                     [8, 8, 10, a],
                     TextAlign::Center,
                 );
-            } else if s.last_status == SurvivorHudStatus::Hooked {
-                let sz = (11.0 * draw_k).clamp(8.0, 24.0);
-                crate::overlay::draw_text_outlined(
-                    &mut pm,
-                    &fb.ui_bold,
-                    cfg.ui_lang.t("КРЮК", "HOOK"),
-                    cx - rad * 1.05,
-                    cy + rad - sz * 0.56,
-                    rad * 2.1,
-                    sz,
-                    [236, 233, 226, 245],
-                    out_col,
-                    TextAlign::Center,
-                );
             } else {
                 let sz = (11.5 * draw_k).clamp(8.5, 26.0);
                 crate::overlay::draw_text_outlined(
@@ -607,8 +626,6 @@ pub fn render_ds_overlay_vp(
                     } else {
                         ([108, 34, 134, 248], [54, 14, 72, 252])
                     }
-                } else if s.last_status == SurvivorHudStatus::Hooked {
-                    ([74, 24, 90, 234], [36, 12, 48, 242])
                 } else {
                     ([46, 20, 58, if glass { 166 } else { 198 }], [24, 10, 32, if glass { 184 } else { 214 }])
                 };
@@ -633,7 +650,7 @@ pub fn render_ds_overlay_vp(
                 let mut rim = Paint::default();
                 let rim_a = if s.expired {
                     (200.0 * s.progress_fraction as f32) as u8
-                } else if s.active || s.last_status == SurvivorHudStatus::Hooked {
+                } else if s.active {
                     236
                 } else {
                     168
@@ -670,8 +687,6 @@ pub fn render_ds_overlay_vp(
                     0.98
                 } else if s.expired {
                     (0.70 * s.progress_fraction as f32).clamp(0.0, 1.0)
-                } else if s.last_status == SurvivorHudStatus::Hooked {
-                    0.82
                 } else {
                     0.46
                 };
@@ -753,20 +768,6 @@ pub fn render_ds_overlay_vp(
                     [170, 56, 210],
                     draw_k,
                 );
-            } else if s.last_status == SurvivorHudStatus::Hooked {
-                let sz = (11.5 * draw_k).clamp(8.0, 26.0);
-                draw_neon_ds_text(
-                    &mut pm,
-                    &fb.ui_bold,
-                    cfg.ui_lang.t("КРЮК", "HOOK"),
-                    cx - rad * 1.05,
-                    cy + rad - sz * 0.56,
-                    rad * 2.1,
-                    sz,
-                    [246, 172, 255, 245],
-                    [196, 44, 232],
-                    draw_k,
-                );
             } else {
                 let sz = (12.0 * draw_k).clamp(8.5, 28.0);
                 draw_text(
@@ -799,8 +800,6 @@ pub fn render_ds_overlay_vp(
             if let Some(mini_d) = rounded_diamond_path(mini_cx, content_cy, mini_rad, 1.4 * cap_k) {
                 let (mt, mb) = if s.active && !s.expired {
                     ([122, 60, 158, 242], [60, 29, 82, 248])
-                } else if s.last_status == SurvivorHudStatus::Hooked {
-                    ([92, 46, 120, 228], [46, 22, 64, 236])
                 } else {
                     ([52, 28, 68, 196], [28, 16, 38, 208])
                 };
@@ -873,15 +872,18 @@ pub fn render_ds_overlay_vp(
                     fill_round_rect(&mut pm, track_x, track_y, fill_w, track_h, track_h * 0.5, bar_col);
                 }
             } else {
+                let disp_status = if s.last_status == SurvivorHudStatus::Hooked {
+                    SurvivorHudStatus::Other
+                } else {
+                    s.last_status
+                };
                 let status_txt = if s.expired {
                     format!("S{}  {}", i + 1, cfg.ui_lang.t("DS истёк", "DS expired"))
                 } else {
-                    format!("S{}  {}", i + 1, s.last_status.label_lang(cfg.ui_lang))
+                    format!("S{}  {}", i + 1, disp_status.label_lang(cfg.ui_lang))
                 };
                 let font_sz = (12.0 * cap_k).clamp(8.0, 28.0);
-                let txt_col = if s.last_status == SurvivorHudStatus::Hooked {
-                    [236, 233, 226, 245]
-                } else if s.expired {
+                let txt_col = if s.expired {
                     [188, 192, 200, (220.0 * s.progress_fraction as f32) as u8]
                 } else {
                     [186, 192, 202, 225]
@@ -925,23 +927,11 @@ pub fn render_ds_overlay_vp(
                         (radius - 1.0).max(2.0),
                         [184, 42, 224, 34],
                     );
-                } else if s.last_status == SurvivorHudStatus::Hooked {
-                    fill_round_rect(
-                        &mut pm,
-                        x0 + 1.0,
-                        y0 + 1.0,
-                        cw - 2.0,
-                        ch - 2.0,
-                        (radius - 1.0).max(2.0),
-                        [134, 34, 168, 34],
-                    );
                 }
             } else {
                 fill_round_rect(&mut pm, x0, y0 + 1.2 * cap_k, cw, ch, radius, [4, 4, 10, 134]);
                 let fill_col = if s.active && !s.expired {
                     [24, 16, 34, 244]
-                } else if s.last_status == SurvivorHudStatus::Hooked {
-                    [30, 16, 38, 240]
                 } else if s.expired {
                     [26, 16, 32, (215.0 * s.progress_fraction as f32) as u8]
                 } else {
@@ -950,8 +940,6 @@ pub fn render_ds_overlay_vp(
                 fill_round_rect(&mut pm, x0, y0, cw, ch, radius, fill_col);
                 let border_col = if s.active && !s.expired {
                     [accent_rgb[0], accent_rgb[1], accent_rgb[2], 205]
-                } else if s.last_status == SurvivorHudStatus::Hooked {
-                    [172, 74, 210, 200]
                 } else if s.expired {
                     [118, 72, 136, (180.0 * s.progress_fraction as f32) as u8]
                 } else {
@@ -967,8 +955,6 @@ pub fn render_ds_overlay_vp(
             if let Some(mini_d) = rounded_diamond_path(mini_cx, content_cy, mini_rad, 1.4 * cap_k) {
                 let (mt, mb) = if s.active && !s.expired {
                     ([168, 42, 206, 240], [88, 20, 118, 245])
-                } else if s.last_status == SurvivorHudStatus::Hooked {
-                    ([104, 30, 128, 225], [52, 14, 68, 232])
                 } else {
                     ([52, 28, 66, 180], [28, 14, 38, 195])
                 };
@@ -1041,15 +1027,18 @@ pub fn render_ds_overlay_vp(
                     );
                 }
             } else {
+                let disp_status = if s.last_status == SurvivorHudStatus::Hooked {
+                    SurvivorHudStatus::Other
+                } else {
+                    s.last_status
+                };
                 let status_txt = if s.expired {
                     format!("S{}  {}", i + 1, cfg.ui_lang.t("DS истёк", "DS expired"))
                 } else {
-                    format!("S{}  {}", i + 1, s.last_status.label_lang(cfg.ui_lang))
+                    format!("S{}  {}", i + 1, disp_status.label_lang(cfg.ui_lang))
                 };
                 let font_sz = (12.0 * cap_k).clamp(8.0, 28.0);
-                let txt_col = if s.last_status == SurvivorHudStatus::Hooked {
-                    [246, 206, 255, 250]
-                } else if s.expired {
+                let txt_col = if s.expired {
                     [206, 172, 220, (235.0 * s.progress_fraction as f32) as u8]
                 } else {
                     [198, 204, 222, 220]

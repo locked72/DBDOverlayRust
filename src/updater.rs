@@ -1056,11 +1056,13 @@ fn apply_from_helper(pid: Option<u32>) -> Result<(), String> {
         pid.filter(|&pid| pid != 0)
             .ok_or("Не указан процесс оверлея.")?,
     )?;
-    let mut lock = Some(crate::acquire_single_instance().ok_or(if is_rollback {
-        "Оверлей уже запущен. Повторите откат после его закрытия."
-    } else {
-        "Оверлей уже запущен. Повторите обновление после его закрытия."
-    })?);
+    let mut lock = Some(
+        crate::acquire_single_instance_with_wait(Duration::from_secs(3)).ok_or(if is_rollback {
+            "Оверлей уже запущен. Повторите откат после его закрытия."
+        } else {
+            "Оверлей уже запущен. Повторите обновление после его закрытия."
+        })?,
+    );
     let mut install = Install::new(root, stage);
     let result = install.commit();
     let result = match result {
@@ -1086,7 +1088,7 @@ fn apply_from_helper(pid: Option<u32>) -> Result<(), String> {
     };
     if let Err(err) = result {
         let lock = lock
-            .or_else(crate::acquire_single_instance)
+            .or_else(|| crate::acquire_single_instance_with_wait(Duration::from_secs(3)))
             .ok_or_else(|| {
                 format!(
                     "{err}\nЗакройте оверлей. Резервная копия сохранена в {}.",

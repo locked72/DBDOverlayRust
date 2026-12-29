@@ -38,22 +38,24 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DestroyWindow, IsWindowVisible, SetWindowDisplayAffinity, SetWindowPos,
-    ShowWindow, HTTRANSPARENT, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_ERASEBKGND, WM_NCHITTEST,
+    DefWindowProcW, DestroyWindow, GetWindowRect, IsWindowVisible, SetWindowDisplayAffinity,
+    SetWindowPos, ShowWindow, HTTRANSPARENT, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOREDRAW, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE,
+    WDA_NONE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOMPOSITIONCHANGED, WM_ERASEBKGND,
+    WM_NCHITTEST,
 };
 
 use super::gpu::{
-    adapter_matches_monitor, create_dcomp_overlay_hwnd, present_dirty, present_full, present_test,
-    reapply_exclude_capture_if_active, DCompCore, PresentOutcome, MAX_DCOMP_CANVAS_DIM,
+    adapter_matches_monitor, create_dcomp_overlay_hwnd, present_dirty_hr, present_full_hr,
+    present_test_hr, reapply_exclude_capture_if_active, DCompCore, PresentOutcome,
+    MAX_DCOMP_CANVAS_DIM,
 };
 use super::OverlayId;
 
 /// Deterministic bottom-to-top draw order for all gameplay overlays inside the unified DComp canvas.
 /// (`BloodwebPreview` stays isolated on its own capture-excluded Lobby slot so it never forces
 /// `WDA_EXCLUDEFROMCAPTURE` onto OBS-visible gameplay overlays.)
-pub(super) const GAMEPLAY_Z_ORDER: [OverlayId; 18] = [
+pub(super) const GAMEPLAY_Z_ORDER: [OverlayId; 19] = [
     OverlayId::Map,
     OverlayId::Streak,
     OverlayId::TeammatePerks,
@@ -72,6 +74,7 @@ pub(super) const GAMEPLAY_Z_ORDER: [OverlayId; 18] = [
     OverlayId::Ladder,
     OverlayId::SpinWheel,
     OverlayId::Crosshair,
+    OverlayId::DiagTest,
 ];
 
 /// Maximum single-surface canvas dimension we will allocate in VRAM (covers up to dual-4K spans).
@@ -345,7 +348,7 @@ pub(super) fn blend_layer_over_bgra(
 /// Real OS build number via `ntdll!RtlGetVersion` (unspoofed by manifest).
 /// `WDA_EXCLUDEFROMCAPTURE` requires Windows 10 2004 (Build 19041+); older builds silently fall
 /// back to `WDA_MONITOR`, which would turn a full-monitor DComp window into a solid black box in OBS!
-pub(super) fn windows_build_number() -> u32 {
+pub(crate) fn windows_build_number() -> u32 {
     static BUILD: OnceLock<u32> = OnceLock::new();
     *BUILD.get_or_init(|| {
         #[repr(C)]
@@ -596,12 +599,47 @@ pub(super) fn plan_monitor_canvas(
     })
 }
 
+pub(super) fn live_monitor_rect(mon: HMONITOR) -> Option<DirtyRect> {
+    if mon.is_invalid() {
+        return None;
+    }
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(mon, &mut info).as_bool() } {
+        let m = info.rcMonitor;
+        let rect = DirtyRect {
+            x: m.left,
+            y: m.top,
+            w: m.right - m.left,
+            h: m.bottom - m.top,
+        };
+        return rect.is_valid().then_some(rect);
+    }
+    None
+}
+
+pub(super) fn monitor_handle_for_rect(rect: (i32, i32, i32, i32)) -> isize {
+    let cx = rect.0.saturating_add(rect.2 / 2);
+    let cy = rect.1.saturating_add(rect.3 / 2);
+    let mon = unsafe { MonitorFromPoint(POINT { x: cx, y: cy }, MONITOR_DEFAULTTONEAREST) };
+    if mon.is_invalid() { 0 } else { mon.0 as isize }
+}
+
 static DCOMP_CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
 static DCOMP_DISPLAY_CHANGED: AtomicBool = AtomicBool::new(false);
 static DCOMP_DISPLAY_CHANGE_GEN: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn note_display_changed() {
     DCOMP_DISPLAY_CHANGED.store(true, Ordering::Release);
+    DCOMP_DISPLAY_CHANGE_GEN.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Advances the cross-thread display topology generation WITHOUT re-arming `DCOMP_DISPLAY_CHANGED`
+/// (used by `OverlayHost` when it already detected silent monitor rect drift on the current tick,
+/// so `EngineState` and `placement::MONITOR_CACHE` invalidate immediately without self-looping).
+pub(super) fn bump_display_change_generation() {
     DCOMP_DISPLAY_CHANGE_GEN.fetch_add(1, Ordering::AcqRel);
 }
 
@@ -627,7 +665,10 @@ unsafe extern "system" fn dcomp_wnd_proc(
     match msg {
         WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
         WM_ERASEBKGND => return LRESULT(1),
-        WM_DPICHANGED => return LRESULT(0),
+        WM_DPICHANGED => {
+            note_display_changed();
+            return LRESULT(0);
+        }
         m if is_display_or_dwm_reset_msg(m) => {
             note_display_changed();
         }
@@ -645,8 +686,8 @@ pub(super) struct UnifiedDCompHost {
     adapter_luid: i64,
     last_monitor: isize,
     dcomp: IDCompositionDevice,
-    _target: IDCompositionTarget,
-    _visual: IDCompositionVisual,
+    target: IDCompositionTarget,
+    visual: IDCompositionVisual,
     swap_chain: IDXGISwapChain1,
     swap_flags: DXGI_SWAP_CHAIN_FLAG,
     buffer_count: u32,
@@ -659,6 +700,7 @@ pub(super) struct UnifiedDCompHost {
     hwnd_bounds_dirty: bool,
     swap_w: u32,
     swap_h: u32,
+    last_present_hr: i32,
     /// Number of full-frame `Present(0, 0)` passes still needed to prime alternating
     /// `FLIP_SEQUENTIAL` buffers (never blocks by double-presenting in the same frame!).
     full_present_remaining: u8,
@@ -704,8 +746,8 @@ impl UnifiedDCompHost {
             adapter_luid: core.adapter_luid,
             last_monitor: target_mon.map_or(0, |m| m.0 as isize),
             dcomp: core.dcomp,
-            _target: core.target,
-            _visual: core.visual,
+            target: core.target,
+            visual: core.visual,
             swap_chain: core.swap_chain,
             swap_flags: core.swap_flags,
             buffer_count: core.buffer_count,
@@ -718,6 +760,7 @@ impl UnifiedDCompHost {
             hwnd_bounds_dirty: false,
             swap_w: 2,
             swap_h: 2,
+            last_present_hr: 0,
             full_present_remaining: core.buffer_count as u8,
             present_occluded: false,
             prev_frame_dirty: Vec::with_capacity(8),
@@ -731,32 +774,139 @@ impl UnifiedDCompHost {
         adapter_matches_monitor(self.adapter_luid, &mut self.last_monitor, mon)
     }
 
-    /// Re-asserts TOPMOST Z-order and restores visibility (e.g. after Win+D / UAC / fullscreen focus).
-    /// When recovering from a hidden OS state, commits DComp and re-applies Win10 capture affinity.
-    pub(super) fn reassert_topmost(&mut self) -> bool {
-        if !self.visible {
+    /// Queries real Win32 OS window visibility, DWM cloaking, and actual screen bounds.
+    pub(super) fn actual_hwnd_state(&self) -> (bool, bool, Option<DirtyRect>) {
+        unsafe {
+            let os_vis = IsWindowVisible(self.hwnd).as_bool();
+            let os_cloaked = crate::capture::is_window_cloaked(self.hwnd);
+            let mut rc = RECT::default();
+            let os_rect = GetWindowRect(self.hwnd, &mut rc).ok().and_then(|()| {
+                let r = DirtyRect {
+                    x: rc.left,
+                    y: rc.top,
+                    w: rc.right - rc.left,
+                    h: rc.bottom - rc.top,
+                };
+                r.is_valid().then_some(r)
+            });
+            (os_vis, os_cloaked, os_rect)
+        }
+    }
+
+    /// Verifies both D3D11 device health AND DirectComposition device state (`CheckDeviceState`).
+    pub(super) fn check_device_valid(&self) -> bool {
+        unsafe {
+            if self.device.GetDeviceRemovedReason().is_err() {
+                return false;
+            }
+            self.dcomp.CheckDeviceState().is_ok_and(|ok| ok.as_bool())
+        }
+    }
+
+    /// Level 3 lightweight DirectComposition recovery: rebinds the swapchain visual to the target
+    /// and commits without tearing down the HWND or D3D11 device.
+    pub(super) fn rebind_visual_tree(&mut self) -> bool {
+        unsafe {
+            let ok = self.visual.SetContent(&self.swap_chain).is_ok()
+                && self.target.SetRoot(&self.visual).is_ok()
+                && self.dcomp.Commit().is_ok();
+            if ok {
+                self.full_present_remaining = self.buffer_count as u8;
+                self.prev_frame_dirty.clear();
+            }
+            ok
+        }
+    }
+
+    /// Returns `true` when OS window visibility/rect or DComp device state drifted from what we
+    /// expect (e.g. silent resolution switch or DWM reset while all overlays were static).
+    /// Suppresses repetitive reconciliation while `present_occluded` is true (pending `hwnd_bounds_dirty`
+    /// remains armed and is applied cleanly the moment `probe_occlusion_cleared()` succeeds).
+    pub(super) fn needs_os_reconcile(&self, expected_canvas: DirtyRect) -> bool {
+        if !self.visible || self.present_occluded {
             return false;
         }
+        let (os_vis, _, os_rect) = self.actual_hwnd_state();
+        !os_vis
+            || os_rect != Some(expected_canvas)
+            || self.canvas != expected_canvas
+            || self.hwnd_bounds_dirty
+            || !self.check_device_valid()
+    }
+
+    pub(super) fn last_present_hr(&self) -> i32 {
+        self.last_present_hr
+    }
+
+    /// Returns `true` when the unified DComp HWND is visible in Rust state yet DWM-cloaked
+    /// (for example after a Windows Virtual Desktop switch).
+    pub(super) fn is_cloaked(&self) -> bool {
+        self.visible && !self.present_occluded && crate::capture::is_window_cloaked(self.hwnd)
+    }
+
+    /// Lightweight virtual-desktop uncloak attempt: hides & re-shows the DComp HWND on the active
+    /// desktop, re-asserts TOPMOST + bounds + capture affinity, and returns `true` if uncloaked.
+    pub(super) fn try_uncloak_in_place(&mut self) -> bool {
+        if !self.visible {
+            return true;
+        }
         unsafe {
-            let was_hidden = !IsWindowVisible(self.hwnd).as_bool();
-            if was_hidden {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+        let _ = self.reassert_topmost();
+        !crate::capture::is_window_cloaked(self.hwnd)
+    }
+
+    /// Re-asserts TOPMOST Z-order, restores visibility, and fixes any OS HWND bounds drift.
+    /// Propagates `SetWindowPos` or `dcomp.Commit()` failure as `Err(device_lost)` so the caller
+    /// escalates recovery instead of falsely assuming composition succeeded.
+    pub(super) fn reassert_topmost(&mut self) -> Result<bool, bool> {
+        if !self.visible {
+            return Ok(false);
+        }
+        let (os_vis, _, os_rect) = self.actual_hwnd_state();
+        let rect_drifted = os_rect != Some(self.canvas) && self.canvas.is_valid();
+        unsafe {
+            if !os_vis {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             }
-            let _ = SetWindowPos(
-                self.hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
-            );
-            if was_hidden {
-                let _ = self.dcomp.Commit();
+            let swp_res = if rect_drifted || !os_vis {
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    self.canvas.x,
+                    self.canvas.y,
+                    self.canvas.w,
+                    self.canvas.h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                )
+            } else {
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
+                )
+            };
+            if let Err(err) = swp_res {
+                self.last_present_hr = err.code().0;
+                self.hwnd_bounds_dirty = true;
+                return Err(self.is_device_lost());
+            }
+            if let Err(err) = self.dcomp.Commit() {
+                self.last_present_hr = err.code().0;
+                self.hwnd_bounds_dirty = true;
+                return Err(self.is_device_lost());
+            }
+            if !os_vis || rect_drifted {
                 reapply_exclude_capture_if_active(self.hwnd, &mut self.exclude_capture);
             }
         }
-        true
+        Ok(true)
     }
 
     pub(super) fn invalidate_monitor_cache(&mut self) {
@@ -785,7 +935,9 @@ impl UnifiedDCompHost {
         if !self.present_occluded {
             return Ok(false);
         }
-        match present_test(&self.swap_chain, &self.device) {
+        let (outcome, hr) = present_test_hr(&self.swap_chain, &self.device);
+        self.last_present_hr = hr;
+        match outcome {
             PresentOutcome::Occluded => Ok(false),
             PresentOutcome::Presented => {
                 self.present_occluded = false;
@@ -898,7 +1050,9 @@ impl UnifiedDCompHost {
 
         let mut was_occluded = false;
         if self.present_occluded {
-            match present_test(&self.swap_chain, &self.device) {
+            let (outcome, hr) = present_test_hr(&self.swap_chain, &self.device);
+            self.last_present_hr = hr;
+            match outcome {
                 PresentOutcome::Occluded => {
                     self.full_present_remaining = self.buffer_count as u8;
                     self.prev_frame_dirty.clear();
@@ -913,7 +1067,9 @@ impl UnifiedDCompHost {
             }
         }
 
-        let bounds_changed = !self.visible || self.canvas != target_canvas;
+        let (os_vis, _, os_rect) = self.actual_hwnd_state();
+        let os_drifted = self.visible && (!os_vis || os_rect != Some(target_canvas));
+        let bounds_changed = !self.visible || self.canvas != target_canvas || os_drifted;
         if bounds_changed {
             self.canvas = target_canvas;
             self.hwnd_bounds_dirty = true;
@@ -1051,10 +1207,10 @@ impl UnifiedDCompHost {
         }
 
         let mut became_visible = false;
-        if !self.visible {
+        if !self.visible || !os_vis {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                let _ = SetWindowPos(
+                if let Err(err) = SetWindowPos(
                     self.hwnd,
                     HWND_TOPMOST,
                     target_canvas.x,
@@ -1062,8 +1218,16 @@ impl UnifiedDCompHost {
                     target_canvas.w,
                     target_canvas.h,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-                let _ = self.dcomp.Commit();
+                ) {
+                    self.last_present_hr = err.code().0;
+                    self.hwnd_bounds_dirty = true;
+                    return Err(self.is_device_lost());
+                }
+                if let Err(err) = self.dcomp.Commit() {
+                    self.last_present_hr = err.code().0;
+                    self.hwnd_bounds_dirty = true;
+                    return Err(self.is_device_lost());
+                }
             }
             // Re-apply WDA_EXCLUDEFROMCAPTURE after hidden->visible DComp commit so Windows 10
             // (2004-22H2) never drops affinity on restored WS_EX_NOREDIRECTIONBITMAP targets!
@@ -1073,21 +1237,28 @@ impl UnifiedDCompHost {
             became_visible = true;
         } else if bounds_changed || self.hwnd_bounds_dirty || force_full {
             unsafe {
-                if bounds_changed || self.hwnd_bounds_dirty {
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        HWND::default(),
-                        target_canvas.x,
-                        target_canvas.y,
-                        target_canvas.w,
-                        target_canvas.h,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
+                if let Err(err) = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    target_canvas.x,
+                    target_canvas.y,
+                    target_canvas.w,
+                    target_canvas.h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                ) {
+                    self.last_present_hr = err.code().0;
+                    self.hwnd_bounds_dirty = true;
+                    return Err(self.is_device_lost());
                 }
-                let _ = self.dcomp.Commit();
+                if let Err(err) = self.dcomp.Commit() {
+                    self.last_present_hr = err.code().0;
+                    self.hwnd_bounds_dirty = true;
+                    return Err(self.is_device_lost());
+                }
             }
             self.hwnd_bounds_dirty = false;
             reapply_exclude_capture_if_active(self.hwnd, &mut self.exclude_capture);
+            became_visible = true;
         }
         crate::perf_diag::record(crate::perf_diag::PerfMetric::GpuWait, gpu_t0);
         Ok(became_visible)
@@ -1289,7 +1460,9 @@ impl UnifiedDCompHost {
     }
 
     fn present_full(&mut self) -> Result<PresentOutcome, bool> {
-        match present_full(&self.swap_chain, &self.device) {
+        let (outcome, hr) = present_full_hr(&self.swap_chain, &self.device);
+        self.last_present_hr = hr;
+        match outcome {
             PresentOutcome::Presented => Ok(PresentOutcome::Presented),
             PresentOutcome::Occluded => Ok(PresentOutcome::Occluded),
             PresentOutcome::DeviceLost => Err(true),
@@ -1309,7 +1482,9 @@ impl UnifiedDCompHost {
                 bottom: r.bottom(),
             })
             .collect();
-        match present_dirty(&self.swap_chain, &self.device, &win_rects) {
+        let (outcome, hr) = present_dirty_hr(&self.swap_chain, &self.device, &win_rects);
+        self.last_present_hr = hr;
+        match outcome {
             PresentOutcome::Presented => Ok(PresentOutcome::Presented),
             PresentOutcome::Occluded => Ok(PresentOutcome::Occluded),
             PresentOutcome::DirtyRejected => Ok(PresentOutcome::DirtyRejected),
@@ -1324,8 +1499,8 @@ impl Drop for UnifiedDCompHost {
         self.rtv = None;
         self.back_tex = None;
         unsafe {
-            let _ = self._visual.SetContent(None);
-            let _ = self._target.SetRoot(None);
+            let _ = self.visual.SetContent(None);
+            let _ = self.target.SetRoot(None);
             let _ = self.dcomp.Commit();
             self.ctx.ClearState();
             self.ctx.Flush();
@@ -1851,15 +2026,24 @@ mod tests {
                 "opacity=0 layer must clear to transparent on GPU backbuffer"
             );
         }
-        // Simulate post-UAC/Lock-Screen occlusion recovery with ZERO new dirty rects:
-        // `probe_occlusion_cleared` must detect active desktop and `sync_and_present` must recover cleanly.
+        // While occluded with pending `hwnd_bounds_dirty`, `needs_os_reconcile` MUST return false
+        // so `OverlayHost` never spams `BoundsReconciled` every 250ms while occluded!
         host.present_occluded = true;
+        host.hwnd_bounds_dirty = true;
+        assert!(
+            !host.needs_os_reconcile(plan_back.rect),
+            "needs_os_reconcile must suppress reconciliation loops while DXGI is occluded"
+        );
         host.full_present_remaining = host.buffer_count as u8;
         assert!(
             host.probe_occlusion_cleared().expect("DXGI_PRESENT_TEST probe"),
             "active desktop must clear occluded flag via DXGI_PRESENT_TEST"
         );
         assert!(!host.is_occluded());
+        assert!(
+            host.needs_os_reconcile(plan_back.rect),
+            "pending hwnd_bounds_dirty must remain armed once occlusion clears"
+        );
         host.sync_and_present(&layers, plan_back.rect, &plan_back.dcomp_ids, &[], true)
             .expect("post-occlusion full recovery present");
 
@@ -1872,5 +2056,15 @@ mod tests {
         assert!(is_display_or_dwm_reset_msg(WM_DWMCOMPOSITIONCHANGED));
         assert!(!is_display_or_dwm_reset_msg(WM_NCHITTEST));
         assert!(!is_display_or_dwm_reset_msg(WM_DPICHANGED));
+
+        // bump_display_change_generation advances generation WITHOUT setting DCOMP_DISPLAY_CHANGED
+        let _ = take_display_changed();
+        let before = display_change_generation();
+        bump_display_change_generation();
+        assert!(display_change_generation() > before);
+        assert!(
+            !take_display_changed(),
+            "bump_display_change_generation must not re-arm take_display_changed"
+        );
     }
 }

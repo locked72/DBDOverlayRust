@@ -231,7 +231,7 @@ fn ds_left_diamond_and_capsules_never_self_occlude_hook_or_unhook() {
 
         let mut tr = DsTracker::new();
         let t0 = Instant::now();
-        // Step 1: Hooked detected cleanly (no DS overlay yet) -> DS overlay renders "КРЮК"
+        // Step 1: Hooked detected cleanly -> DS overlay stays hidden while hooked (no КРЮК badge)
         for step_i in 0..3 {
             let (st, sc, occ, vis, _) =
                 det.scan_frame_with_strength_masked_ex(&hooked_frame, 100, &[], tr.hooked_slots());
@@ -241,9 +241,15 @@ fn ds_left_diamond_and_capsules_never_self_occlude_hook_or_unhook() {
         let disp_hooked = tr.display_readonly(60);
         assert!(!disp_hooked[2].active, "style={style} scale={scale}: DS must NOT start while still hooked");
         assert_eq!(disp_hooked[2].last_status, Hooked);
+        assert!(
+            render_ds_overlay(&cfg, &disp_hooked, game).is_none(),
+            "style={style} scale={scale}: DS must stay hidden while hooked when always_show_slots is false"
+        );
 
-        // Step 2: Now render our own DS overlay and feed its padded rect back as excluded_rects!
-        let (pm, ox, oy) = render_ds_overlay(&cfg, &disp_hooked, game).expect("DS renders hooked diamond/capsule");
+        // Step 2: Even when DS overlay IS visible (e.g. always_show_slots enabled or another slot counting down),
+        // feeding its padded rect back as excluded_rects must never occlude Hooked!
+        cfg.ds_always_show_slots = true;
+        let (pm, ox, oy) = render_ds_overlay(&cfg, &disp_hooked, game).expect("DS renders when always_show_slots=true");
         let own_rects = [(ox - 2, oy - 2, pm.width() as i32 + 4, pm.height() as i32 + 4)];
 
         // Stay hooked for 10 frames WITH our own overlay rect active -> MUST remain Hooked and NEVER start DS!
@@ -395,7 +401,8 @@ fn ds_suppresses_post_gap_fake_unhook_ignores_expired_fade_and_tracks_hidden_dur
     //    post-gap 1.2s unhook suppression must prevent fake DS activation!
     tr.update_at_ex(t0, [Hooked, Other, Other, Other], [0.9; 4], [false; 4], true, true, None);
     tr.update_at_ex(t0 + Duration::from_millis(120), [Hooked, Other, Other, Other], [0.9; 4], [false; 4], true, true, None);
-    assert!(tr.has_visible_state());
+    assert!(!tr.has_visible_state());
+    assert!(tr.has_any_match_state());
     // HUD disappears for 700ms
     tr.update_at_ex(t0 + Duration::from_millis(400), [Other; 4], [0.0; 4], [false; 4], false, true, None);
     tr.update_at_ex(t0 + Duration::from_millis(1100), [Other; 4], [0.0; 4], [false; 4], false, true, None);
@@ -621,4 +628,79 @@ fn ds_five_second_esc_menu_preserves_active_timer_and_spent_flag() {
     tracker.update_at_ex(t0 + Duration::from_secs(15), other, [0.0; 4], [false; 4], false, true, None);
     assert!(!tracker.any_active(), "12s orphaned HUD absence must still clean up");
     assert!(!tracker.has_any_match_state());
+}
+
+#[test]
+fn ds_overlay_stays_hidden_while_hooked_and_appears_only_after_unhook() {
+    use std::time::Duration;
+    use SurvivorHudStatus::*;
+
+    let mut tr = DsTracker::new();
+    let t0 = Instant::now();
+    let game = Some(crate::capture::WindowRect { hwnd: 0, pid: 0, x: 0, y: 0, width: 1920, height: 1080 });
+
+    // 1. Survivor is Hooked -> internal match state tracks Hooked, but DS overlay MUST stay hidden
+    //    (no "КРЮК"/"HOOK" label and no neon glow before unhook).
+    tr.update_at_ex(t0, [Other, Hooked, Other, Other], [0.9; 4], [false; 4], true, true, None);
+    tr.update_at_ex(t0 + Duration::from_millis(120), [Other, Hooked, Other, Other], [0.9; 4], [false; 4], true, true, None);
+    assert!(tr.has_any_match_state(), "hooked survivor must still count as live match state");
+    assert!(!tr.has_visible_state(), "hooked survivor without active DS timer must not be visible");
+
+    let disp_hooked = tr.display_readonly(60);
+    assert_eq!(disp_hooked[1].last_status, Hooked);
+    assert!(!disp_hooked[1].active);
+
+    let mut disp_other = disp_hooked;
+    disp_other[1].last_status = Other;
+
+    for theme in [UiTheme::Graphite, UiTheme::LiquidGlass, UiTheme::QuietGraphite, UiTheme::OverlayTools] {
+        for style in [0, 1] {
+            for lang in [UiLang::Ru, UiLang::En] {
+                let mut cfg = Config::default();
+                cfg.ui_theme = theme;
+                cfg.ds_style = style;
+                cfg.ui_lang = lang;
+                cfg.ds_always_show_slots = false;
+                assert!(
+                    render_ds_overlay(&cfg, &disp_hooked, game).is_none(),
+                    "DS overlay must remain hidden while hooked ({theme:?}, style={style}, {lang:?})"
+                );
+
+                // Even with always_show_slots enabled (both Perk Diamond and Capsule styles),
+                // Hooked must render identically to an inactive slot (no "КРЮК"/"На крюке"/"Hooked" label or neon glow).
+                cfg.ds_always_show_slots = true;
+                let (pm_hooked, _, _) = render_ds_overlay(&cfg, &disp_hooked, game).unwrap();
+                let (pm_other, _, _) = render_ds_overlay(&cfg, &disp_other, game).unwrap();
+                assert_eq!(
+                    pm_hooked.data(),
+                    pm_other.data(),
+                    "Hooked slot must not draw КРЮК/Hooked text or neon glow ({theme:?}, style={style}, {lang:?})"
+                );
+            }
+        }
+    }
+
+    // 2. Survivor unhooks (>= 320ms continuous Other) -> DS timer starts and overlay appears!
+    for i in 0..5 {
+        tr.update_at_ex(
+            t0 + Duration::from_millis(1000 + i * 100),
+            [Other; 4],
+            [0.1; 4],
+            [false; 4],
+            true,
+            true,
+            None,
+        );
+    }
+    assert!(tr.has_visible_state(), "unhooked survivor with active DS timer must be visible");
+    let disp_unhooked = tr.display_readonly(60);
+    assert!(disp_unhooked[1].active);
+    for style in [0, 1] {
+        let mut cfg = Config::default();
+        cfg.ds_style = style;
+        cfg.ds_always_show_slots = false;
+        let (pm, _, _) = render_ds_overlay(&cfg, &disp_unhooked, game)
+            .expect("DS overlay must appear after unhook");
+        assert!(pm.data().chunks_exact(4).any(|px| px[3] > 180));
+    }
 }

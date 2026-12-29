@@ -905,7 +905,8 @@ impl eframe::App for DbdSuiteApp {
                         search_activate = Some(entry);
                     }
                 }
-            } else if self.topbar_tools.reset_pos_open
+            } else if (self.topbar_tools.reset_pos_open
+                || self.topbar_tools.pending_reset_confirm.is_some())
                 && ctx.input(|i| {
                     !i.modifiers.any()
                         && i.events.iter().any(|ev| {
@@ -924,7 +925,11 @@ impl eframe::App for DbdSuiteApp {
                 ctx.input_mut(|i| {
                     i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
                 });
-                self.topbar_tools.reset_pos_open = false;
+                if self.topbar_tools.pending_reset_confirm.is_some() {
+                    self.topbar_tools.pending_reset_confirm = None;
+                } else {
+                    self.topbar_tools.reset_pos_open = false;
+                }
             }
         }
 
@@ -1093,6 +1098,7 @@ impl eframe::App for DbdSuiteApp {
                             self.apply_profile_action(ctx, id);
                         } else if let Some(id) = reset_id {
                             self.topbar_tools.close_popovers();
+                            self.topbar_tools.clear_undo_for(Some(id));
                             surrender_topbar_search_focus(ctx);
                             self.shared.write_or_recover().reset_mode_profile(id);
                             topbar_changed = true;
@@ -1102,7 +1108,16 @@ impl eframe::App for DbdSuiteApp {
                         // Right: Quick utility pills (RU/EN, OBS, DBD Only, Reset Positions, Move Overlays, Layout HUD)
                         // plus the adaptive Top Feature Search input centered in the exact remaining span!
                         // Snapshot under a short shared read lock; only take a write lock if a pill is clicked.
-                        let (cur_lang_en, cur_excl, cur_dbd_only, cur_edit, cur_studio, edit_hk, custom_pos_count) = {
+                        let (
+                            cur_lang_en,
+                            cur_excl,
+                            cur_dbd_only,
+                            cur_edit,
+                            cur_studio,
+                            edit_hk,
+                            custom_pos_count,
+                            active_profile,
+                        ) = {
                             let s = self.shared.read_or_recover();
                             (
                                 s.cfg.ui_lang.is_en(),
@@ -1112,6 +1127,7 @@ impl eframe::App for DbdSuiteApp {
                                 s.layout_studio_mode,
                                 s.cfg.hotkey("edit").map(str::to_owned),
                                 s.cfg.custom_overlay_position_count(),
+                                s.cfg.active_profile,
                             )
                         };
                         let mut toggle_lang = false;
@@ -1203,12 +1219,19 @@ impl eframe::App for DbdSuiteApp {
 
                             // 4. Reset Overlay Positions companion button right next to Move HUD / Позиции
                             let reset_lbl = show_reset_label.then(|| lang.t("Сброс", "Reset"));
+                            let has_undo_pos = self.topbar_tools.has_undo_for(active_profile);
                             let reset_tip = if custom_pos_count > 0 {
                                 if lang.is_en() {
                                     format!("Reset overlay positions ({custom_pos_count} moved manually)")
                                 } else {
                                     format!("Сброс позиций оверлеев (смещено вручную: {custom_pos_count})")
                                 }
+                            } else if has_undo_pos {
+                                lang.t(
+                                    "Позиции по умолчанию · можно вернуть предыдущую раскладку",
+                                    "Positions at default · previous layout available to restore",
+                                )
+                                .to_owned()
                             } else {
                                 lang.t(
                                     "Сброс позиций оверлеев (все по умолчанию)",
@@ -1220,7 +1243,7 @@ impl eframe::App for DbdSuiteApp {
                                 ui,
                                 reset_lbl,
                                 self.topbar_tools.reset_pos_open,
-                                custom_pos_count > 0,
+                                custom_pos_count > 0 || has_undo_pos,
                                 26.0,
                             )
                             .on_hover_text(reset_tip);
@@ -1301,6 +1324,7 @@ impl eframe::App for DbdSuiteApp {
                             surrender_topbar_search_focus(ctx);
                             if self.topbar_tools.reset_pos_open {
                                 self.topbar_tools.reset_pos_open = false;
+                                self.topbar_tools.pending_reset_confirm = None;
                             } else {
                                 self.topbar_tools.open_reset_positions();
                             }
@@ -1339,103 +1363,233 @@ impl eframe::App for DbdSuiteApp {
         };
 
         // Contextual HUD Editor / Positions bar (shown while either drag mode is active)
-        let (layout_studio_active, edit_mode_active) = {
+        let (layout_studio_active, edit_mode_active, any_custom_pos, banner_profile) = {
             let s = self.shared.read_or_recover();
-            (s.layout_studio_mode, s.cfg.edit_mode)
+            (
+                s.layout_studio_mode,
+                s.cfg.edit_mode,
+                s.cfg.custom_overlay_position_count() > 0,
+                s.cfg.active_profile,
+            )
         };
+        let mut banner_req_reset = false;
+        let mut banner_confirm_reset = false;
+        let mut banner_cancel_reset = false;
+        let mut banner_restore_undo = false;
+        let banner_confirming = !self.topbar_tools.reset_pos_open
+            && self.topbar_tools.pending_reset_confirm == Some(PendingPositionReset::All);
+        let banner_has_undo = self.topbar_tools.has_undo_for(banner_profile);
+        let banner_wide = ctx.screen_rect().width() >= 980.0;
         if layout_studio_active {
+            let (fill, stroke) = if banner_confirming {
+                (Color32::from_rgb(46, 28, 18), Color32::from_rgb(168, 92, 46))
+            } else {
+                (palette.success_bg, palette.success_border)
+            };
             egui::TopBottomPanel::top("layout_studio_banner")
                 .resizable(false)
                 .exact_height(34.0)
                 .show_separator_line(false)
                 .frame(
                     egui::Frame::new()
-                        .fill(palette.success_bg)
-                        .stroke(Stroke::new(1.0_f32, palette.success_border))
+                        .fill(fill)
+                        .stroke(Stroke::new(1.0_f32, stroke))
                         .inner_margin(egui::Margin::symmetric(14, 5)),
                 )
                 .show(ctx, |ui| {
                     ui.horizontal_centered(|ui| {
-                        status_dot(ui, palette.status_ok);
-                        ui.label(text_medium(
-                            lang.t(
-                                "Редактор HUD · ЛКМ — двигать с выравниванием · Alt — без привязки · ПКМ — вкл/выкл",
-                                "HUD Editor · LMB drags with smart guides · Hold Alt to disable snap · RMB toggles ON/OFF",
-                            ),
-                            12.0,
-                            palette.success_text,
-                        ));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            if topbar_pill_button(ui, lang.t("Готово", "Done"), SidebarBtnTone::ActiveOk, 22.0, false).clicked() {
-                                let mut s = self.shared.write_or_recover();
-                                s.layout_studio_mode = false;
-                                s.overlays_dirty = true;
-                            }
-                            let (reset_lbl, reset_tone) = if self.topbar_tools.has_active_feedback() {
-                                (lang.t("✓ Сброшено", "✓ Reset"), SidebarBtnTone::ActiveOk)
+                        if banner_confirming {
+                            status_dot(ui, palette.status_warn);
+                            let warn = if banner_wide {
+                                lang.t(
+                                    "Сбросить позиции всех оверлеев? Предыдущую раскладку можно вернуть в 1 клик.",
+                                    "Reset all overlay positions? You can restore the previous layout in 1 click.",
+                                )
                             } else {
-                                (lang.t("По умолчанию", "Reset Positions"), SidebarBtnTone::Neutral)
+                                lang.t(
+                                    "Сбросить позиции всех оверлеев к стандартным?",
+                                    "Reset all overlay positions to default?",
+                                )
                             };
-                            if topbar_pill_button(ui, reset_lbl, reset_tone, 22.0, false).clicked() {
-                                let mut s = self.shared.write_or_recover();
-                                s.cfg.reset_overlay_positions();
-                                s.overlays_dirty = true;
-                                topbar_changed = true;
-                                self.topbar_tools.note_reset_feedback(
-                                    lang.t("Позиции оверлеев сброшены", "Overlay positions reset").to_owned(),
-                                );
-                            }
-                        });
+                            ui.label(text_medium(warn, 12.0, palette.status_warn));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if topbar_pill_button(ui, lang.t("Отмена", "Cancel"), SidebarBtnTone::Neutral, 22.0, false).clicked() {
+                                    banner_cancel_reset = true;
+                                }
+                                if danger_button(ui, lang.t("Подтвердить", "Confirm"), Vec2::new(0.0, 22.0)).clicked() {
+                                    banner_confirm_reset = true;
+                                }
+                            });
+                        } else {
+                            status_dot(ui, palette.status_ok);
+                            let studio_hint = if banner_wide {
+                                lang.t(
+                                    "Редактор HUD · ЛКМ — двигать с выравниванием · Alt — без привязки · ПКМ — вкл/выкл",
+                                    "HUD Editor · LMB drags with smart guides · Hold Alt to disable snap · RMB toggles ON/OFF",
+                                )
+                            } else {
+                                lang.t(
+                                    "Редактор HUD · ЛКМ — двигать · Alt — без привязки · ПКМ — вкл/выкл",
+                                    "HUD Editor · LMB drag · Alt free move · RMB toggle",
+                                )
+                            };
+                            ui.label(text_medium(studio_hint, 12.0, palette.success_text));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if topbar_pill_button(ui, lang.t("Готово", "Done"), SidebarBtnTone::ActiveOk, 22.0, false).clicked() {
+                                    let mut s = self.shared.write_or_recover();
+                                    s.layout_studio_mode = false;
+                                    s.overlays_dirty = true;
+                                }
+                                if banner_has_undo && !any_custom_pos {
+                                    if topbar_pill_button(
+                                        ui,
+                                        lang.t("↩ Вернуть раскладку", "↩ Restore Layout"),
+                                        SidebarBtnTone::ActiveAccent,
+                                        22.0,
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        banner_restore_undo = true;
+                                    }
+                                } else {
+                                    let reset_lbl = lang.t("По умолчанию", "Reset Positions");
+                                    ui.add_enabled_ui(any_custom_pos, |ui| {
+                                        if topbar_pill_button(ui, reset_lbl, SidebarBtnTone::Neutral, 22.0, false).clicked() {
+                                            banner_req_reset = true;
+                                        }
+                                    });
+                                    if banner_has_undo {
+                                        if topbar_pill_button(
+                                            ui,
+                                            lang.t("↩ Вернуть", "↩ Undo"),
+                                            SidebarBtnTone::ActiveAccent,
+                                            22.0,
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            banner_restore_undo = true;
+                                        }
+                                    }
+                                }
+                            });
+                        }
                     });
                 });
         } else if edit_mode_active {
+            let (fill, stroke) = if banner_confirming {
+                (Color32::from_rgb(46, 28, 18), Color32::from_rgb(168, 92, 46))
+            } else {
+                (Color32::from_rgb(38, 30, 16), Color32::from_rgb(112, 82, 28))
+            };
             egui::TopBottomPanel::top("edit_mode_banner")
                 .resizable(false)
                 .exact_height(34.0)
                 .show_separator_line(false)
                 .frame(
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(38, 30, 16))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(112, 82, 28)))
+                        .fill(fill)
+                        .stroke(Stroke::new(1.0_f32, stroke))
                         .inner_margin(egui::Margin::symmetric(14, 5)),
                 )
                 .show(ctx, |ui| {
                     ui.horizontal_centered(|ui| {
-                        status_dot(ui, palette.status_warn);
-                        ui.label(text_medium(
-                            lang.t(
-                                "Позиции · двигайте активные оверлеи с выравниванием · Alt — без привязки",
-                                "Move HUD · drag active overlays with smart guides · Hold Alt to disable snap",
-                            ),
-                            12.0,
-                            palette.status_warn,
-                        ));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            if topbar_pill_button(ui, lang.t("Готово", "Done"), SidebarBtnTone::ActiveWarn, 22.0, false).clicked() {
-                                let mut s = self.shared.write_or_recover();
-                                s.cfg.edit_mode = false;
-                                s.overlays_dirty = true;
-                                topbar_changed = true;
-                            }
-                            let (reset_lbl, reset_tone) = if self.topbar_tools.has_active_feedback() {
-                                (lang.t("✓ Сброшено", "✓ Reset"), SidebarBtnTone::ActiveOk)
+                        if banner_confirming {
+                            status_dot(ui, palette.status_warn);
+                            let warn = if banner_wide {
+                                lang.t(
+                                    "Сбросить позиции всех оверлеев? Предыдущую раскладку можно вернуть в 1 клик.",
+                                    "Reset all overlay positions? You can restore the previous layout in 1 click.",
+                                )
                             } else {
-                                (lang.t("По умолчанию", "Reset Positions"), SidebarBtnTone::Neutral)
+                                lang.t(
+                                    "Сбросить позиции всех оверлеев к стандартным?",
+                                    "Reset all overlay positions to default?",
+                                )
                             };
-                            if topbar_pill_button(ui, reset_lbl, reset_tone, 22.0, false).clicked() {
-                                let mut s = self.shared.write_or_recover();
-                                s.cfg.reset_overlay_positions();
-                                s.overlays_dirty = true;
-                                topbar_changed = true;
-                                self.topbar_tools.note_reset_feedback(
-                                    lang.t("Позиции оверлеев сброшены", "Overlay positions reset").to_owned(),
-                                );
-                            }
-                        });
+                            ui.label(text_medium(warn, 12.0, palette.status_warn));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if topbar_pill_button(ui, lang.t("Отмена", "Cancel"), SidebarBtnTone::Neutral, 22.0, false).clicked() {
+                                    banner_cancel_reset = true;
+                                }
+                                if danger_button(ui, lang.t("Подтвердить", "Confirm"), Vec2::new(0.0, 22.0)).clicked() {
+                                    banner_confirm_reset = true;
+                                }
+                            });
+                        } else {
+                            status_dot(ui, palette.status_warn);
+                            let move_hint = if banner_wide {
+                                lang.t(
+                                    "Позиции · двигайте активные оверлеи с выравниванием · Alt — без привязки",
+                                    "Move HUD · drag active overlays with smart guides · Hold Alt to disable snap",
+                                )
+                            } else {
+                                lang.t(
+                                    "Позиции · двигайте оверлеи · Alt — без привязки",
+                                    "Move HUD · drag overlays · Hold Alt for free move",
+                                )
+                            };
+                            ui.label(text_medium(move_hint, 12.0, palette.status_warn));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if topbar_pill_button(ui, lang.t("Готово", "Done"), SidebarBtnTone::ActiveWarn, 22.0, false).clicked() {
+                                    let mut s = self.shared.write_or_recover();
+                                    s.cfg.edit_mode = false;
+                                    s.overlays_dirty = true;
+                                    topbar_changed = true;
+                                }
+                                if banner_has_undo && !any_custom_pos {
+                                    if topbar_pill_button(
+                                        ui,
+                                        lang.t("↩ Вернуть раскладку", "↩ Restore Layout"),
+                                        SidebarBtnTone::ActiveAccent,
+                                        22.0,
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        banner_restore_undo = true;
+                                    }
+                                } else {
+                                    let reset_lbl = lang.t("По умолчанию", "Reset Positions");
+                                    ui.add_enabled_ui(any_custom_pos, |ui| {
+                                        if topbar_pill_button(ui, reset_lbl, SidebarBtnTone::Neutral, 22.0, false).clicked() {
+                                            banner_req_reset = true;
+                                        }
+                                    });
+                                    if banner_has_undo {
+                                        if topbar_pill_button(
+                                            ui,
+                                            lang.t("↩ Вернуть", "↩ Undo"),
+                                            SidebarBtnTone::ActiveAccent,
+                                            22.0,
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            banner_restore_undo = true;
+                                        }
+                                    }
+                                }
+                            });
+                        }
                     });
                 });
+        }
+        if banner_confirm_reset {
+            self.confirm_position_reset(ctx, lang);
+        } else if banner_cancel_reset {
+            self.cancel_position_reset();
+            ctx.request_repaint();
+        } else if banner_restore_undo {
+            self.restore_previous_overlay_positions(ctx, lang);
+        } else if banner_req_reset {
+            self.request_position_reset(PendingPositionReset::All, lang);
+            ctx.request_repaint();
         }
         if topbar_changed {
             self.mark_dirty();
@@ -1480,6 +1634,10 @@ impl eframe::App for DbdSuiteApp {
                                 s.config_save_error.clone(),
                             )
                         };
+                        let diag_snap = self.ensure_diagnostics_report(ctx, Duration::from_secs(10), false);
+                        let diag_issues = diag_snap.issue_count();
+                        let diag_is_err = diag_snap.overall == crate::diagnostics::DiagSeverity::Error;
+                        let mut open_diag_from_footer = false;
                         ui.add_space(6.0);
                         let mut glass_slot = None;
                         let card = egui::Frame::new()
@@ -1524,7 +1682,34 @@ impl eframe::App for DbdSuiteApp {
                                     let prefix = lang.t("Настройки не сохранены", "Settings not saved");
                                     ui.label(RichText::new(format!("{prefix}: {error}")).size(10.5).color(palette.status_warn));
                                 }
+                                if diag_issues > 0 {
+                                    ui.add_space(4.0);
+                                    let link_col = if diag_is_err {
+                                        palette.danger_text
+                                    } else {
+                                        palette.status_warn
+                                    };
+                                    let link_txt = if lang.is_en() {
+                                        format!("Diagnostics ({diag_issues}) →")
+                                    } else {
+                                        format!("Диагностика ({diag_issues}) →")
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(text_medium(link_txt, 11.0, link_col))
+                                                .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        open_diag_from_footer = true;
+                                    }
+                                }
                             });
+                        if open_diag_from_footer {
+                            self.topbar_tools.close_popovers();
+                            surrender_topbar_search_focus(ctx);
+                            self.open_diagnostics_page(ctx, palette.glass);
+                        }
                         if let Some(slot) = glass_slot {
                             if ui.is_rect_visible(card.response.rect) {
                                 ui.painter().set(slot, crate::ui_kit::glass_surface(ui, card.response.rect, f32::from(R_CONTAINER)));
@@ -1698,6 +1883,7 @@ impl DbdSuiteApp {
         if self.tab == tab {
             return;
         }
+        self.topbar_tools.pending_reset_confirm = None;
         if self.editing_hotkey.take().is_some() {
             self.hotkey_just_opened = false;
             self.shared.write_or_recover().hotkey_editing = false;

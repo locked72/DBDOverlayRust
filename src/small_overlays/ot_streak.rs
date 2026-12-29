@@ -190,9 +190,10 @@ pub fn render_overlay_tools_streak(
     portrait: Option<&StreakPortrait>,
     mut scale: f32,
     (gx, gy, sw, sh): (i32, i32, i32, i32),
-    (vx, vy, vw, vh): (i32, i32, i32, i32),
+    game: Option<crate::capture::WindowRect>,
     (fit_w, fit_h): (i32, i32),
-    custom_xy: bool,
+    allow_outside_game: bool,
+    record_placement: bool,
 ) -> (Pixmap, i32, i32) {
     let theme = cfg.ot_streak_theme.clamp(0, 6);
     let (base_w, base_h) = match theme {
@@ -509,19 +510,14 @@ pub fn render_overlay_tools_streak(
         stroke_round_rect(&mut pm, s(1.0), s(1.0), s(base_w - 2.0), s(base_h - 2.0), s(10.0), s(2.0), [245, 158, 11, 255]);
     }
 
-    let ox = if cfg.streak_anchor_right {
-        gx + (sw - w as i32 - cfg.streak_right_margin).max(0)
-    } else if custom_xy && cfg.streak.x != -1 {
-        cfg.streak.x.clamp(vx, (vx + vw - w as i32).max(vx))
-    } else {
-        gx + (sw - w as i32 - 16).max(0)
-    };
-    let oy = if !cfg.streak_anchor_right && custom_xy && cfg.streak.y != -1 {
-        cfg.streak.y.clamp(vy, (vy + vh - h as i32).max(vy))
-    } else if cfg.streak_anchor_right && custom_xy && cfg.streak.y != -1 {
-        cfg.streak.y.clamp(gy, (gy + sh - h as i32).max(gy))
-    } else {
-        gy + (sh - h as i32).clamp(0, 16)
-    };
+    let (ox, oy) = super::resolve_streak_position(
+        cfg,
+        (w as i32, h as i32),
+        (gx, gy, sw, sh),
+        game,
+        true,
+        allow_outside_game,
+        record_placement,
+    );
     (pm, ox, oy)
 }

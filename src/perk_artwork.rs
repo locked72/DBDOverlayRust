@@ -266,8 +266,9 @@ fn load_icons() -> Option<Vec<Icon>> {
     Some(icons)
 }
 
+static ICONS: OnceLock<Vec<Icon>> = OnceLock::new();
+
 fn icons() -> &'static [Icon] {
-    static ICONS: OnceLock<Vec<Icon>> = OnceLock::new();
     ICONS.get_or_init(|| load_icons().unwrap_or_default())
 }
 
@@ -517,17 +518,16 @@ impl Identification {
     }
 }
 
-fn render_icon_tile(icon: &'static Icon, bg: [u8; 3]) -> CapturedTile {
+fn render_artwork_tile(artwork_59: &image::RgbaImage, catalog_id: &'static str, bg: [u8; 3]) -> CapturedTile {
     let side = 64;
     let art_side = 59;
     let at = (side - art_side) / 2;
-    let artwork = &icon.artwork_59;
     let mut rgba = Vec::with_capacity((side * side * 4) as usize);
     for y in 0..side {
         for x in 0..side {
             let mut rgb = bg;
             if (at..at + art_side).contains(&x) && (at..at + art_side).contains(&y) {
-                let [r, g, b, alpha] = artwork.get_pixel(x - at, y - at).0;
+                let [r, g, b, alpha] = artwork_59.get_pixel(x - at, y - at).0;
                 for (i, channel) in [r, g, b].into_iter().enumerate() {
                     let foreground = (u16::from(channel) * 8 / 5).min(255);
                     rgb[i] = ((foreground * u16::from(alpha)
@@ -542,9 +542,94 @@ fn render_icon_tile(icon: &'static Icon, bg: [u8; 3]) -> CapturedTile {
         width: side,
         height: side,
         rgba,
-        catalog_id: Some(icon.id.as_str()),
+        catalog_id: Some(catalog_id),
         demo: false,
     }
+}
+
+fn render_icon_tile(icon: &'static Icon, bg: [u8; 3]) -> CapturedTile {
+    render_artwork_tile(&icon.artwork_59, icon.id.as_str(), bg)
+}
+
+/// Fast-path bundled artwork tiles for 3 sample teammate slots in Settings live preview.
+/// Reuses already-warmed `ICONS` when available or crops only these 12 icons from the atlas
+/// without building all 180 multi-scale matching templates.
+pub fn preview_sample_slot_tiles() -> &'static [[Option<CapturedTile>; 4]; 3] {
+    static SAMPLE: OnceLock<[[Option<CapturedTile>; 4]; 3]> = OnceLock::new();
+    SAMPLE.get_or_init(|| {
+        const PURPLE: [u8; 3] = [82, 52, 100];
+        const GREEN: [u8; 3] = [52, 94, 49];
+        const SPEC: [[(&str, [u8; 3]); 4]; 3] = [
+            [
+                ("perk_survivor_dead_hard", PURPLE),
+                ("perk_survivor_adrenaline", PURPLE),
+                ("perk_survivor_unbreakable", PURPLE),
+                ("perk_survivor_decisive_strike", PURPLE),
+            ],
+            [
+                ("perk_survivor_sprint_burst", PURPLE),
+                ("perk_survivor_off_the_record", PURPLE),
+                ("perk_survivor_resilience", GREEN),
+                ("perk_survivor_windows_of_opportunity", PURPLE),
+            ],
+            [
+                ("perk_survivor_lithe", PURPLE),
+                ("perk_survivor_deliverance", PURPLE),
+                ("perk_survivor_we_ll_make_it", GREEN),
+                ("perk_survivor_kindred", PURPLE),
+            ],
+        ];
+        if let Some(loaded) = ICONS.get() {
+            return std::array::from_fn(|si| {
+                std::array::from_fn(|pi| {
+                    let (id, bg) = SPEC[si][pi];
+                    loaded
+                        .iter()
+                        .find(|ic| ic.id == id)
+                        .map(|ic| render_icon_tile(ic, bg))
+                })
+            });
+        }
+        let manifest: Option<Manifest> = serde_json::from_str(
+            include_str!("../assets/data/teammate_perks.json").trim_start_matches('\u{feff}'),
+        )
+        .ok();
+        let atlas = image::load_from_memory(include_bytes!("../assets/ui/teammate-perks.png"))
+            .ok()
+            .map(image::DynamicImage::into_rgba8);
+        let (Some(manifest), Some(atlas)) = (manifest, atlas) else {
+            return Default::default();
+        };
+        if manifest.columns == 0 || manifest.tile_size == 0 {
+            return Default::default();
+        }
+        std::array::from_fn(|si| {
+            std::array::from_fn(|pi| {
+                let (id, bg) = SPEC[si][pi];
+                let idx = manifest.records.iter().position(|r| r.id == id)?;
+                let x = idx as u32 % manifest.columns * manifest.tile_size;
+                let y = idx as u32 / manifest.columns * manifest.tile_size;
+                if x + manifest.tile_size > atlas.width() || y + manifest.tile_size > atlas.height() {
+                    return None;
+                }
+                let crop = image::imageops::crop_imm(
+                    &atlas,
+                    x,
+                    y,
+                    manifest.tile_size,
+                    manifest.tile_size,
+                )
+                .to_image();
+                let art59 = image::imageops::resize(
+                    &crop,
+                    59,
+                    59,
+                    image::imageops::FilterType::Lanczos3,
+                );
+                Some(render_artwork_tile(&art59, id, bg))
+            })
+        })
+    })
 }
 
 pub fn build_tile_from_id(id: &str, bg: [u8; 3]) -> Option<CapturedTile> {

@@ -2346,7 +2346,7 @@ pub(super) unsafe fn destroy_guides_on_shutdown() {
 }
 
 fn is_draggable_overlay(id: OverlayId) -> bool {
-    !matches!(id, OverlayId::Crosshair | OverlayId::BloodwebPreview)
+    !matches!(id, OverlayId::Crosshair | OverlayId::BloodwebPreview | OverlayId::DiagTest)
 }
 
 unsafe fn collect_other_visible_overlays(

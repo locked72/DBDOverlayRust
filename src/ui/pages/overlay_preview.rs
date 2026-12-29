@@ -515,7 +515,7 @@ fn ds_status_code(st: SurvivorHudStatus) -> u8 {
     }
 }
 
-/// Live `tiny-skia` mini-preview for the Decisive Strike tab (shows calm `48s` + urgent `8s` or all active/hooked live slots `S1..S4`).
+/// Live `tiny-skia` mini-preview for the Decisive Strike tab (shows calm `48s` + urgent `8s` or all active live slots `S1..S4`).
 pub(super) fn draw_ds_live_preview(
     ui: &mut egui::Ui,
     s: &SharedRuntime,
@@ -524,7 +524,7 @@ pub(super) fn draw_ds_live_preview(
 ) {
     let dur = s.cfg.ds_duration_sec.max(1);
     let live_disp = s.ds.display_readonly(dur);
-    let slot_visible = |d: &DsSlotDisplay| d.active || (d.last_status == SurvivorHudStatus::Hooked && !d.ds_used);
+    let slot_visible = |d: &DsSlotDisplay| d.active;
     let use_live = live_disp.iter().any(slot_visible);
     let disp = if use_live {
         live_disp
@@ -741,6 +741,174 @@ pub(super) fn draw_custom_pixmap_preview<K: PartialEq + Clone + Send + Sync + 's
 ) {
     let tex = update_cached_tex(ui.ctx(), cache_id, key, build);
     render_preview_stage(ui, palette, lang, stage_h, hint, |p, rect| {
+        draw_tex_fitted(p, &tex, rect.shrink2(Vec2::new(14.0, 8.0)));
+    });
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TeammatePerksPreviewKey {
+    theme: UiTheme,
+    lang: UiLang,
+    layout_mode: i32,
+    size_mode: i32,
+    position_mode: i32,
+    live_sig: Option<u64>,
+}
+
+fn cached_sample_teammate_perks() -> &'static TeammatePerksState {
+    static SAMPLE: std::sync::OnceLock<TeammatePerksState> = std::sync::OnceLock::new();
+    SAMPLE.get_or_init(TeammatePerksState::sample_preview_state)
+}
+
+/// Renders a fixed-coordinate 1080p HUD slice (`656×292`) showing the 3 teammate portrait/name rows
+/// together with the real `render_teammate_perks_preview_vp` overlay so layout, icon size, and left/right
+/// placement can be previewed accurately even when Dead by Daylight is not running.
+pub(in crate::ui) fn build_teammate_perks_preview_pixmap(
+    cfg: &Config,
+    tp: &TeammatePerksState,
+    lang: UiLang,
+) -> Pixmap {
+    const SLICE_X: i32 = 0;
+    const SLICE_Y: i32 = 486;
+    const SLICE_W: u32 = 656;
+    const SLICE_H: u32 = 292;
+
+    let mut pm = Pixmap::new(SLICE_W, SLICE_H).expect("teammate perks preview canvas");
+    let fb = crate::overlay::fonts();
+    let cx = crate::cv_util::HUD_PORTRAIT_X - SLICE_X as f32;
+
+    for slot_idx in 0..3usize {
+        let cy = (crate::cv_util::HUD_PORTRAIT_Y[1] + slot_idx as f32 * 88.5) - SLICE_Y as f32;
+        // Soft scrim behind portrait + name so mock HUD stays crisp on both dark Midwich and white Ormond snow,
+        // while staying strictly right of left-placed 2x2 perks (`portrait_clear_right = 98`).
+        crate::overlay::fill_soft_scrim_pill(&mut pm, 99.0, cy - 32.0, 217.0, 64.0, 14.0, 128);
+
+        if let Some(ring) = tiny_skia::PathBuilder::from_circle(cx, cy, 28.0) {
+            let mut fill = tiny_skia::Paint::default();
+            fill.set_color(tiny_skia::Color::from_rgba8(24, 28, 36, 228));
+            fill.anti_alias = true;
+            pm.fill_path(&ring, &fill, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+
+            // Stylized survivor portrait silhouette (head + shoulders) kept strictly inside circle.
+            let mut sil = tiny_skia::Paint::default();
+            sil.set_color(tiny_skia::Color::from_rgba8(152, 162, 180, 198));
+            sil.anti_alias = true;
+            if let Some(head) = tiny_skia::PathBuilder::from_circle(cx, cy - 6.5, 7.8) {
+                pm.fill_path(&head, &sil, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+            }
+            crate::overlay::fill_round_rect(
+                &mut pm,
+                cx - 13.0,
+                cy + 4.0,
+                26.0,
+                13.0,
+                6.5,
+                [152, 162, 180, 188],
+            );
+
+            let mut stroke = tiny_skia::Paint::default();
+            stroke.set_color(tiny_skia::Color::from_rgba8(216, 222, 234, 160));
+            stroke.anti_alias = true;
+            pm.stroke_path(
+                &ring,
+                &stroke,
+                &tiny_skia::Stroke { width: 1.6, ..Default::default() },
+                tiny_skia::Transform::identity(),
+                None,
+            );
+        }
+
+        let name = format!("{} {}", lang.t("Тиммейт", "Teammate"), slot_idx + 1);
+        crate::overlay::draw_text_outlined(
+            &mut pm,
+            &fb.ui_bold,
+            &name,
+            170.0,
+            cy - 15.0,
+            142.0,
+            20.0,
+            [240, 243, 248, 245],
+            [8, 10, 14, 228],
+            crate::overlay::TextAlign::Left,
+        );
+        crate::overlay::fill_round_rect(
+            &mut pm,
+            170.0,
+            cy + 12.0,
+            88.0,
+            3.5,
+            1.75,
+            [196, 206, 224, 128],
+        );
+    }
+
+    let mut preview_cfg = cfg.clone();
+    preview_cfg.teammate_perks.x = -1;
+    preview_cfg.teammate_perks.y = -1;
+    preview_cfg.tp_enabled = true;
+    preview_cfg.teammate_perks.enabled = true;
+    preview_cfg.edit_mode = false;
+    let vp = crate::capture::GameViewport::unstretched(WindowRect {
+        hwnd: 0,
+        pid: 0,
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    });
+    let sample = cached_sample_teammate_perks();
+    let merged_preview = (tp.any_assigned() && !tp.all_assigned())
+        .then(|| tp.with_sample_fallback_slots(sample));
+    let state_ref = merged_preview
+        .as_ref()
+        .unwrap_or_else(|| if tp.all_assigned() { tp } else { sample });
+    if let Some((perks_pm, ox, oy)) =
+        crate::teammate_perks::render_teammate_perks_preview_vp(&preview_cfg, state_ref, Some(vp), 100)
+    {
+        pm.draw_pixmap(
+            ox - SLICE_X,
+            oy - SLICE_Y,
+            perks_pm.as_ref(),
+            &tiny_skia::PixmapPaint::default(),
+            tiny_skia::Transform::identity(),
+            None,
+        );
+    }
+    pm
+}
+
+/// Live `tiny-skia` 3-slot preview for the Teammate Perks settings tab (works in all themes without DBD running).
+pub(super) fn draw_teammate_perks_live_preview(
+    ui: &mut egui::Ui,
+    s: &SharedRuntime,
+    palette: UiPalette,
+    lang: UiLang,
+) {
+    let any_live = s.tp.any_assigned();
+    let all_live = s.tp.all_assigned();
+    let key = TeammatePerksPreviewKey {
+        theme: s.cfg.ui_theme,
+        lang,
+        layout_mode: s.cfg.tp_layout_mode,
+        size_mode: s.cfg.tp_size_mode,
+        position_mode: s.cfg.tp_position_mode,
+        live_sig: any_live.then(|| s.tp.render_signature()),
+    };
+    let tex = update_cached_tex(ui.ctx(), "qg_tp_preview_tex", key, || {
+        build_teammate_perks_preview_pixmap(&s.cfg, &s.tp, lang)
+    });
+    let hint = if all_live && !s.tp.is_demo() {
+        None
+    } else if s.tp.is_demo() {
+        Some(lang.t("демо · 3 слота", "demo · 3 slots"))
+    } else if any_live {
+        Some(lang.t("матч + образец · 3 слота", "live + sample · 3 slots"))
+    } else if s.cfg.tp_layout_mode == 0 && s.cfg.tp_position_mode == 0 {
+        Some(lang.t("образец · в ряд справа", "sample · row places right"))
+    } else {
+        Some(lang.t("образец · 3 слота", "sample · 3 slots"))
+    };
+    render_preview_stage(ui, palette, lang, 184.0, hint, |p, rect| {
         draw_tex_fitted(p, &tex, rect.shrink2(Vec2::new(14.0, 8.0)));
     });
 }

@@ -28,7 +28,8 @@ use crate::bloodweb::{
 };
 use crate::capture::{
     centered_16x9_rect, crosshair_target_bounds, find_dbd_window, game_bounds, is_dbd_foreground,
-    is_non_16x9_rect, virtual_screen_bounds, Frame, GameViewport, ScreenCapturer, WindowRect,
+    is_non_16x9_rect, is_window_borderless_or_popup_style, virtual_screen_bounds, Frame,
+    GameViewport, ScreenCapturer, WindowRect,
 };
 use crate::config::{
     AppUiScale, Config, GameViewportMode, ModeProfileId, ModeProfileSnapshot, ObsCaptureMode,
@@ -41,7 +42,9 @@ use crate::input::{
     is_alt_down, is_any_modifier_other_than_ctrl_down, is_ctrl_down, is_lmb_down, poll_tab_state,
     HotkeyPoller, KeyCombo,
 };
-use crate::map_overlay::{is_endgame_ocr, render_map_overlay, LoadedMapImage, MapCatalog, MapEntry};
+use crate::map_overlay::{is_endgame_ocr, render_map_overlay_ex, LoadedMapImage, MapCatalog, MapEntry};
+#[cfg(test)]
+use crate::map_overlay::render_map_overlay;
 use crate::memes::{ChaseDetector, ChaseEvent, ChaseTimerState};
 #[cfg(test)]
 use crate::memes::render_chase_timer_overlay;
@@ -55,7 +58,8 @@ use crate::match_state::{
 use crate::overlay::{OverlayHost, OverlayId, OverlayUpdate};
 use crate::small_overlays::{
     decode_crosshair_preset, encode_crosshair_preset, render_crosshair_in_bounds,
-    render_streak_overlay, StreakPortrait, OT_STREAK_THEMES, POPULAR_CHARACTERS,
+    render_streak_overlay, render_streak_overlay_ex, streak_characters_for_role, StreakPortrait,
+    OT_STREAK_THEMES,
 };
 use crate::teammate_perks::{
     TabReadAnalysis, TeammatePerksState,
@@ -83,7 +87,8 @@ use crate::vision::WinOcr;
 
 pub(in crate::ui) use engine::run_engine_loop;
 pub(in crate::ui) use feature_search::{
-    search_features_for_theme, surrender_topbar_search_focus, FeatureEntry, TopbarToolsState,
+    search_features_for_theme, surrender_topbar_search_focus, FeatureEntry, PendingPositionReset,
+    TopbarToolsState,
 };
 #[cfg(test)]
 pub(in crate::ui) use feature_search::search_features;
@@ -490,6 +495,7 @@ impl DbdSuiteApp {
     pub(in crate::ui) fn mark_dirty(&mut self) {
         self.dirty_cfg = true;
         self.save_err_retries = 0;
+        crate::overlay::placement::invalidate_recorded_placements();
         self.shared.write_or_recover().overlays_dirty = true;
     }
 

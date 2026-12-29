@@ -358,6 +358,19 @@ pub(in crate::ui) const FEATURE_CATALOG: &[FeatureEntry] = &[
         quick_access: false,
     },
     FeatureEntry {
+        id: "diagnostics",
+        title_ru: "Диагностика и автовосстановление оверлея",
+        title_en: "Overlay Diagnostics & Auto-Repair",
+        subtitle_ru: "Проверка FSO, DirectComposition, позиций (720p/1080p), тестовый баннер, режим совместимости и отчёт",
+        subtitle_en: "Checks Windows FSO, DirectComposition, off-screen positions, test banner, compatibility mode & support report",
+        category_ru: "Настройки",
+        category_en: "Settings",
+        keywords: "диагностика ремонт восстановление пропал оверлей не виден 720p 1280 fullscreen fso оптимизация отчёт скопировать режим совместимости слои перезапуск тест diagnostics repair missing overlay invisible report copy compat layered restart test",
+        icon: NavIcon::Shield,
+        target: FeatureTarget::Navigate { tab: Tab::Settings, section: Some("diagnostics") },
+        quick_access: true,
+    },
+    FeatureEntry {
         id: "obs_capture",
         title_ru: "Совместимость захвата OBS и конфиг DBD",
         title_en: "Capture Compatibility (OBS) & DBD Config",
@@ -688,6 +701,19 @@ pub(in crate::ui) fn search_features_for_theme(
         .collect()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::ui) enum PendingPositionReset {
+    All,
+    Single(OverlayPosSlot),
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::ui) struct PositionUndoEntry {
+    pub(in crate::ui) profile: Option<ModeProfileId>,
+    pub(in crate::ui) target: PendingPositionReset,
+    pub(in crate::ui) snapshot: crate::config::OverlayPositionsSnapshot,
+}
+
 #[derive(Default)]
 pub(in crate::ui) struct TopbarToolsState {
     pub(in crate::ui) search_query: String,
@@ -698,6 +724,8 @@ pub(in crate::ui) struct TopbarToolsState {
     pub(in crate::ui) search_just_opened: bool,
     pub(in crate::ui) reset_pos_open: bool,
     pub(in crate::ui) reset_pos_just_opened: bool,
+    pub(in crate::ui) pending_reset_confirm: Option<PendingPositionReset>,
+    pub(in crate::ui) undo_positions_stack: Vec<PositionUndoEntry>,
     pub(in crate::ui) reset_feedback: Option<(String, Instant)>,
 }
 
@@ -708,6 +736,7 @@ impl TopbarToolsState {
         self.search_select_all_requested = true;
         self.search_just_opened = true;
         self.reset_pos_open = false;
+        self.pending_reset_confirm = None;
     }
 
     pub(in crate::ui) fn close_search(&mut self, clear_query: bool) {
@@ -724,6 +753,7 @@ impl TopbarToolsState {
     pub(in crate::ui) fn open_reset_positions(&mut self) {
         self.reset_pos_open = true;
         self.reset_pos_just_opened = true;
+        self.pending_reset_confirm = None;
         self.search_open = false;
         self.search_focus_requested = false;
         self.search_select_all_requested = false;
@@ -734,14 +764,71 @@ impl TopbarToolsState {
         self.search_focus_requested = false;
         self.search_select_all_requested = false;
         self.search_just_opened = false;
-        self.reset_pos_open = false;
-        self.reset_pos_just_opened = false;
+        if self.reset_pos_open {
+            self.reset_pos_open = false;
+            self.reset_pos_just_opened = false;
+            self.pending_reset_confirm = None;
+        }
     }
 
     pub(in crate::ui) fn close_all(&mut self) {
         self.close_popovers();
         self.search_query.clear();
         self.search_selected = 0;
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn has_undo_positions(&self) -> bool {
+        !self.undo_positions_stack.is_empty()
+    }
+
+    pub(in crate::ui) fn top_undo_for(
+        &self,
+        profile: Option<ModeProfileId>,
+    ) -> Option<&PositionUndoEntry> {
+        self.undo_positions_stack
+            .iter()
+            .rev()
+            .find(|e| e.profile == profile)
+    }
+
+    pub(in crate::ui) fn has_undo_for(&self, profile: Option<ModeProfileId>) -> bool {
+        self.top_undo_for(profile).is_some()
+    }
+
+    pub(in crate::ui) fn undo_restores_slot(
+        &self,
+        profile: Option<ModeProfileId>,
+        cfg: &Config,
+        slot: OverlayPosSlot,
+    ) -> bool {
+        self.top_undo_for(profile).is_some_and(|e| {
+            e.target == PendingPositionReset::Single(slot) || e.snapshot.differs_on_slot(cfg, slot)
+        })
+    }
+
+    pub(in crate::ui) fn push_undo(&mut self, entry: PositionUndoEntry) {
+        const MAX_UNDO_ENTRIES: usize = 16;
+        self.undo_positions_stack.push(entry);
+        if self.undo_positions_stack.len() > MAX_UNDO_ENTRIES {
+            let drop_n = self.undo_positions_stack.len() - MAX_UNDO_ENTRIES;
+            self.undo_positions_stack.drain(0..drop_n);
+        }
+    }
+
+    pub(in crate::ui) fn pop_undo_for(
+        &mut self,
+        profile: Option<ModeProfileId>,
+    ) -> Option<PositionUndoEntry> {
+        let idx = self
+            .undo_positions_stack
+            .iter()
+            .rposition(|e| e.profile == profile)?;
+        Some(self.undo_positions_stack.remove(idx))
+    }
+
+    pub(in crate::ui) fn clear_undo_for(&mut self, profile: Option<ModeProfileId>) {
+        self.undo_positions_stack.retain(|e| e.profile != profile);
     }
 
     pub(in crate::ui) fn note_reset_feedback(&mut self, msg: String) {
@@ -852,6 +939,7 @@ impl DbdSuiteApp {
     }
 
     pub(in crate::ui) fn apply_profile_action(&mut self, ctx: &egui::Context, id: ModeProfileId) {
+        self.topbar_tools.pending_reset_confirm = None;
         let reload = self.shared.write_or_recover().apply_mode_profile(id);
         if reload {
             reload_portrait_async(&self.shared, self.root.clone());
@@ -1441,6 +1529,123 @@ impl DbdSuiteApp {
         }
     }
 
+    #[cfg(test)]
+    pub(in crate::ui) fn has_undo_positions_for_active_profile(&self) -> bool {
+        let active_profile = self.shared.read_or_recover().cfg.active_profile;
+        self.topbar_tools.has_undo_for(active_profile)
+    }
+
+    pub(in crate::ui) fn request_position_reset(
+        &mut self,
+        target: PendingPositionReset,
+        lang: UiLang,
+    ) {
+        let has_custom = {
+            let s = self.shared.read_or_recover();
+            match target {
+                PendingPositionReset::All => s.cfg.custom_overlay_position_count() > 0,
+                PendingPositionReset::Single(slot) => s.cfg.is_overlay_position_custom(slot),
+            }
+        };
+        if has_custom {
+            self.topbar_tools.pending_reset_confirm = Some(target);
+        } else {
+            self.topbar_tools.pending_reset_confirm = None;
+            self.topbar_tools.note_reset_feedback(
+                lang.t("Все позиции уже по умолчанию", "All positions already at default")
+                    .to_owned(),
+            );
+        }
+    }
+
+    pub(in crate::ui) fn cancel_position_reset(&mut self) {
+        self.topbar_tools.pending_reset_confirm = None;
+    }
+
+    pub(in crate::ui) fn confirm_position_reset(
+        &mut self,
+        ctx: &egui::Context,
+        lang: UiLang,
+    ) -> bool {
+        let Some(target) = self.topbar_tools.pending_reset_confirm.take() else {
+            return false;
+        };
+        let (profile, before, changed) = {
+            let mut s = self.shared.write_or_recover();
+            let profile = s.cfg.active_profile;
+            let before = s.cfg.snapshot_overlay_positions();
+            match target {
+                PendingPositionReset::All => {
+                    for &slot in OverlayPosSlot::slots_for_theme(s.cfg.ui_theme) {
+                        let _ = s.cfg.reset_overlay_position(slot);
+                    }
+                }
+                PendingPositionReset::Single(slot) => {
+                    let _ = s.cfg.reset_overlay_position(slot);
+                }
+            }
+            let changed = s.cfg.snapshot_overlay_positions() != before;
+            if changed {
+                s.overlays_dirty = true;
+            }
+            (profile, before, changed)
+        };
+        if changed {
+            crate::overlay::placement::invalidate_recorded_placements();
+            self.topbar_tools.push_undo(PositionUndoEntry {
+                profile,
+                target,
+                snapshot: before,
+            });
+            self.mark_dirty();
+            let msg = match target {
+                PendingPositionReset::All => {
+                    lang.t("Все позиции сброшены", "All positions reset").to_owned()
+                }
+                PendingPositionReset::Single(slot) => {
+                    if lang.is_en() {
+                        format!("Reset: {}", slot.label(lang))
+                    } else {
+                        format!("Сброшено: {}", slot.label(lang))
+                    }
+                }
+            };
+            self.topbar_tools.note_reset_feedback(msg);
+            ctx.request_repaint();
+        }
+        changed
+    }
+
+    pub(in crate::ui) fn restore_previous_overlay_positions(
+        &mut self,
+        ctx: &egui::Context,
+        lang: UiLang,
+    ) -> bool {
+        let active_profile = self.shared.read_or_recover().cfg.active_profile;
+        let Some(entry) = self.topbar_tools.pop_undo_for(active_profile) else {
+            return false;
+        };
+        self.topbar_tools.pending_reset_confirm = None;
+        let restored = {
+            let mut s = self.shared.write_or_recover();
+            let did = s.cfg.restore_overlay_positions(&entry.snapshot);
+            if did {
+                s.overlays_dirty = true;
+            }
+            did
+        };
+        if restored {
+            crate::overlay::placement::invalidate_recorded_placements();
+            self.mark_dirty();
+            self.topbar_tools.note_reset_feedback(
+                lang.t("Предыдущая раскладка возвращена", "Previous layout restored")
+                    .to_owned(),
+            );
+            ctx.request_repaint();
+        }
+        restored
+    }
+
     pub(in crate::ui) fn ui_reset_positions_popover(
         &mut self,
         ctx: &egui::Context,
@@ -1459,21 +1664,35 @@ impl DbdSuiteApp {
         );
         let pos_y =
             (anchor.bottom() + 6.0).min((screen.bottom() - 220.0).max(screen.top() + 8.0));
-        let max_rows_h = (screen.bottom() - pos_y - 122.0).max(120.0);
         let (card_fill, card_stroke) = popover_card_chrome(palette);
 
-        let slot_states: Vec<(OverlayPosSlot, bool)> = {
+        let (active_profile, slot_states): (Option<ModeProfileId>, Vec<(OverlayPosSlot, bool)>) = {
             let s = self.shared.read_or_recover();
-            OverlayPosSlot::slots_for_theme(s.cfg.ui_theme)
-                .iter()
-                .map(|&slot| (slot, s.cfg.is_overlay_position_custom(slot)))
-                .collect()
+            (
+                s.cfg.active_profile,
+                OverlayPosSlot::slots_for_theme(s.cfg.ui_theme)
+                    .iter()
+                    .map(|&slot| (slot, s.cfg.is_overlay_position_custom(slot)))
+                    .collect(),
+            )
         };
         let custom_count = slot_states.iter().filter(|(_, custom)| *custom).count();
+        let pending_confirm = self.topbar_tools.pending_reset_confirm;
+        let has_undo = self.topbar_tools.has_undo_for(active_profile);
+        let extra_footer_h = if pending_confirm.is_some() {
+            96.0
+        } else if has_undo {
+            38.0
+        } else {
+            0.0
+        };
+        let max_rows_h = (screen.bottom() - pos_y - 126.0 - extra_footer_h).max(96.0);
         let feedback = self.topbar_tools.active_reset_feedback().map(str::to_owned);
 
-        let mut reset_single: Option<OverlayPosSlot> = None;
-        let mut reset_all = false;
+        let mut request_target: Option<PendingPositionReset> = None;
+        let mut confirm_now = false;
+        let mut cancel_now = false;
+        let mut restore_now = false;
         let area_resp = egui::Area::new(egui::Id::new("topbar_reset_positions_popover"))
             .order(egui::Order::Foreground)
             .fixed_pos(egui::Pos2::new(pos_x, pos_y))
@@ -1544,6 +1763,8 @@ impl DbdSuiteApp {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 for (slot, is_custom) in slot_states {
+                                    let armed = pending_confirm
+                                        == Some(PendingPositionReset::Single(slot));
                                     ui.horizontal(|ui| {
                                         ui.set_min_height(24.0);
                                         status_dot(
@@ -1552,7 +1773,9 @@ impl DbdSuiteApp {
                                         );
                                         ui.label(
                                             RichText::new(slot.label(lang)).size(12.2).color(
-                                                if is_custom {
+                                                if armed {
+                                                    palette.status_warn
+                                                } else if is_custom {
                                                     palette.text
                                                 } else {
                                                     palette.secondary
@@ -1570,7 +1793,8 @@ impl DbdSuiteApp {
                                                     )
                                                     .clicked()
                                                     {
-                                                        reset_single = Some(slot);
+                                                        request_target =
+                                                            Some(PendingPositionReset::Single(slot));
                                                     }
                                                 } else {
                                                     ui.label(
@@ -1587,30 +1811,119 @@ impl DbdSuiteApp {
                                 }
                             });
                         row_divider(ui);
-                        ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
-                            if custom_count > 0 {
-                                if danger_button(
-                                    ui,
-                                    lang.t("Сбросить все позиции", "Reset All Positions"),
-                                    Vec2::new(inner_w, 28.0),
-                                )
-                                .clicked()
-                                {
-                                    reset_all = true;
-                                }
+                        if let Some(target) = pending_confirm {
+                            let (warn_fill, warn_stroke) = if palette.quiet {
+                                (palette.track, palette.status_warn)
                             } else {
-                                ui.add_enabled_ui(false, |ui| {
-                                    let _ = secondary_button(
+                                (
+                                    Color32::from_rgba_unmultiplied(245, 158, 11, 20),
+                                    Color32::from_rgba_unmultiplied(245, 158, 11, 110),
+                                )
+                            };
+                            let warn_txt = match target {
+                                PendingPositionReset::All => {
+                                    if lang.is_en() {
+                                        format!(
+                                            "Reset all moved overlays ({custom_count}) to default? You can restore the layout in 1 click."
+                                        )
+                                    } else {
+                                        format!(
+                                            "Сбросить все смещённые позиции ({custom_count}) к стандартным? Вернуть раскладку можно будет в 1 клик."
+                                        )
+                                    }
+                                }
+                                PendingPositionReset::Single(slot) => {
+                                    if lang.is_en() {
+                                        format!(
+                                            "Reset \"{}\" to default? You can restore the previous layout in 1 click.",
+                                            slot.label(lang)
+                                        )
+                                    } else {
+                                        format!(
+                                            "Сбросить позицию «{}» к стандартной? Предыдущую раскладку можно будет вернуть в 1 клик.",
+                                            slot.label(lang)
+                                        )
+                                    }
+                                }
+                            };
+                            egui::Frame::new()
+                                .fill(warn_fill)
+                                .stroke(Stroke::new(1.0_f32, warn_stroke))
+                                .corner_radius(CornerRadius::same(R_CONTROL))
+                                .inner_margin(egui::Margin::symmetric(9, 7))
+                                .show(ui, |ui| {
+                                    let w = (inner_w - 18.0).max(150.0);
+                                    ui.set_width(w);
+                                    ui.label(
+                                        RichText::new(warn_txt)
+                                            .size(11.3)
+                                            .color(palette.text),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let half_w = ((w - 6.0) * 0.5).max(60.0);
+                                        if danger_button(
+                                            ui,
+                                            lang.t("Подтвердить", "Confirm"),
+                                            Vec2::new(half_w, 26.0),
+                                        )
+                                        .clicked()
+                                        {
+                                            confirm_now = true;
+                                        }
+                                        if secondary_button(
+                                            ui,
+                                            lang.t("Отмена", "Cancel"),
+                                            Vec2::new(half_w, 26.0),
+                                        )
+                                        .clicked()
+                                        {
+                                            cancel_now = true;
+                                        }
+                                    });
+                                });
+                        } else {
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                                if has_undo {
+                                    if secondary_button(
                                         ui,
                                         lang.t(
-                                            "Все позиции по умолчанию",
-                                            "All Positions at Default",
+                                            "↩ Вернуть предыдущую раскладку",
+                                            "↩ Restore Previous Layout",
                                         ),
                                         Vec2::new(inner_w, 28.0),
-                                    );
-                                });
-                            }
-                        });
+                                    )
+                                    .clicked()
+                                    {
+                                        restore_now = true;
+                                    }
+                                    ui.add_space(6.0);
+                                }
+                                if custom_count > 0 {
+                                    if danger_button(
+                                        ui,
+                                        lang.t("Сбросить все позиции", "Reset All Positions"),
+                                        Vec2::new(inner_w, 28.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        request_target = Some(PendingPositionReset::All);
+                                    }
+                                } else {
+                                    ui.add_enabled_ui(false, |ui| {
+                                        let _ = secondary_button(
+                                            ui,
+                                            lang.t(
+                                                "Все позиции по умолчанию",
+                                                "All Positions at Default",
+                                            ),
+                                            Vec2::new(inner_w, 28.0),
+                                        );
+                                    });
+                                }
+                            });
+                        }
                     });
                 if let Some(slot) = glass_slot {
                     ui.painter().set(
@@ -1620,34 +1933,15 @@ impl DbdSuiteApp {
                 }
             });
 
-        if let Some(slot) = reset_single {
-            let changed = {
-                let mut s = self.shared.write_or_recover();
-                let did = s.cfg.reset_overlay_position(slot);
-                if did {
-                    s.overlays_dirty = true;
-                }
-                did
-            };
-            if changed {
-                self.mark_dirty();
-                self.topbar_tools.note_reset_feedback(if lang.is_en() {
-                    format!("Reset: {}", slot.label(lang))
-                } else {
-                    format!("Сброшено: {}", slot.label(lang))
-                });
-                ctx.request_repaint();
-            }
-        } else if reset_all {
-            {
-                let mut s = self.shared.write_or_recover();
-                s.cfg.reset_overlay_positions();
-                s.overlays_dirty = true;
-            }
-            self.mark_dirty();
-            self.topbar_tools.note_reset_feedback(
-                lang.t("Все позиции сброшены", "All positions reset").to_owned(),
-            );
+        if confirm_now {
+            self.confirm_position_reset(ctx, lang);
+        } else if cancel_now {
+            self.cancel_position_reset();
+            ctx.request_repaint();
+        } else if restore_now {
+            self.restore_previous_overlay_positions(ctx, lang);
+        } else if let Some(target) = request_target {
+            self.request_position_reset(target, lang);
             ctx.request_repaint();
         } else if !self.topbar_tools.reset_pos_just_opened {
             let popup_rect = area_resp.response.rect;
@@ -1659,6 +1953,7 @@ impl DbdSuiteApp {
             });
             if clicked_outside {
                 self.topbar_tools.reset_pos_open = false;
+                self.topbar_tools.pending_reset_confirm = None;
             }
         }
     }

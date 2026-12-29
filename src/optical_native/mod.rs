@@ -215,8 +215,13 @@ unsafe extern "system" fn optical_wnd_proc(
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_ERASEBKGND => LRESULT(1),
         // All optical plane coordinates are physical desktop pixels under Per-Monitor V2;
-        // never let Windows auto-resize/reposition the DComp HWND on heterogeneous-DPI monitors.
-        WM_DPICHANGED => LRESULT(0),
+        // never let Windows auto-resize/reposition the DComp HWND on heterogeneous-DPI monitors,
+        // while still waking the optical thread to reconcile display geometry immediately.
+        WM_DPICHANGED => {
+            OPTICAL_DISPLAY_CHANGED.store(true, Ordering::Release);
+            mark_scene_dirty();
+            LRESULT(0)
+        }
         WM_DISPLAYCHANGE | WM_DWMCOMPOSITIONCHANGED => {
             OPTICAL_DISPLAY_CHANGED.store(true, Ordering::Release);
             mark_scene_dirty();

@@ -47,6 +47,93 @@ impl Default for OverlayPos {
     }
 }
 
+/// Full snapshot of all overlay coordinates, anchors, and position presets for 1-click Undo after reset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayPositionsSnapshot {
+    pub map: (i32, i32),
+    pub map_corner_preset: i32,
+    pub timer: (i32, i32),
+    pub chase_timer: (i32, i32),
+    pub hex: (i32, i32),
+    pub ds: (i32, i32),
+    pub ds_position_mode: i32,
+    pub teammate_perks: (i32, i32),
+    pub tp_position_mode: i32,
+    pub streak: (i32, i32),
+    pub streak_anchor_right: bool,
+    pub streak_right_margin: i32,
+    pub swf_party: (i32, i32),
+    pub ot_event_timers: (i32, i32),
+    pub ot_spin_wheel: (i32, i32),
+    pub ot_win_loss: (i32, i32),
+    pub ot_scoreboard: (i32, i32),
+    pub ot_scrims: (i32, i32),
+    pub ot_tournament: (i32, i32),
+    pub ot_broadcast: (i32, i32),
+    pub ot_countdown: (i32, i32),
+    pub ot_ladder: (i32, i32),
+}
+
+impl OverlayPositionsSnapshot {
+    pub fn differs_on_slot(&self, cfg: &Config, slot: OverlayPosSlot) -> bool {
+        match slot {
+            OverlayPosSlot::Map => {
+                self.map != (cfg.map.x, cfg.map.y)
+                    || self.map_corner_preset != cfg.map_corner_preset
+            }
+            OverlayPosSlot::Timer => self.timer != (cfg.timer.x, cfg.timer.y),
+            OverlayPosSlot::ChaseTimer => self.chase_timer != (cfg.chase_timer.x, cfg.chase_timer.y),
+            OverlayPosSlot::HexTracker => self.hex != (cfg.hex_x, cfg.hex_y),
+            OverlayPosSlot::Ds => {
+                self.ds != (cfg.ds.x, cfg.ds.y) || self.ds_position_mode != cfg.ds_position_mode
+            }
+            OverlayPosSlot::TeammatePerks => {
+                self.teammate_perks != (cfg.teammate_perks.x, cfg.teammate_perks.y)
+                    || self.tp_position_mode != cfg.tp_position_mode
+            }
+            OverlayPosSlot::Streak => {
+                self.streak != (cfg.streak.x, cfg.streak.y)
+                    || self.streak_anchor_right != cfg.streak_anchor_right
+                    || self.streak_right_margin != cfg.streak_right_margin
+            }
+            OverlayPosSlot::SwfParty => self.swf_party != (cfg.swf_party.x, cfg.swf_party.y),
+            OverlayPosSlot::EventTimers => {
+                self.ot_event_timers
+                    != (
+                        cfg.ot_suite.event_timers.pos.x,
+                        cfg.ot_suite.event_timers.pos.y,
+                    )
+            }
+            OverlayPosSlot::SpinWheel => {
+                self.ot_spin_wheel != (cfg.ot_suite.spin_wheel.pos.x, cfg.ot_suite.spin_wheel.pos.y)
+            }
+            OverlayPosSlot::WinLoss => {
+                self.ot_win_loss != (cfg.ot_suite.win_loss.pos.x, cfg.ot_suite.win_loss.pos.y)
+            }
+            OverlayPosSlot::Scoreboard => {
+                self.ot_scoreboard
+                    != (cfg.ot_suite.scoreboard.pos.x, cfg.ot_suite.scoreboard.pos.y)
+            }
+            OverlayPosSlot::Scrims => {
+                self.ot_scrims != (cfg.ot_suite.scrims.pos.x, cfg.ot_suite.scrims.pos.y)
+            }
+            OverlayPosSlot::Tournament => {
+                self.ot_tournament
+                    != (cfg.ot_suite.tournament.pos.x, cfg.ot_suite.tournament.pos.y)
+            }
+            OverlayPosSlot::Broadcast => {
+                self.ot_broadcast != (cfg.ot_suite.broadcast.pos.x, cfg.ot_suite.broadcast.pos.y)
+            }
+            OverlayPosSlot::EventCountdown => {
+                self.ot_countdown != (cfg.ot_suite.countdown.pos.x, cfg.ot_suite.countdown.pos.y)
+            }
+            OverlayPosSlot::Ladder => {
+                self.ot_ladder != (cfg.ot_suite.ladder.pos.x, cfg.ot_suite.ladder.pos.y)
+            }
+        }
+    }
+}
+
 /// Movable overlay windows whose screen coordinates can be customized via drag or reset to defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayPosSlot {
@@ -306,6 +393,11 @@ pub struct Config {
     pub ot_suite: crate::overlay_tools::OverlayToolsSuiteConfig,
 
     pub hotkeys: HashMap<String, String>,
+    /// Runtime-only safeguard: set when `settings.json` (and `.bak`) failed to read due to a
+    /// transient I/O lock (NOT JSON corruption), inhibiting automatic saves so defaults NEVER
+    /// overwrite the user's real file once the lock clears.
+    #[serde(skip)]
+    pub save_inhibited_read_error: bool,
 }
 
 impl Default for Config {
@@ -473,6 +565,7 @@ impl Default for Config {
             ot_suite: crate::overlay_tools::OverlayToolsSuiteConfig::default(),
 
             hotkeys: default_hotkeys(),
+            save_inhibited_read_error: false,
         };
         c.fix();
         c
@@ -512,6 +605,43 @@ pub fn default_hotkeys() -> HashMap<String, String> {
         .iter()
         .map(|(k, _, v)| (k.to_string(), v.to_string()))
         .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigLoadHealth {
+    FreshDefaults,
+    Ok,
+    RecoveredPartial,
+    RecoveredFromBackup,
+    DefaultsFallback,
+    /// Reading `settings.json` failed due to a transient I/O / sharing error (and backup could not
+    /// be loaded). Automatic saves are inhibited so defaults cannot overwrite the real file.
+    ReadIoErrorFallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfigLoadSummary {
+    pub health: ConfigLoadHealth,
+    pub has_backup: bool,
+    pub corrupt_preserved: bool,
+}
+
+static LAST_CONFIG_LOAD: std::sync::Mutex<ConfigLoadSummary> =
+    std::sync::Mutex::new(ConfigLoadSummary {
+        health: ConfigLoadHealth::Ok,
+        has_backup: false,
+        corrupt_preserved: false,
+    });
+
+pub fn last_config_load_summary() -> ConfigLoadSummary {
+    LAST_CONFIG_LOAD
+        .lock()
+        .map(|g| *g)
+        .unwrap_or(ConfigLoadSummary {
+            health: ConfigLoadHealth::Ok,
+            has_backup: false,
+            corrupt_preserved: false,
+        })
 }
 
 impl Config {
@@ -576,6 +706,10 @@ impl Config {
     /// from top-level fields, ignores unknown `mode_profiles` enum keys (forward/rollback safety),
     /// and falls back to field-by-field merge over `Config::default()` if a single field has a bad type.
     fn parse_resilient(raw: &str) -> Result<Config, String> {
+        Self::parse_resilient_tracked(raw).map(|(cfg, _)| cfg)
+    }
+
+    fn parse_resilient_tracked(raw: &str) -> Result<(Config, bool), String> {
         let text = raw.trim_start_matches('\u{FEFF}');
         let mut val: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
         if let Some(obj) = val.as_object_mut() {
@@ -661,7 +795,7 @@ impl Config {
             }
 
             if let Ok(parsed) = serde_json::from_value::<Config>(serde_json::Value::Object(obj.clone())) {
-                return Ok(parsed);
+                return Ok((parsed, false));
             }
 
             // Field-by-field recovery: keep every valid key from the user's JSON and only drop broken keys!
@@ -710,20 +844,24 @@ impl Config {
                     }
                 }
             }
-            return serde_json::from_value::<Config>(merged).map_err(|e| e.to_string());
+            return serde_json::from_value::<Config>(merged)
+                .map(|cfg| (cfg, true))
+                .map_err(|e| e.to_string());
         }
-        serde_json::from_value::<Config>(val).map_err(|e| e.to_string())
+        serde_json::from_value::<Config>(val)
+            .map(|cfg| (cfg, false))
+            .map_err(|e| e.to_string())
     }
 
     fn read_with_retry(path: &Path) -> std::io::Result<String> {
         let mut last_err = None;
-        for attempt in 0..5 {
+        for attempt in 0..6 {
             match fs::read_to_string(path) {
                 Ok(s) => return Ok(s),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(e),
                 Err(e) => {
                     last_err = Some(e);
-                    std::thread::sleep(Duration::from_millis(35 * (attempt + 1)));
+                    std::thread::sleep(Duration::from_millis(40 * (attempt + 1)));
                 }
             }
         }
@@ -731,43 +869,89 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        Self::load_from(&Self::file_path())
+        let path = Self::file_path();
+        let local = dbd_ini::effective_dbd_local_appdata();
+        let (cfg, summary) = Self::load_from_with_dbd_local_tracked(&path, local.as_deref());
+        if let Ok(mut guard) = LAST_CONFIG_LOAD.lock() {
+            *guard = summary;
+        }
+        cfg
     }
 
+    /// Attempts to re-read `settings.json` from disk (used by Diagnostics "Reload Settings" when
+    /// a transient I/O lock blocked initial load). Updates `LAST_CONFIG_LOAD` on completion.
+    pub fn reload_from_disk() -> (Self, ConfigLoadSummary) {
+        let path = Self::file_path();
+        let local = dbd_ini::effective_dbd_local_appdata();
+        let (cfg, summary) = Self::load_from_with_dbd_local_tracked(&path, local.as_deref());
+        if let Ok(mut guard) = LAST_CONFIG_LOAD.lock() {
+            *guard = summary;
+        }
+        (cfg, summary)
+    }
+
+    #[cfg(test)]
     pub fn load_from(path: &Path) -> Self {
         let local = dbd_ini::effective_dbd_local_appdata();
         Self::load_from_with_dbd_local(path, local.as_deref())
     }
 
+    #[cfg(test)]
     pub(crate) fn load_from_with_dbd_local(path: &Path, dbd_local_appdata: Option<&Path>) -> Self {
+        Self::load_from_with_dbd_local_tracked(path, dbd_local_appdata).0
+    }
+
+    pub(crate) fn load_from_with_dbd_local_tracked(
+        path: &Path,
+        dbd_local_appdata: Option<&Path>,
+    ) -> (Self, ConfigLoadSummary) {
         let bak_path = Self::sidecar_path(path, ".bak");
-        let try_backup = |reason: &str| -> Config {
+        let has_backup = bak_path.is_file();
+        let try_backup = |reason: &str, io_failure: bool| -> (Config, ConfigLoadHealth) {
             crate::log_step(&format!("CONFIG LOAD RECOVERY ({reason}): trying backup {:?}", bak_path));
             if let Ok(bak_s) = Self::read_with_retry(&bak_path) {
-                if let Ok(parsed) = Self::parse_resilient(&bak_s) {
+                if let Ok((mut parsed, _)) = Self::parse_resilient_tracked(&bak_s) {
+                    if io_failure {
+                        parsed.save_inhibited_read_error = true;
+                        crate::log_step("CONFIG LOAD RECOVERY: loaded backup read-only while primary settings.json had I/O error");
+                        return (parsed, ConfigLoadHealth::ReadIoErrorFallback);
+                    }
                     crate::log_step("CONFIG LOAD RECOVERY: restored cleanly from settings.json.bak");
-                    return parsed;
+                    return (parsed, ConfigLoadHealth::RecoveredFromBackup);
                 }
             }
             crate::log_step("CONFIG LOAD RECOVERY: backup unavailable, falling back to defaults");
             let mut fallback = Config::default();
             fallback.tutorial_prompt_seen = true;
-            fallback
+            if io_failure {
+                fallback.save_inhibited_read_error = true;
+                (fallback, ConfigLoadHealth::ReadIoErrorFallback)
+            } else {
+                (fallback, ConfigLoadHealth::DefaultsFallback)
+            }
         };
 
-        let mut cfg = match Self::read_with_retry(path) {
-            Ok(s) => match Self::parse_resilient(&s) {
-                Ok(parsed) => parsed,
+        let mut corrupt_preserved = false;
+        let (mut cfg, health) = match Self::read_with_retry(path) {
+            Ok(s) => match Self::parse_resilient_tracked(&s) {
+                Ok((parsed, partial)) => (
+                    parsed,
+                    if partial {
+                        ConfigLoadHealth::RecoveredPartial
+                    } else {
+                        ConfigLoadHealth::Ok
+                    },
+                ),
                 Err(err) => {
                     // Preserve broken file separately — NEVER overwrite last-known-good settings.json.bak!
                     let corrupt = Self::sidecar_path(path, ".corrupt");
-                    let _ = fs::copy(path, &corrupt);
-                    try_backup(&format!("parse error: {err}"))
+                    corrupt_preserved = fs::copy(path, &corrupt).is_ok();
+                    try_backup(&format!("parse error: {err}"), false)
                 }
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if bak_path.exists() {
-                    try_backup("main settings.json missing")
+                    try_backup("main settings.json missing", false)
                 } else {
                     let mut fresh = Config::default();
                     if let Some(local) = dbd_local_appdata {
@@ -780,14 +964,21 @@ impl Config {
                             }
                         }
                     }
-                    fresh
+                    (fresh, ConfigLoadHealth::FreshDefaults)
                 }
             }
-            Err(e) => try_backup(&format!("io error: {e}")),
+            Err(e) => try_backup(&format!("io error: {e}"), true),
         };
         cfg.edit_mode = false;
         cfg.fix();
-        cfg
+        (
+            cfg,
+            ConfigLoadSummary {
+                health,
+                has_backup,
+                corrupt_preserved,
+            },
+        )
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -795,6 +986,12 @@ impl Config {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        if self.save_inhibited_read_error {
+            return Err(
+                "Сохранение приостановлено: исходный settings.json временно недоступен для чтения (защита от перезаписи настроек)"
+                    .to_owned(),
+            );
+        }
         let mut to_save = self.clone();
         to_save.sync_active_profile_snapshot();
         let bytes = serde_json::to_vec_pretty(&to_save).map_err(|e| e.to_string())?;
@@ -1186,10 +1383,116 @@ impl Config {
         was_custom
     }
 
+    #[cfg(test)]
     pub fn reset_overlay_positions(&mut self) {
         for slot in OverlayPosSlot::ALL_WITH_OT {
             self.reset_overlay_position(slot);
         }
+    }
+
+    #[cfg(test)]
+    pub fn any_overlay_position_custom(&self) -> bool {
+        OverlayPosSlot::ALL_WITH_OT
+            .iter()
+            .any(|&slot| self.is_overlay_position_custom(slot))
+    }
+
+    pub fn snapshot_overlay_positions(&self) -> OverlayPositionsSnapshot {
+        OverlayPositionsSnapshot {
+            map: (self.map.x, self.map.y),
+            map_corner_preset: self.map_corner_preset,
+            timer: (self.timer.x, self.timer.y),
+            chase_timer: (self.chase_timer.x, self.chase_timer.y),
+            hex: (self.hex_x, self.hex_y),
+            ds: (self.ds.x, self.ds.y),
+            ds_position_mode: self.ds_position_mode,
+            teammate_perks: (self.teammate_perks.x, self.teammate_perks.y),
+            tp_position_mode: self.tp_position_mode,
+            streak: (self.streak.x, self.streak.y),
+            streak_anchor_right: self.streak_anchor_right,
+            streak_right_margin: self.streak_right_margin,
+            swf_party: (self.swf_party.x, self.swf_party.y),
+            ot_event_timers: (
+                self.ot_suite.event_timers.pos.x,
+                self.ot_suite.event_timers.pos.y,
+            ),
+            ot_spin_wheel: (
+                self.ot_suite.spin_wheel.pos.x,
+                self.ot_suite.spin_wheel.pos.y,
+            ),
+            ot_win_loss: (
+                self.ot_suite.win_loss.pos.x,
+                self.ot_suite.win_loss.pos.y,
+            ),
+            ot_scoreboard: (
+                self.ot_suite.scoreboard.pos.x,
+                self.ot_suite.scoreboard.pos.y,
+            ),
+            ot_scrims: (self.ot_suite.scrims.pos.x, self.ot_suite.scrims.pos.y),
+            ot_tournament: (
+                self.ot_suite.tournament.pos.x,
+                self.ot_suite.tournament.pos.y,
+            ),
+            ot_broadcast: (
+                self.ot_suite.broadcast.pos.x,
+                self.ot_suite.broadcast.pos.y,
+            ),
+            ot_countdown: (
+                self.ot_suite.countdown.pos.x,
+                self.ot_suite.countdown.pos.y,
+            ),
+            ot_ladder: (self.ot_suite.ladder.pos.x, self.ot_suite.ladder.pos.y),
+        }
+    }
+
+    /// Restores every overlay position, anchor, and preset from `snap` and keeps the active profile synced.
+    /// Returns `true` when any field changed.
+    pub fn restore_overlay_positions(&mut self, snap: &OverlayPositionsSnapshot) -> bool {
+        if self.snapshot_overlay_positions() == *snap {
+            return false;
+        }
+        (self.map.x, self.map.y) = snap.map;
+        self.map_corner_preset = snap.map_corner_preset;
+        (self.timer.x, self.timer.y) = snap.timer;
+        (self.chase_timer.x, self.chase_timer.y) = snap.chase_timer;
+        (self.hex_x, self.hex_y) = snap.hex;
+        (self.ds.x, self.ds.y) = snap.ds;
+        self.ds_position_mode = snap.ds_position_mode;
+        (self.teammate_perks.x, self.teammate_perks.y) = snap.teammate_perks;
+        self.tp_position_mode = snap.tp_position_mode;
+        (self.streak.x, self.streak.y) = snap.streak;
+        self.streak_anchor_right = snap.streak_anchor_right;
+        self.streak_right_margin = snap.streak_right_margin;
+        (self.swf_party.x, self.swf_party.y) = snap.swf_party;
+        (
+            self.ot_suite.event_timers.pos.x,
+            self.ot_suite.event_timers.pos.y,
+        ) = snap.ot_event_timers;
+        (
+            self.ot_suite.spin_wheel.pos.x,
+            self.ot_suite.spin_wheel.pos.y,
+        ) = snap.ot_spin_wheel;
+        (self.ot_suite.win_loss.pos.x, self.ot_suite.win_loss.pos.y) = snap.ot_win_loss;
+        (
+            self.ot_suite.scoreboard.pos.x,
+            self.ot_suite.scoreboard.pos.y,
+        ) = snap.ot_scoreboard;
+        (self.ot_suite.scrims.pos.x, self.ot_suite.scrims.pos.y) = snap.ot_scrims;
+        (
+            self.ot_suite.tournament.pos.x,
+            self.ot_suite.tournament.pos.y,
+        ) = snap.ot_tournament;
+        (
+            self.ot_suite.broadcast.pos.x,
+            self.ot_suite.broadcast.pos.y,
+        ) = snap.ot_broadcast;
+        (
+            self.ot_suite.countdown.pos.x,
+            self.ot_suite.countdown.pos.y,
+        ) = snap.ot_countdown;
+        (self.ot_suite.ladder.pos.x, self.ot_suite.ladder.pos.y) = snap.ot_ladder;
+        self.sync_active_profile_snapshot();
+        true
     }
 
     pub fn hotkey(&self, action: &str) -> Option<&str> {

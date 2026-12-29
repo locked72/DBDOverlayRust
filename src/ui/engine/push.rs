@@ -96,6 +96,7 @@ impl EngineState {
             tick_map,
             tick_swf_party,
             tick_ot_suite,
+            tick_diag_test,
         ) = {
             let s = self.shared.read_or_recover();
             let now_tick = Instant::now();
@@ -115,8 +116,8 @@ impl EngineState {
                 } else {
                     cur_pablo != self.last_pablo_sec
                 };
-            // Track confirmed-Lobby AND 1.5s `!hud_visible` hide grace transitions so Hooked DS
-            // badges and Teammate Perks refresh immediately on `Lobby -> InMatch` AND hide right at 1.5s!
+            // Track confirmed-Lobby AND 1.5s `!hud_visible` hide grace transitions so active DS
+            // timers and Teammate Perks refresh immediately on `Lobby -> InMatch` AND hide right at 1.5s!
             let in_lobby_now = s.match_state.is_confirmed_lobby();
             let ds_grace_expired = s.ds.has_visible_state()
                 && (in_lobby_now
@@ -145,6 +146,12 @@ impl EngineState {
                 && s.cfg.ot_suite.countdown.remaining_sec(crate::overlay_tools::now_unix_sec()) > 0;
             let ot_countdown_edge = ot_countdown_live != self.prev_ot_countdown_live;
             self.prev_ot_countdown_live = ot_countdown_live;
+            let cur_diag_test_sec = s
+                .diag_test_overlay_until
+                .filter(|&u| u > now_tick)
+                .map(|u| u.saturating_duration_since(now_tick).as_secs().saturating_add(1));
+            let diag_test_changed = cur_diag_test_sec != self.prev_diag_test_sec;
+            self.prev_diag_test_sec = cur_diag_test_sec;
             let need_ot_tick = ot_et_expired_edge
                 || ot_countdown_edge
                 || (ot_wheel_spinning && self.last_ot_suite_push.elapsed() >= Duration::from_millis(33))
@@ -173,6 +180,7 @@ impl EngineState {
                     )
                     && self.last_swf_party_push.elapsed() >= Duration::from_secs(1),
                 need_ot_tick,
+                diag_test_changed,
             )
         };
 
@@ -248,6 +256,17 @@ impl EngineState {
                     tick.dbd_win,
                 );
             }
+            if tick_diag_test {
+                let upd = {
+                    let s = self.shared.read_or_recover();
+                    crate::ui::overlays::build_diag_test_overlay(
+                        &s,
+                        s.hud_window(tick.dbd_win),
+                        Instant::now(),
+                    )
+                };
+                self.host.push(upd);
+            }
             if hud_overlays_dirty || tp_dirty || tick_ds || perks_visibility_changed {
                 self.last_ds_push = Instant::now();
                 // Clear `tp_dirty` BEFORE taking the read snapshot so concurrent `TabWorker` updates
@@ -322,6 +341,7 @@ impl EngineState {
                     && (s.spin_wheel.is_spinning(Instant::now())
                         || s.event_timers.any_active(Instant::now())))
                 || s.any_edit_mode()
+                || s.diag_test_overlay_until.is_some_and(|u| u > Instant::now())
                 || s.overlays_dirty
                 || s.tp_dirty;
             (

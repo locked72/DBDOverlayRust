@@ -119,6 +119,16 @@ pub const POPULAR_CHARACTERS: &[&str] = &[
     "Surv: Aurora Stardotter (Аврора)",
 ];
 
+/// Returns only the characters matching the active Winstreak role (`Killer` or `Survivor`).
+pub fn streak_characters_for_role(
+    role: crate::config::StreakRole,
+) -> impl Iterator<Item = &'static str> {
+    POPULAR_CHARACTERS
+        .iter()
+        .copied()
+        .filter(move |&ch| crate::config::StreakRole::for_character(ch) == role)
+}
+
 pub fn resolve_portrait_path(root: &Path, cfg: &Config) -> Option<PathBuf> {
     if !cfg.streak_portrait_path.is_empty() {
         let p = PathBuf::from(&cfg.streak_portrait_path);
@@ -406,20 +416,79 @@ mod ot_streak;
 mod solo_q;
 pub use ot_streak::OT_STREAK_THEMES;
 
+pub(super) fn resolve_streak_position(
+    cfg: &Config,
+    size: (i32, i32),
+    game_rect: (i32, i32, i32, i32),
+    game_win: Option<crate::capture::WindowRect>,
+    clamp_default_y: bool,
+    allow_outside_game: bool,
+    record_placement: bool,
+) -> (i32, i32) {
+    let (gx, gy, sw, sh) = game_rect;
+    let (w, h) = size;
+    let default_x = gx + (sw - w - 16).max(0);
+    let default_y = gy + if clamp_default_y { (sh - h).clamp(0, 16) } else { 16 };
+    if cfg.streak_anchor_right {
+        if record_placement {
+            crate::overlay::clear_overlay_placement(crate::overlay::OverlayId::Streak);
+        }
+        let ox = gx + (sw - w - cfg.streak_right_margin).max(0);
+        let oy = if cfg.streak.y != -1 {
+            cfg.streak.y.clamp(gy, (gy + sh - h).max(gy))
+        } else {
+            default_y
+        };
+        (ox, oy)
+    } else if cfg.streak.x != -1 || cfg.streak.y != -1 {
+        let saved_x = if cfg.streak.x != -1 { cfg.streak.x } else { default_x };
+        let saved_y = if cfg.streak.y != -1 { cfg.streak.y } else { default_y };
+        let res = crate::overlay::resolve_custom_overlay_position_live(
+            record_placement.then_some(crate::overlay::OverlayId::Streak),
+            (saved_x, saved_y),
+            (w, h),
+            crate::overlay::overlay_size_signature(cfg, crate::overlay::OverlayId::Streak),
+            game_rect,
+            game_win,
+            allow_outside_game,
+        );
+        (res.x, res.y)
+    } else {
+        if record_placement {
+            crate::overlay::clear_overlay_placement(crate::overlay::OverlayId::Streak);
+        }
+        (default_x, default_y)
+    }
+}
+
 /// Renders the selected Winstreak widget and positions it on the game display.
 pub fn render_streak_overlay(
     cfg: &Config,
     portrait: Option<&StreakPortrait>,
     game: Option<crate::capture::WindowRect>,
 ) -> (Pixmap, i32, i32) {
-    render_streak_layer(cfg, portrait, game, true)
+    render_streak_layer_ex(cfg, portrait, game, true, cfg.edit_mode, false)
 }
 
-pub fn render_streak_layer(
+/// Live overlay variant taking explicit `allow_outside_game` (`edit_mode || layout_studio_mode`)
+/// and `record_placement` so UI previews never pollute Diagnostics placement records.
+pub fn render_streak_overlay_ex(
+    cfg: &Config,
+    portrait: Option<&StreakPortrait>,
+    game: Option<crate::capture::WindowRect>,
+    allow_outside_game: bool,
+    record_placement: bool,
+) -> (Pixmap, i32, i32) {
+    render_streak_layer_ex(cfg, portrait, game, true, allow_outside_game, record_placement)
+}
+
+fn render_streak_layer_ex(
     cfg: &Config,
     portrait: Option<&StreakPortrait>,
     game: Option<crate::capture::WindowRect>,
     draw_plate: bool,
+    allow_outside_game: bool,
+    record_placement: bool,
 ) -> (Pixmap, i32, i32) {
     let mut scale = (cfg.streak.scale as f32 / 100.0).clamp(0.5, 2.0);
     let fb = fonts();
@@ -438,8 +507,7 @@ pub fn render_streak_layer(
     let classic_glass = glass && cfg.streak_theme == 2;
     let portrait = portrait.filter(|portrait| portrait.silhouette.is_some());
     let (gx, gy, sw, sh) = crate::capture::game_bounds(game);
-    let (vx, vy, vw, vh) = crate::capture::virtual_screen_bounds();
-    let custom_xy = !(cfg.streak.x == -1 && cfg.streak.y == -1);
+    let (_vx, _vy, vw, vh) = crate::capture::virtual_screen_bounds();
     let fit_w = if !cfg.streak_anchor_right && cfg.streak.x != -1 { vw } else { sw }.max(1);
     let fit_h = if cfg.streak.y != -1 { vh } else { sh }.max(1);
 
@@ -449,9 +517,10 @@ pub fn render_streak_layer(
             portrait,
             scale,
             (gx, gy, sw, sh),
-            (vx, vy, vw, vh),
+            game,
             (fit_w, fit_h),
-            custom_xy,
+            allow_outside_game,
+            record_placement,
         );
     }
     if quiet {
@@ -462,9 +531,10 @@ pub fn render_streak_layer(
             wr_pct,
             scale,
             (gx, gy, sw, sh),
-            (vx, vy, vw, vh),
+            game,
             (fit_w, fit_h),
-            custom_xy,
+            allow_outside_game,
+            record_placement,
         );
     }
     let column = if classic_glass { classic_glass_column(digit_font) } else { 0.0 };
@@ -607,20 +677,15 @@ pub fn render_streak_layer(
         stroke_round_rect(&mut pm, s(1.0), s(1.0), s(base_w - 2.0), s(base_h - 2.0), s(if glass { 15.0 } else { 10.0 }), s(2.0), [245, 158, 11, 255]);
     }
 
-    let ox = if cfg.streak_anchor_right {
-        gx + (sw - w as i32 - cfg.streak_right_margin).max(0)
-    } else if custom_xy && cfg.streak.x != -1 {
-        cfg.streak.x.clamp(vx, (vx + vw - w as i32).max(vx))
-    } else {
-        gx + (sw - w as i32 - 16).max(0)
-    };
-    let oy = if !cfg.streak_anchor_right && custom_xy && cfg.streak.y != -1 {
-        cfg.streak.y.clamp(vy, (vy + vh - h as i32).max(vy))
-    } else if cfg.streak_anchor_right && custom_xy && cfg.streak.y != -1 {
-        cfg.streak.y.clamp(gy, (gy + sh - h as i32).max(gy))
-    } else {
-        gy + if classic_glass || solo { (sh - h as i32).clamp(0, 16) } else { 16 }
-    };
+    let (ox, oy) = resolve_streak_position(
+        cfg,
+        (w as i32, h as i32),
+        (gx, gy, sw, sh),
+        game,
+        classic_glass || solo,
+        allow_outside_game,
+        record_placement,
+    );
     (pm, ox, oy)
 }
 
@@ -632,9 +697,10 @@ fn render_quiet_streak_overlay(
     wr_pct: u8,
     mut scale: f32,
     (gx, gy, sw, sh): (i32, i32, i32, i32),
-    (vx, vy, vw, vh): (i32, i32, i32, i32),
+    game: Option<crate::capture::WindowRect>,
     (fit_w, fit_h): (i32, i32),
-    custom_xy: bool,
+    allow_outside_game: bool,
+    record_placement: bool,
 ) -> (Pixmap, i32, i32) {
     let fb = fonts();
     let out_col = [8, 8, 10, 238];
@@ -668,20 +734,15 @@ fn render_quiet_streak_overlay(
         if cfg.edit_mode {
             stroke_round_rect(&mut pm, s(1.0), s(1.0), s(base_w - 2.0), s(base_h - 2.0), s(10.0), s(1.8), [224, 172, 82, 235]);
         }
-        let ox = if cfg.streak_anchor_right {
-            gx + (sw - w as i32 - cfg.streak_right_margin).max(0)
-        } else if custom_xy && cfg.streak.x != -1 {
-            cfg.streak.x.clamp(vx, (vx + vw - w as i32).max(vx))
-        } else {
-            gx + (sw - w as i32 - 16).max(0)
-        };
-        let oy = if !cfg.streak_anchor_right && custom_xy && cfg.streak.y != -1 {
-            cfg.streak.y.clamp(vy, (vy + vh - h as i32).max(vy))
-        } else if cfg.streak_anchor_right && custom_xy && cfg.streak.y != -1 {
-            cfg.streak.y.clamp(gy, (gy + sh - h as i32).max(gy))
-        } else {
-            gy + (sh - h as i32).clamp(0, 16)
-        };
+        let (ox, oy) = resolve_streak_position(
+            cfg,
+            (w as i32, h as i32),
+            (gx, gy, sw, sh),
+            game,
+            true,
+            allow_outside_game,
+            record_placement,
+        );
         return (pm, ox, oy);
     }
 
@@ -747,20 +808,15 @@ fn render_quiet_streak_overlay(
         stroke_round_rect(&mut pm, s(1.0), s(1.0), s(base_w - 2.0), s(base_h - 2.0), s(10.0), s(1.8), [224, 172, 82, 235]);
     }
 
-    let ox = if cfg.streak_anchor_right {
-        gx + (sw - w as i32 - cfg.streak_right_margin).max(0)
-    } else if custom_xy && cfg.streak.x != -1 {
-        cfg.streak.x.clamp(vx, (vx + vw - w as i32).max(vx))
-    } else {
-        gx + (sw - w as i32 - 16).max(0)
-    };
-    let oy = if !cfg.streak_anchor_right && custom_xy && cfg.streak.y != -1 {
-        cfg.streak.y.clamp(vy, (vy + vh - h as i32).max(vy))
-    } else if cfg.streak_anchor_right && custom_xy && cfg.streak.y != -1 {
-        cfg.streak.y.clamp(gy, (gy + sh - h as i32).max(gy))
-    } else {
-        gy + (sh - h as i32).clamp(0, 16)
-    };
+    let (ox, oy) = resolve_streak_position(
+        cfg,
+        (w as i32, h as i32),
+        (gx, gy, sw, sh),
+        game,
+        true,
+        allow_outside_game,
+        record_placement,
+    );
     (pm, ox, oy)
 }
 

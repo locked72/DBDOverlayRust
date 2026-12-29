@@ -258,6 +258,42 @@ impl TeammatePerksState {
         self.slots[1..4].iter().any(|s| s.is_some())
     }
 
+    pub fn all_assigned(&self) -> bool {
+        self.slots[1..4].iter().all(|s| s.is_some())
+    }
+
+    /// Builds a preview-only state keeping any live recognized slots and filling unassigned
+    /// rows from `sample` so Settings always previews all 3 teammate slots cleanly.
+    pub fn with_sample_fallback_slots(&self, sample: &Self) -> Self {
+        let mut st = Self::new();
+        for idx in 1..4 {
+            st.slots[idx] = self.slots[idx].clone().or_else(|| sample.slots[idx].clone());
+        }
+        st.is_demo = self.is_demo;
+        st
+    }
+
+    /// Builds a read-only 3-teammate sample state using bundled survivor perk artwork
+    /// so the Settings live preview works even without Dead by Daylight running.
+    pub fn sample_preview_state() -> Self {
+        let mut st = Self::new();
+        let sample_slots = crate::perk_artwork::preview_sample_slot_tiles();
+        let all_ok = sample_slots
+            .iter()
+            .all(|tiles| tiles.iter().all(Option::is_some));
+        if all_ok {
+            for (idx, tiles) in sample_slots.iter().enumerate() {
+                st.slots[idx + 1] = Some(TeammateSlotPerks {
+                    tiles: tiles.clone(),
+                });
+            }
+            st.is_demo = true;
+        } else {
+            st.toggle_demo();
+        }
+        st
+    }
+
     pub fn toggle_demo(&mut self) {
         if self.any_assigned() {
             self.clear();
@@ -1661,5 +1697,32 @@ impl TeammatePerksState {
             self.status = "Таблица считана — ожидаю портреты тиммейтов на HUD".into();
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod preview_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn partial_live_teammate_perks_fill_missing_preview_slots_from_sample() {
+        let sample = TeammatePerksState::sample_preview_state();
+        assert!(sample.all_assigned());
+
+        let mut partial = TeammatePerksState::new();
+        partial.slots[1] = sample.slots[3].clone();
+        assert!(partial.any_assigned());
+        assert!(!partial.all_assigned());
+
+        let merged = partial.with_sample_fallback_slots(&sample);
+        assert!(merged.all_assigned());
+        assert!(merged.slots[1].is_some());
+        assert!(merged.slots[2].is_some());
+        assert!(merged.slots[3].is_some());
+        // Live slot 1 must keep its own tiles rather than being replaced by sample slot 1.
+        assert!(tiles_equal(
+            &merged.slots[1].as_ref().unwrap().tiles,
+            &sample.slots[3].as_ref().unwrap().tiles,
+        ));
     }
 }

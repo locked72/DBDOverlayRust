@@ -721,3 +721,126 @@ fn dbd_ini_first_run_auto_calibration_applies_only_when_no_saved_config_exists()
     assert_eq!(loaded.hud_scale_pct, 77);
     assert_eq!(loaded.ui_scale_pct, 100);
 }
+
+#[test]
+fn streak_characters_for_role_strictly_separates_killers_and_survivors() {
+    let killers: Vec<&str> = crate::small_overlays::streak_characters_for_role(StreakRole::Killer).collect();
+    let survivors: Vec<&str> = crate::small_overlays::streak_characters_for_role(StreakRole::Survivor).collect();
+
+    assert_eq!(killers.len() + survivors.len(), crate::small_overlays::POPULAR_CHARACTERS.len());
+    assert!(killers.contains(&"All Killers (Общий)"));
+    assert!(killers.contains(&"The Blight (Мор)"));
+    assert!(killers.iter().all(|c| StreakRole::for_character(c) == StreakRole::Killer));
+    assert!(!killers.iter().any(|c| c.starts_with("Surv:") || c.starts_with("Survivor")));
+
+    assert!(survivors.contains(&"Survivor (Escape Streak)"));
+    assert!(survivors.contains(&"Surv: Dwight Fairfield (Дуайт)"));
+    assert!(survivors.iter().all(|c| StreakRole::for_character(c) == StreakRole::Survivor));
+    assert!(!survivors.iter().any(|c| c.starts_with("The ") || *c == "All Killers (Общий)"));
+}
+
+#[test]
+fn overlay_positions_snapshot_captures_and_restores_all_slots_and_anchors() {
+    let mut cfg = Config::default();
+    cfg.ui_theme = UiTheme::OverlayTools;
+    assert!(!cfg.any_overlay_position_custom());
+
+    cfg.map.x = 340;
+    cfg.map.y = 140;
+    cfg.map_corner_preset = 0;
+    cfg.timer.x = 510;
+    cfg.timer.y = 64;
+    cfg.chase_timer.x = 610;
+    cfg.chase_timer.y = 120;
+    cfg.hex_x = 1420;
+    cfg.hex_y = 220;
+    cfg.ds.x = 720;
+    cfg.ds.y = 290;
+    cfg.ds_position_mode = 2;
+    cfg.teammate_perks.x = 110;
+    cfg.teammate_perks.y = 520;
+    cfg.streak.x = 980;
+    cfg.streak.y = 88;
+    cfg.streak_anchor_right = false;
+    cfg.streak_right_margin = 44;
+    cfg.swf_party.x = 1320;
+    cfg.swf_party.y = 480;
+    cfg.ot_suite.event_timers.pos.x = 200;
+    cfg.ot_suite.event_timers.pos.y = 300;
+    cfg.ot_suite.spin_wheel.pos.x = 210;
+    cfg.ot_suite.spin_wheel.pos.y = 310;
+    cfg.ot_suite.win_loss.pos.x = 220;
+    cfg.ot_suite.win_loss.pos.y = 320;
+    cfg.ot_suite.scoreboard.pos.x = 230;
+    cfg.ot_suite.scoreboard.pos.y = 330;
+    cfg.ot_suite.scrims.pos.x = 240;
+    cfg.ot_suite.scrims.pos.y = 340;
+    cfg.ot_suite.tournament.pos.x = 250;
+    cfg.ot_suite.tournament.pos.y = 350;
+    cfg.ot_suite.broadcast.pos.x = 260;
+    cfg.ot_suite.broadcast.pos.y = 360;
+    cfg.ot_suite.countdown.pos.x = 270;
+    cfg.ot_suite.countdown.pos.y = 370;
+    cfg.ot_suite.ladder.pos.x = 280;
+    cfg.ot_suite.ladder.pos.y = 380;
+
+    cfg.tp_position_mode = 0; // Left of portraits
+    assert!(cfg.any_overlay_position_custom());
+    assert_eq!(cfg.custom_overlay_position_count(), OverlayPosSlot::ALL_WITH_OT.len());
+
+    let snap = cfg.snapshot_overlay_positions();
+    cfg.reset_overlay_positions();
+    cfg.tp_position_mode = 1; // Switch to Right of names after reset
+    assert!(snap.differs_on_slot(&cfg, OverlayPosSlot::TeammatePerks));
+    assert!(!cfg.any_overlay_position_custom());
+    assert_eq!(cfg.custom_overlay_position_count(), 0);
+
+    assert!(cfg.restore_overlay_positions(&snap));
+    assert_eq!(cfg.snapshot_overlay_positions(), snap);
+    assert_eq!(cfg.tp_position_mode, 0);
+    assert_eq!(cfg.custom_overlay_position_count(), OverlayPosSlot::ALL_WITH_OT.len());
+    assert_eq!(cfg.map_corner_preset, 0);
+    assert_eq!(cfg.ds_position_mode, 2);
+    assert!(!cfg.streak_anchor_right);
+    assert_eq!(cfg.streak_right_margin, 44);
+    assert_eq!((cfg.ot_suite.ladder.pos.x, cfg.ot_suite.ladder.pos.y), (280, 380));
+
+    // Second restore with identical layout is an idempotent no-op.
+    assert!(!cfg.restore_overlay_positions(&snap));
+}
+
+#[test]
+fn switching_streak_role_from_all_killers_to_survivor_preserves_survivor_streak_and_exits_all_killers() {
+    let mut cfg = Config::default();
+    cfg.select_streak_character("Surv: Dwight Fairfield (Дуайт)");
+    cfg.streak_current = 12;
+    cfg.streak_best = 15;
+    cfg.streak_world_record = 250;
+    cfg.session_wins = 12;
+    cfg.session_losses = 1;
+
+    cfg.switch_streak_role(StreakRole::Killer);
+    cfg.set_streak_mode(StreakMode::AllKillers);
+    cfg.streak_win();
+    cfg.select_streak_character("The Nurse (Медсестра)");
+    cfg.streak_win();
+    assert_eq!(cfg.all_killers_completed.len(), 2);
+    assert_eq!(cfg.streak_mode, StreakMode::AllKillers);
+
+    // Switching back to Survivor must exit AllKillers cleanly without clobbering Survivor counters.
+    cfg.switch_streak_role(StreakRole::Survivor);
+    assert_eq!(cfg.streak_role(), StreakRole::Survivor);
+    assert_eq!(cfg.streak_mode, StreakMode::Standard);
+    assert_eq!(cfg.streak_current, 12);
+    assert_eq!(cfg.streak_best, 15);
+    assert_eq!(cfg.streak_world_record, 250);
+    assert_eq!(cfg.session_wins, 12);
+    assert_eq!(cfg.session_losses, 1);
+    assert_eq!(cfg.all_killers_completed.len(), 2);
+
+    // Switching back to Killer + re-entering AllKillers still preserves the 2 completed killers.
+    cfg.switch_streak_role(StreakRole::Killer);
+    cfg.set_streak_mode(StreakMode::AllKillers);
+    assert_eq!(cfg.all_killers_completed.len(), 2);
+    assert_eq!(cfg.streak_current, 2);
+}

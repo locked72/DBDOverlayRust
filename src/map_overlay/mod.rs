@@ -20,6 +20,8 @@ pub use ocr::{
 #[cfg(test)]
 pub(self) use ocr::split_tab_realm_and_title;
 pub(crate) use render::apply_transparent_cutout;
-pub use render::{render_map_overlay, LoadedMapImage};
+pub use render::{render_map_overlay_ex, LoadedMapImage};
+#[cfg(test)]
+pub use render::render_map_overlay;
 #[cfg(test)]
 pub(crate) use render::{decode_map, MapPicture};

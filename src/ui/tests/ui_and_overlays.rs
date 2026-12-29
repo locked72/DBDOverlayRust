@@ -7069,26 +7069,92 @@ fn topbar_reset_positions_popover_resets_single_all_and_dismisses() {
         "popover must fit completely inside 860x580: header={header_r:?}, badge={moved_badge:?}, all={reset_all_r:?}"
     );
 
-    // Click the first individual "Сбросить" button (Map) -> resets ONLY Map, leaves DS moved!
+    // 1. Click the first individual "Сбросить" button (Map) -> shows warning FIRST without resetting!
     let single_reset_r = find_text(&out_open, "Сбросить").expect("single overlay Reset button");
     let _ = click(&ctx, &mut app, &mut frame, single_reset_r.center());
     {
         let s = app.shared.read_or_recover();
-        assert!(!s.cfg.is_overlay_position_custom(OverlayPosSlot::Map), "Map must be reset");
+        assert!(s.cfg.is_overlay_position_custom(OverlayPosSlot::Map), "Map must NOT reset before confirmation");
+        assert!(s.cfg.is_overlay_position_custom(OverlayPosSlot::Ds), "DS must stay moved");
+    }
+    let out_warn_single = run(&ctx, &mut app, &mut frame, vec![]);
+    let cancel_single_r = find_text(&out_warn_single, "Отмена").expect("Cancel button in single reset warning");
+    assert!(
+        find_text(&out_warn_single, "Подтвердить").is_some(),
+        "Confirm button must appear in single reset warning"
+    );
+    // Clicking "Отмена" cancels reset and preserves Map position intact!
+    let _ = click(&ctx, &mut app, &mut frame, cancel_single_r.center());
+    assert!(app.topbar_tools.pending_reset_confirm.is_none());
+    assert!(app.shared.read_or_recover().cfg.is_overlay_position_custom(OverlayPosSlot::Map));
+
+    // Confirm single-slot Map reset -> resets ONLY Map, leaves DS moved, and offers 1-click Undo!
+    let out_open2 = run(&ctx, &mut app, &mut frame, vec![]);
+    let single_reset_r2 = find_text(&out_open2, "Сбросить").expect("single overlay Reset button");
+    let _ = click(&ctx, &mut app, &mut frame, single_reset_r2.center());
+    let out_warn_single2 = run(&ctx, &mut app, &mut frame, vec![]);
+    let confirm_single_r = find_text(&out_warn_single2, "Подтвердить").expect("Confirm single reset");
+    let _ = click(&ctx, &mut app, &mut frame, confirm_single_r.center());
+    {
+        let s = app.shared.read_or_recover();
+        assert!(!s.cfg.is_overlay_position_custom(OverlayPosSlot::Map), "Map must be reset after confirm");
         assert!(s.cfg.is_overlay_position_custom(OverlayPosSlot::Ds), "DS must stay moved");
         assert_eq!(s.cfg.custom_overlay_position_count(), 1);
     }
     assert!(app.dirty_cfg);
 
-    // Click "Сбросить все позиции" -> resets DS as well!
+    // 1-click Undo restores Map back to (340, 140) with map_corner_preset = 0!
+    let out_after_single = run(&ctx, &mut app, &mut frame, vec![]);
+    let undo_single_r = find_text(&out_after_single, "↩ Вернуть предыдущую раскладку")
+        .expect("1-click Undo button after single reset");
+    let _ = click(&ctx, &mut app, &mut frame, undo_single_r.center());
+    {
+        let s = app.shared.read_or_recover();
+        assert_eq!((s.cfg.map.x, s.cfg.map.y, s.cfg.map_corner_preset), (340, 140, 0));
+        assert_eq!((s.cfg.ds.x, s.cfg.ds.y, s.cfg.ds_position_mode), (720, 290, 2));
+        assert_eq!(s.cfg.custom_overlay_position_count(), 2);
+    }
+
+    // 2. Click "Сбросить все позиции" -> warning appears, Escape cancels warning while keeping popover open!
     let out_mid = run(&ctx, &mut app, &mut frame, vec![]);
     let reset_all_r2 = find_text(&out_mid, "Сбросить все позиции").expect("Reset All button");
     let _ = click(&ctx, &mut app, &mut frame, reset_all_r2.center());
+    assert_eq!(app.shared.read_or_recover().cfg.custom_overlay_position_count(), 2);
+    let out_warn_all = run(&ctx, &mut app, &mut frame, vec![]);
+    let confirm_all_r = find_text(&out_warn_all, "Подтвердить").expect("Confirm Reset All");
+    assert!(
+        confirm_all_r.bottom() <= size.y - 12.0,
+        "reset warning footer must fit inside 860x580: {confirm_all_r:?}"
+    );
+    let _ = run(
+        &ctx,
+        &mut app,
+        &mut frame,
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(app.topbar_tools.reset_pos_open, "first Escape cancels warning and keeps popover open");
+    assert!(app.topbar_tools.pending_reset_confirm.is_none());
+    assert_eq!(app.shared.read_or_recover().cfg.custom_overlay_position_count(), 2);
+
+    // Now confirm Reset All -> resets BOTH Map & DS -> close & reopen popover -> 1-click Undo STILL restores ALL!
+    let out_mid2 = run(&ctx, &mut app, &mut frame, vec![]);
+    let reset_all_r3 = find_text(&out_mid2, "Сбросить все позиции").expect("Reset All button");
+    let _ = click(&ctx, &mut app, &mut frame, reset_all_r3.center());
+    let out_warn_all2 = run(&ctx, &mut app, &mut frame, vec![]);
+    let confirm_all_r2 = find_text(&out_warn_all2, "Подтвердить").expect("Confirm Reset All");
+    let _ = click(&ctx, &mut app, &mut frame, confirm_all_r2.center());
     assert_eq!(app.shared.read_or_recover().cfg.custom_overlay_position_count(), 0);
     let out_done = run(&ctx, &mut app, &mut frame, vec![]);
     assert!(find_text(&out_done, "Все позиции по умолчанию").is_some());
+    assert!(find_text(&out_done, "↩ Вернуть предыдущую раскладку").is_some());
 
-    // Escape closes the popover cleanly.
+    // Escape closes the popover cleanly without losing the saved Undo snapshot.
     let _ = run(
         &ctx,
         &mut app,
@@ -7102,8 +7168,23 @@ fn topbar_reset_positions_popover_resets_single_all_and_dismisses() {
         }],
     );
     assert!(!app.topbar_tools.reset_pos_open);
+    assert!(app.topbar_tools.has_undo_positions());
 
-    // Edit mode banner "По умолчанию" resets moved positions and displays confirmation!
+    // Reopen popover and click 1-click Undo -> restores BOTH Map and DS completely!
+    let _ = click(&ctx, &mut app, &mut frame, reset_btn_pt);
+    let out_reopen = run(&ctx, &mut app, &mut frame, vec![]);
+    let undo_all_r = find_text(&out_reopen, "↩ Вернуть предыдущую раскладку")
+        .expect("Undo must persist after reopening popover");
+    let _ = click(&ctx, &mut app, &mut frame, undo_all_r.center());
+    {
+        let s = app.shared.read_or_recover();
+        assert_eq!((s.cfg.map.x, s.cfg.map.y, s.cfg.map_corner_preset), (340, 140, 0));
+        assert_eq!((s.cfg.ds.x, s.cfg.ds.y, s.cfg.ds_position_mode), (720, 290, 2));
+        assert_eq!(s.cfg.custom_overlay_position_count(), 2);
+    }
+    app.topbar_tools.close_popovers();
+
+    // 3. Edit mode banner "По умолчанию" warns first -> Cancel keeps layout -> Confirm resets -> 1-click Undo restores!
     {
         let mut s = app.shared.write_or_recover();
         s.cfg.edit_mode = true;
@@ -7114,9 +7195,30 @@ fn topbar_reset_positions_popover_resets_single_all_and_dismisses() {
     let out_banner = run(&ctx, &mut app, &mut frame, vec![]);
     let banner_reset_r = find_text(&out_banner, "По умолчанию").expect("edit_mode banner reset");
     let _ = click(&ctx, &mut app, &mut frame, banner_reset_r.center());
+    assert_eq!(app.shared.read_or_recover().cfg.custom_overlay_position_count(), 3);
+    let out_banner_warn = run(&ctx, &mut app, &mut frame, vec![]);
+    let banner_cancel_r = find_text(&out_banner_warn, "Отмена").expect("banner reset Cancel");
+    let _ = click(&ctx, &mut app, &mut frame, banner_cancel_r.center());
+    assert_eq!(app.shared.read_or_recover().cfg.custom_overlay_position_count(), 3);
+
+    let out_banner2 = run(&ctx, &mut app, &mut frame, vec![]);
+    let banner_reset_r2 = find_text(&out_banner2, "По умолчанию").expect("edit_mode banner reset");
+    let _ = click(&ctx, &mut app, &mut frame, banner_reset_r2.center());
+    let out_banner_warn2 = run(&ctx, &mut app, &mut frame, vec![]);
+    let banner_confirm_r = find_text(&out_banner_warn2, "Подтвердить").expect("banner reset Confirm");
+    let _ = click(&ctx, &mut app, &mut frame, banner_confirm_r.center());
     assert_eq!(app.shared.read_or_recover().cfg.custom_overlay_position_count(), 0);
     let out_banner_after = run(&ctx, &mut app, &mut frame, vec![]);
-    assert!(find_text(&out_banner_after, "✓ Сброшено").is_some());
+    let banner_undo_r = find_text(&out_banner_after, "↩ Вернуть раскладку")
+        .expect("banner must show 1-click Undo right after confirmed reset");
+    let _ = click(&ctx, &mut app, &mut frame, banner_undo_r.center());
+    {
+        let s = app.shared.read_or_recover();
+        assert_eq!((s.cfg.map.x, s.cfg.map.y, s.cfg.map_corner_preset), (340, 140, 0));
+        assert_eq!((s.cfg.ds.x, s.cfg.ds.y, s.cfg.ds_position_mode), (720, 290, 2));
+        assert_eq!((s.cfg.timer.x, s.cfg.timer.y), (400, 120));
+        assert_eq!(s.cfg.custom_overlay_position_count(), 3);
+    }
     app.dirty_cfg = false;
 }
 
@@ -7902,7 +8004,7 @@ fn windows_light_theme_keeps_dark_dropdowns_search_and_inputs_across_all_section
         let (hint_rects, hint_texts) = collect(&out_hint);
         let (_, hint_r, hint_col) = hint_texts
             .iter()
-            .find(|(t, _, _)| t.contains("Поиск (Nancy"))
+            .find(|(t, _, _)| t.contains("Поиск убийцы"))
             .unwrap_or_else(|| panic!("expected search hint text in Winstreak popup ({theme:?})"));
         let hint_bg = hint_rects
             .iter()
@@ -8848,4 +8950,766 @@ fn swf_r2_diagnostics_error_state_clean_badge_and_localized_labels_fit_860x580()
         }
     }
     drop(blocker);
+}
+
+#[test]
+fn winstreak_character_dropdown_separates_killers_and_survivors_by_role() {
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::QuietGraphite);
+    let mut cfg = Config::default();
+    cfg.tutorial_prompt_seen = true;
+    cfg.ui_theme = UiTheme::QuietGraphite;
+    cfg.ui_lang = UiLang::Ru;
+    cfg.streak_character = "The Blight (Мор)".into();
+    let mut app = new_test_ui_app(cfg, Tab::StreakCrosshair);
+    let mut frame = eframe::Frame::_new_kittest();
+    let size = egui::vec2(960.0, 720.0);
+
+    let run = |ctx: &egui::Context, app: &mut DbdSuiteApp, frame: &mut eframe::Frame, events: Vec<egui::Event>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+    };
+    let click = |ctx: &egui::Context, app: &mut DbdSuiteApp, frame: &mut eframe::Frame, pt: egui::Pos2| {
+        let _ = run(ctx, app, frame, vec![
+            egui::Event::PointerMoved(pt),
+            egui::Event::PointerButton { pos: pt, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        ]);
+        run(ctx, app, frame, vec![
+            egui::Event::PointerMoved(pt),
+            egui::Event::PointerButton { pos: pt, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+        ])
+    };
+    let collect_texts = |out: &egui::FullOutput| -> Vec<(String, egui::Rect)> {
+        let mut acc = Vec::new();
+        fn walk(shape: &egui::Shape, acc: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => acc.push((t.galley.job.text.clone(), t.visual_bounding_rect())),
+                egui::Shape::Vec(v) => for s in v { walk(s, acc); },
+                _ => {}
+            }
+        }
+        for cs in &out.shapes { walk(&cs.shape, &mut acc); }
+        acc
+    };
+
+    // 1. Role = Killer: open ComboBox -> Killers visible, searching a Survivor ("Нэнси") must yield NO match!
+    let _ = run(&ctx, &mut app, &mut frame, vec![]);
+    let out0 = run(&ctx, &mut app, &mut frame, vec![]);
+    let combo_r = collect_texts(&out0)
+        .into_iter()
+        .find(|(t, _)| t == "The Blight (Мор)")
+        .expect("Killer ComboBox")
+        .1;
+    let _ = click(&ctx, &mut app, &mut frame, combo_r.center());
+    app.streak_char_search = "Нэнси".into();
+    let out_k_surv_search = run(&ctx, &mut app, &mut frame, vec![]);
+    let k_texts = collect_texts(&out_k_surv_search);
+    assert!(
+        !k_texts.iter().any(|(t, _)| t.contains("Nancy")),
+        "Killer role dropdown must NOT contain survivors when searching 'Нэнси'"
+    );
+    app.streak_char_search = "Вескер".into();
+    let out_k_killer_search = run(&ctx, &mut app, &mut frame, vec![]);
+    assert!(
+        collect_texts(&out_k_killer_search).iter().any(|(t, _)| t.contains("The Mastermind")),
+        "Killer role dropdown must contain killers"
+    );
+
+    // Close popup & switch role to Survivor via UI button "Выживший"
+    let _ = run(&ctx, &mut app, &mut frame, vec![egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    let out_closed = run(&ctx, &mut app, &mut frame, vec![]);
+    let surv_btn = collect_texts(&out_closed)
+        .into_iter()
+        .find(|(t, _)| t == "Выживший")
+        .expect("Survivor role toggle")
+        .1;
+    let _ = click(&ctx, &mut app, &mut frame, surv_btn.center());
+    assert_eq!(app.shared.read_or_recover().cfg.streak_role(), crate::config::StreakRole::Survivor);
+
+    // 2. Role = Survivor: open ComboBox -> Survivors visible, searching a Killer ("Вескер") must yield NO match!
+    let out_surv = run(&ctx, &mut app, &mut frame, vec![]);
+    let surv_combo_r = collect_texts(&out_surv)
+        .into_iter()
+        .find(|(t, _)| t.contains("Dwight Fairfield"))
+        .expect("Survivor ComboBox")
+        .1;
+    let _ = click(&ctx, &mut app, &mut frame, surv_combo_r.center());
+    app.streak_char_search = "Вескер".into();
+    let out_s_killer_search = run(&ctx, &mut app, &mut frame, vec![]);
+    let s_texts = collect_texts(&out_s_killer_search);
+    assert!(
+        !s_texts.iter().any(|(t, _)| t.contains("Mastermind")),
+        "Survivor role dropdown must NOT contain killers when searching 'Вескер'"
+    );
+    app.streak_char_search = "Нэнси".into();
+    let out_s_surv_search = run(&ctx, &mut app, &mut frame, vec![]);
+    assert!(
+        collect_texts(&out_s_surv_search).iter().any(|(t, _)| t.contains("Nancy Wheeler")),
+        "Survivor role dropdown must contain survivors"
+    );
+    app.dirty_cfg = false;
+}
+
+#[test]
+fn teammate_perks_settings_preview_shows_three_slots_without_game_running() {
+    for theme in [
+        UiTheme::Graphite,
+        UiTheme::LiquidGlass,
+        UiTheme::QuietGraphite,
+        UiTheme::OverlayTools,
+    ] {
+        for lang in [UiLang::Ru, UiLang::En] {
+            let ctx = egui::Context::default();
+            configure_theme(&ctx, theme);
+            let mut cfg = Config::default();
+            cfg.tutorial_prompt_seen = true;
+            cfg.ui_theme = theme;
+            cfg.ui_lang = lang;
+            let mut app = new_test_ui_app(cfg, Tab::TeammatePerks);
+            app.shared.write_or_recover().dbd_running = false;
+            let mut frame = eframe::Frame::_new_kittest();
+            let size = egui::vec2(860.0, 680.0);
+
+            let run = |ctx: &egui::Context, app: &mut DbdSuiteApp, frame: &mut eframe::Frame| {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(1.0);
+                ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+            };
+
+            let _ = run(&ctx, &mut app, &mut frame);
+            let out = run(&ctx, &mut app, &mut frame);
+            let mut texts = Vec::new();
+            fn walk(shape: &egui::Shape, acc: &mut Vec<(String, egui::Rect)>) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        acc.push((t.galley.job.text.clone(), t.visual_bounding_rect()))
+                    }
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for cs in &out.shapes {
+                walk(&cs.shape, &mut texts);
+            }
+            let preview_hdr = lang.t("Живой вид в игре", "Live HUD Preview");
+            assert!(
+                texts.iter().any(|(t, _)| t == preview_hdr),
+                "Teammate Perks settings must render live preview in {theme:?}/{lang:?} even without game running"
+            );
+            assert!(
+                !app.shared.read_or_recover().tp.any_assigned(),
+                "settings preview must not mutate live TeammatePerksState"
+            );
+            app.dirty_cfg = false;
+        }
+    }
+
+    // Verify rendered preview pixmap covers all 3 teammate rows and visibly reflects layout,
+    // icon size, and left/right placement without disturbing recorded live overlay placements.
+    let empty_tp = TeammatePerksState::new();
+    let mut row_med = Config::default();
+    row_med.tp_layout_mode = 0;
+    row_med.tp_size_mode = 0;
+    row_med.tp_position_mode = 1;
+    let pm_row_med = pages::build_teammate_perks_preview_pixmap(
+        &row_med,
+        &empty_tp,
+        UiLang::Ru,
+    );
+
+    let opaque_in_box = |pm: &tiny_skia::Pixmap, x0: u32, x1: u32, y0: u32, y1: u32| -> usize {
+        let w = pm.width();
+        let data = pm.data();
+        let mut count = 0usize;
+        for y in y0.min(pm.height())..y1.min(pm.height()) {
+            for x in x0.min(w)..x1.min(w) {
+                if data[((y * w + x) * 4 + 3) as usize] > 180 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+    // All 3 teammate rows on the right (`x >= 330`) must contain crisp perk pixels!
+    for (slot_i, (y0, y1)) in [(20, 96), (108, 184), (196, 272)].into_iter().enumerate() {
+        assert!(
+            opaque_in_box(&pm_row_med, 330, 650, y0, y1) > 400,
+            "row {slot_i} must render visible perk icons in settings preview"
+        );
+    }
+
+    let mut row_xl = row_med.clone();
+    row_xl.tp_size_mode = 2;
+    let pm_row_xl = pages::build_teammate_perks_preview_pixmap(
+        &row_xl,
+        &empty_tp,
+        UiLang::Ru,
+    );
+    assert_ne!(
+        pm_row_med.data(),
+        pm_row_xl.data(),
+        "changing icon size must visibly update the preview"
+    );
+    assert!(
+        opaque_in_box(&pm_row_xl, 550, 650, 10, 280) > opaque_in_box(&pm_row_med, 550, 650, 10, 280),
+        "Extra Large row must extend further right than Medium row"
+    );
+
+    let mut d2x2_left = row_med.clone();
+    d2x2_left.tp_layout_mode = 1;
+    d2x2_left.tp_position_mode = 0;
+    let pm_left = pages::build_teammate_perks_preview_pixmap(
+        &d2x2_left,
+        &empty_tp,
+        UiLang::Ru,
+    );
+    let mut d2x2_right = d2x2_left.clone();
+    d2x2_right.tp_position_mode = 1;
+    let pm_right = pages::build_teammate_perks_preview_pixmap(
+        &d2x2_right,
+        &empty_tp,
+        UiLang::Ru,
+    );
+    assert!(
+        opaque_in_box(&pm_left, 0, 92, 10, 280) > 1000 && opaque_in_box(&pm_left, 325, 650, 10, 280) == 0,
+        "2x2 Left placement must draw perks to the left of portraits"
+    );
+    assert!(
+        opaque_in_box(&pm_right, 0, 92, 10, 280) == 0 && opaque_in_box(&pm_right, 325, 650, 10, 280) > 1000,
+        "2x2 Right placement must draw perks to the right of nicknames"
+    );
+}
+
+#[test]
+fn reset_positions_warn_cancel_and_undo_work_in_hud_editor_ot_help_pablo_and_swf() {
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::OverlayTools);
+    let mut cfg = Config::default();
+    cfg.tutorial_prompt_seen = true;
+    cfg.ui_theme = UiTheme::OverlayTools;
+    cfg.ui_lang = UiLang::Ru;
+    cfg.hex_x = 1350;
+    cfg.hex_y = 240;
+    cfg.swf_party.x = 1240;
+    cfg.swf_party.y = 410;
+    cfg.streak.x = 910;
+    cfg.streak.y = 74;
+    cfg.streak_anchor_right = false;
+    cfg.streak_right_margin = 38;
+    cfg.ot_suite.ladder.pos.x = 320;
+    cfg.ot_suite.ladder.pos.y = 180;
+    let initial_snap = cfg.snapshot_overlay_positions();
+    let mut app = new_test_ui_app(cfg, Tab::Pablo);
+    let mut frame = eframe::Frame::_new_kittest();
+    let size = egui::vec2(1040.0, 1200.0);
+
+    let run = |ctx: &egui::Context, app: &mut DbdSuiteApp, frame: &mut eframe::Frame, events: Vec<egui::Event>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+    };
+    let click = |ctx: &egui::Context, app: &mut DbdSuiteApp, frame: &mut eframe::Frame, pt: egui::Pos2| {
+        let _ = run(ctx, app, frame, vec![
+            egui::Event::PointerMoved(pt),
+            egui::Event::PointerButton { pos: pt, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        ]);
+        run(ctx, app, frame, vec![
+            egui::Event::PointerMoved(pt),
+            egui::Event::PointerButton { pos: pt, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+        ])
+    };
+    let find_text = |out: &egui::FullOutput, needle: &str| -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, needle: &str, out: &mut Option<egui::Rect>) {
+            match shape {
+                egui::Shape::Text(t) if t.galley.job.text == needle => {
+                    *out = Some(t.visual_bounding_rect());
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, needle, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Keep the topmost (last-painted) match so foreground modals win over occluded background pages.
+        let mut found = None;
+        for cs in &out.shapes {
+            walk(&cs.shape, needle, &mut found);
+        }
+        found
+    };
+
+    // 1. Pablo Hex panel reset: warns -> Cancel preserves -> Confirm resets only Hex -> 1-click Undo restores all!
+    let _ = run(&ctx, &mut app, &mut frame, vec![]);
+    let out_pablo = run(&ctx, &mut app, &mut frame, vec![]);
+    let pablo_reset = find_text(&out_pablo, "Сбросить").expect("Pablo Hex reset button");
+    let _ = click(&ctx, &mut app, &mut frame, pablo_reset.center());
+    assert_eq!(app.shared.read_or_recover().cfg.hex_x, 1350, "Pablo reset must warn before mutating");
+    let out_pablo_warn = run(&ctx, &mut app, &mut frame, vec![]);
+    let pablo_confirm = find_text(&out_pablo_warn, "Подтвердить").expect("Pablo confirm button");
+    let _ = click(&ctx, &mut app, &mut frame, pablo_confirm.center());
+    assert_eq!(app.shared.read_or_recover().cfg.hex_x, -1);
+    let out_pablo_done = run(&ctx, &mut app, &mut frame, vec![]);
+    let pablo_undo = find_text(&out_pablo_done, "↩ Вернуть раскладку").expect("Pablo 1-click undo");
+    let _ = click(&ctx, &mut app, &mut frame, pablo_undo.center());
+    assert_eq!(app.shared.read_or_recover().cfg.snapshot_overlay_positions(), initial_snap);
+
+    // 2. OverlayTools Help modal reset: warns -> Confirm resets ALL 17 slots -> 1-click Undo restores ALL!
+    crate::ui::ot_shell::set_ot_help_modal_open(&ctx, true);
+    let _ = run(&ctx, &mut app, &mut frame, vec![]);
+    let out_modal = run(&ctx, &mut app, &mut frame, vec![]);
+    let modal_reset = find_text(&out_modal, "Сбросить позиции").expect("OT Help modal reset");
+    let _ = click(&ctx, &mut app, &mut frame, modal_reset.center());
+    assert_eq!(
+        app.shared.read_or_recover().cfg.snapshot_overlay_positions(),
+        initial_snap,
+        "OT Help modal reset must warn first"
+    );
+    let out_modal_warn = run(&ctx, &mut app, &mut frame, vec![]);
+    let modal_confirm = find_text(&out_modal_warn, "Подтвердить").expect("OT Help modal confirm");
+    let _ = click(&ctx, &mut app, &mut frame, modal_confirm.center());
+    assert!(!app.shared.read_or_recover().cfg.any_overlay_position_custom());
+    let out_modal_done = run(&ctx, &mut app, &mut frame, vec![]);
+    let modal_undo = find_text(&out_modal_done, "↩ Вернуть раскладку").expect("OT Help modal 1-click undo");
+    let _ = click(&ctx, &mut app, &mut frame, modal_undo.center());
+    assert_eq!(
+        app.shared.read_or_recover().cfg.snapshot_overlay_positions(),
+        initial_snap,
+        "OT Help modal 1-click undo must restore full layout including anchors and OT slots"
+    );
+    crate::ui::ot_shell::set_ot_help_modal_open(&ctx, false);
+
+    // 3. HUD Editor banner reset: warns -> Confirm -> 1-click Undo restores full layout!
+    app.shared.write_or_recover().layout_studio_mode = true;
+    let out_studio = run(&ctx, &mut app, &mut frame, vec![]);
+    let studio_reset = find_text(&out_studio, "По умолчанию").expect("HUD Editor banner reset");
+    let _ = click(&ctx, &mut app, &mut frame, studio_reset.center());
+    assert_eq!(app.shared.read_or_recover().cfg.snapshot_overlay_positions(), initial_snap);
+    let out_studio_warn = run(&ctx, &mut app, &mut frame, vec![]);
+    let studio_confirm = find_text(&out_studio_warn, "Подтвердить").expect("HUD Editor confirm");
+    let _ = click(&ctx, &mut app, &mut frame, studio_confirm.center());
+    assert!(!app.shared.read_or_recover().cfg.any_overlay_position_custom());
+    let out_studio_done = run(&ctx, &mut app, &mut frame, vec![]);
+    let studio_undo = find_text(&out_studio_done, "↩ Вернуть раскладку").expect("HUD Editor 1-click undo");
+    let _ = click(&ctx, &mut app, &mut frame, studio_undo.center());
+    assert_eq!(app.shared.read_or_recover().cfg.snapshot_overlay_positions(), initial_snap);
+    app.shared.write_or_recover().layout_studio_mode = false;
+
+    // 4. SWF page Mini-Overlay Position reset: warns -> Cancel preserves -> Confirm -> 1-click Undo restores all!
+    app.tab = Tab::Swf;
+    let tall = egui::vec2(1040.0, 1400.0);
+    let run_tall = |ctx: &egui::Context, app: &mut DbdSuiteApp, frame: &mut eframe::Frame, events: Vec<egui::Event>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, tall)),
+            events,
+            ..Default::default()
+        };
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+    };
+    let click_tall = |ctx: &egui::Context, app: &mut DbdSuiteApp, frame: &mut eframe::Frame, pt: egui::Pos2| {
+        let _ = run_tall(ctx, app, frame, vec![
+            egui::Event::PointerMoved(pt),
+            egui::Event::PointerButton { pos: pt, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        ]);
+        run_tall(ctx, app, frame, vec![
+            egui::Event::PointerMoved(pt),
+            egui::Event::PointerButton { pos: pt, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+        ])
+    };
+    let _ = run_tall(&ctx, &mut app, &mut frame, vec![]);
+    let out_swf = run_tall(&ctx, &mut app, &mut frame, vec![]);
+    let swf_reset = find_text(&out_swf, "Сбросить позицию").expect("SWF mini-overlay reset");
+    let _ = click_tall(&ctx, &mut app, &mut frame, swf_reset.center());
+    assert_eq!(app.shared.read_or_recover().cfg.swf_party.x, 1240, "SWF reset must warn first");
+    let out_swf_warn = run_tall(&ctx, &mut app, &mut frame, vec![]);
+    let swf_cancel = find_text(&out_swf_warn, "Отмена").expect("SWF cancel button");
+    let _ = click_tall(&ctx, &mut app, &mut frame, swf_cancel.center());
+    assert_eq!(app.shared.read_or_recover().cfg.swf_party.x, 1240, "SWF cancel must preserve position");
+    let out_swf2 = run_tall(&ctx, &mut app, &mut frame, vec![]);
+    let swf_reset2 = find_text(&out_swf2, "Сбросить позицию").expect("SWF mini-overlay reset 2");
+    let _ = click_tall(&ctx, &mut app, &mut frame, swf_reset2.center());
+    let out_swf_warn2 = run_tall(&ctx, &mut app, &mut frame, vec![]);
+    let swf_confirm = find_text(&out_swf_warn2, "Подтвердить").expect("SWF confirm button");
+    let _ = click_tall(&ctx, &mut app, &mut frame, swf_confirm.center());
+    assert_eq!(app.shared.read_or_recover().cfg.swf_party.x, -1);
+    let out_swf_done = run_tall(&ctx, &mut app, &mut frame, vec![]);
+    let swf_undo = find_text(&out_swf_done, "↩ Вернуть раскладку").expect("SWF 1-click undo");
+    let _ = click_tall(&ctx, &mut app, &mut frame, swf_undo.center());
+    assert_eq!(app.shared.read_or_recover().cfg.snapshot_overlay_positions(), initial_snap);
+    app.dirty_cfg = false;
+}
+
+#[test]
+fn reset_positions_adversarial_layout_bounds_sequential_undo_and_profile_isolation() {
+    let run_at = |ctx: &egui::Context,
+                  app: &mut DbdSuiteApp,
+                  frame: &mut eframe::Frame,
+                  size: egui::Vec2,
+                  events: Vec<egui::Event>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+    };
+    let click_at = |ctx: &egui::Context,
+                    app: &mut DbdSuiteApp,
+                    frame: &mut eframe::Frame,
+                    size: egui::Vec2,
+                    pt: egui::Pos2| {
+        let _ = run_at(
+            ctx,
+            app,
+            frame,
+            size,
+            vec![
+                egui::Event::PointerMoved(pt),
+                egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run_at(
+            ctx,
+            app,
+            frame,
+            size,
+            vec![
+                egui::Event::PointerMoved(pt),
+                egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        )
+    };
+    let collect_texts = |out: &egui::FullOutput| -> Vec<(String, egui::Rect)> {
+        let mut acc = Vec::new();
+        fn walk(shape: &egui::Shape, acc: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => acc.push((t.galley.job.text.clone(), t.visual_bounding_rect())),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, acc);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            walk(&cs.shape, &mut acc);
+        }
+        acc
+    };
+    let find_text = |out: &egui::FullOutput, needle: &str| -> Option<egui::Rect> {
+        collect_texts(out)
+            .into_iter()
+            .find(|(t, _)| t == needle)
+            .map(|(_, r)| r)
+    };
+
+    // 1. OT Help modal footer must NEVER overflow or collide at 860x680 in RU or EN after confirmed reset.
+    for lang in [UiLang::Ru, UiLang::En] {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, UiTheme::OverlayTools);
+        let mut cfg = Config::default();
+        cfg.tutorial_prompt_seen = true;
+        cfg.ui_theme = UiTheme::OverlayTools;
+        cfg.ui_lang = lang;
+        cfg.map.x = 340;
+        cfg.map.y = 140;
+        cfg.map_corner_preset = 0;
+        let mut app = new_test_ui_app(cfg, Tab::Map);
+        let mut frame = eframe::Frame::_new_kittest();
+        let size = egui::vec2(860.0, 680.0);
+        crate::ui::ot_shell::set_ot_help_modal_open(&ctx, true);
+        let _ = run_at(&ctx, &mut app, &mut frame, size, vec![]);
+        let out_m0 = run_at(&ctx, &mut app, &mut frame, size, vec![]);
+        let reset_r = find_text(&out_m0, lang.t("Сбросить позиции", "Reset Positions"))
+            .expect("OT Help modal reset button");
+        let _ = click_at(&ctx, &mut app, &mut frame, size, reset_r.center());
+        let out_m_warn = run_at(&ctx, &mut app, &mut frame, size, vec![]);
+        let confirm_r = find_text(&out_m_warn, lang.t("Подтвердить", "Confirm"))
+            .expect("OT Help modal confirm");
+        let _ = click_at(&ctx, &mut app, &mut frame, size, confirm_r.center());
+        let out_m_done = run_at(&ctx, &mut app, &mut frame, size, vec![]);
+        let undo_r = find_text(&out_m_done, lang.t("↩ Вернуть раскладку", "↩ Restore Layout"))
+            .expect("OT Help modal undo button");
+        let tut_r = find_text(&out_m_done, lang.t("Запустить обучение", "Start Tutorial"))
+            .expect("OT Help modal tutorial button");
+        let done_r = find_text(&out_m_done, lang.t("Готово", "Done"))
+            .expect("OT Help modal Done button");
+        let modal_left = (size.x - 520.0) * 0.5;
+        let modal_right = modal_left + 520.0;
+        assert!(
+            undo_r.left() >= modal_left && done_r.right() <= modal_right && tut_r.right() <= modal_right,
+            "OT Help modal footer must fit inside modal ({lang:?}): undo={undo_r:?}, tut={tut_r:?}, done={done_r:?}, modal=[{modal_left}, {modal_right}]"
+        );
+        assert!(
+            !undo_r.intersects(tut_r) && !tut_r.intersects(done_r) && !undo_r.intersects(done_r),
+            "OT Help modal footer buttons must never overlap ({lang:?}): undo={undo_r:?}, tut={tut_r:?}, done={done_r:?}"
+        );
+        app.dirty_cfg = false;
+    }
+
+    // 2. HUD Editor & Move HUD banners at 860x580 in RU & EN:
+    //    no overlap between text and right buttons, and Undo stays visible even after a single-slot reset!
+    for lang in [UiLang::Ru, UiLang::En] {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, UiTheme::QuietGraphite);
+        let mut cfg = Config::default();
+        cfg.tutorial_prompt_seen = true;
+        cfg.ui_theme = UiTheme::QuietGraphite;
+        cfg.ui_lang = lang;
+        cfg.map.x = 340;
+        cfg.map.y = 140;
+        cfg.map_corner_preset = 0;
+        cfg.ds.x = 720;
+        cfg.ds.y = 290;
+        cfg.ds_position_mode = 2;
+        let mut app = new_test_ui_app(cfg, Tab::Map);
+        let mut frame = eframe::Frame::_new_kittest();
+        let size = egui::vec2(860.0, 580.0);
+
+        // Single-slot Map reset via API so DS is still custom while Undo is available.
+        app.request_position_reset(PendingPositionReset::Single(OverlayPosSlot::Map), lang);
+        assert!(app.confirm_position_reset(&ctx, lang));
+
+        for studio in [true, false] {
+            {
+                let mut s = app.shared.write_or_recover();
+                s.layout_studio_mode = studio;
+                s.cfg.edit_mode = !studio;
+            }
+            let out_b = run_at(&ctx, &mut app, &mut frame, size, vec![]);
+            let undo_lbl = lang.t("↩ Вернуть", "↩ Undo");
+            let undo_r = find_text(&out_b, undo_lbl).unwrap_or_else(|| {
+                panic!("banner (studio={studio}, {lang:?}) must show 1-click Undo at 860px even when another slot is custom")
+            });
+            let done_r = find_text(&out_b, lang.t("Готово", "Done")).expect("banner Done");
+            let banner_texts: Vec<_> = collect_texts(&out_b)
+                .into_iter()
+                .filter(|(_, r)| r.top() >= 44.0 && r.bottom() <= 84.0)
+                .collect();
+            let left_label = banner_texts
+                .iter()
+                .find(|(_, r)| r.left() < 120.0)
+                .expect("banner left status text");
+            assert!(
+                left_label.1.right() < undo_r.left() - 4.0 && undo_r.right() < done_r.left(),
+                "banner text & buttons must not overlap at 860px (studio={studio}, {lang:?}): left={:?}, undo={undo_r:?}, done={done_r:?}",
+                left_label
+            );
+            assert!(done_r.right() <= size.x - 4.0, "banner Done clipped: {done_r:?}");
+        }
+        app.dirty_cfg = false;
+    }
+
+    // 3. Sequential resets (multi-step undo stack) + cross-profile undo isolation!
+    {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, UiTheme::LiquidGlass);
+        let mut cfg = Config::default();
+        cfg.tutorial_prompt_seen = true;
+        cfg.ui_theme = UiTheme::LiquidGlass;
+        cfg.switch_mode_profile(ModeProfileId::PublicSurvivor);
+        cfg.map.x = 340;
+        cfg.map.y = 140;
+        cfg.map_corner_preset = 0;
+        cfg.ds.x = 720;
+        cfg.ds.y = 290;
+        cfg.ds_position_mode = 2;
+        cfg.hex_x = 1350;
+        cfg.hex_y = 240;
+        cfg.swf_party.x = 1240;
+        cfg.swf_party.y = 410;
+        cfg.sync_active_profile_snapshot();
+        let full_snap = cfg.snapshot_overlay_positions();
+        let mut app = new_test_ui_app(cfg, Tab::Pablo);
+        let mut frame = eframe::Frame::_new_kittest();
+        let size = egui::vec2(1040.0, 1300.0);
+
+        // Reset Map first, then Reset All -> 2 steps on undo stack!
+        app.request_position_reset(PendingPositionReset::Single(OverlayPosSlot::Map), UiLang::Ru);
+        assert!(app.confirm_position_reset(&ctx, UiLang::Ru));
+        let after_map_reset = app.shared.read_or_recover().cfg.snapshot_overlay_positions();
+        app.request_position_reset(PendingPositionReset::All, UiLang::Ru);
+        assert!(app.confirm_position_reset(&ctx, UiLang::Ru));
+        assert_eq!(app.shared.read_or_recover().cfg.custom_overlay_position_count(), 0);
+
+        // After Reset All, Pablo page must STILL show 1-click Undo for Hex (which was custom before Reset All)!
+        let _ = run_at(&ctx, &mut app, &mut frame, size, vec![]);
+        let out_pablo = run_at(&ctx, &mut app, &mut frame, size, vec![]);
+        assert!(
+            find_text(&out_pablo, "↩ Вернуть раскладку").is_some(),
+            "Pablo page must offer 1-click Undo after Reset All cleared Hex"
+        );
+        app.tab = Tab::Swf;
+        let _ = run_at(&ctx, &mut app, &mut frame, size, vec![]);
+        let out_swf = run_at(&ctx, &mut app, &mut frame, size, vec![]);
+        assert!(
+            find_text(&out_swf, "↩ Вернуть раскладку").is_some(),
+            "SWF page must offer 1-click Undo after Reset All cleared SWF party"
+        );
+
+        // Switching to PublicKiller MUST NOT expose PublicSurvivor's undo or overwrite Killer's positions!
+        app.apply_profile_action(&ctx, ModeProfileId::PublicKiller);
+        let killer_before = app.shared.read_or_recover().cfg.snapshot_overlay_positions();
+        assert!(
+            !app.has_undo_positions_for_active_profile(),
+            "Undo from PublicSurvivor must NOT be active on PublicKiller"
+        );
+        assert!(!app.restore_previous_overlay_positions(&ctx, UiLang::Ru));
+        assert_eq!(app.shared.read_or_recover().cfg.snapshot_overlay_positions(), killer_before);
+
+        // Switching back to PublicSurvivor restores access to BOTH undo steps!
+        app.apply_profile_action(&ctx, ModeProfileId::PublicSurvivor);
+        assert!(app.has_undo_positions_for_active_profile());
+        assert!(app.restore_previous_overlay_positions(&ctx, UiLang::Ru));
+        assert_eq!(
+            app.shared.read_or_recover().cfg.snapshot_overlay_positions(),
+            after_map_reset,
+            "1st undo restores layout right before Reset All"
+        );
+        assert!(app.has_undo_positions_for_active_profile());
+        assert!(app.restore_previous_overlay_positions(&ctx, UiLang::Ru));
+        assert_eq!(
+            app.shared.read_or_recover().cfg.snapshot_overlay_positions(),
+            full_snap,
+            "2nd undo restores original layout before Map reset"
+        );
+        assert!(!app.has_undo_positions_for_active_profile());
+        app.dirty_cfg = false;
+    }
+
+    // 3b. English Reset Popover at 860x580 across LiquidGlass & OverlayTools: warning, Confirm/Cancel, and Undo fit cleanly!
+    for theme in [UiTheme::LiquidGlass, UiTheme::OverlayTools] {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, theme);
+        let mut cfg = Config::default();
+        cfg.tutorial_prompt_seen = true;
+        cfg.ui_theme = theme;
+        cfg.ui_lang = UiLang::En;
+        cfg.map.x = 340;
+        cfg.map.y = 140;
+        cfg.map_corner_preset = 0;
+        cfg.ds.x = 720;
+        cfg.ds.y = 290;
+        cfg.ds_position_mode = 2;
+        let mut app = new_test_ui_app(cfg, Tab::Map);
+        let mut frame = eframe::Frame::_new_kittest();
+        let size = egui::vec2(860.0, 580.0);
+        app.topbar_tools.open_reset_positions();
+        let _ = run_at(&ctx, &mut app, &mut frame, size, vec![]);
+        let out_en = run_at(&ctx, &mut app, &mut frame, size, vec![]);
+        let reset_all_r = find_text(&out_en, "Reset All Positions").expect("EN Reset All");
+        let _ = click_at(&ctx, &mut app, &mut frame, size, reset_all_r.center());
+        let out_en_warn = run_at(&ctx, &mut app, &mut frame, size, vec![]);
+        let confirm_r = find_text(&out_en_warn, "Confirm").expect("EN Confirm");
+        let cancel_r = find_text(&out_en_warn, "Cancel").expect("EN Cancel");
+        assert!(
+            confirm_r.bottom() <= size.y - 8.0
+                && cancel_r.bottom() <= size.y - 8.0
+                && !confirm_r.intersects(cancel_r),
+            "EN Reset Popover warning must fit inside 860x580 ({theme:?}): confirm={confirm_r:?}, cancel={cancel_r:?}"
+        );
+        let _ = click_at(&ctx, &mut app, &mut frame, size, confirm_r.center());
+        let out_en_done = run_at(&ctx, &mut app, &mut frame, size, vec![]);
+        let undo_r = find_text(&out_en_done, "↩ Restore Previous Layout").expect("EN Restore Previous Layout");
+        assert!(
+            undo_r.bottom() <= size.y - 8.0 && undo_r.right() <= size.x - 8.0,
+            "EN Restore Previous Layout must fit inside 860x580 ({theme:?}): {undo_r:?}"
+        );
+        app.dirty_cfg = false;
+    }
+
+    // 3c. Non-OT theme consistency: hidden OT slot positions must not trigger Reset All in LiquidGlass!
+    {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, UiTheme::LiquidGlass);
+        let mut cfg = Config::default();
+        cfg.tutorial_prompt_seen = true;
+        cfg.ui_theme = UiTheme::LiquidGlass;
+        cfg.ot_suite.ladder.pos.x = 320;
+        cfg.ot_suite.ladder.pos.y = 180;
+        let mut app = new_test_ui_app(cfg, Tab::Map);
+        assert_eq!(app.shared.read_or_recover().cfg.custom_overlay_position_count(), 0);
+        app.request_position_reset(PendingPositionReset::All, UiLang::Ru);
+        assert!(
+            app.topbar_tools.pending_reset_confirm.is_none(),
+            "LiquidGlass Reset All must match custom_overlay_position_count() == 0"
+        );
+        assert_eq!(app.shared.read_or_recover().cfg.ot_suite.ladder.pos.x, 320);
+        let _ = ctx;
+    }
+
+    // 4. Winstreak UI: clicking Survivor after AllKillers mode preserves Survivor's streak counters!
+    {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, UiTheme::QuietGraphite);
+        let mut cfg = Config::default();
+        cfg.tutorial_prompt_seen = true;
+        cfg.ui_theme = UiTheme::QuietGraphite;
+        cfg.ui_lang = UiLang::Ru;
+        cfg.select_streak_character("Surv: Dwight Fairfield (Дуайт)");
+        cfg.streak_current = 12;
+        cfg.streak_best = 15;
+        cfg.switch_streak_role(crate::config::StreakRole::Killer);
+        cfg.set_streak_mode(crate::config::StreakMode::AllKillers);
+        cfg.streak_win();
+        let mut app = new_test_ui_app(cfg, Tab::StreakCrosshair);
+        let mut frame = eframe::Frame::_new_kittest();
+        let size = egui::vec2(960.0, 720.0);
+        let _ = run_at(&ctx, &mut app, &mut frame, size, vec![]);
+        let out0 = run_at(&ctx, &mut app, &mut frame, size, vec![]);
+        let surv_btn = find_text(&out0, "Выживший").expect("Survivor role toggle");
+        let _ = click_at(&ctx, &mut app, &mut frame, size, surv_btn.center());
+        let _ = run_at(&ctx, &mut app, &mut frame, size, vec![]);
+        let s = app.shared.read_or_recover();
+        assert_eq!(s.cfg.streak_role(), crate::config::StreakRole::Survivor);
+        assert_eq!(s.cfg.streak_mode, crate::config::StreakMode::Standard);
+        assert_eq!(s.cfg.streak_current, 12, "Survivor streak_current must NOT be clobbered by AllKillers");
+        assert_eq!(s.cfg.streak_best, 15, "Survivor streak_best must NOT be clobbered by AllKillers");
+        drop(s);
+        app.dirty_cfg = false;
+    }
 }

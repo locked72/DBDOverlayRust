@@ -451,6 +451,8 @@ impl DbdSuiteApp {
                         if let Some(id) = active {
                             if secondary_button(ui, lang.t("Сбросить профиль", "Reset Profile"), Vec2::new(0.0, 26.0)).clicked() {
                                 s.reset_mode_profile(id);
+                                self.topbar_tools.clear_undo_for(Some(id));
+                                self.topbar_tools.pending_reset_confirm = None;
                                 changed = true;
                                 ui.ctx().request_repaint();
                             }
@@ -489,6 +491,7 @@ impl DbdSuiteApp {
                             crate::glass_scene::control(ui, resp.rect, f32::from(R_CONTROL));
                         }
                         if resp.clicked() {
+                            self.topbar_tools.pending_reset_confirm = None;
                             reload_portrait |= s.apply_mode_profile(id);
                             changed = true;
                             ui.ctx().request_repaint();
@@ -697,7 +700,13 @@ impl DbdSuiteApp {
                     .color(palette.muted),
                 );
             });
+        }
 
+        ui.add_space(12.0);
+        self.ui_diagnostics_section(ui);
+
+        {
+            let mut s = self.shared.write_or_recover();
             ui.add_space(12.0);
             glass_section(ui, "resolution");
             section_label(ui, lang.t("РАЗРЕШЕНИЕ И ОБЛАСТЬ ИГРЫ", "GAME RESOLUTION & VIEWPORT"));

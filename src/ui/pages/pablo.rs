@@ -7,6 +7,13 @@ impl DbdSuiteApp {
         let mut changed = false;
         let mut open_hud_editor = false;
         let mut trigger_builtin_ocr_dl = false;
+        let mut hex_pos_req = false;
+        let mut hex_pos_confirm = false;
+        let mut hex_pos_cancel = false;
+        let mut hex_pos_restore = false;
+        let confirming_hex_pos = !self.topbar_tools.reset_pos_open
+            && self.topbar_tools.pending_reset_confirm
+                == Some(PendingPositionReset::Single(OverlayPosSlot::HexTracker));
         if !palette.overlay_tools {
             page_header(
                 ui,
@@ -209,23 +216,74 @@ impl DbdSuiteApp {
                         }
                     },
                 );
-                if s.cfg.hex_x != -1 || s.cfg.hex_y != -1 {
+                let hex_custom = s.cfg.hex_x != -1 || s.cfg.hex_y != -1;
+                let show_hex_undo = self.topbar_tools.undo_restores_slot(
+                    s.cfg.active_profile,
+                    &s.cfg,
+                    OverlayPosSlot::HexTracker,
+                );
+                if hex_custom || show_hex_undo {
                     row_divider(ui);
+                    let hex_hint = if confirming_hex_pos {
+                        lang.t(
+                            "Сбросить позицию списка порч? Предыдущую раскладку можно вернуть в 1 клик.",
+                            "Reset Hex panel position? You can restore the previous layout in 1 click.",
+                        )
+                    } else if !hex_custom && show_hex_undo {
+                        lang.t(
+                            "Позиция сброшена — можно вернуть всю предыдущую раскладку",
+                            "Position reset — you can restore the full previous layout",
+                        )
+                    } else {
+                        lang.t(
+                            "Перемещено вручную — можно вернуть на стандартное место справа",
+                            "Moved manually — reset to default right-side anchor",
+                        )
+                    };
                     setting_row(
                         ui,
                         lang.t("Позиция списка порч", "Hex Panel Position"),
-                        Some(lang.t("Перемещено вручную — можно вернуть на стандартное место справа", "Moved manually — reset to default right-side anchor")),
+                        Some(hex_hint),
                         None,
                         |ui| {
-                            if secondary_button(ui, lang.t("Сбросить", "Reset"), Vec2::new(96.0, 26.0)).clicked() {
-                                s.cfg.hex_x = -1;
-                                s.cfg.hex_y = -1;
-                                changed = true;
+                            if confirming_hex_pos {
+                                if secondary_button(ui, lang.t("Отмена", "Cancel"), Vec2::new(0.0, 26.0)).clicked() {
+                                    hex_pos_cancel = true;
+                                }
+                                if danger_button(ui, lang.t("Подтвердить", "Confirm"), Vec2::new(0.0, 26.0)).clicked() {
+                                    hex_pos_confirm = true;
+                                }
+                            } else if !hex_custom && show_hex_undo {
+                                if secondary_button(
+                                    ui,
+                                    lang.t("↩ Вернуть раскладку", "↩ Restore Layout"),
+                                    Vec2::new(0.0, 26.0),
+                                )
+                                .clicked()
+                                {
+                                    hex_pos_restore = true;
+                                }
+                            } else if secondary_button(ui, lang.t("Сбросить", "Reset"), Vec2::new(96.0, 26.0)).clicked() {
+                                hex_pos_req = true;
                             }
                         },
                     );
                 }
             });
+        }
+        if hex_pos_confirm {
+            self.confirm_position_reset(ui.ctx(), lang);
+        } else if hex_pos_cancel {
+            self.cancel_position_reset();
+            ui.ctx().request_repaint();
+        } else if hex_pos_restore {
+            self.restore_previous_overlay_positions(ui.ctx(), lang);
+        } else if hex_pos_req {
+            self.request_position_reset(
+                PendingPositionReset::Single(OverlayPosSlot::HexTracker),
+                lang,
+            );
+            ui.ctx().request_repaint();
         }
         if open_hud_editor {
             self.toggle_hud_editor(ui.ctx());

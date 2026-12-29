@@ -10,7 +10,7 @@ pub enum StreakRole {
 
 impl StreakRole {
     // Character keys come from POPULAR_CHARACTERS, never from localized UI text.
-    pub(super) fn for_character(character: &str) -> Self {
+    pub fn for_character(character: &str) -> Self {
         let key = character.trim();
         let starts = |prefix: &str| {
             key.get(..prefix.len())
@@ -193,6 +193,9 @@ impl Config {
         if self.streak_role() == target {
             return;
         }
+        if target == StreakRole::Survivor && self.streak_mode == StreakMode::AllKillers {
+            self.set_streak_mode(StreakMode::Standard);
+        }
         self.sync_active_character_record();
         let mut stored = self
             .other_role_streak
@@ -340,6 +343,9 @@ impl Config {
     }
 
     pub(super) fn normalize_streak(&mut self) {
+        if self.streak_mode == StreakMode::AllKillers && self.streak_role() == StreakRole::Survivor {
+            self.streak_mode = StreakMode::Standard;
+        }
         self.streak_current = self.streak_current.max(0);
         self.streak_best = self.streak_best.max(self.streak_current);
         self.streak_world_record = self.streak_world_record.max(0);

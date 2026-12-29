@@ -1,19 +1,21 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use tiny_skia::Pixmap;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
-    GetTopWindow, GetWindow, GetWindowLongPtrW, IsWindowVisible, LoadCursorW,
+    GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, LoadCursorW,
     MsgWaitForMultipleObjectsEx, PeekMessageW, RegisterClassW, SendMessageW,
     SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     UpdateLayeredWindow, GWL_EXSTYLE, GW_HWNDNEXT, HTCAPTION, HWND_TOPMOST, IDC_ARROW, MSG,
@@ -26,9 +28,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::dcomp::{
-    display_change_generation, is_display_or_dwm_reset_msg, note_display_changed,
-    plan_monitor_canvas, take_display_changed, DirtyRect, LayerState, UnifiedDCompHost,
-    GAMEPLAY_Z_ORDER,
+    bump_display_change_generation, display_change_generation, is_display_or_dwm_reset_msg,
+    live_monitor_rect, monitor_handle_for_rect, note_display_changed, plan_monitor_canvas,
+    take_display_changed, DirtyRect, LayerState, UnifiedDCompHost, GAMEPLAY_Z_ORDER,
 };
 use super::gpu::reapply_exclude_capture_if_active;
 
@@ -53,10 +55,11 @@ pub enum OverlayId {
     Broadcast,
     EventCountdown,
     Ladder,
+    DiagTest,
 }
 
 impl OverlayId {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Timer,
         Self::Map,
         Self::Ds,
@@ -76,6 +79,7 @@ impl OverlayId {
         Self::Broadcast,
         Self::EventCountdown,
         Self::Ladder,
+        Self::DiagTest,
     ];
 
     /// OverlayTools v2.0 Wave 2 exclusive overlays (auto-hidden when `ui_theme != OverlayTools`).
@@ -118,7 +122,266 @@ impl OverlayId {
             Self::Broadcast => "DBDOverlaySuite - Broadcast Match",
             Self::EventCountdown => "DBDOverlaySuite - Event Countdown",
             Self::Ladder => "DBDOverlaySuite - DBDLeague Ladder",
+            Self::DiagTest => "DBDOverlaySuite - Diagnostics Test",
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayBackendKind {
+    UnifiedDComp,
+    LegacyLayeredObs,
+    LegacyLayeredCompat,
+    LegacyLayeredFallback,
+    LegacyLayeredEdit,
+}
+
+impl OverlayBackendKind {
+    pub fn label(self, lang: crate::config::UiLang) -> &'static str {
+        match self {
+            Self::UnifiedDComp => "DirectComposition (GPU)",
+            Self::LegacyLayeredObs => lang.t("Layered (OBS)", "Layered (OBS)"),
+            Self::LegacyLayeredCompat => lang.t("Layered (совместимость)", "Layered (Compat)"),
+            Self::LegacyLayeredFallback => lang.t("Layered (авто-резерв)", "Layered (Auto-Fallback)"),
+            Self::LegacyLayeredEdit => lang.t("Layered (режим правки)", "Layered (Edit Mode)"),
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::UnifiedDComp => "dcomp",
+            Self::LegacyLayeredObs => "layered_obs",
+            Self::LegacyLayeredCompat => "layered_compat",
+            Self::LegacyLayeredFallback => "layered_fallback",
+            Self::LegacyLayeredEdit => "layered_edit",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairKind {
+    ZOrderReasserted,
+    BoundsReconciled,
+    MonitorCanvasUpdated,
+    DCompVisualRebound,
+    DCompRebuilt,
+    DCompRecoveredAfterFallback,
+    FellBackToLegacy,
+    OcclusionRecovered,
+    ManualRestart,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoRepairEvent {
+    pub uptime_sec: u64,
+    pub kind: RepairKind,
+    pub detail_ru: String,
+    pub detail_en: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct OverlayHostTelemetry {
+    pub backend: OverlayBackendKind,
+    pub compat_legacy_active: bool,
+    pub dcomp_healthy: bool,
+    pub dcomp_occluded: bool,
+    pub occluded_for_ms: u64,
+    pub last_present_hr: i32,
+    pub visible_gameplay_count: usize,
+    pub overflow_count: usize,
+    pub canvas_rect: Option<(i32, i32, i32, i32)>,
+    pub os_hwnd_visible: bool,
+    pub os_hwnd_cloaked: bool,
+    pub os_hwnd_topmost: bool,
+    pub unhealthy_hwnd_count: usize,
+    pub z_reassert_count: u64,
+    pub dcomp_rebuild_count: u64,
+    pub display_change_count: u64,
+    pub recent_repairs: Vec<AutoRepairEvent>,
+}
+
+impl Default for OverlayHostTelemetry {
+    fn default() -> Self {
+        Self {
+            backend: OverlayBackendKind::UnifiedDComp,
+            compat_legacy_active: false,
+            dcomp_healthy: true,
+            dcomp_occluded: false,
+            occluded_for_ms: 0,
+            last_present_hr: 0,
+            visible_gameplay_count: 0,
+            overflow_count: 0,
+            canvas_rect: None,
+            os_hwnd_visible: false,
+            os_hwnd_cloaked: false,
+            os_hwnd_topmost: false,
+            unhealthy_hwnd_count: 0,
+            z_reassert_count: 0,
+            dcomp_rebuild_count: 0,
+            display_change_count: 0,
+            recent_repairs: Vec::new(),
+        }
+    }
+}
+
+const MAX_REPAIR_EVENTS: usize = 32;
+
+fn push_repair_event(
+    events: &mut Vec<AutoRepairEvent>,
+    started_at: Instant,
+    kind: RepairKind,
+    detail_ru: impl Into<String>,
+    detail_en: impl Into<String>,
+) {
+    let uptime_sec = started_at.elapsed().as_secs();
+    let detail_ru = detail_ru.into();
+    let detail_en = detail_en.into();
+    if let Some(last) = events.last_mut() {
+        if last.kind == kind && uptime_sec.saturating_sub(last.uptime_sec) <= 2 {
+            last.uptime_sec = uptime_sec;
+            last.detail_ru = detail_ru;
+            last.detail_en = detail_en;
+            return;
+        }
+    }
+    if events.len() >= MAX_REPAIR_EVENTS {
+        events.remove(0);
+    }
+    events.push(AutoRepairEvent {
+        uptime_sec,
+        kind,
+        detail_ru,
+        detail_en,
+    });
+}
+
+/// Coalesced post-transition Z-order & bounds verification schedule (in ms from trigger).
+/// Covers immediate t=0ms switch, DX12 fullscreen swapchain creation (120..800ms),
+/// and late driver / Windows FSO settle (1.6s..3.0s).
+pub(super) const TRANSITION_BURST_OFFSETS_MS: [u64; 6] = [0, 120, 350, 800, 1600, 3000];
+
+#[derive(Debug, Default)]
+pub(super) struct TransitionBurst {
+    started_at: Option<Instant>,
+    next_index: usize,
+}
+
+impl TransitionBurst {
+    pub(super) fn arm(&mut self, now: Instant) {
+        self.started_at = Some(now);
+        self.next_index = 0;
+    }
+
+    pub(super) fn next_deadline(&self) -> Option<Instant> {
+        let start = self.started_at?;
+        let ms = *TRANSITION_BURST_OFFSETS_MS.get(self.next_index)?;
+        Some(start + Duration::from_millis(ms))
+    }
+
+    pub(super) fn poll_due(&mut self, now: Instant) -> bool {
+        let Some(deadline) = self.next_deadline() else {
+            return false;
+        };
+        if now >= deadline {
+            while let Some(d) = self.next_deadline() {
+                if now >= d {
+                    self.next_index += 1;
+                } else {
+                    break;
+                }
+            }
+            if self.next_index >= TRANSITION_BURST_OFFSETS_MS.len() {
+                self.started_at = None;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn is_active(&self) -> bool {
+        self.next_deadline().is_some()
+    }
+}
+
+/// Bounded rate-limiter for recovering DWM-cloaked overlay HWNDs (e.g. after switching Windows
+/// Virtual Desktops) so a persistently cloaked secure/lock desktop never causes a recreate loop.
+#[derive(Debug, Default)]
+pub(super) struct CloakRecoveryGuard {
+    attempts: u8,
+    last_attempt: Option<Instant>,
+}
+
+impl CloakRecoveryGuard {
+    pub(super) fn reset(&mut self) {
+        self.attempts = 0;
+        self.last_attempt = None;
+    }
+
+    pub(super) fn try_consume(&mut self, now: Instant) -> Option<u8> {
+        if self.attempts >= 3 {
+            return None;
+        }
+        if self
+            .last_attempt
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(3))
+        {
+            return None;
+        }
+        let attempt = self.attempts;
+        self.attempts = self.attempts.saturating_add(1);
+        self.last_attempt = Some(now);
+        Some(attempt)
+    }
+}
+
+pub(super) fn compute_next_wait_ms(
+    now: Instant,
+    any_visible: bool,
+    dcomp_occluded: bool,
+    steady_z_clean: bool,
+    burst_deadline: Option<Instant>,
+    dcomp_retry_after: Option<Instant>,
+) -> u32 {
+    let mut base_ms: u32 = if dcomp_occluded {
+        250
+    } else if !any_visible {
+        2000
+    } else if steady_z_clean {
+        1000
+    } else {
+        300
+    };
+    for dl in [burst_deadline, dcomp_retry_after].into_iter().flatten() {
+        let rem = dl.saturating_duration_since(now);
+        let rem_ms = (rem.as_millis().min(u32::MAX as u128) as u32).max(1);
+        base_ms = base_ms.min(rem_ms);
+    }
+    base_ms.clamp(1, 2000)
+}
+
+pub(super) fn next_dcomp_retry_backoff_ms(cur_ms: u64) -> u64 {
+    match cur_ms {
+        0..=5_000 => 15_000,
+        5_001..=15_000 => 30_000,
+        _ => 60_000,
+    }
+}
+
+/// Pure retry-deadline gate: exposes `dcomp_retry_after` to `MsgWaitForMultipleObjectsEx` ONLY
+/// when DComp recovery is actually eligible, preventing a 1ms busy-poll loop when expired while
+/// in compatibility mode, Edit Mode, or OBS layered capture mode.
+pub(super) fn effective_dcomp_retry_deadline(
+    has_dcomp: bool,
+    any_gameplay_edit: bool,
+    compat_legacy: bool,
+    force_legacy_for_obs: bool,
+    dcomp_retry_after: Option<Instant>,
+) -> Option<Instant> {
+    if !has_dcomp && !any_gameplay_edit && !compat_legacy && !force_legacy_for_obs {
+        dcomp_retry_after
+    } else {
+        None
     }
 }
 
@@ -183,6 +446,10 @@ pub struct OverlayHost {
     pending: Arc<Mutex<HashMap<OverlayId, OverlayUpdate>>>,
     snap_ctx: Arc<Mutex<(crate::config::UiLang, Option<super::snap::SnapRect>)>>,
     obs_mode: Arc<AtomicU8>,
+    compat_legacy: Arc<AtomicBool>,
+    force_recover_seq: Arc<AtomicU64>,
+    game_ctx: Arc<Mutex<(Option<(i32, i32, i32, i32)>, bool, u64)>>,
+    telemetry: Arc<Mutex<OverlayHostTelemetry>>,
     moved: Arc<Mutex<HashMap<OverlayId, (i32, i32)>>>,
     toggled: Arc<Mutex<Vec<OverlayId>>>,
     error: Arc<Mutex<Option<String>>>,
@@ -202,6 +469,10 @@ impl OverlayHost {
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let snap_ctx = Arc::new(Mutex::new((crate::config::UiLang::Ru, None)));
         let obs_mode = Arc::new(AtomicU8::new(0));
+        let compat_legacy = Arc::new(AtomicBool::new(false));
+        let force_recover_seq = Arc::new(AtomicU64::new(0));
+        let game_ctx = Arc::new(Mutex::new((None, false, 0u64)));
+        let telemetry = Arc::new(Mutex::new(OverlayHostTelemetry::default()));
         let moved = Arc::new(Mutex::new(HashMap::new()));
         let toggled = Arc::new(Mutex::new(Vec::new()));
         if let Ok(mut cb) = OVERLAY_MOVED_CB.get_or_init(|| Mutex::new(None)).lock() {
@@ -225,11 +496,19 @@ impl OverlayHost {
         let moved_bg = moved.clone();
         let toggled_bg = toggled.clone();
         let obs_mode_bg = obs_mode.clone();
+        let compat_legacy_bg = compat_legacy.clone();
+        let force_recover_bg = force_recover_seq.clone();
+        let game_ctx_bg = game_ctx.clone();
+        let telemetry_bg = telemetry.clone();
         let worker = thread::spawn(move || {
             run_overlay_thread(
                 pending_bg,
                 snap_ctx_bg,
                 obs_mode_bg,
+                compat_legacy_bg,
+                force_recover_bg,
+                game_ctx_bg,
+                telemetry_bg,
                 moved_bg,
                 toggled_bg,
                 error_bg,
@@ -243,6 +522,10 @@ impl OverlayHost {
             pending,
             snap_ctx,
             obs_mode,
+            compat_legacy,
+            force_recover_seq,
+            game_ctx,
+            telemetry,
             moved,
             toggled,
             error,
@@ -253,10 +536,55 @@ impl OverlayHost {
         }
     }
 
-    /// Monotonically incremented whenever Windows sends `WM_DISPLAYCHANGE` (resolution, DPI,
-    /// or monitor topology change) so the engine can re-layout overlays & re-center Crosshair.
+    /// Monotonically incremented whenever Windows sends `WM_DISPLAYCHANGE` / `WM_DPICHANGED`
+    /// so the engine can re-layout overlays & re-center Crosshair.
     pub fn display_change_generation(&self) -> u64 {
         display_change_generation()
+    }
+
+    /// Forces an immediate full overlay host recovery (rebuilds DComp or refreshes layered windows,
+    /// clears retry backoff, invalidates cached monitor plan, and runs the post-transition Z-order burst).
+    pub fn force_recover(&self) {
+        self.force_recover_seq.fetch_add(1, Ordering::AcqRel);
+        if let Some(ref wake) = self.wake {
+            wake.signal();
+        }
+    }
+
+    /// Session-local compatibility toggle forcing classic layered windows without touching `settings.json`.
+    pub fn set_force_legacy_compat(&self, enabled: bool) {
+        if self.compat_legacy.swap(enabled, Ordering::AcqRel) != enabled {
+            if let Some(ref wake) = self.wake {
+                wake.signal();
+            }
+        }
+    }
+
+    /// Notifies the overlay thread whenever DBD's client rect or foreground status changes so
+    /// post-mode-switch / Alt-Tab Z-order verification bursts run immediately even when layers are static.
+    pub fn set_game_context(&self, rect: Option<(i32, i32, i32, i32)>, dbd_fg: bool) {
+        let mut changed = false;
+        if let Ok(mut guard) = self.game_ctx.lock() {
+            if guard.0 != rect || guard.1 != dbd_fg {
+                guard.0 = rect;
+                guard.1 = dbd_fg;
+                guard.2 = guard.2.wrapping_add(1);
+                changed = true;
+            }
+        }
+        if changed {
+            if let Some(ref wake) = self.wake {
+                wake.signal();
+            }
+        }
+    }
+
+    /// Returns a privacy-safe live snapshot of compositor backend health, Z-order state, and recent auto-repairs.
+    pub fn telemetry(&self) -> OverlayHostTelemetry {
+        self.telemetry
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     /// Updates 3-way OBS capture compatibility mode (`Standard` DComp vs `WindowCapture` / `MaxVisibility`).
@@ -468,6 +796,8 @@ pub(super) fn decide_z_order_from_walk(
     }
 }
 
+const MAX_LEGACY_SLOT_RETRIES: u8 = 8;
+
 struct WinSlot {
     hwnd: HWND,
     visible: bool,
@@ -482,6 +812,60 @@ struct WinSlot {
     last_pixmap: Option<Arc<Pixmap>>,
     // RAII cached GDI DIB section per overlay window (zero per-frame CreateDIBSection / SelectObject churn!)
     cached_dib: Option<crate::win_gdi::CachedDib>,
+    /// Set when `UpdateLayeredWindow` / `SetWindowPos` failed while attempting to display this slot.
+    apply_failed: bool,
+    /// Per-slot bounded consecutive retry count for failed layered displays.
+    retry_attempts: u8,
+    /// Per-slot scheduled retry deadline (never cleared or re-armed by unrelated slots' updates).
+    retry_after: Option<Instant>,
+    /// Per-slot bounded count of consecutive OS-drift reconciliations.
+    drift_reconcile_attempts: u8,
+}
+
+fn record_legacy_slot_result(slot: &mut WinSlot, desired_visible: bool, ok: bool, now: Instant) {
+    if !desired_visible || ok {
+        slot.apply_failed = false;
+        slot.retry_attempts = 0;
+        slot.retry_after = None;
+        return;
+    }
+    slot.apply_failed = true;
+    let exp = slot.retry_attempts.min(3);
+    slot.retry_attempts = slot.retry_attempts.saturating_add(1).min(MAX_LEGACY_SLOT_RETRIES);
+    if slot.retry_attempts < MAX_LEGACY_SLOT_RETRIES {
+        let delay_ms = (250u64 << exp).min(2000);
+        slot.retry_after = Some(now + Duration::from_millis(delay_ms));
+    } else {
+        slot.retry_after = None;
+    }
+}
+
+#[inline]
+fn slot_retry_exhausted(slot: &WinSlot) -> bool {
+    slot.apply_failed && slot.retry_attempts >= MAX_LEGACY_SLOT_RETRIES
+}
+
+#[inline]
+fn reset_slot_retry(slot: &mut WinSlot) {
+    slot.retry_attempts = 0;
+    slot.retry_after = None;
+    slot.drift_reconcile_attempts = 0;
+}
+
+fn record_ensure_slot_failure(
+    failures: &mut HashMap<OverlayId, (u8, Option<Instant>)>,
+    id: OverlayId,
+    now: Instant,
+) {
+    let entry = failures.entry(id).or_insert((0, None));
+    let exp = entry.0.min(3);
+    entry.0 = entry.0.saturating_add(1).min(MAX_LEGACY_SLOT_RETRIES);
+    if entry.0 < MAX_LEGACY_SLOT_RETRIES {
+        let delay_ms = (250u64 << exp).min(2000);
+        entry.1 = Some(now + Duration::from_millis(delay_ms));
+    } else {
+        entry.1 = None;
+    }
 }
 
 impl WinSlot {
@@ -546,6 +930,10 @@ unsafe fn ensure_legacy_slot<'a>(
                 last_opacity: 0,
                 last_pixmap: None,
                 cached_dib: None,
+                apply_failed: false,
+                retry_attempts: 0,
+                retry_after: None,
+                drift_reconcile_attempts: 0,
             }))
         }
     }
@@ -566,6 +954,24 @@ pub(super) fn compute_legacy_ex_style(base_ex: isize, edit_mode: bool, want_max_
     ex
 }
 
+unsafe fn legacy_slot_os_drifted(
+    slot: &WinSlot,
+    expected_x: i32,
+    expected_y: i32,
+    expected_w: i32,
+    expected_h: i32,
+) -> bool {
+    if !IsWindowVisible(slot.hwnd).as_bool() {
+        return true;
+    }
+    let mut rc = RECT::default();
+    if GetWindowRect(slot.hwnd, &mut rc).is_err() {
+        return true;
+    }
+    (rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
+        != (expected_x, expected_y, expected_w, expected_h)
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn apply_legacy_slot_update(
     slot: &mut WinSlot,
@@ -577,13 +983,14 @@ unsafe fn apply_legacy_slot_update(
     edit_mode: bool,
     exclude_from_capture: bool,
     max_obs_visibility: bool,
+    force_refresh: bool,
     pixmap: Option<Arc<Pixmap>>,
     surfaces: &[crate::glass_scene::Surface],
     last_error: &Arc<Mutex<Option<String>>>,
     optical: &crate::optical_host::OpticalHost,
     optical_dirty: &mut bool,
     promoted_any: &mut bool,
-) {
+) -> bool {
     let want_max_vis = max_obs_visibility && id != OverlayId::BloodwebPreview;
     let max_vis_changed = slot.max_obs_visibility != want_max_vis;
     if slot.edit_mode != edit_mode || max_vis_changed {
@@ -653,12 +1060,16 @@ unsafe fn apply_legacy_slot_update(
         if optical.record(id, &[], 0, 0, false) {
             *optical_dirty = true;
         }
-        return;
+        return true;
     }
 
+    let mut must_reassert = force_refresh;
     if let Some(pm) = pixmap {
         let nw = pm.width() as i32;
         let nh = pm.height() as i32;
+        let os_drifted = slot.visible && legacy_slot_os_drifted(slot, slot.x, slot.y, slot.w, slot.h);
+        let must_redraw_layered = force_refresh || os_drifted;
+        must_reassert |= must_redraw_layered;
         let pixels_same = slot
             .cached_dib
             .as_ref()
@@ -668,6 +1079,7 @@ unsafe fn apply_legacy_slot_update(
                 .as_ref()
                 .is_some_and(|prev| Arc::ptr_eq(prev, &pm) || prev.data() == pm.data());
         let unchanged = slot.visible
+            && !must_redraw_layered
             && pixels_same
             && slot.x == eff_x
             && slot.y == eff_y
@@ -675,9 +1087,9 @@ unsafe fn apply_legacy_slot_update(
             && slot.h == nh
             && slot.last_opacity == opacity;
         if !unchanged {
-            if slot.visible && pixels_same && slot.last_opacity == opacity {
+            if slot.visible && !must_redraw_layered && pixels_same && slot.last_opacity == opacity {
                 // Position-only move: SetWindowPos avoids UpdateLayeredWindow overhead.
-                let _ = SetWindowPos(
+                if SetWindowPos(
                     slot.hwnd,
                     HWND::default(),
                     eff_x,
@@ -685,19 +1097,23 @@ unsafe fn apply_legacy_slot_update(
                     0,
                     0,
                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+                )
+                .is_err()
+                {
+                    return false;
+                }
             } else if let Err(err) = push_pixmap_to_layered_window(
                 slot,
                 &pm,
                 eff_x,
                 eff_y,
                 opacity,
-                !pixels_same,
+                !pixels_same || must_redraw_layered,
             ) {
                 if let Ok(mut state) = last_error.lock() {
                     *state = Some(format!("Ошибка отрисовки оверлея ({})", err.code()));
                 }
-                return;
+                return false;
             }
             slot.x = eff_x;
             slot.y = eff_y;
@@ -708,19 +1124,36 @@ unsafe fn apply_legacy_slot_update(
         }
     }
 
-    if !slot.visible {
+    if !slot.visible || must_reassert {
         let _ = ShowWindow(slot.hwnd, SW_SHOWNOACTIVATE);
-        let _ = SetWindowPos(
-            slot.hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
-        // Re-apply WDA_EXCLUDEFROMCAPTURE after hidden->visible ShowWindow so Win10 2004-22H2
-        // never silently drops exclusion on restored layered windows (e.g. Edit Mode / overflow).
+        let swp_ok = if must_reassert && slot.w > 0 && slot.h > 0 {
+            SetWindowPos(
+                slot.hwnd,
+                HWND_TOPMOST,
+                eff_x,
+                eff_y,
+                slot.w,
+                slot.h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+            .is_ok()
+        } else {
+            SetWindowPos(
+                slot.hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+            .is_ok()
+        };
+        if !swp_ok {
+            return false;
+        }
+        // Re-apply WDA_EXCLUDEFROMCAPTURE after hidden->visible ShowWindow or forced refresh so
+        // Win10 2004-22H2 never silently drops exclusion on restored layered windows.
         if !reapply_exclude_capture_if_active(slot.hwnd, &mut slot.exclude_capture)
             && optical.set_overlays_excluded_confirmed(false)
         {
@@ -739,6 +1172,7 @@ unsafe fn apply_legacy_slot_update(
     if optical.record(id, surfaces, eff_x, eff_y, true) {
         *optical_dirty = true;
     }
+    true
 }
 
 unsafe extern "system" fn overlay_wnd_proc(
@@ -798,7 +1232,8 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_DPICHANGED => {
             // All overlay positions and pixmaps are computed directly in physical desktop pixels
             // under Per-Monitor V2; ignore OS DPI auto-resize/reposition suggestions when moving
-            // across heterogeneous-DPI monitors so crosshairs stay pixel-exact.
+            // across heterogeneous-DPI monitors while triggering display reconciliation immediately.
+            note_display_changed();
             LRESULT(0)
         }
         WM_ENTERSIZEMOVE => {
@@ -883,6 +1318,10 @@ fn run_overlay_thread(
     pending: Arc<Mutex<HashMap<OverlayId, OverlayUpdate>>>,
     snap_ctx: Arc<Mutex<(crate::config::UiLang, Option<super::snap::SnapRect>)>>,
     obs_mode_atomic: Arc<AtomicU8>,
+    compat_legacy_atomic: Arc<AtomicBool>,
+    force_recover_atomic: Arc<AtomicU64>,
+    game_ctx_mutex: Arc<Mutex<(Option<(i32, i32, i32, i32)>, bool, u64)>>,
+    telemetry_out: Arc<Mutex<OverlayHostTelemetry>>,
     moved_cb: Arc<Mutex<HashMap<OverlayId, (i32, i32)>>>,
     toggled_cb: Arc<Mutex<Vec<OverlayId>>>,
     last_error: Arc<Mutex<Option<String>>>,
@@ -891,6 +1330,7 @@ fn run_overlay_thread(
     shutdown: Arc<AtomicBool>,
 ) {
     unsafe {
+        let host_started = Instant::now();
         let _ = OVERLAY_EDIT_FLAGS.set(Mutex::new(HashMap::new()));
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let class_name: Vec<u16> = "DBDOverlaySuiteLayeredClass\0".encode_utf16().collect();
@@ -928,8 +1368,23 @@ fn run_overlay_thread(
         let mut cached_plan: Option<super::dcomp::MonitorCanvasPlan> = None;
         let mut plan_dirty = true;
         let mut prev_obs_mode = obs_mode_from_u8(obs_mode_atomic.load(Ordering::Acquire));
+        let mut prev_compat_legacy = compat_legacy_atomic.load(Ordering::Acquire);
+        let mut seen_recover_seq = force_recover_atomic.load(Ordering::Acquire);
+        let mut seen_game_ctx_seq = 0u64;
+        let mut last_game_rect: Option<(i32, i32, i32, i32)> = None;
+        let mut game_is_fg = false;
         let mut dcomp_retry_after: Option<Instant> = None;
-        let mut dcomp_retry_backoff_ms: u64 = 1000;
+        let mut dcomp_retry_backoff_ms: u64 = 5_000;
+        let mut ensure_slot_failures: HashMap<OverlayId, (u8, Option<Instant>)> = HashMap::new();
+        let mut cloak_guard = CloakRecoveryGuard::default();
+        let mut last_failure_hr: i32 = 0;
+        let mut force_dcomp_escalation = false;
+        let mut occluded_since: Option<Instant> = None;
+        let mut transition_burst = TransitionBurst::default();
+        let mut z_reassert_count = 0u64;
+        let mut dcomp_rebuild_count = 0u64;
+        let mut display_change_count = 0u64;
+        let mut recent_repairs: Vec<AutoRepairEvent> = Vec::with_capacity(MAX_REPAIR_EVENTS);
 
         let mut last_z_pulse = Instant::now();
         let mut steady_z_clean = false;
@@ -960,6 +1415,7 @@ fn run_overlay_thread(
             let mut optical_dirty = false;
             let mut dcomp_changed_rects: Vec<(OverlayId, DirtyRect)> = Vec::new();
             let mut updated_gameplay_ids: Vec<OverlayId> = Vec::new();
+            let mut changed_gameplay_ids: Vec<OverlayId> = Vec::new();
 
             for upd in updates {
                 // Sync real HWND coordinates after an Edit Mode drag so edge-clamping back
@@ -971,6 +1427,7 @@ fn run_overlay_thread(
                 if let (Some(pos), Some(slot)) = (actual_pos, windows_map.get_mut(&upd.id)) {
                     slot.x = pos.0;
                     slot.y = pos.1;
+                    reset_slot_retry(slot);
                 }
                 // Prevent post-drag snap-back flicker: if the user just dragged this window and
                 // the engine hasn't consumed `moved` yet, honor the freshly dropped (x, y)!
@@ -985,7 +1442,7 @@ fn run_overlay_thread(
                     // BloodwebPreview stays isolated on its own capture-excluded Lobby slot.
                     if upd.visible || windows_map.contains_key(&upd.id) {
                         if let Some(slot) = ensure_legacy_slot(&mut windows_map, upd.id, &class_name, hinst, &optical) {
-                            apply_legacy_slot_update(
+                            let _ = apply_legacy_slot_update(
                                 slot,
                                 upd.id,
                                 upd.visible,
@@ -994,6 +1451,7 @@ fn run_overlay_thread(
                                 upd.opacity,
                                 upd.edit_mode,
                                 upd.exclude_from_capture,
+                                false,
                                 false,
                                 upd.pixmap,
                                 &upd.surfaces,
@@ -1013,8 +1471,11 @@ fn run_overlay_thread(
                 updated_gameplay_ids.push(upd.id);
                 let entry = layers.entry(upd.id).or_default();
                 let old_rect = entry.screen_rect();
+                let style_changed =
+                    entry.edit_mode != upd.edit_mode || entry.exclude_capture != upd.exclude_from_capture;
                 entry.edit_mode = upd.edit_mode;
                 entry.exclude_capture = upd.exclude_from_capture;
+                let mut slot_state_changed = style_changed || actual_pos.is_some();
 
                 if !upd.visible {
                     if entry.visible || entry.pixmap.is_some() {
@@ -1026,6 +1487,7 @@ fn run_overlay_thread(
                         entry.h = 0;
                         entry.pixmap = None;
                         plan_dirty = true;
+                        slot_state_changed = true;
                     }
                     entry.surfaces.clear();
                 } else {
@@ -1067,8 +1529,16 @@ fn run_overlay_thread(
                         if geom_changed {
                             plan_dirty = true;
                         }
+                        slot_state_changed = true;
                     }
                     entry.surfaces = upd.surfaces;
+                }
+                if slot_state_changed {
+                    changed_gameplay_ids.push(upd.id);
+                    ensure_slot_failures.remove(&upd.id);
+                    if let Some(slot) = windows_map.get_mut(&upd.id) {
+                        reset_slot_retry(slot);
+                    }
                 }
             }
 
@@ -1085,9 +1555,18 @@ fn run_overlay_thread(
             if !any_gameplay_edit {
                 super::snap::hide_guides_if_idle();
             }
+            let now_loop = Instant::now();
             let display_changed = take_display_changed();
             if display_changed {
+                display_change_count = display_change_count.saturating_add(1);
                 plan_dirty = true;
+                cloak_guard.reset();
+                transition_burst.arm(now_loop);
+                if dcomp_retry_after.is_some() {
+                    // Display topology / mode switch changed -> retry DirectComposition immediately!
+                    dcomp_retry_after = Some(now_loop);
+                    dcomp_retry_backoff_ms = 5_000;
+                }
                 if let Some(ref mut u) = unified_dcomp {
                     u.invalidate_monitor_cache();
                 }
@@ -1099,58 +1578,395 @@ fn run_overlay_thread(
                     }
                 }
             }
-            // Recover unified DirectComposition after a GPU TDR / driver reset instead of staying
-            // permanently downgraded to 9 separate legacy layered HWNDs for the rest of the session.
-            if unified_dcomp.is_none()
-                && !any_gameplay_edit
-                && dcomp_retry_after.is_some_and(|at| Instant::now() >= at)
-            {
-                let target_mon = plan_monitor_canvas(&layers, prev_dcomp_monitor).map(|p| p.monitor);
-                match UnifiedDCompHost::create_for_monitor(target_mon) {
-                    Ok(u) => {
-                        optical.register_unified_hwnd(u.hwnd().0 as isize);
-                        crate::log_step("Overlay host: DirectComposition recovered after TDR");
-                        unified_dcomp = Some(u);
-                        dcomp_retry_after = None;
-                        dcomp_retry_backoff_ms = 1000;
+
+            let mut game_rect_changed = false;
+            if let Ok(guard) = game_ctx_mutex.lock() {
+                if guard.2 != seen_game_ctx_seq {
+                    seen_game_ctx_seq = guard.2;
+                    let rect_diff = guard.0 != last_game_rect;
+                    let gained_fg = guard.1 && !game_is_fg;
+                    last_game_rect = guard.0;
+                    game_is_fg = guard.1;
+                    if rect_diff {
+                        game_rect_changed = true;
                         plan_dirty = true;
-                    }
-                    Err(_) => {
-                        dcomp_retry_backoff_ms = (dcomp_retry_backoff_ms * 2).min(5000);
-                        dcomp_retry_after = Some(Instant::now() + Duration::from_millis(dcomp_retry_backoff_ms));
+                        transition_burst.arm(now_loop);
+                    } else if gained_fg {
+                        transition_burst.arm(now_loop);
                     }
                 }
             }
+
             let cur_obs_mode = obs_mode_from_u8(obs_mode_atomic.load(Ordering::Acquire));
             let obs_mode_changed = cur_obs_mode != prev_obs_mode;
             prev_obs_mode = cur_obs_mode;
             let force_legacy_for_obs = cur_obs_mode != crate::config::ObsCaptureMode::Standard;
             let max_obs_vis = cur_obs_mode == crate::config::ObsCaptureMode::MaxVisibility;
 
-            let mut use_unified_now = !any_gameplay_edit && !force_legacy_for_obs && unified_dcomp.is_some();
+            let cur_compat_legacy = compat_legacy_atomic.load(Ordering::Acquire);
+            let compat_mode_changed = cur_compat_legacy != prev_compat_legacy;
+            prev_compat_legacy = cur_compat_legacy;
+
+            let preferred_mon = last_game_rect
+                .map(monitor_handle_for_rect)
+                .filter(|&m| m != 0)
+                .unwrap_or(prev_dcomp_monitor);
+
+            let cur_recover_seq = force_recover_atomic.load(Ordering::Acquire);
+            let manual_recover = cur_recover_seq != seen_recover_seq;
+            if display_changed || game_rect_changed || obs_mode_changed || compat_mode_changed || manual_recover {
+                ensure_slot_failures.clear();
+                for slot in windows_map.values_mut() {
+                    reset_slot_retry(slot);
+                    if manual_recover {
+                        slot.apply_failed = false;
+                    }
+                }
+            }
+            if manual_recover {
+                seen_recover_seq = cur_recover_seq;
+                plan_dirty = true;
+                cached_plan = None;
+                dcomp_retry_after = None;
+                dcomp_retry_backoff_ms = 5_000;
+                cloak_guard.reset();
+                force_dcomp_escalation = false;
+                transition_burst.arm(now_loop);
+                if !cur_compat_legacy && !force_legacy_for_obs && !any_gameplay_edit {
+                    let target_mon = plan_monitor_canvas(&layers, preferred_mon).map(|p| p.monitor);
+                    unified_dcomp = None;
+                    optical.register_unified_hwnd(0);
+                    match UnifiedDCompHost::create_for_monitor(target_mon) {
+                        Ok(u) => {
+                            optical.register_unified_hwnd(u.hwnd().0 as isize);
+                            unified_dcomp = Some(u);
+                            last_failure_hr = 0;
+                            dcomp_rebuild_count = dcomp_rebuild_count.saturating_add(1);
+                            push_repair_event(
+                                &mut recent_repairs,
+                                host_started,
+                                RepairKind::ManualRestart,
+                                "Перезапуск оверлеев (DirectComposition) выполнен",
+                                "Overlay compositor (DirectComposition) restarted",
+                            );
+                        }
+                        Err(_) => {
+                            dcomp_retry_after = Some(now_loop + Duration::from_millis(dcomp_retry_backoff_ms));
+                            push_repair_event(
+                                &mut recent_repairs,
+                                host_started,
+                                RepairKind::FellBackToLegacy,
+                                "После перезапуска DirectComposition недоступен — активен режим слоёв",
+                                "DirectComposition unavailable after restart — layered fallback active",
+                            );
+                        }
+                    }
+                } else {
+                    push_repair_event(
+                        &mut recent_repairs,
+                        host_started,
+                        RepairKind::ManualRestart,
+                        "Перезапуск окон оверлеев выполнен",
+                        "Layered overlay windows refreshed",
+                    );
+                }
+            }
+
+            // Whenever returning to a DComp-eligible mode with a missing DComp host (including
+            // after a manual restart in compat mode!), schedule immediate recreation.
+            let dcomp_retry_eligible = unified_dcomp.is_none()
+                && !any_gameplay_edit
+                && !cur_compat_legacy
+                && !force_legacy_for_obs;
+            if dcomp_retry_eligible && dcomp_retry_after.is_none() {
+                dcomp_retry_after = Some(now_loop);
+            }
+
+            // Recover unified DirectComposition after a GPU TDR / driver reset instead of staying
+            // permanently downgraded to separate legacy layered HWNDs for the rest of the session.
+            if dcomp_retry_eligible && dcomp_retry_after.is_some_and(|at| now_loop >= at) {
+                let target_mon = plan_monitor_canvas(&layers, preferred_mon).map(|p| p.monitor);
+                match UnifiedDCompHost::create_for_monitor(target_mon) {
+                    Ok(u) => {
+                        optical.register_unified_hwnd(u.hwnd().0 as isize);
+                        crate::log_step("Overlay host: DirectComposition recovered after fallback");
+                        unified_dcomp = Some(u);
+                        last_failure_hr = 0;
+                        dcomp_retry_after = None;
+                        dcomp_retry_backoff_ms = 5_000;
+                        plan_dirty = true;
+                        push_repair_event(
+                            &mut recent_repairs,
+                            host_started,
+                            RepairKind::DCompRecoveredAfterFallback,
+                            "DirectComposition автоматически восстановлен",
+                            "DirectComposition automatically restored",
+                        );
+                    }
+                    Err(_) => {
+                        dcomp_retry_backoff_ms = next_dcomp_retry_backoff_ms(dcomp_retry_backoff_ms);
+                        dcomp_retry_after = Some(now_loop + Duration::from_millis(dcomp_retry_backoff_ms));
+                    }
+                }
+            }
+
+            let mut use_unified_now = !any_gameplay_edit
+                && !force_legacy_for_obs
+                && !cur_compat_legacy
+                && unified_dcomp.is_some();
             let mut occluded_recovered = false;
+            let mut dcomp_device_unhealthy = std::mem::take(&mut force_dcomp_escalation);
             if use_unified_now {
                 if let Some(ref mut u) = unified_dcomp {
                     if u.is_occluded() {
+                        occluded_since.get_or_insert(now_loop);
                         match u.probe_occlusion_cleared() {
-                            Ok(true) | Err(_) => occluded_recovered = true,
+                            Ok(true) => {
+                                occluded_recovered = true;
+                                plan_dirty = true;
+                                occluded_since = None;
+                                transition_burst.arm(now_loop);
+                                push_repair_event(
+                                    &mut recent_repairs,
+                                    host_started,
+                                    RepairKind::OcclusionRecovered,
+                                    "Восстановление оверлея после выхода из полноэкранного режима",
+                                    "Recovered overlay after fullscreen/desktop occlusion",
+                                );
+                            }
+                            Err(_) => {
+                                last_failure_hr = u.last_present_hr();
+                                dcomp_device_unhealthy = true;
+                                plan_dirty = true;
+                                occluded_since = None;
+                            }
                             Ok(false) => {}
+                        }
+                    } else {
+                        occluded_since = None;
+                    }
+                }
+            } else {
+                occluded_since = None;
+            }
+
+            // Detect silent OS monitor rect drift / monitor removal (e.g. 1920x1080 -> 1280x720
+            // or unplugged monitor with missed WM_DISPLAYCHANGE) and actual HWND/DComp health!
+            let mut monitor_rect_drifted = false;
+            let mut os_reconcile_needed = false;
+            if use_unified_now && prev_using_unified {
+                if let Some(ref plan) = cached_plan {
+                    match live_monitor_rect(plan.monitor) {
+                        None => {
+                            monitor_rect_drifted = true;
+                            plan_dirty = true;
+                            cached_plan = None;
+                            bump_display_change_generation();
+                            if let Some(ref mut u) = unified_dcomp {
+                                u.invalidate_monitor_cache();
+                            }
+                            transition_burst.arm(now_loop);
+                            push_repair_event(
+                                &mut recent_repairs,
+                                host_started,
+                                RepairKind::MonitorCanvasUpdated,
+                                "Монитор изменился или отключён — перестроение области оверлея",
+                                "Display monitor invalidated — rebuilding overlay canvas",
+                            );
+                        }
+                        Some(live_rect) if live_rect != plan.rect => {
+                            let old_rect = plan.rect;
+                            monitor_rect_drifted = true;
+                            plan_dirty = true;
+                            cached_plan = None;
+                            bump_display_change_generation();
+                            transition_burst.arm(now_loop);
+                            push_repair_event(
+                                &mut recent_repairs,
+                                host_started,
+                                RepairKind::MonitorCanvasUpdated,
+                                format!(
+                                    "Обновлена область экрана: {}×{} → {}×{}",
+                                    old_rect.w, old_rect.h, live_rect.w, live_rect.h
+                                ),
+                                format!(
+                                    "Display canvas updated: {}×{} → {}×{}",
+                                    old_rect.w, old_rect.h, live_rect.w, live_rect.h
+                                ),
+                            );
+                        }
+                        Some(_) => {}
+                    }
+                    if let Some(ref u) = unified_dcomp {
+                        if !u.check_device_valid() {
+                            dcomp_device_unhealthy = true;
+                        } else if let Some(ref p) = cached_plan {
+                            if u.needs_os_reconcile(p.rect) {
+                                os_reconcile_needed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            // Collect strictly per-slot due retries so a ticking timer NEVER resets or triggers
+            // retries for an unrelated failing static overlay!
+            let mut due_retry_ids: Vec<OverlayId> = Vec::new();
+            for (&id, slot) in windows_map.iter_mut() {
+                if slot.apply_failed && slot.retry_after.is_some_and(|at| now_loop >= at) {
+                    slot.retry_after = None;
+                    due_retry_ids.push(id);
+                }
+            }
+            for (&id, (_, at_opt)) in ensure_slot_failures.iter_mut() {
+                if at_opt.is_some_and(|at| now_loop >= at) {
+                    *at_opt = None;
+                    if !due_retry_ids.contains(&id) {
+                        due_retry_ids.push(id);
+                    }
+                }
+            }
+
+            // Detect DWM-cloaked overlay HWNDs (e.g. after switching Windows Virtual Desktops)
+            // and apply bounded auto-recovery: first hide/re-show on active desktop, then recreate
+            // fresh HWND on active desktop if still cloaked (rate-limited by `cloak_guard`).
+            let dcomp_cloaked = use_unified_now
+                && unified_dcomp.as_ref().is_some_and(UnifiedDCompHost::is_cloaked);
+            let mut cloaked_legacy_ids: Vec<OverlayId> = Vec::new();
+            for &id in &GAMEPLAY_Z_ORDER {
+                if layers.get(&id).is_some_and(|l| l.screen_rect().is_some())
+                    && windows_map
+                        .get(&id)
+                        .filter(|s| s.visible)
+                        .is_some_and(|s| crate::capture::is_window_cloaked(s.hwnd))
+                {
+                    cloaked_legacy_ids.push(id);
+                }
+            }
+            let mut recreated_cloaked_ids: Vec<OverlayId> = Vec::new();
+            let any_hwnd_cloaked = dcomp_cloaked || !cloaked_legacy_ids.is_empty();
+            if !any_hwnd_cloaked {
+                cloak_guard.reset();
+            } else if let Some(attempt) = cloak_guard.try_consume(now_loop) {
+                let mut uncloaked_in_place = false;
+                if dcomp_cloaked {
+                    if attempt == 0 {
+                        if let Some(ref mut u) = unified_dcomp {
+                            if u.try_uncloak_in_place() {
+                                uncloaked_in_place = true;
+                                os_reconcile_needed = true;
+                                transition_burst.arm(now_loop);
+                            } else {
+                                dcomp_device_unhealthy = true;
+                                plan_dirty = true;
+                            }
+                        }
+                    } else {
+                        dcomp_device_unhealthy = true;
+                        plan_dirty = true;
+                    }
+                }
+                for id in cloaked_legacy_ids {
+                    let mut still_cloaked = false;
+                    if let Some(slot) = windows_map.get_mut(&id) {
+                        if attempt == 0 {
+                            let _ = ShowWindow(slot.hwnd, SW_HIDE);
+                            let _ = ShowWindow(slot.hwnd, SW_SHOWNOACTIVATE);
+                            let _ = SetWindowPos(
+                                slot.hwnd,
+                                HWND_TOPMOST,
+                                slot.x,
+                                slot.y,
+                                slot.w,
+                                slot.h,
+                                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                            );
+                            reapply_exclude_capture_if_active(slot.hwnd, &mut slot.exclude_capture);
+                            still_cloaked = crate::capture::is_window_cloaked(slot.hwnd);
+                            if !still_cloaked {
+                                uncloaked_in_place = true;
+                                reset_slot_retry(slot);
+                                recreated_cloaked_ids.push(id);
+                            }
+                        } else {
+                            still_cloaked = true;
+                        }
+                    }
+                    if still_cloaked {
+                        if let Some(old) = windows_map.remove(&id) {
+                            if let Some(flags) = OVERLAY_EDIT_FLAGS.get() {
+                                if let Ok(mut map) = flags.lock() {
+                                    map.remove(&(old.hwnd.0 as isize));
+                                }
+                            }
+                            let _ = DestroyWindow(old.hwnd);
+                            ensure_slot_failures.remove(&id);
+                            recreated_cloaked_ids.push(id);
+                            plan_dirty = true;
+                        }
+                    }
+                }
+                if uncloaked_in_place {
+                    push_repair_event(
+                        &mut recent_repairs,
+                        host_started,
+                        RepairKind::BoundsReconciled,
+                        "Окно оверлея возвращено на активный рабочий стол",
+                        "Restored cloaked overlay window onto active desktop",
+                    );
+                }
+            }
+
+            // Detect OS visibility or bounds drift per legacy slot while honoring the same retry
+            // budget so persistent geometry drift can NEVER loop indefinitely once exhausted.
+            let mut legacy_drifted_ids: Vec<OverlayId> = Vec::new();
+            for &id in &GAMEPLAY_Z_ORDER {
+                if layers.get(&id).is_some_and(|l| l.screen_rect().is_some()) {
+                    if let Some(slot) = windows_map.get_mut(&id).filter(|s| s.visible) {
+                        if legacy_slot_os_drifted(slot, slot.x, slot.y, slot.w, slot.h) {
+                            if !slot_retry_exhausted(slot)
+                                && slot.retry_after.is_none()
+                                && slot.drift_reconcile_attempts < MAX_LEGACY_SLOT_RETRIES
+                            {
+                                slot.drift_reconcile_attempts =
+                                    slot.drift_reconcile_attempts.saturating_add(1);
+                                legacy_drifted_ids.push(id);
+                            }
+                        } else {
+                            slot.drift_reconcile_attempts = 0;
                         }
                     }
                 }
             }
 
+            let force_legacy_global = manual_recover
+                || display_changed
+                || compat_mode_changed
+                || obs_mode_changed
+                || game_rect_changed;
+            let legacy_targeted_needed = !due_retry_ids.is_empty()
+                || !legacy_drifted_ids.is_empty()
+                || !recreated_cloaked_ids.is_empty();
+
+            let recovery_needed = display_changed
+                || occluded_recovered
+                || monitor_rect_drifted
+                || os_reconcile_needed
+                || dcomp_device_unhealthy
+                || manual_recover
+                || compat_mode_changed
+                || game_rect_changed;
+
             if use_unified_now
                 && (!updated_gameplay_ids.is_empty()
                     || !prev_using_unified
-                    || display_changed
-                    || occluded_recovered)
+                    || recovery_needed
+                    || legacy_targeted_needed)
             {
                 let any_gameplay_visible = GAMEPLAY_Z_ORDER
                     .iter()
                     .any(|id| layers.get(id).is_some_and(|l| l.screen_rect().is_some()));
                 if plan_dirty || !prev_using_unified || cached_plan.is_none() {
-                    cached_plan = plan_monitor_canvas(&layers, prev_dcomp_monitor);
+                    cached_plan = plan_monitor_canvas(&layers, preferred_mon);
                     plan_dirty = false;
                 }
                 let plan_opt = cached_plan.clone();
@@ -1163,7 +1979,12 @@ fn run_overlay_thread(
                     // clear + re-upload of every unaffected overlay!
                     let mut force_full = compute_dcomp_force_full(
                         prev_using_unified,
-                        display_changed || occluded_recovered,
+                        display_changed
+                            || occluded_recovered
+                            || monitor_rect_drifted
+                            || os_reconcile_needed
+                            || manual_recover
+                            || compat_mode_changed,
                         prev_dcomp_monitor,
                         plan.monitor.0 as isize,
                         &prev_dcomp_ids,
@@ -1181,11 +2002,13 @@ fn run_overlay_thread(
                             if let Ok(migrated) = UnifiedDCompHost::create_for_monitor(Some(plan.monitor)) {
                                 optical.register_unified_hwnd(migrated.hwnd().0 as isize);
                                 unified_dcomp = Some(migrated);
+                                dcomp_device_unhealthy = false;
                                 dcomp_retry_after = None;
-                                dcomp_retry_backoff_ms = 1000;
+                                dcomp_retry_backoff_ms = 5_000;
+                                dcomp_rebuild_count = dcomp_rebuild_count.saturating_add(1);
                                 force_full = true;
                             } else {
-                                dcomp_retry_after = Some(Instant::now() + Duration::from_millis(dcomp_retry_backoff_ms));
+                                dcomp_retry_after = Some(now_loop + Duration::from_millis(dcomp_retry_backoff_ms));
                             }
                         }
                     }
@@ -1193,7 +2016,9 @@ fn run_overlay_thread(
                     if exclude_err_reported_for != Some(gameplay_excl) {
                         exclude_err_reported_for = None;
                     }
-                    let sync_res = if let Some(ref mut u) = unified_dcomp {
+                    let sync_res = if dcomp_device_unhealthy {
+                        Err(true)
+                    } else if let Some(ref mut u) = unified_dcomp {
                         if let Err(err) = u.set_exclude_capture(gameplay_excl) {
                             if exclude_err_reported_for != Some(gameplay_excl) {
                                 exclude_err_reported_for = Some(gameplay_excl);
@@ -1225,55 +2050,134 @@ fn run_overlay_thread(
 
                     let unified_ok = match sync_res {
                         Ok(became_visible) => {
+                            last_failure_hr = 0;
+                            if os_reconcile_needed && unified_dcomp.as_ref().is_some_and(|u| !u.is_occluded()) {
+                                push_repair_event(
+                                    &mut recent_repairs,
+                                    host_started,
+                                    RepairKind::BoundsReconciled,
+                                    "Восстановлены геометрия и видимость окна оверлея",
+                                    "Reconciled overlay window bounds & visibility",
+                                );
+                            }
                             if became_visible {
                                 promoted_any = true;
+                                transition_burst.arm(now_loop);
                             }
                             true
                         }
                         Err(device_lost) => {
-                            crate::log_step(&format!(
-                                "Overlay host: DirectComposition present failed (device_lost={device_lost}), rebuilding"
-                            ));
-                            unified_dcomp = None;
-                            optical.register_unified_hwnd(0);
-                            match UnifiedDCompHost::create_for_monitor(Some(plan.monitor)) {
-                                Ok(mut rebuilt) => {
-                                    optical.register_unified_hwnd(rebuilt.hwnd().0 as isize);
-                                    if let Err(err) = rebuilt.set_exclude_capture(gameplay_excl) {
-                                        if exclude_err_reported_for != Some(gameplay_excl) {
-                                            exclude_err_reported_for = Some(gameplay_excl);
-                                            if let Ok(mut state) = last_error.lock() {
-                                                *state = Some(format!(
-                                                    "Не удалось изменить видимость в записи ({})",
-                                                    err.code()
-                                                ));
-                                            }
-                                        }
-                                    }
-                                    match rebuilt.sync_and_present(
-                                        &layers,
-                                        plan.rect,
-                                        &plan.dcomp_ids,
-                                        &[],
-                                        true,
-                                    ) {
-                                        Ok(became_visible) => {
+                            if let Some(ref u) = unified_dcomp {
+                                let hr = u.last_present_hr();
+                                if hr != 0 {
+                                    last_failure_hr = hr;
+                                }
+                            }
+                            // Graduated recovery: Level 3 visual rebind (when device is not lost)
+                            // -> Level 4 full DComp rebuild -> Level 5 temporary Legacy fallback.
+                            let mut rebound_ok = false;
+                            if !device_lost {
+                                if let Some(ref mut u) = unified_dcomp {
+                                    if u.rebind_visual_tree() {
+                                        if let Ok(became_visible) = u.sync_and_present(
+                                            &layers,
+                                            plan.rect,
+                                            &plan.dcomp_ids,
+                                            &[],
+                                            true,
+                                        ) {
+                                            last_failure_hr = 0;
                                             if became_visible {
                                                 promoted_any = true;
+                                                transition_burst.arm(now_loop);
                                             }
-                                            unified_dcomp = Some(rebuilt);
-                                            true
-                                        }
-                                        Err(_) => {
-                                            optical.register_unified_hwnd(0);
-                                            dcomp_retry_after = Some(Instant::now() + Duration::from_millis(dcomp_retry_backoff_ms));
-                                            false
+                                            rebound_ok = true;
+                                            push_repair_event(
+                                                &mut recent_repairs,
+                                                host_started,
+                                                RepairKind::DCompVisualRebound,
+                                                "Перепривязано DirectComposition-дерево оверлея",
+                                                "Rebound DirectComposition visual tree",
+                                            );
                                         }
                                     }
                                 }
-                                Err(_) => {
-                                    dcomp_retry_after = Some(Instant::now() + Duration::from_millis(dcomp_retry_backoff_ms));
-                                    false
+                            }
+                            if rebound_ok {
+                                true
+                            } else {
+                                crate::log_step(&format!(
+                                    "Overlay host: DirectComposition present failed (device_lost={device_lost}, hr=0x{:08X}), rebuilding",
+                                    last_failure_hr as u32
+                                ));
+                                unified_dcomp = None;
+                                optical.register_unified_hwnd(0);
+                                match UnifiedDCompHost::create_for_monitor(Some(plan.monitor)) {
+                                    Ok(mut rebuilt) => {
+                                        optical.register_unified_hwnd(rebuilt.hwnd().0 as isize);
+                                        if let Err(err) = rebuilt.set_exclude_capture(gameplay_excl) {
+                                            if exclude_err_reported_for != Some(gameplay_excl) {
+                                                exclude_err_reported_for = Some(gameplay_excl);
+                                                if let Ok(mut state) = last_error.lock() {
+                                                    *state = Some(format!(
+                                                        "Не удалось изменить видимость в записи ({})",
+                                                        err.code()
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        match rebuilt.sync_and_present(
+                                            &layers,
+                                            plan.rect,
+                                            &plan.dcomp_ids,
+                                            &[],
+                                            true,
+                                        ) {
+                                            Ok(became_visible) => {
+                                                last_failure_hr = 0;
+                                                if became_visible {
+                                                    promoted_any = true;
+                                                    transition_burst.arm(now_loop);
+                                                }
+                                                dcomp_rebuild_count = dcomp_rebuild_count.saturating_add(1);
+                                                unified_dcomp = Some(rebuilt);
+                                                push_repair_event(
+                                                    &mut recent_repairs,
+                                                    host_started,
+                                                    RepairKind::DCompRebuilt,
+                                                    "Пересобран DirectComposition после сброса видеодрайвера/DWM",
+                                                    "Rebuilt DirectComposition after driver/DWM reset",
+                                                );
+                                                true
+                                            }
+                                            Err(_) => {
+                                                if rebuilt.last_present_hr() != 0 {
+                                                    last_failure_hr = rebuilt.last_present_hr();
+                                                }
+                                                optical.register_unified_hwnd(0);
+                                                dcomp_retry_after = Some(now_loop + Duration::from_millis(dcomp_retry_backoff_ms));
+                                                push_repair_event(
+                                                    &mut recent_repairs,
+                                                    host_started,
+                                                    RepairKind::FellBackToLegacy,
+                                                    "Включён резервный режим слоёв (DirectComposition недоступен)",
+                                                    "Switched to temporary layered fallback (DirectComposition failed)",
+                                                );
+                                                false
+                                            }
+                                        }
+                                    }
+                                    Err(_) => {
+                                        dcomp_retry_after = Some(now_loop + Duration::from_millis(dcomp_retry_backoff_ms));
+                                        push_repair_event(
+                                            &mut recent_repairs,
+                                            host_started,
+                                            RepairKind::FellBackToLegacy,
+                                            "Включён резервный режим слоёв (ошибка инициализации DirectComposition)",
+                                            "Switched to temporary layered fallback (DirectComposition init failed)",
+                                        );
+                                        false
+                                    }
                                 }
                             }
                         }
@@ -1287,6 +2191,32 @@ fn run_overlay_thread(
                         // monitor's MPO swapchain NEVER stretches across 2 physical displays!
                         for id in GAMEPLAY_Z_ORDER {
                             if plan.overflow_ids.contains(&id) {
+                                let slot_changed = changed_gameplay_ids.contains(&id);
+                                let slot_due = due_retry_ids.contains(&id);
+                                let slot_drifted = legacy_drifted_ids.contains(&id);
+                                let slot_recreated = recreated_cloaked_ids.contains(&id);
+                                let slot_targeted = force_legacy_global
+                                    || !prev_using_unified
+                                    || !prev_overflow_ids.contains(&id)
+                                    || slot_changed
+                                    || slot_due
+                                    || slot_drifted
+                                    || slot_recreated;
+                                if !slot_targeted {
+                                    continue;
+                                }
+                                let allow_exhausted =
+                                    force_legacy_global || slot_changed || !prev_using_unified;
+                                if !allow_exhausted
+                                    && (windows_map
+                                        .get(&id)
+                                        .is_some_and(slot_retry_exhausted)
+                                        || ensure_slot_failures
+                                            .get(&id)
+                                            .is_some_and(|&(n, _)| n >= MAX_LEGACY_SLOT_RETRIES))
+                                {
+                                    continue;
+                                }
                                 if let Some(ls) = layers.get(&id) {
                                     if let Some(slot) = ensure_legacy_slot(
                                         &mut windows_map,
@@ -1295,7 +2225,13 @@ fn run_overlay_thread(
                                         hinst,
                                         &optical,
                                     ) {
-                                        apply_legacy_slot_update(
+                                        ensure_slot_failures.remove(&id);
+                                        let slot_force = force_legacy_global
+                                            || slot_due
+                                            || slot_drifted
+                                            || slot_recreated
+                                            || slot.apply_failed;
+                                        let ok = apply_legacy_slot_update(
                                             slot,
                                             id,
                                             ls.visible,
@@ -1305,12 +2241,20 @@ fn run_overlay_thread(
                                             ls.edit_mode,
                                             ls.exclude_capture,
                                             max_obs_vis,
+                                            slot_force,
                                             ls.pixmap.clone(),
                                             &ls.surfaces,
                                             &last_error,
                                             &optical,
                                             &mut optical_dirty,
                                             &mut promoted_any,
+                                        );
+                                        record_legacy_slot_result(slot, ls.visible, ok, now_loop);
+                                    } else if ls.visible {
+                                        record_ensure_slot_failure(
+                                            &mut ensure_slot_failures,
+                                            id,
+                                            now_loop,
                                         );
                                     }
                                 }
@@ -1321,9 +2265,12 @@ fn run_overlay_thread(
                                     let _ = ShowWindow(slot.hwnd, SW_HIDE);
                                     slot.visible = false;
                                 }
+                                slot.apply_failed = false;
+                                reset_slot_retry(slot);
                                 slot.free_dib();
                                 slot.last_pixmap = None;
                             }
+                            ensure_slot_failures.remove(&id);
                         }
                         // Confirm capture-exclusion state BEFORE publishing optical shapes so
                         // OpticalHost never sees shapes > 0 with a stale confirmed = true!
@@ -1392,19 +2339,66 @@ fn run_overlay_thread(
                 }
             }
 
-            if !use_unified_now && (!updated_gameplay_ids.is_empty() || prev_using_unified || obs_mode_changed) {
-                let ids_to_sync: Vec<OverlayId> = if prev_using_unified || obs_mode_changed {
+            if !use_unified_now
+                && (!updated_gameplay_ids.is_empty()
+                    || prev_using_unified
+                    || obs_mode_changed
+                    || recovery_needed
+                    || legacy_targeted_needed)
+            {
+                let full_legacy_sync =
+                    prev_using_unified || force_legacy_global || recovery_needed;
+                let ids_to_sync: Vec<OverlayId> = if full_legacy_sync {
                     GAMEPLAY_Z_ORDER.to_vec()
                 } else {
-                    updated_gameplay_ids
+                    let mut targeted = Vec::with_capacity(
+                        updated_gameplay_ids.len()
+                            + due_retry_ids.len()
+                            + legacy_drifted_ids.len()
+                            + recreated_cloaked_ids.len(),
+                    );
+                    for id in updated_gameplay_ids
+                        .iter()
+                        .chain(due_retry_ids.iter())
+                        .chain(legacy_drifted_ids.iter())
+                        .chain(recreated_cloaked_ids.iter())
+                        .copied()
+                    {
+                        if !targeted.contains(&id) {
+                            targeted.push(id);
+                        }
+                    }
+                    targeted
                 };
+                let mut legacy_reconciled_any = false;
                 for id in ids_to_sync {
+                    let slot_changed = changed_gameplay_ids.contains(&id);
+                    let slot_due = due_retry_ids.contains(&id);
+                    let slot_drifted = legacy_drifted_ids.contains(&id);
+                    let slot_recreated = recreated_cloaked_ids.contains(&id);
+                    let allow_exhausted =
+                        force_legacy_global || slot_changed || prev_using_unified;
+                    if !allow_exhausted
+                        && (windows_map.get(&id).is_some_and(slot_retry_exhausted)
+                            || ensure_slot_failures
+                                .get(&id)
+                                .is_some_and(|&(n, _)| n >= MAX_LEGACY_SLOT_RETRIES))
+                    {
+                        continue;
+                    }
                     if let Some(ls) = layers.get(&id) {
                         if ls.visible || windows_map.contains_key(&id) {
                             if let Some(slot) =
                                 ensure_legacy_slot(&mut windows_map, id, &class_name, hinst, &optical)
                             {
-                                apply_legacy_slot_update(
+                                ensure_slot_failures.remove(&id);
+                                let was_failed = slot.apply_failed;
+                                let slot_force = force_legacy_global
+                                    || slot_due
+                                    || slot_drifted
+                                    || slot_recreated
+                                    || was_failed;
+                                let ok = apply_legacy_slot_update(
                                     slot,
                                     id,
                                     ls.visible,
@@ -1414,6 +2408,7 @@ fn run_overlay_thread(
                                     ls.edit_mode,
                                     ls.exclude_capture,
                                     max_obs_vis,
+                                    slot_force,
                                     ls.pixmap.clone(),
                                     &ls.surfaces,
                                     &last_error,
@@ -1421,11 +2416,30 @@ fn run_overlay_thread(
                                     &mut optical_dirty,
                                     &mut promoted_any,
                                 );
+                                record_legacy_slot_result(slot, ls.visible, ok, now_loop);
+                                if ok && ls.visible && (slot_drifted || was_failed) {
+                                    legacy_reconciled_any = true;
+                                }
+                            } else if ls.visible {
+                                record_ensure_slot_failure(
+                                    &mut ensure_slot_failures,
+                                    id,
+                                    now_loop,
+                                );
                             }
                         } else if optical.record(id, &[], 0, 0, false) {
                             optical_dirty = true;
                         }
                     }
+                }
+                if legacy_reconciled_any {
+                    push_repair_event(
+                        &mut recent_repairs,
+                        host_started,
+                        RepairKind::BoundsReconciled,
+                        "Восстановлены геометрия и видимость окон оверлея",
+                        "Reconciled layered overlay window bounds & visibility",
+                    );
                 }
                 if prev_using_unified {
                     if let Some(ref mut u) = unified_dcomp {
@@ -1453,21 +2467,27 @@ fn run_overlay_thread(
             if !cur_fg.0.is_null() {
                 last_fg = cur_fg;
             }
+            if fg_switched {
+                cloak_guard.reset();
+                transition_burst.arm(now_loop);
+            }
             if fg_switched || promoted_any || !any_visible {
                 steady_z_clean = false;
             }
 
             // Re-assert HWND_TOPMOST ONLY when an overlay genuinely lost WS_EX_TOPMOST / visibility,
             // or when the foreground app (e.g. ReShade/DX12 swapchain) or optical plane actually slipped
-            // ABOVE any of our visible overlays! With unified DirectComposition, `active_hwnds.len() == 1`
-            // so the steady walk terminates on Window #1 (O(1)) every 5.0s.
+            // ABOVE any of our visible overlays! Uses coalesced transition bursts ([0, 120, 350, 800,
+            // 1600, 3000] ms) after focus/resolution switches to catch DX12 fullscreen swapchain creation,
+            // then drops to an O(1) steady check every 2.0s.
+            let burst_due = transition_burst.poll_due(now_loop);
             let z_pulse_interval = if steady_z_clean {
-                Duration::from_millis(5000)
+                Duration::from_millis(2000)
             } else {
-                Duration::from_millis(1500)
+                Duration::from_millis(750)
             };
-            if any_visible && (fg_switched || last_z_pulse.elapsed() >= z_pulse_interval) {
-                last_z_pulse = Instant::now();
+            if any_visible && (fg_switched || burst_due || last_z_pulse.elapsed() >= z_pulse_interval) {
+                last_z_pulse = now_loop;
                 let plane_raw = optical.plane_hwnd();
                 let plane_hwnd = HWND(plane_raw as *mut _);
                 let cur_fg_is_ours = cur_fg.0.is_null()
@@ -1509,9 +2529,20 @@ fn run_overlay_thread(
                     optical_dirty |= decision.optical_dirty;
                 }
                 if need_promote {
+                    z_reassert_count = z_reassert_count.saturating_add(1);
+                    let mut promoted_on_z = false;
                     if let Some(ref mut u) = unified_dcomp {
-                        if u.reassert_topmost() {
-                            promoted_any = true;
+                        match u.reassert_topmost() {
+                            Ok(true) => {
+                                promoted_any = true;
+                                promoted_on_z = true;
+                            }
+                            Ok(false) => {}
+                            Err(_) => {
+                                last_failure_hr = u.last_present_hr();
+                                force_dcomp_escalation = true;
+                                transition_burst.arm(now_loop);
+                            }
                         }
                     }
                     for id in all_ids {
@@ -1521,7 +2552,7 @@ fn run_overlay_thread(
                                 if was_hidden {
                                     let _ = ShowWindow(slot.hwnd, SW_SHOWNOACTIVATE);
                                 }
-                                let _ = SetWindowPos(
+                                match SetWindowPos(
                                     slot.hwnd,
                                     HWND_TOPMOST,
                                     0,
@@ -1529,19 +2560,35 @@ fn run_overlay_thread(
                                     0,
                                     0,
                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
-                                );
-                                if was_hidden {
-                                    reapply_exclude_capture_if_active(
-                                        slot.hwnd,
-                                        &mut slot.exclude_capture,
-                                    );
+                                ) {
+                                    Ok(()) => {
+                                        if was_hidden {
+                                            reapply_exclude_capture_if_active(
+                                                slot.hwnd,
+                                                &mut slot.exclude_capture,
+                                            );
+                                        }
+                                        promoted_any = true;
+                                        promoted_on_z = true;
+                                    }
+                                    Err(err) => {
+                                        last_failure_hr = err.code().0;
+                                    }
                                 }
-                                promoted_any = true;
                             }
                         }
                     }
+                    if promoted_on_z {
+                        push_repair_event(
+                            &mut recent_repairs,
+                            host_started,
+                            RepairKind::ZOrderReasserted,
+                            "Оверлей автоматически поднят поверх окна игры",
+                            "Re-promoted overlay above game window",
+                        );
+                    }
                 }
-                if !need_promote && !optical_dirty && !fg_switched {
+                if !need_promote && !optical_dirty && !fg_switched && !transition_burst.is_active() {
                     steady_z_clean = true;
                 }
             }
@@ -1558,22 +2605,178 @@ fn run_overlay_thread(
                 optical.signal_z_sync();
             }
 
+            // Publish live privacy-safe compositor telemetry strictly for the ACTIVE backend
+            // (never inspecting a retained hidden DComp HWND when OBS/compat/edit layered mode is active!).
+            let visible_gameplay_count = GAMEPLAY_Z_ORDER
+                .iter()
+                .filter(|id| layers.get(id).is_some_and(|l| l.screen_rect().is_some()))
+                .count();
+            let backend = if any_gameplay_edit {
+                OverlayBackendKind::LegacyLayeredEdit
+            } else if cur_compat_legacy {
+                OverlayBackendKind::LegacyLayeredCompat
+            } else if force_legacy_for_obs {
+                OverlayBackendKind::LegacyLayeredObs
+            } else if use_unified_now && prev_using_unified {
+                OverlayBackendKind::UnifiedDComp
+            } else {
+                OverlayBackendKind::LegacyLayeredFallback
+            };
+            let inspect_layered_slot = |hwnd: HWND| -> (bool, bool, bool) {
+                let vis = IsWindowVisible(hwnd).as_bool();
+                let cloaked = crate::capture::is_window_cloaked(hwnd);
+                let top = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+                (vis, cloaked, top)
+            };
+            let (
+                dcomp_healthy,
+                dcomp_occluded,
+                last_present_hr,
+                os_vis,
+                os_cloaked,
+                os_topmost,
+                unhealthy_hwnd_count,
+            ) = if backend == OverlayBackendKind::UnifiedDComp {
+                if let Some(ref u) = unified_dcomp {
+                    let mut unhealthy = 0usize;
+                    let (mut all_vis, mut any_cloaked, mut all_top) = (true, false, true);
+                    if !prev_dcomp_ids.is_empty() {
+                        let (v, c, _) = u.actual_hwnd_state();
+                        let tm = (GetWindowLongPtrW(u.hwnd(), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+                        all_vis &= v;
+                        any_cloaked |= c;
+                        all_top &= tm;
+                        if !v || c || !tm {
+                            unhealthy += 1;
+                        }
+                    }
+                    for &ov_id in &prev_overflow_ids {
+                        if let Some(slot) = windows_map.get(&ov_id).filter(|s| s.visible) {
+                            let (v, c, tm) = inspect_layered_slot(slot.hwnd);
+                            all_vis &= v;
+                            any_cloaked |= c;
+                            all_top &= tm;
+                            if !v || c || !tm {
+                                unhealthy += 1;
+                            }
+                        } else {
+                            all_vis = false;
+                            all_top = false;
+                            unhealthy += 1;
+                        }
+                    }
+                    let hr = if u.last_present_hr() != 0 {
+                        u.last_present_hr()
+                    } else {
+                        last_failure_hr
+                    };
+                    (
+                        u.check_device_valid(),
+                        u.is_occluded(),
+                        hr,
+                        if visible_gameplay_count == 0 { false } else { all_vis },
+                        any_cloaked,
+                        if visible_gameplay_count == 0 { false } else { all_top },
+                        unhealthy,
+                    )
+                } else {
+                    (false, false, last_failure_hr, false, false, false, visible_gameplay_count)
+                }
+            } else {
+                let mut unhealthy = 0usize;
+                let mut inspected = 0usize;
+                let mut all_vis = true;
+                let mut any_cloaked = false;
+                let mut all_top = true;
+                for id in GAMEPLAY_Z_ORDER {
+                    if layers.get(&id).is_some_and(|l| l.screen_rect().is_some()) {
+                        inspected += 1;
+                        if let Some(slot) = windows_map.get(&id).filter(|s| s.visible) {
+                            let (v, c, tm) = inspect_layered_slot(slot.hwnd);
+                            all_vis &= v;
+                            any_cloaked |= c;
+                            all_top &= tm;
+                            if !v || c || !tm {
+                                unhealthy += 1;
+                            }
+                        } else {
+                            all_vis = false;
+                            all_top = false;
+                            unhealthy += 1;
+                        }
+                    }
+                }
+                (
+                    unified_dcomp.as_ref().is_some_and(UnifiedDCompHost::check_device_valid),
+                    false,
+                    last_failure_hr,
+                    inspected > 0 && all_vis,
+                    any_cloaked,
+                    inspected > 0 && all_top,
+                    unhealthy,
+                )
+            };
+            let occluded_for_ms = if dcomp_occluded && game_is_fg {
+                occluded_since
+                    .map(|t| now_loop.saturating_duration_since(t).as_millis() as u64)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            if let Ok(mut out) = telemetry_out.lock() {
+                *out = OverlayHostTelemetry {
+                    backend,
+                    compat_legacy_active: cur_compat_legacy,
+                    dcomp_healthy,
+                    dcomp_occluded,
+                    occluded_for_ms,
+                    last_present_hr,
+                    visible_gameplay_count,
+                    overflow_count: prev_overflow_ids.len(),
+                    canvas_rect: cached_plan.as_ref().map(|p| (p.rect.x, p.rect.y, p.rect.w, p.rect.h)),
+                    os_hwnd_visible: os_vis,
+                    os_hwnd_cloaked: os_cloaked,
+                    os_hwnd_topmost: os_topmost,
+                    unhealthy_hwnd_count,
+                    z_reassert_count,
+                    dcomp_rebuild_count,
+                    display_change_count,
+                    recent_repairs: recent_repairs.clone(),
+                };
+            }
+
             if shutdown.load(Ordering::Acquire) {
                 break;
             }
 
-            let dcomp_occluded = unified_dcomp.as_ref().is_some_and(UnifiedDCompHost::is_occluded);
             if let Some(ref w) = wake {
                 let handles = [w.0];
-                let timeout_ms = if dcomp_occluded {
-                    250
-                } else if !any_visible {
-                    2000
-                } else if steady_z_clean {
-                    1000
-                } else {
-                    300
+                let dcomp_deadline = effective_dcomp_retry_deadline(
+                    unified_dcomp.is_some(),
+                    any_gameplay_edit,
+                    cur_compat_legacy,
+                    force_legacy_for_obs,
+                    dcomp_retry_after,
+                );
+                let legacy_retry_after = windows_map
+                    .values()
+                    .filter_map(|s| s.retry_after)
+                    .chain(ensure_slot_failures.values().filter_map(|&(_, at)| at))
+                    .min();
+                let retry_deadline = match (dcomp_deadline, legacy_retry_after) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
                 };
+                let timeout_ms = compute_next_wait_ms(
+                    Instant::now(),
+                    any_visible,
+                    dcomp_occluded,
+                    steady_z_clean,
+                    transition_burst.next_deadline(),
+                    retry_deadline,
+                );
                 let _ = MsgWaitForMultipleObjectsEx(Some(&handles), timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             } else {
                 thread::sleep(Duration::from_millis(if any_visible { 16 } else { 50 }));
@@ -2017,5 +3220,231 @@ mod tests {
         }
         assert_eq!(host.take_error(), None);
         drop(host);
+    }
+
+    #[test]
+    fn transition_burst_coalesces_steps_and_computes_exact_wait_deadlines() {
+        let t0 = Instant::now();
+        let mut burst = TransitionBurst::default();
+        assert!(!burst.is_active());
+        assert!(!burst.poll_due(t0));
+
+        burst.arm(t0);
+        assert!(burst.is_active());
+        assert_eq!(burst.next_deadline(), Some(t0));
+        assert!(burst.poll_due(t0)); // consumes t=0ms
+        assert_eq!(burst.next_deadline(), Some(t0 + Duration::from_millis(120)));
+        assert!(!burst.poll_due(t0 + Duration::from_millis(80)));
+
+        // Coalesces 120ms and 350ms into a single wakeup if delayed to 400ms
+        assert!(burst.poll_due(t0 + Duration::from_millis(400)));
+        assert_eq!(burst.next_deadline(), Some(t0 + Duration::from_millis(800)));
+
+        // Wait calculation respects earliest burst deadline
+        let wait = compute_next_wait_ms(
+            t0 + Duration::from_millis(750),
+            true,
+            false,
+            true,
+            burst.next_deadline(),
+            None,
+        );
+        assert_eq!(wait, 50);
+
+        // Final step clears active burst
+        assert!(burst.poll_due(t0 + Duration::from_millis(3100)));
+        assert!(!burst.is_active());
+        assert_eq!(burst.next_deadline(), None);
+
+        // Backoff progression: 5s -> 15s -> 30s -> 60s capped
+        assert_eq!(next_dcomp_retry_backoff_ms(5_000), 15_000);
+        assert_eq!(next_dcomp_retry_backoff_ms(15_000), 30_000);
+        assert_eq!(next_dcomp_retry_backoff_ms(30_000), 60_000);
+        assert_eq!(next_dcomp_retry_backoff_ms(60_000), 60_000);
+
+        // H3: Expired retry deadline MUST NOT cause 1ms busy-polling while compat/edit/OBS is active!
+        let past_dl = Some(t0 - Duration::from_secs(10));
+        assert_eq!(effective_dcomp_retry_deadline(false, false, true, false, past_dl), None);
+        assert_eq!(effective_dcomp_retry_deadline(false, true, false, false, past_dl), None);
+        assert_eq!(effective_dcomp_retry_deadline(false, false, false, true, past_dl), None);
+        assert_eq!(effective_dcomp_retry_deadline(true, false, false, false, past_dl), None);
+        assert_eq!(effective_dcomp_retry_deadline(false, false, false, false, past_dl), past_dl);
+        assert_eq!(
+            compute_next_wait_ms(t0, true, false, true, None, effective_dcomp_retry_deadline(false, false, true, false, past_dl)),
+            1000
+        );
+    }
+
+    #[test]
+    fn obs_mode_with_retained_dcomp_and_manual_restart_during_compat_report_healthy_telemetry() {
+        let wait_until = |host: &OverlayHost, pred: &dyn Fn(&OverlayHostTelemetry) -> bool| -> OverlayHostTelemetry {
+            let started = Instant::now();
+            loop {
+                let tel = host.telemetry();
+                if pred(&tel) || started.elapsed() >= Duration::from_secs(3) {
+                    return tel;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        let host = OverlayHost::spawn();
+        let pm = Arc::new(Pixmap::new(64, 32).expect("pixmap"));
+        host.push(OverlayUpdate {
+            id: OverlayId::DiagTest,
+            visible: true,
+            x: 120,
+            y: 120,
+            opacity: 255,
+            edit_mode: false,
+            exclude_from_capture: false,
+            pixmap: Some(Arc::clone(&pm)),
+            surfaces: Vec::new(),
+        });
+        let _ = wait_until(&host, &|t| t.visible_gameplay_count == 1);
+
+        // M5: OBS WindowCapture mode hides DComp HWND — telemetry must inspect layered slot and report 0 unhealthy!
+        host.set_obs_capture_mode(crate::config::ObsCaptureMode::WindowCapture);
+        let obs_t = wait_until(&host, &|t| t.backend == OverlayBackendKind::LegacyLayeredObs && t.os_hwnd_visible);
+        assert_eq!(obs_t.backend, OverlayBackendKind::LegacyLayeredObs);
+        assert!(obs_t.os_hwnd_visible && obs_t.os_hwnd_topmost);
+        assert_eq!(obs_t.unhealthy_hwnd_count, 0);
+
+        // H4: Switch back to Standard, enable Compat, trigger manual restart, then disable Compat -> DComp active!
+        host.set_obs_capture_mode(crate::config::ObsCaptureMode::Standard);
+        host.set_force_legacy_compat(true);
+        let _ = wait_until(&host, &|t| t.backend == OverlayBackendKind::LegacyLayeredCompat);
+        host.force_recover();
+        let _ = wait_until(&host, &|t| t.recent_repairs.iter().any(|e| e.kind == RepairKind::ManualRestart));
+        host.set_force_legacy_compat(false);
+        let recovered_t = wait_until(&host, &|t| !t.compat_legacy_active && t.backend == OverlayBackendKind::UnifiedDComp);
+        assert_eq!(recovered_t.backend, OverlayBackendKind::UnifiedDComp);
+        assert_eq!(recovered_t.unhealthy_hwnd_count, 0);
+        drop(host);
+    }
+
+    #[test]
+    fn overlay_host_compat_mode_and_force_recover_update_telemetry_cleanly() {
+        let wait_until = |host: &OverlayHost, pred: &dyn Fn(&OverlayHostTelemetry) -> bool| -> OverlayHostTelemetry {
+            let started = Instant::now();
+            loop {
+                let tel = host.telemetry();
+                if pred(&tel) || started.elapsed() >= Duration::from_secs(3) {
+                    return tel;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        let host = OverlayHost::spawn();
+        let pm = Arc::new(Pixmap::new(64, 32).expect("pixmap"));
+        host.set_game_context(Some((0, 0, 1280, 720)), true);
+        host.push(OverlayUpdate {
+            id: OverlayId::DiagTest,
+            visible: true,
+            x: 100,
+            y: 100,
+            opacity: 255,
+            edit_mode: false,
+            exclude_from_capture: false,
+            pixmap: Some(Arc::clone(&pm)),
+            surfaces: Vec::new(),
+        });
+        let t1 = wait_until(&host, &|t| t.visible_gameplay_count == 1);
+        assert_eq!(t1.visible_gameplay_count, 1);
+
+        host.set_force_legacy_compat(true);
+        let t2 = wait_until(&host, &|t| t.compat_legacy_active && t.backend == OverlayBackendKind::LegacyLayeredCompat);
+        assert!(t2.compat_legacy_active);
+        assert_eq!(t2.backend, OverlayBackendKind::LegacyLayeredCompat);
+
+        host.set_force_legacy_compat(false);
+        host.force_recover();
+        let t3 = wait_until(&host, &|t| {
+            !t.compat_legacy_active
+                && t.recent_repairs
+                    .iter()
+                    .any(|e| e.kind == RepairKind::ManualRestart)
+        });
+        assert!(!t3.compat_legacy_active);
+        assert!(t3
+            .recent_repairs
+            .iter()
+            .any(|e| e.kind == RepairKind::ManualRestart));
+        drop(host);
+    }
+
+    #[test]
+    fn cloak_recovery_guard_and_legacy_slot_retry_are_strictly_bounded() {
+        let t0 = Instant::now();
+        let mut guard = CloakRecoveryGuard::default();
+        // Attempt 0 allowed immediately; rate-limited for 3s; capped at 3 total attempts.
+        assert_eq!(guard.try_consume(t0), Some(0));
+        assert_eq!(guard.try_consume(t0 + Duration::from_secs(1)), None);
+        assert_eq!(guard.try_consume(t0 + Duration::from_secs(3)), Some(1));
+        assert_eq!(guard.try_consume(t0 + Duration::from_secs(6)), Some(2));
+        assert_eq!(guard.try_consume(t0 + Duration::from_secs(12)), None);
+        // Reset (e.g. after uncloaking or focus/display change) restores attempt budget.
+        guard.reset();
+        assert_eq!(guard.try_consume(t0 + Duration::from_secs(13)), Some(0));
+
+        // Failed layered slot schedules strictly per-slot bounded exponential retries and wakes
+        // idle thread even when any_visible=false; unrelated slots NEVER reset its retry budget!
+        let make_slot = || WinSlot {
+            hwnd: HWND::default(),
+            visible: false,
+            edit_mode: false,
+            exclude_capture: false,
+            max_obs_visibility: false,
+            x: 0,
+            y: 0,
+            w: 64,
+            h: 64,
+            last_opacity: 0,
+            last_pixmap: None,
+            cached_dib: None,
+            apply_failed: false,
+            retry_attempts: 0,
+            retry_after: None,
+            drift_reconcile_attempts: 0,
+        };
+        let mut map_slot = make_slot();
+        let mut timer_slot = make_slot();
+        record_legacy_slot_result(&mut map_slot, true, false, t0);
+        assert!(map_slot.apply_failed);
+        assert_eq!(map_slot.retry_attempts, 1);
+        let first_dl = map_slot.retry_after.expect("failed display must schedule retry");
+        assert_eq!(first_dl.duration_since(t0), Duration::from_millis(250));
+        let wait_ms = compute_next_wait_ms(t0, false, false, false, None, map_slot.retry_after);
+        assert_eq!(wait_ms, 250, "idle thread must wake at legacy retry deadline even when any_visible=false");
+
+        // Updating and resetting an unrelated Timer slot MUST NOT touch Map's retry budget!
+        reset_slot_retry(&mut timer_slot);
+        record_legacy_slot_result(&mut timer_slot, true, true, t0);
+        assert_eq!(map_slot.retry_attempts, 1);
+        assert_eq!(map_slot.retry_after, Some(first_dl));
+
+        for _ in 0..12 {
+            record_legacy_slot_result(&mut map_slot, true, false, t0);
+        }
+        assert_eq!(map_slot.retry_attempts, MAX_LEGACY_SLOT_RETRIES, "retry attempts must cap cleanly at 8");
+        assert!(slot_retry_exhausted(&map_slot));
+        assert!(map_slot.retry_after.is_none(), "no further retries scheduled once cap is reached");
+
+        // Per-slot CreateWindowExW failure cap is also strictly bounded and isolated per OverlayId.
+        let mut ensure_failures = HashMap::new();
+        for _ in 0..12 {
+            record_ensure_slot_failure(&mut ensure_failures, OverlayId::Map, t0);
+        }
+        assert_eq!(ensure_failures.get(&OverlayId::Map).unwrap().0, MAX_LEGACY_SLOT_RETRIES);
+        assert!(ensure_failures.get(&OverlayId::Map).unwrap().1.is_none());
+        assert!(!ensure_failures.contains_key(&OverlayId::Timer));
+
+        // Successful apply clears failed state & attempt counter.
+        record_legacy_slot_result(&mut map_slot, true, true, t0);
+        assert!(!map_slot.apply_failed);
+        assert!(!slot_retry_exhausted(&map_slot));
+        assert_eq!(map_slot.retry_attempts, 0);
+        assert!(map_slot.retry_after.is_none());
     }
 }

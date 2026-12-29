@@ -1513,8 +1513,8 @@ fn wave2_competitive_35_themes_ladder_sync_obs_and_theme_isolation() {
         ..Config::default()
     };
 
-    // 1. All 19 OverlayIds have unique branded OBS titles & exact 9 Wave 2 exclusive overlays
-    assert_eq!(OverlayId::ALL.len(), 19);
+    // 1. All 20 OverlayIds (19 gameplay/module overlays + DiagTest) have unique branded OBS titles & exact 9 Wave 2 exclusive overlays
+    assert_eq!(OverlayId::ALL.len(), 20);
     let mut titles = std::collections::HashSet::new();
     let mut exclusive_count = 0usize;
     for id in OverlayId::ALL {

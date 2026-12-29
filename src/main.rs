@@ -7,6 +7,7 @@ mod cv_util;
 mod desktop_shortcut;
 mod desktop_wallpaper;
 mod diag_log;
+mod diagnostics;
 mod ds_tracker;
 mod glass_scene;
 mod hex_tracker;
@@ -197,7 +198,7 @@ pub fn log_step(msg: &str) {
     }
 }
 
-struct SingleInstanceGuard(HANDLE);
+pub(crate) struct SingleInstanceGuard(HANDLE);
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
@@ -209,11 +210,7 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
-fn acquire_single_instance() -> Option<SingleInstanceGuard> {
-    acquire_single_instance_with_wait(std::time::Duration::ZERO)
-}
-
-fn acquire_single_instance_with_wait(max_wait: std::time::Duration) -> Option<SingleInstanceGuard> {
+pub(crate) fn acquire_single_instance_with_wait(max_wait: std::time::Duration) -> Option<SingleInstanceGuard> {
     let name: Vec<u16> = "Local\\DBDOverlaySuite_SingleInstance_v4\0"
         .encode_utf16()
         .collect();
@@ -249,24 +246,67 @@ fn resolve_project_root() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchMode {
+    Normal,
+    Updated,
+    RolledBack,
+    RelaunchAdmin,
+}
+
+impl LaunchMode {
+    pub fn from_args_iter<I, S>(args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut mode = Self::Normal;
+        for arg in args {
+            match arg.as_ref() {
+                "--updated" => return Self::Updated,
+                "--update-rolled-back" => return Self::RolledBack,
+                "--relaunch-admin" => mode = Self::RelaunchAdmin,
+                _ => {}
+            }
+        }
+        mode
+    }
+
+    pub fn single_instance_wait(self) -> std::time::Duration {
+        match self {
+            Self::Updated | Self::RolledBack => std::time::Duration::from_secs(15),
+            Self::RelaunchAdmin => std::time::Duration::from_secs(8),
+            Self::Normal => std::time::Duration::ZERO,
+        }
+    }
+}
+
+static LAUNCH_MODE: std::sync::OnceLock<LaunchMode> = std::sync::OnceLock::new();
+
+pub fn launch_mode() -> LaunchMode {
+    *LAUNCH_MODE.get().unwrap_or(&LaunchMode::Normal)
+}
+
 fn main() -> eframe::Result<()> {
     if updater::maybe_run_helper() {
         return Ok(());
     }
-    let relaunch_admin = std::env::args().any(|a| a == "--relaunch-admin");
-    let instance_wait = if relaunch_admin {
-        std::time::Duration::from_secs(8)
-    } else {
-        std::time::Duration::ZERO
-    };
+    let launch_mode = LaunchMode::from_args_iter(std::env::args().skip(1));
+    let _ = LAUNCH_MODE.set(launch_mode);
+    let instance_wait = launch_mode.single_instance_wait();
     let _instance_guard = match acquire_single_instance_with_wait(instance_wait) {
         Some(g) => g,
         None => {
-            log_step("EXIT: Another instance of DBDOverlaySuite is already running.");
+            log_step(&format!(
+                "EXIT: Another instance of DBDOverlaySuite is already running (mode={launch_mode:?})."
+            ));
             return Ok(());
         }
     };
     init_launch_log();
+    if launch_mode != LaunchMode::Normal {
+        log_step(&format!("LAUNCH MODE: {launch_mode:?}"));
+    }
     perf_diag::init_from_env();
     std::panic::set_hook(Box::new(|info| {
         log_step(&format!("PANIC: {}", info));

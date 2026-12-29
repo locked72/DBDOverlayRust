@@ -32,7 +32,7 @@ impl EngineState {
                     OverlayId::Broadcast => { s.cfg.ot_suite.broadcast.pos.x = sx; s.cfg.ot_suite.broadcast.pos.y = sy; }
                     OverlayId::EventCountdown => { s.cfg.ot_suite.countdown.pos.x = sx; s.cfg.ot_suite.countdown.pos.y = sy; }
                     OverlayId::Ladder => { s.cfg.ot_suite.ladder.pos.x = sx; s.cfg.ot_suite.ladder.pos.y = sy; }
-                    OverlayId::Crosshair | OverlayId::BloodwebPreview => {}
+                    OverlayId::Crosshair | OverlayId::BloodwebPreview | OverlayId::DiagTest => {}
                 }
             }
             s.overlays_dirty = true;
@@ -125,7 +125,7 @@ impl EngineState {
                             s.cfg.ot_suite.ladder.pos.enabled = !s.cfg.ot_suite.ladder.pos.enabled;
                             changed_any = true;
                         }
-                        OverlayId::Crosshair | OverlayId::BloodwebPreview => {}
+                        OverlayId::Crosshair | OverlayId::BloodwebPreview | OverlayId::DiagTest => {}
                     }
                 }
                 if changed_any {
@@ -138,8 +138,25 @@ impl EngineState {
     }
 
     pub(super) fn tick_focus_hotkeys_and_tab(&mut self) -> TickInput {
-        let dbd_win = find_dbd_window();
+        let now_tick = Instant::now();
+        let raw_dbd_win = find_dbd_window();
         let dbd_fg = is_dbd_foreground();
+        let (dbd_win, next_valid) = resolve_dbd_window_with_grace(
+            raw_dbd_win,
+            dbd_fg,
+            self.last_valid_dbd_win,
+            now_tick,
+            |prev| {
+                crate::capture::window_still_owned(prev.hwnd, prev.pid)
+                    && unsafe {
+                        !windows::Win32::UI::WindowsAndMessaging::IsIconic(
+                            windows::Win32::Foundation::HWND(prev.hwnd as *mut _),
+                        )
+                        .as_bool()
+                    }
+            },
+        );
+        self.last_valid_dbd_win = next_valid;
         let menu_occluded = crate::glass_scene::sync_menu_background_occlusion(dbd_fg, dbd_win);
         let ui_visible = !menu_occluded;
         set_ui_visible_for_repaint(ui_visible);
@@ -162,7 +179,44 @@ impl EngineState {
             self.dbd_fg_lost_at = None;
             false
         };
-        if dbd_win != self.previous_game {
+        self.host.set_game_context(
+            dbd_win.map(|w| (w.x, w.y, w.width, w.height)),
+            dbd_fg_for_overlays,
+        );
+        // Dispatch session-local Diagnostics actions (manual overlay restart, DXGI reset, compat mode)
+        // and periodically sync host telemetry for the Diagnostics UI.
+        let (want_rec_seq, want_dxgi_seq, want_compat) = {
+            let s = self.shared.read_or_recover();
+            (
+                s.diag_force_recover_seq,
+                s.diag_force_dxgi_reset_seq,
+                s.diag_compat_legacy_mode,
+            )
+        };
+        if want_compat != self.prev_diag_compat_legacy {
+            self.prev_diag_compat_legacy = want_compat;
+            self.host.set_force_legacy_compat(want_compat);
+        }
+        let mut sync_tel_now = self.last_diag_telemetry_sync.elapsed() >= Duration::from_millis(500);
+        if want_rec_seq != self.seen_diag_recover_seq {
+            self.seen_diag_recover_seq = want_rec_seq;
+            self.overlay_caches.clear_all();
+            self.host.force_recover();
+            sync_tel_now = true;
+        }
+        if want_dxgi_seq != self.seen_diag_dxgi_reset_seq {
+            self.seen_diag_dxgi_reset_seq = want_dxgi_seq;
+            self.capturer.reset_dxgi_and_output();
+            self.capturer.defer_dxgi_init(Duration::from_millis(120));
+            sync_tel_now = true;
+        }
+        if sync_tel_now {
+            self.last_diag_telemetry_sync = now_tick;
+            let tel = self.host.telemetry();
+            self.shared.write_or_recover().diag_host_telemetry = tel;
+        }
+        if dbd_win != self.last_capturer_client {
+            self.last_capturer_client = dbd_win;
             self.capturer.set_game_client(dbd_win);
         }
 
@@ -408,6 +462,7 @@ impl EngineState {
             let geom = dbd_win.map(|w| super::GameGeomKey {
                 client: w,
                 dpi: w.dpi(),
+                borderless_or_popup: is_window_borderless_or_popup_style(w.hwnd),
                 hud_scale_pct: s.cfg.hud_scale_pct,
                 ui_scale_pct: s.cfg.ui_scale_pct,
                 map_ocr_lang_mode: s.cfg.map_ocr_lang_mode,
@@ -456,6 +511,7 @@ impl EngineState {
         if display_topology_changed {
             self.seen_display_change_gen = cur_display_gen;
             self.last_cross_inputs = None;
+            self.overlay_caches.clear_all();
         }
         let menu_epoch = hud_w_for_cross
             .is_none()
@@ -518,6 +574,7 @@ impl EngineState {
         let vision_ctx_changed = geom_changed || dbd_fg_for_overlays != self.prev_dbd_fg;
 
         if geom_changed {
+            self.overlay_caches.clear_all();
             self.next_view_probe = Instant::now();
             self.view_probe_stable = 0;
             self.view_probe_clear_streak = 0;
@@ -1118,5 +1175,78 @@ impl EngineState {
             chase_hot,
             in_lobby_idle,
         }
+    }
+}
+
+/// Bridges transient `find_dbd_window() == None` blips (e.g. during 1920x1080 -> 1280x720
+/// Fullscreen Exclusive mode switches or Alt-Tab restore) for at most 1200ms from the last
+/// valid observation ONLY while the previous HWND is still owned by DBD and not minimized.
+/// Never reuses a destroyed, reassigned, or minimized HWND even if `dbd_fg` is true.
+pub(super) fn resolve_dbd_window_with_grace(
+    raw_win: Option<WindowRect>,
+    _dbd_fg: bool,
+    last_valid: Option<(WindowRect, Instant)>,
+    now: Instant,
+    still_owned_not_iconic: impl FnOnce(WindowRect) -> bool,
+) -> (Option<WindowRect>, Option<(WindowRect, Instant)>) {
+    const MODE_SWITCH_GRACE: Duration = Duration::from_millis(1200);
+    if let Some(w) = raw_win {
+        return (Some(w), Some((w, now)));
+    }
+    if let Some((prev, observed_at)) = last_valid {
+        if now.saturating_duration_since(observed_at) < MODE_SWITCH_GRACE
+            && still_owned_not_iconic(prev)
+        {
+            return (Some(prev), Some((prev, observed_at)));
+        }
+    }
+    (None, None)
+}
+
+#[cfg(test)]
+mod grace_tests {
+    use super::*;
+
+    #[test]
+    fn dbd_window_transition_grace_bridges_mode_switch_and_rejects_destroyed_hwnds() {
+        let t0 = Instant::now();
+        let w720 = WindowRect { hwnd: 7, pid: 42, x: 0, y: 0, width: 1280, height: 720 };
+
+        let (eff, saved) = resolve_dbd_window_with_grace(Some(w720), true, None, t0, |_| false);
+        assert_eq!(eff, Some(w720));
+        assert_eq!(saved, Some((w720, t0)));
+
+        // Transient None at +400ms while same HWND is still owned & non-iconic -> bridged, keeping t0!
+        let (eff2, saved2) = resolve_dbd_window_with_grace(
+            None,
+            true,
+            saved,
+            t0 + Duration::from_millis(400),
+            |_| true,
+        );
+        assert_eq!(eff2, Some(w720));
+        assert_eq!(saved2, Some((w720, t0)));
+
+        // After 1200ms from original observation -> expires cleanly!
+        let (eff3, saved3) = resolve_dbd_window_with_grace(
+            None,
+            true,
+            saved2,
+            t0 + Duration::from_millis(1250),
+            |_| true,
+        );
+        assert_eq!(eff3, None);
+        assert_eq!(saved3, None);
+
+        // Destroyed / replaced / minimized HWND MUST be rejected immediately even if dbd_fg == true!
+        let (eff4, saved4) = resolve_dbd_window_with_grace(
+            None,
+            true,
+            saved,
+            t0 + Duration::from_millis(100),
+            |_| false,
+        );
+        assert_eq!(eff4, None);
+        assert_eq!(saved4, None);
     }
 }

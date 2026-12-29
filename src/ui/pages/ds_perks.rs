@@ -241,6 +241,8 @@ impl DbdSuiteApp {
                 }
                 ui.add_space(12.0);
             }
+            super::overlay_preview::draw_teammate_perks_live_preview(ui, &s, palette, lang);
+            ui.add_space(12.0);
             section_label(ui, lang.t("ПАРАМЕТРЫ", "SETTINGS"));
             settings_group(ui, |ui| {
                 if setting_toggle_row(

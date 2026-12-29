@@ -77,7 +77,14 @@ pub fn teammate_perks_bounds_vp(
     enabled_override: bool,
     edit_override: bool,
 ) -> Option<(i32, i32, u32, u32)> {
-    let layout = teammate_perks_layout_vp(cfg, state, vp, hud_scale_pct, enabled_override, edit_override)?;
+    let layout = teammate_perks_layout_vp(
+        cfg,
+        state,
+        vp,
+        hud_scale_pct,
+        enabled_override,
+        edit_override,
+    )?;
     Some((layout.x, layout.y, layout.width, layout.height))
 }
 
@@ -89,6 +96,26 @@ pub(super) fn teammate_perks_layout_vp(
     enabled_override: bool,
     edit_override: bool,
 ) -> Option<PerksLayout> {
+    teammate_perks_layout_vp_impl(
+        cfg,
+        state,
+        vp,
+        hud_scale_pct,
+        enabled_override,
+        edit_override,
+        false,
+    )
+}
+
+fn teammate_perks_layout_vp_impl(
+    cfg: &Config,
+    state: &TeammatePerksState,
+    vp: Option<crate::capture::GameViewport>,
+    hud_scale_pct: i32,
+    enabled_override: bool,
+    edit_override: bool,
+    record_placement: bool,
+) -> Option<PerksLayout> {
     if !enabled_override || !(state.any_assigned() || edit_override) {
         return None;
     }
@@ -98,7 +125,7 @@ pub(super) fn teammate_perks_layout_vp(
         let (pw, ph) = crate::capture::primary_screen_size();
         (0, 0, pw, ph, pw, ph)
     };
-    let (vx, vy, vw, vh) = crate::capture::virtual_screen_bounds();
+    let game_win = vp.map(|v| v.phys);
     let sx = gw.max(1) as f32 / lw.max(1) as f32;
     let sy = sh.max(1) as f32 / lh.max(1) as f32;
     let res_k = crate::cv_util::ui_ref_scale(lw as f32, lh as f32);
@@ -159,8 +186,37 @@ pub(super) fn teammate_perks_layout_vp(
     };
 
     let custom = !(cfg.teammate_perks.x == -1 && cfg.teammate_perks.y == -1);
-    let ox = if custom { cfg.teammate_perks.x } else { gx + def_x }.clamp(vx, (vx + vw - cluster_w as i32).max(vx));
-    let oy = if custom { cfg.teammate_perks.y } else { gy + def_y }.clamp(vy, (vy + vh - total_h as i32).max(vy));
+    let (ox, oy) = if custom {
+        let saved_x = if cfg.teammate_perks.x != -1 {
+            cfg.teammate_perks.x
+        } else {
+            gx + def_x
+        };
+        let saved_y = if cfg.teammate_perks.y != -1 {
+            cfg.teammate_perks.y
+        } else {
+            gy + def_y
+        };
+        let res = crate::overlay::resolve_custom_overlay_position_live(
+            record_placement.then_some(crate::overlay::OverlayId::TeammatePerks),
+            (saved_x, saved_y),
+            (cluster_w as i32, total_h as i32),
+            crate::overlay::overlay_size_signature(cfg, crate::overlay::OverlayId::TeammatePerks),
+            (gx, gy, gw, sh),
+            game_win,
+            edit_override,
+        );
+        (res.x, res.y)
+    } else {
+        if record_placement {
+            crate::overlay::clear_overlay_placement(crate::overlay::OverlayId::TeammatePerks);
+        }
+        crate::overlay::resolve_default_overlay_position(
+            (gx + def_x, gy + def_y),
+            (cluster_w as i32, total_h as i32),
+            (gx, gy, gw, sh),
+        )
+    };
 
     Some(PerksLayout {
         x: ox, y: oy, width: cluster_w.max(16), height: total_h.max(16),
@@ -214,9 +270,47 @@ pub fn render_teammate_perks_overlay_vp(
     enabled_override: bool,
     edit_override: bool,
 ) -> Option<(Pixmap, i32, i32)> {
+    render_teammate_perks_overlay_vp_impl(
+        cfg,
+        state,
+        vp,
+        hud_scale_pct,
+        enabled_override,
+        edit_override,
+        true,
+    )
+}
+
+/// Side-effect-free Teammate Perks renderer for Settings live preview (never modifies recorded live overlay placements).
+pub fn render_teammate_perks_preview_vp(
+    cfg: &Config,
+    state: &TeammatePerksState,
+    vp: Option<crate::capture::GameViewport>,
+    hud_scale_pct: i32,
+) -> Option<(Pixmap, i32, i32)> {
+    render_teammate_perks_overlay_vp_impl(cfg, state, vp, hud_scale_pct, true, false, false)
+}
+
+fn render_teammate_perks_overlay_vp_impl(
+    cfg: &Config,
+    state: &TeammatePerksState,
+    vp: Option<crate::capture::GameViewport>,
+    hud_scale_pct: i32,
+    enabled_override: bool,
+    edit_override: bool,
+    record_placement: bool,
+) -> Option<(Pixmap, i32, i32)> {
     let PerksLayout { x: ox, y: oy, width: cluster_w, height: total_h,
         scale: k, pitch, diamond, step_x: stack_x, step_y: stack_y } =
-        teammate_perks_layout_vp(cfg, state, vp, hud_scale_pct, enabled_override, edit_override)?;
+        teammate_perks_layout_vp_impl(
+            cfg,
+            state,
+            vp,
+            hud_scale_pct,
+            enabled_override,
+            edit_override,
+            record_placement,
+        )?;
     let horizontal_mode = cfg.tp_layout_mode == 0;
     let mut pm = Pixmap::new(cluster_w.max(16), total_h.max(16))?;
 

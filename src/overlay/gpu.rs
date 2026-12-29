@@ -195,28 +195,36 @@ pub(crate) fn classify_present_hr(
     }
 }
 
-pub(crate) fn present_full(swap_chain: &IDXGISwapChain1, device: &ID3D11Device) -> PresentOutcome {
+pub(crate) fn present_full_hr(swap_chain: &IDXGISwapChain1, device: &ID3D11Device) -> (PresentOutcome, i32) {
     let t0 = crate::perf_diag::start();
     let hr = unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
     crate::perf_diag::record(crate::perf_diag::PerfMetric::Present, t0);
     let lost = hr.is_err() && unsafe { device.GetDeviceRemovedReason().is_err() };
-    classify_present_hr(hr, lost, false)
+    (classify_present_hr(hr, lost, false), hr.0)
+}
+
+pub(crate) fn present_full(swap_chain: &IDXGISwapChain1, device: &ID3D11Device) -> PresentOutcome {
+    present_full_hr(swap_chain, device).0
 }
 
 /// Zero-GPU-work DXGI occlusion probe (`DXGI_PRESENT_TEST`): returns `Presented` once the desktop
 /// un-occludes after UAC / Lock Screen / exclusive fullscreen, `Occluded` while still hidden, or
 /// `DeviceLost` on TDR — without rotating flip buffers or triggering DWM composition.
-pub(crate) fn present_test(swap_chain: &IDXGISwapChain1, device: &ID3D11Device) -> PresentOutcome {
+pub(crate) fn present_test_hr(swap_chain: &IDXGISwapChain1, device: &ID3D11Device) -> (PresentOutcome, i32) {
     let hr = unsafe { swap_chain.Present(0, DXGI_PRESENT_TEST) };
     let lost = hr.is_err() && unsafe { device.GetDeviceRemovedReason().is_err() };
-    classify_present_hr(hr, lost, false)
+    (classify_present_hr(hr, lost, false), hr.0)
 }
 
-pub(crate) fn present_dirty(
+pub(crate) fn present_test(swap_chain: &IDXGISwapChain1, device: &ID3D11Device) -> PresentOutcome {
+    present_test_hr(swap_chain, device).0
+}
+
+pub(crate) fn present_dirty_hr(
     swap_chain: &IDXGISwapChain1,
     device: &ID3D11Device,
     dirty_rects: &[RECT],
-) -> PresentOutcome {
+) -> (PresentOutcome, i32) {
     let params = DXGI_PRESENT_PARAMETERS {
         DirtyRectsCount: dirty_rects.len() as u32,
         pDirtyRects: dirty_rects.as_ptr() as *mut RECT,
@@ -227,7 +235,15 @@ pub(crate) fn present_dirty(
     let hr = unsafe { swap_chain.Present1(0, DXGI_PRESENT(0), &params) };
     crate::perf_diag::record(crate::perf_diag::PerfMetric::Present, t0);
     let lost = hr.is_err() && unsafe { device.GetDeviceRemovedReason().is_err() };
-    classify_present_hr(hr, lost, true)
+    (classify_present_hr(hr, lost, true), hr.0)
+}
+
+pub(crate) fn present_dirty(
+    swap_chain: &IDXGISwapChain1,
+    device: &ID3D11Device,
+    dirty_rects: &[RECT],
+) -> PresentOutcome {
+    present_dirty_hr(swap_chain, device, dirty_rects).0
 }
 
 pub(crate) struct DCompCore {

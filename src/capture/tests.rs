@@ -584,3 +584,68 @@ fn hud_acquire_returns_to_input_polling_during_gameplay() {
     cap.frame_acquired = false;
     assert_eq!(cap.hud_acquire_timeout_ms(), 1);
 }
+
+#[test]
+fn dbd_candidate_selection_prefers_shipping_then_foreground_then_area() {
+    let launcher_big = DbdCandidate {
+        rect: WindowRect { hwnd: 1, pid: 10, x: 0, y: 0, width: 1920, height: 1080 },
+        is_shipping: false,
+        is_foreground: true,
+    };
+    let shipping_bg_720p = DbdCandidate {
+        rect: WindowRect { hwnd: 2, pid: 20, x: 0, y: 0, width: 1280, height: 720 },
+        is_shipping: true,
+        is_foreground: false,
+    };
+    let shipping_fg_720p = DbdCandidate {
+        rect: WindowRect { hwnd: 3, pid: 20, x: 0, y: 0, width: 1280, height: 720 },
+        is_shipping: true,
+        is_foreground: true,
+    };
+
+    // Real shipping game window ALWAYS beats the DeadByDaylight.exe launcher even if smaller & background
+    assert_eq!(
+        pick_best_dbd_candidate(&[launcher_big, shipping_bg_720p]).map(|c| c.rect.hwnd),
+        Some(2)
+    );
+    // Among shipping windows, foreground beats background
+    assert_eq!(
+        pick_best_dbd_candidate(&[shipping_bg_720p, shipping_fg_720p]).map(|c| c.rect.hwnd),
+        Some(3)
+    );
+    assert!(is_dbd_shipping_process_name("DeadByDaylight-Win64-Shipping.exe"));
+    assert!(is_dbd_shipping_process_name("DeadByDaylight-EGS-Shipping.exe"));
+    assert!(!is_dbd_shipping_process_name("DeadByDaylight.exe"));
+    assert_eq!(dbd_process_kind("DeadByDaylight.exe"), DbdProcessKind::LauncherOnly);
+    assert_eq!(dbd_process_kind("DeadByDaylight-Win64-Shipping.exe"), DbdProcessKind::Shipping);
+    assert_eq!(dbd_process_kind("notepad.exe"), DbdProcessKind::None);
+}
+
+#[test]
+fn window_origin_rejects_minimized_sentinels_but_allows_negative_monitors() {
+    assert!(!is_valid_window_origin(-32000, -32000));
+    assert!(!is_valid_window_origin(-32000, 0));
+    assert!(!is_valid_window_origin(0, -32000));
+    assert!(is_valid_window_origin(-3840, 0));
+    assert!(is_valid_window_origin(-1920, -1080));
+    assert!(is_valid_window_origin(0, 0));
+
+    let monitors = [
+        MonitorSnap { x: 0, y: 0, width: 1280, height: 720, dpi_x: 96, primary: true },
+        MonitorSnap { x: 1280, y: 0, width: 1920, height: 1080, dpi_x: 96, primary: false },
+    ];
+    assert!(is_rect_filling_monitor(0, 0, 1280, 720, &monitors));
+    assert!(is_rect_filling_monitor(1280, 0, 1920, 1080, &monitors));
+    assert!(!is_rect_filling_monitor(40, 40, 1200, 680, &monitors));
+    assert!(!all_monitor_rects().is_empty());
+
+    // H5: Independent full-scan timer ensures foreground launcher rescans for Shipping every 500ms
+    let t0 = Instant::now();
+    assert!(should_rescan_from_launcher(None, t0));
+    assert!(!should_rescan_from_launcher(Some(t0), t0 + Duration::from_millis(250)));
+    assert!(should_rescan_from_launcher(Some(t0), t0 + Duration::from_millis(500)));
+
+    // Invalid / closed HWND must NEVER be misclassified as borderless/popup (`style == 0` guard)
+    assert!(!is_window_borderless_or_popup_style(0));
+    assert!(!is_window_borderless_or_popup_style(0x0012_3456));
+}

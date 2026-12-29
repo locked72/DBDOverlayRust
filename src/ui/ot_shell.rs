@@ -209,6 +209,7 @@ impl DbdSuiteApp {
                             self.apply_profile_action(ctx, id);
                         } else if let Some(id) = reset_id {
                             self.topbar_tools.close_popovers();
+                            self.topbar_tools.clear_undo_for(Some(id));
                             surrender_topbar_search_focus(ctx);
                             self.shared.write_or_recover().reset_mode_profile(id);
                             *topbar_changed = true;
@@ -216,7 +217,14 @@ impl DbdSuiteApp {
                         }
 
                         // Right: compact Search, Reset Positions, HUD Editor, OBS, RU/EN
-                        let (cur_lang_en, cur_excl, cur_dbd_only, cur_studio, custom_pos_count) = {
+                        let (
+                            cur_lang_en,
+                            cur_excl,
+                            cur_dbd_only,
+                            cur_studio,
+                            custom_pos_count,
+                            active_profile,
+                        ) = {
                             let s = self.shared.read_or_recover();
                             (
                                 s.cfg.ui_lang.is_en(),
@@ -224,6 +232,7 @@ impl DbdSuiteApp {
                                 s.cfg.only_when_dbd_active,
                                 s.layout_studio_mode,
                                 s.cfg.custom_overlay_position_count(),
+                                s.cfg.active_profile,
                             )
                         };
                         let mut toggle_lang = false;
@@ -268,14 +277,23 @@ impl DbdSuiteApp {
                                 toggle_dbd_only = true;
                             }
 
+                            let has_undo_pos = self.topbar_tools.has_undo_for(active_profile);
+                            let reset_tip = if custom_pos_count == 0 && has_undo_pos {
+                                lang.t(
+                                    "Позиции по умолчанию · можно вернуть предыдущую раскладку",
+                                    "Positions at default · previous layout available to restore",
+                                )
+                            } else {
+                                lang.t("Сброс позиций оверлеев", "Reset overlay positions")
+                            };
                             let reset_resp = topbar_reset_button(
                                 ui,
                                 None,
                                 self.topbar_tools.reset_pos_open,
-                                custom_pos_count > 0,
+                                custom_pos_count > 0 || has_undo_pos,
                                 26.0,
                             )
-                            .on_hover_text(lang.t("Сброс позиций оверлеев", "Reset overlay positions"));
+                            .on_hover_text(reset_tip);
                             *reset_btn_rect = Some(reset_resp.rect);
                             if reset_resp.clicked() {
                                 toggle_reset_menu = true;
@@ -325,6 +343,7 @@ impl DbdSuiteApp {
                             surrender_topbar_search_focus(ctx);
                             if self.topbar_tools.reset_pos_open {
                                 self.topbar_tools.reset_pos_open = false;
+                                self.topbar_tools.pending_reset_confirm = None;
                             } else {
                                 self.topbar_tools.open_reset_positions();
                             }
@@ -473,6 +492,9 @@ impl DbdSuiteApp {
                                             Color32::from_rgb(171, 141, 255),
                                         );
                                     }
+                                    let diag_snap = self.ensure_diagnostics_report(ctx, Duration::from_secs(10), false);
+                                    let diag_issues = diag_snap.issue_count();
+                                    let diag_is_err = diag_snap.overall == crate::diagnostics::DiagSeverity::Error;
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = 0.5;
                                         ui.label(text_semibold(
@@ -480,10 +502,23 @@ impl DbdSuiteApp {
                                             11.2,
                                             Color32::WHITE,
                                         ));
+                                        let (sub_txt, sub_col) = if diag_issues > 0 {
+                                            let txt = if lang.is_en() {
+                                                format!("Issues detected ({diag_issues})")
+                                            } else {
+                                                format!("Есть замечания ({diag_issues})")
+                                            };
+                                            (txt, if diag_is_err { palette.danger_text } else { palette.status_warn })
+                                        } else {
+                                            (
+                                                lang.t("Поможем настроить.", "Let's get you set up.").to_owned(),
+                                                palette.muted,
+                                            )
+                                        };
                                         ui.label(
-                                            RichText::new(lang.t("Поможем настроить.", "Let's get you set up."))
+                                            RichText::new(sub_txt)
                                                 .size(10.0)
-                                                .color(palette.muted),
+                                                .color(sub_col),
                                         );
                                     });
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
@@ -967,7 +1002,11 @@ impl DbdSuiteApp {
             return;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            set_ot_help_modal_open(ctx, false);
+            if self.topbar_tools.pending_reset_confirm.is_some() {
+                self.topbar_tools.pending_reset_confirm = None;
+            } else {
+                set_ot_help_modal_open(ctx, false);
+            }
             return;
         }
         let screen = ctx.screen_rect();
@@ -989,6 +1028,21 @@ impl DbdSuiteApp {
         let mut start_tutorial = false;
         let folder_note_id = egui::Id::new("ot_help_dbd_folder_note");
         let mut folder_note: Option<(bool, String)> = ctx.data(|d| d.get_temp(folder_note_id));
+        let diag_report = self.ensure_diagnostics_report(ctx, Duration::from_secs(2), false);
+        let mut open_full_diag = false;
+        let mut diag_fix_to_run: Option<crate::diagnostics::DiagFixAction> = None;
+        let mut req_reset_all = false;
+        let mut confirm_reset_all = false;
+        let mut cancel_reset_all = false;
+        let mut restore_undo = false;
+        let (help_profile, any_custom_help) = {
+            let s = self.shared.read_or_recover();
+            (s.cfg.active_profile, s.cfg.custom_overlay_position_count() > 0)
+        };
+        let confirming_help = !self.topbar_tools.reset_pos_open
+            && self.topbar_tools.pending_reset_confirm == Some(PendingPositionReset::All);
+        let has_undo_help = self.topbar_tools.has_undo_for(help_profile);
+        let reset_note_help = self.topbar_tools.active_reset_feedback().map(str::to_owned);
 
         egui::Area::new(egui::Id::new("ot_help_dialog"))
             .order(egui::Order::Foreground)
@@ -1010,6 +1064,102 @@ impl DbdSuiteApp {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ot_outlined_button(ui, "×", Vec2::new(28.0, 26.0)).clicked() {
                                     close_now = true;
+                                }
+                            });
+                        });
+
+                        // Live automatic diagnostics summary + 1-click verification & report copy
+                        ot_subcard(ui, |ui| {
+                            let dot_col = match diag_report.overall {
+                                crate::diagnostics::DiagSeverity::Ok => palette.status_ok,
+                                crate::diagnostics::DiagSeverity::Info => palette.accent,
+                                crate::diagnostics::DiagSeverity::Warn => palette.status_warn,
+                                crate::diagnostics::DiagSeverity::Error => palette.danger_text,
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                status_dot(ui, dot_col);
+                                let top_check = diag_report.checks.first();
+                                let extra_issues = diag_report.issue_count().saturating_sub(1);
+                                let heading = top_check.map_or_else(
+                                    || lang.t("Диагностика завершена", "Diagnostics ready").to_owned(),
+                                    |c| {
+                                        let base = if lang.is_en() { c.title_en.as_str() } else { c.title_ru.as_str() };
+                                        if extra_issues > 0 {
+                                            format!("{base} (+{extra_issues})")
+                                        } else {
+                                            base.to_owned()
+                                        }
+                                    },
+                                );
+                                ui.label(text_semibold(heading, 12.4, Color32::WHITE));
+                            });
+                            if let Some(c) = diag_report.checks.first() {
+                                let detail = if lang.is_en() { &c.detail_en } else { &c.detail_ru };
+                                ui.label(RichText::new(detail).size(11.2).color(palette.secondary));
+                                if let Some(fix) = c.fix {
+                                    ui.add_space(4.0);
+                                    if primary_button(ui, fix.button_label(lang), Vec2::new(0.0, 26.0)).clicked() {
+                                        diag_fix_to_run = Some(fix);
+                                    }
+                                }
+                            }
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ot_outlined_button(
+                                    ui,
+                                    lang.t("Тестовый оверлей (6с)", "Test Overlay (6s)"),
+                                    Vec2::new(0.0, 26.0),
+                                )
+                                .clicked()
+                                {
+                                    self.shared
+                                        .write_or_recover()
+                                        .trigger_diag_test_overlay(Duration::from_secs(6));
+                                    folder_note = Some((
+                                        false,
+                                        lang.t(
+                                            "Тестовый баннер показан на 6с — переключитесь в DBD.",
+                                            "Test banner shown for 6s — switch into DBD.",
+                                        )
+                                        .to_owned(),
+                                    ));
+                                }
+                                if ot_outlined_button(
+                                    ui,
+                                    lang.t("Перезапустить", "Restart"),
+                                    Vec2::new(0.0, 26.0),
+                                )
+                                .clicked()
+                                {
+                                    diag_fix_to_run = Some(crate::diagnostics::DiagFixAction::RestartOverlays);
+                                }
+                                if ot_outlined_button(
+                                    ui,
+                                    lang.t("Скопировать отчёт", "Copy Report"),
+                                    Vec2::new(0.0, 26.0),
+                                )
+                                .clicked()
+                                {
+                                    let txt = crate::diagnostics::report::format_support_report(&diag_report, lang);
+                                    ctx.copy_text(txt);
+                                    folder_note = Some((
+                                        false,
+                                        lang.t(
+                                            "Отчёт скопирован (без личных данных и путей).",
+                                            "Privacy-safe report copied to clipboard.",
+                                        )
+                                        .to_owned(),
+                                    ));
+                                }
+                                if ot_outlined_button(
+                                    ui,
+                                    lang.t("Вся диагностика →", "Full Diagnostics →"),
+                                    Vec2::new(0.0, 26.0),
+                                )
+                                .clicked()
+                                {
+                                    close_now = true;
+                                    open_full_diag = true;
                                 }
                             });
                         });
@@ -1106,18 +1256,94 @@ impl DbdSuiteApp {
                             );
                         }
 
-                        ui.horizontal(|ui| {
+                        if let Some(ref note) = reset_note_help {
+                            ui.label(text_medium(&format!("✓ {note}"), 11.2, palette.status_ok));
+                        }
+
+                        if confirming_help {
+                            egui::Frame::new()
+                                .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 20))
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    Color32::from_rgba_unmultiplied(245, 158, 11, 120),
+                                ))
+                                .corner_radius(CornerRadius::same(R_CONTROL))
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new(lang.t(
+                                            "Сбросить позиции всех оверлеев к стандартным? Предыдущую раскладку можно будет вернуть в 1 клик.",
+                                            "Reset all overlay positions to default? You can restore the previous layout in 1 click.",
+                                        ))
+                                        .size(11.6)
+                                        .color(palette.text),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        if danger_button(
+                                            ui,
+                                            lang.t("Подтвердить", "Confirm"),
+                                            Vec2::new(0.0, 26.0),
+                                        )
+                                        .clicked()
+                                        {
+                                            confirm_reset_all = true;
+                                        }
+                                        if secondary_button(
+                                            ui,
+                                            lang.t("Отмена", "Cancel"),
+                                            Vec2::new(0.0, 26.0),
+                                        )
+                                        .clicked()
+                                        {
+                                            cancel_reset_all = true;
+                                        }
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        } else if has_undo_help && any_custom_help {
+                            // Keep the footer row strictly <= 3 buttons when both Undo and Reset are available.
                             if ot_outlined_button(
                                 ui,
-                                lang.t("Сбросить позиции", "Reset Positions"),
-                                Vec2::new(0.0, 28.0),
+                                lang.t("↩ Вернуть предыдущую раскладку", "↩ Restore Previous Layout"),
+                                Vec2::new(inner_w, 28.0),
                             )
                             .clicked()
                             {
-                                let mut s = self.shared.write_or_recover();
-                                s.cfg.reset_overlay_positions();
-                                s.overlays_dirty = true;
-                                changed = true;
+                                restore_undo = true;
+                            }
+                        }
+
+                        ui.horizontal(|ui| {
+                            if !confirming_help {
+                                if has_undo_help && !any_custom_help {
+                                    if ot_outlined_button(
+                                        ui,
+                                        lang.t("↩ Вернуть раскладку", "↩ Restore Layout"),
+                                        Vec2::new(0.0, 28.0),
+                                    )
+                                    .clicked()
+                                    {
+                                        restore_undo = true;
+                                    }
+                                } else {
+                                    ui.add_enabled_ui(any_custom_help, |ui| {
+                                        if ot_outlined_button(
+                                            ui,
+                                            lang.t("Сбросить позиции", "Reset Positions"),
+                                            Vec2::new(0.0, 28.0),
+                                        )
+                                        .on_disabled_hover_text(lang.t(
+                                            "Все позиции уже по умолчанию",
+                                            "All positions already at default",
+                                        ))
+                                        .clicked()
+                                        {
+                                            req_reset_all = true;
+                                        }
+                                    });
+                                }
                             }
                             if ot_outlined_button(
                                 ui,
@@ -1138,7 +1364,20 @@ impl DbdSuiteApp {
                     });
             });
 
+        if confirm_reset_all {
+            self.confirm_position_reset(ctx, lang);
+        } else if cancel_reset_all {
+            self.cancel_position_reset();
+            ctx.request_repaint();
+        } else if restore_undo {
+            self.restore_previous_overlay_positions(ctx, lang);
+        } else if req_reset_all {
+            self.request_position_reset(PendingPositionReset::All, lang);
+            ctx.request_repaint();
+        }
+
         if close_now {
+            self.topbar_tools.pending_reset_confirm = None;
             ctx.data_mut(|d| d.remove::<(bool, String)>(folder_note_id));
             set_ot_help_modal_open(ctx, false);
         } else if let Some(note) = folder_note {
@@ -1146,6 +1385,12 @@ impl DbdSuiteApp {
         }
         if changed {
             self.mark_dirty();
+        }
+        if let Some(fix) = diag_fix_to_run {
+            self.apply_diagnostics_fix(ctx, fix, lang);
+        }
+        if open_full_diag {
+            self.open_diagnostics_page(ctx, palette.glass);
         }
         if start_tutorial {
             self.start_tutorial_from_settings(ctx);

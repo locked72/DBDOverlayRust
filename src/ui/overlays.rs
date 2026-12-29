@@ -38,6 +38,25 @@ pub(in crate::ui) struct OverlayRenderCaches {
     pub(in crate::ui) ot_suite_cache: HashMap<OverlayId, (u64, Option<Arc<tiny_skia::Pixmap>>, i32, i32)>,
 }
 
+impl OverlayRenderCaches {
+    /// Clears all rasterized overlay & resolved-position caches so display topology switches,
+    /// Windowed↔Fullscreen transitions, and manual restarts always re-evaluate physical monitor placement.
+    pub(in crate::ui) fn clear_all(&mut self) {
+        self.ds_rects_cache_key = None;
+        self.map_render_cache = None;
+        self.pablo_backdrop_cache = None;
+        self.pablo_render_cache = None;
+        self.timer_render_cache = None;
+        self.ds_render_cache = None;
+        self.streak_render_cache = None;
+        self.crosshair_render_cache = None;
+        self.hex_render_cache = None;
+        self.swf_party_render_cache = None;
+        self.tp_render_cache = None;
+        self.ot_suite_cache.clear();
+    }
+}
+
 fn ot_suite_hash_common<H: std::hash::Hash>(
     id: OverlayId,
     pos: &crate::config::OverlayPos,
@@ -170,11 +189,13 @@ pub(in crate::ui) fn build_ot_suite_overlay_updates_with_desktop(
             });
             let (ox, oy) = rendered.as_ref().map_or((0, 0), |pm| {
                 crate::overlay_tools::resolve_ot_overlay_position(
+                    id,
                     pos,
                     (pm.width() as i32, pm.height() as i32),
                     bounds,
-                    desktop,
+                    active_game,
                     default_xy,
+                    edit,
                 )
             });
             caches
@@ -438,18 +459,24 @@ pub(in crate::ui) fn build_swf_party_overlay(
         });
         let (sx, sy) = rendered.as_ref().map_or((0, 0), |pm| {
             let (pw, ph) = (pm.width() as i32, pm.height() as i32);
-            let (vx, vy, vw, vh) = desktop;
+            let bounds = game_bounds(active_game);
+            let (dx, dy) = crate::swf::swf_party_default_position(bounds, (pw, ph));
             if s.cfg.swf_party.x != -1 || s.cfg.swf_party.y != -1 {
-                (
-                    s.cfg.swf_party.x.clamp(vx, (vx + vw - pw).max(vx)),
-                    s.cfg.swf_party.y.clamp(vy, (vy + vh - ph).max(vy)),
-                )
+                let saved_x = if s.cfg.swf_party.x != -1 { s.cfg.swf_party.x } else { dx };
+                let saved_y = if s.cfg.swf_party.y != -1 { s.cfg.swf_party.y } else { dy };
+                let res = crate::overlay::resolve_custom_overlay_position_live(
+                    Some(OverlayId::SwfParty),
+                    (saved_x, saved_y),
+                    (pw, ph),
+                    crate::overlay::overlay_size_signature(&s.cfg, OverlayId::SwfParty),
+                    bounds,
+                    active_game,
+                    edit,
+                );
+                (res.x, res.y)
             } else {
-                let (dx, dy) = crate::swf::swf_party_default_position(game_bounds(active_game), (pw, ph));
-                (
-                    dx.clamp(vx, (vx + vw - pw).max(vx)),
-                    dy.clamp(vy, (vy + vh - ph).max(vy)),
-                )
+                crate::overlay::clear_overlay_placement(OverlayId::SwfParty);
+                crate::overlay::resolve_default_overlay_position((dx, dy), (pw, ph), bounds)
             }
         });
         crate::perf_diag::record(crate::perf_diag::PerfMetric::Render, rt0);
@@ -519,6 +546,7 @@ pub(in crate::ui) fn push_chase_timer_only(
     }
 }
 
+#[cfg(test)]
 pub(in crate::ui) fn timer_position(configured: (i32, i32), size: (i32, i32), game: (i32, i32, i32, i32),
                   desktop: (i32, i32, i32, i32), top: i32) -> (i32, i32) {
     let (gx, gy, gw, _) = game;
@@ -526,6 +554,38 @@ pub(in crate::ui) fn timer_position(configured: (i32, i32), size: (i32, i32), ga
     let x = if configured.0 == -1 { gx + (gw - size.0) / 2 } else { configured.0 };
     let y = if configured.1 == -1 { gy + top } else { configured.1 };
     (x.clamp(vx, (vx + vw - size.0).max(vx)), y.clamp(vy, (vy + vh - size.1).max(vy)))
+}
+
+fn timer_position_live(
+    id: OverlayId,
+    configured: (i32, i32),
+    size: (i32, i32),
+    size_sig: u32,
+    game: (i32, i32, i32, i32),
+    game_win: Option<WindowRect>,
+    top: i32,
+    allow_outside_game: bool,
+) -> (i32, i32) {
+    let (gx, gy, gw, _) = game;
+    let def_x = gx + (gw - size.0) / 2;
+    let def_y = gy + top;
+    if configured.0 != -1 || configured.1 != -1 {
+        let saved_x = if configured.0 == -1 { def_x } else { configured.0 };
+        let saved_y = if configured.1 == -1 { def_y } else { configured.1 };
+        let res = crate::overlay::resolve_custom_overlay_position_live(
+            Some(id),
+            (saved_x, saved_y),
+            size,
+            size_sig,
+            game,
+            game_win,
+            allow_outside_game,
+        );
+        (res.x, res.y)
+    } else {
+        crate::overlay::clear_overlay_placement(id);
+        crate::overlay::resolve_default_overlay_position((def_x, def_y), size, game)
+    }
 }
 
 pub(in crate::ui) fn pablo_overlay_update(
@@ -619,12 +679,15 @@ pub(in crate::ui) fn pablo_overlay_update(
         } else {
             32
         };
-        let (x, y) = timer_position(
+        let (x, y) = timer_position_live(
+            OverlayId::ChaseTimer,
             (pos.x, pos.y),
             (pm.width() as i32, pm.height() as i32),
+            crate::overlay::overlay_size_signature(&s.cfg, OverlayId::ChaseTimer),
             game_bounds(hud_game),
-            desktop,
+            hud_game,
             default_top,
+            preview,
         );
         caches.pablo_render_cache = Some((render_key, Arc::new(pm), x, y, surfaces.clone()));
     }
@@ -702,12 +765,15 @@ pub(in crate::ui) fn timer_overlay_update(
             );
         }
         let pos = &s.cfg.timer;
-        let (x, y) = timer_position(
+        let (x, y) = timer_position_live(
+            OverlayId::Timer,
             (pos.x, pos.y),
             (pm.width() as i32, pm.height() as i32),
+            crate::overlay::overlay_size_signature(&s.cfg, OverlayId::Timer),
             game_bounds(active_game),
-            desktop,
+            active_game,
             14,
+            s.any_edit_mode(),
         );
         crate::perf_diag::record(crate::perf_diag::PerfMetric::Render, rt0);
         caches.timer_render_cache = Some((key, Arc::new(pm), x, y, surfaces));
@@ -910,10 +976,7 @@ pub(in crate::ui) fn build_ds_overlay(
         } else {
             let mut vis_mask = 0u8;
             for (i, slot) in ds_disp.iter().enumerate() {
-                let show = always_show_ds
-                    || edit_ds
-                    || slot.active
-                    || (slot.last_status == SurvivorHudStatus::Hooked && !slot.ds_used);
+                let show = always_show_ds || edit_ds || slot.active;
                 if show {
                     vis_mask |= 1 << i;
                 }
@@ -1202,7 +1265,7 @@ pub(in crate::ui) fn build_map_overlay(
         let render_frame = || {
             let rt0 = crate::perf_diag::start();
             let ((mut pixmap, x, y), surfaces) = crate::glass_scene::collect_optical(optical, || {
-                render_map_overlay(&s.cfg, s.loaded_map.as_ref(), active_game, frame)
+                render_map_overlay_ex(&s.cfg, s.loaded_map.as_ref(), active_game, frame, edit, true)
             });
             if studio {
                 pixmap = crate::overlay::decorate_layout_studio(
@@ -1301,7 +1364,6 @@ pub(in crate::ui) fn push_all_overlays(
         let active_game = s.hud_window(game);
         let bounds = game_bounds(active_game);
         let desktop = virtual_screen_bounds();
-        let (vx, vy, vw, vh) = desktop;
         let hex_preview = studio || (s.cfg.edit_mode && s.cfg.pablo_hex_tracker);
         let hex_want = hex_preview || (allow_vis && s.cfg.pablo_hex_tracker);
         let hex_rect_now = if hex_want {
@@ -1352,13 +1414,24 @@ pub(in crate::ui) fn push_all_overlays(
                     });
                 }
                 let (hx, hy) = hex.as_ref().map_or((0, 0), |pm| {
+                    let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+                    let (dx, dy) = hex_overlay_position(bounds, (pm.width(), pm.height()), s.effective_hud_scale());
                     if s.cfg.hex_x != -1 || s.cfg.hex_y != -1 {
-                        (
-                            s.cfg.hex_x.clamp(vx, (vx + vw - pm.width() as i32).max(vx)),
-                            s.cfg.hex_y.clamp(vy, (vy + vh - pm.height() as i32).max(vy)),
-                        )
+                        let saved_x = if s.cfg.hex_x != -1 { s.cfg.hex_x } else { dx };
+                        let saved_y = if s.cfg.hex_y != -1 { s.cfg.hex_y } else { dy };
+                        let res = crate::overlay::resolve_custom_overlay_position_live(
+                            Some(OverlayId::HexTracker),
+                            (saved_x, saved_y),
+                            (pw, ph),
+                            crate::overlay::overlay_size_signature(&s.cfg, OverlayId::HexTracker),
+                            bounds,
+                            active_game,
+                            edit,
+                        );
+                        (res.x, res.y)
                     } else {
-                        hex_overlay_position(bounds, (pm.width(), pm.height()), s.effective_hud_scale())
+                        crate::overlay::clear_overlay_placement(OverlayId::HexTracker);
+                        crate::overlay::resolve_default_overlay_position((dx, dy), (pw, ph), bounds)
                     }
                 });
                 crate::perf_diag::record(crate::perf_diag::PerfMetric::Render, rt0);
@@ -1478,7 +1551,7 @@ pub(in crate::ui) fn push_all_overlays(
             if caches.streak_render_cache.as_ref().is_none_or(|(cached, ..)| *cached != skey) {
                 let rt0 = crate::perf_diag::start();
                 let ((mut image, x, y), surfaces) = crate::glass_scene::collect_optical(optical, || {
-                    render_streak_overlay(&s.cfg, s.loaded_portrait.as_ref(), active_game)
+                    render_streak_overlay_ex(&s.cfg, s.loaded_portrait.as_ref(), active_game, edit, true)
                 });
                 if studio {
                     image = crate::overlay::decorate_layout_studio(
@@ -1593,6 +1666,9 @@ pub(in crate::ui) fn push_all_overlays(
             Instant::now(),
             crate::overlay_tools::now_unix_sec(),
         ));
+        // 10. On-demand Diagnostics Test Overlay (high-contrast banner rendered through the exact
+        //     active compositor backend so users can verify physical in-game visibility in 1 click).
+        batch.push(build_diag_test_overlay(&s, active_game, Instant::now()));
         let bar_rects_upd = (bar_rects != s.bar_overlay_rects).then_some(bar_rects);
         host.set_obs_capture_mode(s.cfg.obs_capture_mode);
         host.set_snap_context(
@@ -1601,7 +1677,7 @@ pub(in crate::ui) fn push_all_overlays(
         );
         (ds_rects_upd, ds_expired_mask, tp_rects_upd, hex_rect_upd, swf_rect_upd, bar_rects_upd, cross_bounds_upd)
     };
-    // Deliver all 10 overlay updates atomically in ONE mutex lock + ONE SetEvent so DirectComposition
+    // Deliver all overlay updates atomically in ONE mutex lock + ONE SetEvent so DirectComposition
     // composites everything into a single Present1 instead of splitting across 2-3 mid-batch presents!
     host.push_batch(batch);
     if ds_rects_upd.is_some()
@@ -1635,4 +1711,78 @@ pub(in crate::ui) fn push_all_overlays(
             s.crosshair_bounds = bounds;
         }
     }
+}
+
+pub(in crate::ui) fn build_diag_test_overlay(
+    s: &SharedRuntime,
+    active_game: Option<WindowRect>,
+    now: Instant,
+) -> OverlayUpdate {
+    let excl = s.cfg.exclude_from_capture;
+    let Some(until) = s.diag_test_overlay_until.filter(|&u| u > now) else {
+        return OverlayUpdate {
+            id: OverlayId::DiagTest,
+            visible: false,
+            x: 0,
+            y: 0,
+            opacity: 255,
+            edit_mode: false,
+            exclude_from_capture: excl,
+            surfaces: Vec::new(),
+            pixmap: None,
+        };
+    };
+    let rem_sec = until.saturating_duration_since(now).as_secs().saturating_add(1);
+    let menu_raw = crate::glass_scene::menu_hwnd().map_or(0, |h| h.0 as isize);
+    let bounds = crosshair_target_bounds(active_game, menu_raw);
+    let backend = s.diag_host_telemetry.backend.label(s.cfg.ui_lang);
+    let (pm, x, y) = render_diag_test_banner(s.cfg.ui_lang, backend, bounds, rem_sec);
+    OverlayUpdate {
+        id: OverlayId::DiagTest,
+        visible: true,
+        x,
+        y,
+        opacity: 255,
+        edit_mode: false,
+        exclude_from_capture: excl,
+        surfaces: Vec::new(),
+        pixmap: Some(Arc::new(pm)),
+    }
+}
+
+fn render_diag_test_banner(
+    lang: UiLang,
+    backend_label: &str,
+    bounds: (i32, i32, i32, i32),
+    rem_sec: u64,
+) -> (tiny_skia::Pixmap, i32, i32) {
+    use crate::overlay::{draw_text, fill_round_rect, fonts, stroke_round_rect, TextAlign};
+    let (gx, gy, gw, gh) = bounds;
+    let w = (gw - 24).clamp(260, 420) as u32;
+    let h = 88u32;
+    let mut pm = tiny_skia::Pixmap::new(w, h).expect("diag test pixmap");
+    fill_round_rect(&mut pm, 2.0, 2.0, w as f32 - 4.0, h as f32 - 4.0, 12.0, [14, 22, 18, 242]);
+    stroke_round_rect(&mut pm, 2.0, 2.0, w as f32 - 4.0, h as f32 - 4.0, 12.0, 2.5, [48, 214, 126, 255]);
+    fill_round_rect(&mut pm, 14.0, 12.0, 10.0, 10.0, 5.0, [52, 232, 138, 255]);
+
+    let fb = fonts();
+    let title = format!(
+        "{} · {}s",
+        lang.t("ТЕСТ ОВЕРЛЕЯ · ОК", "OVERLAY TEST · OK"),
+        rem_sec
+    );
+    draw_text(&mut pm, &fb.ui_bold, &title, 32.0, 9.0, w as f32 - 44.0, 15.0, [242, 255, 246, 255], TextAlign::Left, false);
+
+    let sub = format!("{backend_label}  ·  {}×{}", gw, gh);
+    draw_text(&mut pm, &fb.ui_regular, &sub, 16.0, 34.0, w as f32 - 32.0, 12.5, [186, 236, 206, 255], TextAlign::Left, false);
+
+    let hint = lang.t(
+        "Если баннер виден в игре — композитор работает исправно",
+        "If visible in-game, overlay compositing is working properly",
+    );
+    draw_text(&mut pm, &fb.ui_regular, hint, 16.0, 58.0, w as f32 - 32.0, 11.5, [214, 224, 232, 245], TextAlign::Left, false);
+
+    let ox = gx + (gw - w as i32) / 2;
+    let oy = gy + (gh / 5).clamp(24, (gh - h as i32 - 16).max(24));
+    (pm, ox, oy)
 }

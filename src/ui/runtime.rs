@@ -466,6 +466,11 @@ pub struct SharedRuntime {
     pub streak_screenshot_status: String,
     pub event_timers: crate::overlay_tools::EventTimersRuntime,
     pub spin_wheel: crate::overlay_tools::SpinWheelRuntime,
+    pub(in crate::ui) diag_force_recover_seq: u64,
+    pub(in crate::ui) diag_force_dxgi_reset_seq: u64,
+    pub(in crate::ui) diag_compat_legacy_mode: bool,
+    pub(in crate::ui) diag_test_overlay_until: Option<Instant>,
+    pub(in crate::ui) diag_host_telemetry: crate::overlay::OverlayHostTelemetry,
     pub overlays_dirty: bool,
     pub(in crate::ui) tp_dirty: bool,
 }
@@ -550,8 +555,31 @@ impl SharedRuntime {
             streak_screenshot_status: String::new(),
             event_timers: crate::overlay_tools::EventTimersRuntime::new(),
             spin_wheel: crate::overlay_tools::SpinWheelRuntime::new(),
+            diag_force_recover_seq: 0,
+            diag_force_dxgi_reset_seq: 0,
+            diag_compat_legacy_mode: false,
+            diag_test_overlay_until: None,
+            diag_host_telemetry: crate::overlay::OverlayHostTelemetry::default(),
             overlays_dirty: true,
             tp_dirty: false,
+        }
+    }
+
+    pub(in crate::ui) fn request_overlay_recovery(&mut self) {
+        self.diag_force_recover_seq = self.diag_force_recover_seq.wrapping_add(1);
+        self.diag_force_dxgi_reset_seq = self.diag_force_dxgi_reset_seq.wrapping_add(1);
+        self.overlays_dirty = true;
+    }
+
+    pub(in crate::ui) fn trigger_diag_test_overlay(&mut self, duration: Duration) {
+        self.diag_test_overlay_until = Some(Instant::now() + duration);
+        self.overlays_dirty = true;
+    }
+
+    pub(in crate::ui) fn set_diag_compat_legacy_mode(&mut self, enabled: bool) {
+        if self.diag_compat_legacy_mode != enabled {
+            self.diag_compat_legacy_mode = enabled;
+            self.overlays_dirty = true;
         }
     }
 
@@ -906,6 +934,7 @@ impl SharedRuntime {
     }
 
     pub(in crate::ui) fn save_config(&mut self) {
+        crate::overlay::placement::invalidate_recorded_placements();
         self.config_save_error = self.config_saver.enqueue(self.cfg.clone());
     }
 

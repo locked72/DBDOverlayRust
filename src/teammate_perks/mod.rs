@@ -402,7 +402,9 @@ pub use nick_ocr::{resolve_cached_tab_names_against_hud, TabReadAnalysis};
 pub use state::TeammatePerksState;
 #[cfg(test)]
 pub use tiles::perk_diamond_score;
-pub use render::{render_teammate_perks_overlay_vp, teammate_perks_bounds_vp};
+pub use render::{
+    render_teammate_perks_overlay_vp, render_teammate_perks_preview_vp, teammate_perks_bounds_vp,
+};
 pub use scoreboard::analyze_tab_for_overlay;
 #[cfg(test)]
 pub use render::render_teammate_perks_overlay;
