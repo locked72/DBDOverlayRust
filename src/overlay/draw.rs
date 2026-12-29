@@ -6,7 +6,7 @@ use tiny_skia::{
     Rect, SpreadMode, Stroke, Transform,
 };
 
-/// Global crisp font collection (Poppins / Squarefont / Segoe UI / Hex display fonts with full Cyrillic!)
+/// Global crisp font collection (embedded Google Sans + opt-in Squarefont + Hex display fonts with full Cyrillic!)
 pub struct FontBank {
     pub ui_bold: FontArc,
     pub ui_regular: FontArc,
@@ -65,55 +65,14 @@ pub fn fonts() -> &'static FontBank {
             None
         };
 
-        // Share loaded Google Sans bytes with `ui_kit` via `&'static [u8]` so the ~6 MB TTF files
-        // are read from disk once and kept in ONE backing buffer across egui and tiny-skia (~12 MB saved!).
-        let load_shared_or_any = |shared_opt: Option<&'static [u8]>, candidates: &[std::path::PathBuf]| -> Option<FontArc> {
-            if let Some(bytes) = shared_opt {
-                if let Ok(f) = FontArc::try_from_slice(bytes) {
-                    return Some(f);
-                }
-            }
-            load_any(candidates)
-        };
-
-        // Official Google Sans (OFL, full Latin + Cyrillic) with Windows Segoe UI fallback.
+        // Share embedded Google Sans bytes with `ui_kit` (`&'static [u8]`) so the TTF files
+        // live once in the binary across both egui and tiny-skia, with full Latin + Cyrillic.
         // Prefer Medium for ui_regular so small in-game overlay captions stay crisp over live gameplay.
-        let ui_regular = load_shared_or_any(
-            crate::ui_kit::shared_google_sans_medium(),
-            &[
-                exe_dir.join("assets\\fonts\\google-sans\\GoogleSans-Medium.ttf"),
-                proj_dir.join("assets\\fonts\\google-sans\\GoogleSans-Medium.ttf"),
-                std::path::PathBuf::from("assets\\fonts\\google-sans\\GoogleSans-Medium.ttf"),
-                exe_dir.join("assets\\fonts\\google-sans\\GoogleSans-Regular.ttf"),
-                proj_dir.join("assets\\fonts\\google-sans\\GoogleSans-Regular.ttf"),
-                std::path::PathBuf::from("assets\\fonts\\google-sans\\GoogleSans-Regular.ttf"),
-                win_fonts.join("segoeui.ttf"),
-                win_fonts.join("arial.ttf"),
-                exe_dir.join("assets\\fonts\\Poppins-Regular.ttf"),
-                proj_dir.join("assets\\fonts\\Poppins-Regular.ttf"),
-                std::path::PathBuf::from("assets\\fonts\\Poppins-Regular.ttf"),
-            ],
-        )
-        .unwrap_or_else(|| FontArc::try_from_slice(include_bytes!("../../assets/fonts/Poppins-Regular.ttf"))
-            .expect("embedded UI font"));
+        let ui_regular = FontArc::try_from_slice(crate::ui_kit::shared_google_sans_medium())
+            .expect("embedded Google Sans Medium");
 
-        let ui_bold = load_shared_or_any(
-            crate::ui_kit::shared_google_sans_bold(),
-            &[
-                exe_dir.join("assets\\fonts\\google-sans\\GoogleSans-Bold.ttf"),
-                proj_dir.join("assets\\fonts\\google-sans\\GoogleSans-Bold.ttf"),
-                std::path::PathBuf::from("assets\\fonts\\google-sans\\GoogleSans-Bold.ttf"),
-                exe_dir.join("assets\\fonts\\google-sans\\GoogleSans-SemiBold.ttf"),
-                proj_dir.join("assets\\fonts\\google-sans\\GoogleSans-SemiBold.ttf"),
-                std::path::PathBuf::from("assets\\fonts\\google-sans\\GoogleSans-SemiBold.ttf"),
-                win_fonts.join("segoeuib.ttf"),
-                win_fonts.join("seguisb.ttf"),
-                win_fonts.join("arialbd.ttf"),
-                exe_dir.join("assets\\fonts\\Poppins-Medium.ttf"),
-                proj_dir.join("assets\\fonts\\Poppins-Medium.ttf"),
-            ],
-        )
-        .unwrap_or_else(|| ui_regular.clone());
+        let ui_bold = FontArc::try_from_slice(crate::ui_kit::shared_google_sans_bold())
+            .expect("embedded Google Sans Bold");
 
         let square = load_any(&[
             exe_dir.join("assets\\fonts\\Square.ttf"),
@@ -149,17 +108,8 @@ pub fn fonts() -> &'static FontBank {
         ])
         .unwrap_or_else(|| ui_bold.clone());
 
-        let hex_modern = load_any(&[
-            exe_dir.join("assets\\fonts\\google-sans\\GoogleSans-SemiBold.ttf"),
-            proj_dir.join("assets\\fonts\\google-sans\\GoogleSans-SemiBold.ttf"),
-            std::path::PathBuf::from("assets\\fonts\\google-sans\\GoogleSans-SemiBold.ttf"),
-            win_fonts.join("seguisb.ttf"),
-            win_fonts.join("trebucbd.ttf"),
-            exe_dir.join("assets\\fonts\\inter\\Inter-Variable.ttf"),
-            proj_dir.join("assets\\fonts\\inter\\Inter-Variable.ttf"),
-            std::path::PathBuf::from("assets\\fonts\\inter\\Inter-Variable.ttf"),
-        ])
-        .unwrap_or_else(|| ui_bold.clone());
+        let hex_modern = FontArc::try_from_slice(crate::ui_kit::shared_google_sans_semibold())
+            .expect("embedded Google Sans SemiBold");
 
         let hex_mono = load_any(&[
             win_fonts.join("consolab.ttf"),

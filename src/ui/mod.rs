@@ -295,6 +295,7 @@ impl DbdSuiteApp {
         let update_startup = crate::updater::Startup::from_args(&root);
         let update_status = update_startup.as_ref().map_or(crate::updater::Status::Idle, |startup| startup.status());
         configure_theme(&cc.egui_ctx, cfg.ui_theme);
+        cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
         crate::glass_scene::caption(cfg.ui_theme);
         // Spawn overlay windows and prewarm the native D3D11 optical renderer immediately
         // in parallel with catalog loading (~20 ms startup, zero external runtime).

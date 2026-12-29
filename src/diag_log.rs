@@ -208,6 +208,26 @@ impl DiagLog {
         ));
     }
 
+    /// Privacy-safe structured ASCII SWF sync trace (no nicknames, IPs, or room codes).
+    pub fn record_swf(
+        &mut self,
+        enabled: bool,
+        match_epoch: u64,
+        dir: &str,
+        kind: &str,
+        outcome: &str,
+        count: usize,
+    ) {
+        if !enabled {
+            return;
+        }
+        let elapsed_ms = self.started_at.elapsed().as_millis() as u64;
+        let line = format!(
+            "[+{elapsed_ms}ms] match={match_epoch} SWF dir={dir} kind={kind} count={count} outcome={outcome}\n"
+        );
+        self.append_bounded(&line);
+    }
+
     #[cfg(test)]
     pub fn record_pablo(&mut self, enabled: bool, match_epoch: u64, sample: PabloDiagSample) {
         if !enabled {

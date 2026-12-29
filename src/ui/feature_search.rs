@@ -878,47 +878,50 @@ impl DbdSuiteApp {
         let show_shortcut_hint = self.topbar_tools.search_query.is_empty() && total_w >= 186.0;
         let show_clear = !self.topbar_tools.search_query.is_empty();
 
-        let alloc = ui.allocate_ui_with_layout(
-            Vec2::new(total_w, h),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.set_min_size(Vec2::new(total_w, h));
-                ui.set_max_size(Vec2::new(total_w, h));
-                ui.spacing_mut().item_spacing.x = 5.0;
-                ui.add_space(8.0);
-                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(13.0), egui::Sense::hover());
-                if ui.is_rect_visible(icon_rect) {
-                    let c = icon_rect.center() + egui::vec2(-1.0, -1.0);
-                    let st = Stroke::new(
-                        1.35_f32,
-                        if self.topbar_tools.search_open {
-                            palette.accent
-                        } else {
-                            palette.muted
-                        },
-                    );
-                    ui.painter().circle_stroke(c, 3.8, st);
-                    ui.painter().line_segment(
-                        [c + egui::vec2(2.7, 2.7), c + egui::vec2(5.1, 5.1)],
-                        st,
-                    );
-                }
-                let right_reserve = if show_clear {
-                    24.0
-                } else if show_shortcut_hint {
-                    44.0
-                } else {
-                    8.0
-                };
-                let field_w = (total_w - 8.0 - 13.0 - 10.0 - right_reserve).max(32.0);
-                let mut te_out = ui
-                    .allocate_ui_with_layout(
-                        Vec2::new(field_w, 20.0),
-                        egui::Layout::left_to_right(egui::Align::Center),
-                        |ui| {
-                            ui.set_min_size(Vec2::new(field_w, 20.0));
-                            ui.set_max_size(Vec2::new(field_w, 20.0));
-                            egui::TextEdit::singleline(&mut self.topbar_tools.search_query)
+        let alloc = ui.scope_builder(egui::UiBuilder::new().sense(egui::Sense::CLICK), |ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(total_w, h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_size(Vec2::new(total_w, h));
+                    ui.set_max_size(Vec2::new(total_w, h));
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.add_space(8.0);
+                    let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(13.0), egui::Sense::hover());
+                    if ui.is_rect_visible(icon_rect) {
+                        let c = icon_rect.center() + egui::vec2(-1.0, -1.0);
+                        let st = Stroke::new(
+                            1.35_f32,
+                            if self.topbar_tools.search_open {
+                                palette.accent
+                            } else {
+                                palette.muted
+                            },
+                        );
+                        ui.painter().circle_stroke(c, 3.8, st);
+                        ui.painter().line_segment(
+                            [c + egui::vec2(2.7, 2.7), c + egui::vec2(5.1, 5.1)],
+                            st,
+                        );
+                    }
+                    let right_reserve = if show_clear {
+                        24.0
+                    } else if show_shortcut_hint {
+                        44.0
+                    } else {
+                        8.0
+                    };
+                    let field_w = (total_w - 8.0 - 13.0 - 10.0 - right_reserve).max(32.0);
+                    let mut te_out = ui
+                        .allocate_ui_with_layout(
+                            Vec2::new(field_w, 20.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_size(Vec2::new(field_w, 20.0));
+                                ui.set_max_size(Vec2::new(field_w, 20.0));
+                                let mut te = egui::TextEdit::singleline(
+                                    &mut self.topbar_tools.search_query,
+                                )
                                 .id(egui::Id::new(TOPBAR_SEARCH_INPUT_ID))
                                 .frame(false)
                                 .margin(egui::Margin::ZERO)
@@ -926,84 +929,97 @@ impl DbdSuiteApp {
                                 .clip_text(true)
                                 .font(egui::FontId::proportional(11.8))
                                 .hint_text(RichText::new(hint).size(11.6).color(palette.muted))
-                                .vertical_align(egui::Align::Center)
-                                .show(ui)
-                        },
-                    )
-                    .inner;
-                let te_resp = &mut te_out.response;
-                if self.topbar_tools.search_focus_requested {
-                    te_resp.request_focus();
-                    self.topbar_tools.search_focus_requested = false;
-                }
-                if self.topbar_tools.search_select_all_requested {
-                    self.topbar_tools.search_select_all_requested = false;
-                    let len = self.topbar_tools.search_query.chars().count();
-                    if len > 0 {
-                        te_out.state.cursor.set_char_range(Some(
-                            egui::text::CCursorRange::two(
-                                egui::text::CCursor::new(0),
-                                egui::text::CCursor::new(len),
-                            ),
-                        ));
-                        te_out.state.store(ui.ctx(), te_out.response.id);
-                    }
-                }
-                let mut clr_hovered = false;
-                let mut clr_clicked = false;
-                if show_clear {
-                    let clr = ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("×").size(13.0).color(palette.secondary),
-                            )
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(R_MICRO))
-                            .min_size(Vec2::new(16.0, 16.0)),
+                                .vertical_align(egui::Align::Center);
+                                if !palette.glass {
+                                    te = te.text_color(palette.text);
+                                }
+                                te.show(ui)
+                            },
                         )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    clr_hovered = clr.hovered();
-                    if clr.clicked() {
-                        clr_clicked = true;
-                        self.topbar_tools.search_query.clear();
-                        self.topbar_tools.search_selected = 0;
-                        self.topbar_tools.search_open = true;
-                        self.topbar_tools.reset_pos_open = false;
-                        self.topbar_tools.search_just_opened = true;
-                        te_out.response.request_focus();
-                        te_out.response.mark_changed();
+                        .inner;
+                    let te_resp = &mut te_out.response;
+                    if self.topbar_tools.search_focus_requested {
+                        if ui.is_enabled() {
+                            te_resp.request_focus();
+                        }
+                        self.topbar_tools.search_focus_requested = false;
                     }
-                } else if show_shortcut_hint {
-                    ui.label(
-                        RichText::new("Ctrl+K")
-                            .monospace()
-                            .size(9.6)
-                            .color(palette.muted),
-                    );
-                }
-                (te_out.response, clr_hovered, clr_clicked)
-            },
-        );
+                    if self.topbar_tools.search_select_all_requested {
+                        self.topbar_tools.search_select_all_requested = false;
+                        if ui.is_enabled() {
+                            let len = self.topbar_tools.search_query.chars().count();
+                            if len > 0 {
+                                te_out.state.cursor.set_char_range(Some(
+                                    egui::text::CCursorRange::two(
+                                        egui::text::CCursor::new(0),
+                                        egui::text::CCursor::new(len),
+                                    ),
+                                ));
+                                te_out.state.store(ui.ctx(), te_out.response.id);
+                            }
+                        }
+                    }
+                    let mut clr_hovered = false;
+                    if show_clear {
+                        let clr = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("×").size(13.0).color(palette.secondary),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(R_MICRO))
+                                .min_size(Vec2::new(16.0, 16.0)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        clr_hovered = clr.hovered();
+                        if clr.clicked() {
+                            self.topbar_tools.search_query.clear();
+                            self.topbar_tools.search_selected = 0;
+                            self.topbar_tools.search_open = true;
+                            self.topbar_tools.reset_pos_open = false;
+                            self.topbar_tools.search_just_opened = true;
+                            te_out.response.request_focus();
+                            te_out.response.mark_changed();
+                        }
+                    } else if show_shortcut_hint {
+                        // Non-selectable so hovering/clicking the "Ctrl+K" hint passes through to `bg_resp`.
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Ctrl+K")
+                                    .monospace()
+                                    .size(9.6)
+                                    .color(palette.muted),
+                            )
+                            .selectable(false),
+                        );
+                    }
+                    (te_out.response, clr_hovered)
+                },
+            )
+            .inner
+        });
 
-        let frame_rect = alloc.response.rect;
-        let (te_resp, clr_hovered, clr_clicked) = alloc.inner;
-        let frame_hovered = ui.rect_contains_pointer(frame_rect);
-        if frame_hovered && ui.is_enabled() && !clr_hovered && !clr_clicked {
+        let bg_resp = alloc.response;
+        let frame_rect = bg_resp.rect;
+        let (te_resp, clr_hovered) = alloc.inner;
+        let enabled = ui.is_enabled();
+        let frame_hovered = enabled && (bg_resp.hovered() || te_resp.hovered() || clr_hovered);
+        if enabled && bg_resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
-            if !te_resp.clicked() && ui.input(|i| i.pointer.primary_clicked()) {
-                te_resp.request_focus();
-                self.topbar_tools.search_open = true;
-                self.topbar_tools.reset_pos_open = false;
-                self.topbar_tools.search_just_opened = true;
-            }
         }
-        if te_resp.gained_focus() || te_resp.clicked() {
+        if enabled && bg_resp.clicked() {
+            te_resp.request_focus();
             self.topbar_tools.search_open = true;
             self.topbar_tools.reset_pos_open = false;
             self.topbar_tools.search_just_opened = true;
         }
-        if te_resp.changed() {
+        if enabled && (te_resp.gained_focus() || te_resp.clicked()) {
+            self.topbar_tools.search_open = true;
+            self.topbar_tools.reset_pos_open = false;
+            self.topbar_tools.search_just_opened = true;
+        }
+        if enabled && te_resp.changed() {
             self.topbar_tools.search_open = true;
             self.topbar_tools.reset_pos_open = false;
             self.topbar_tools.search_selected = 0;
@@ -1013,7 +1029,7 @@ impl DbdSuiteApp {
             let focused = te_resp.has_focus() || self.topbar_tools.search_open;
             let stroke = if focused {
                 Stroke::new(1.3_f32, palette.accent)
-            } else if frame_hovered || te_resp.hovered() {
+            } else if frame_hovered {
                 Stroke::new(1.0_f32, palette.strong_border)
             } else {
                 Stroke::new(1.0_f32, palette.border)

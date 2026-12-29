@@ -259,6 +259,7 @@ fn apply_tab_map_outcome(
     s.match_state.map_observed_at = Some(job.frame.captured_at);
     s.match_state.map_read_for_match = true;
     s.map_from_startup = false;
+    s.map_from_intro = false;
     TabMapOutcome::Applied
 }
 
@@ -270,6 +271,7 @@ pub(in crate::ui) struct LazyHudNameJob {
     pub(in crate::ui) row_mask: [bool; 4],
     pub(in crate::ui) taken_hud_slots: u8,
     pub(in crate::ui) excluded_rects: Vec<(i32, i32, i32, i32)>,
+    pub(in crate::ui) allow_slot0: bool,
 }
 
 struct TabQueueState {
@@ -436,6 +438,7 @@ impl TabWorker {
                                 lazy.row_mask,
                                 lazy.taken_hud_slots,
                                 &lazy.excluded_rects,
+                                lazy.allow_slot0,
                             );
                             crate::perf_diag::record(crate::perf_diag::PerfMetric::Ocr, ocr_t0);
                             if matched.iter().any(Option::is_some) {

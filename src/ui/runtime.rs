@@ -423,7 +423,9 @@ pub struct SharedRuntime {
     pub(in crate::ui) overlay_error: Option<String>,
     pub(in crate::ui) optical_status: String,
     pub loaded_map: Option<LoadedMapImage>,
+    pub(in crate::ui) unavailable_map_name: Option<String>,
     pub(in crate::ui) map_from_startup: bool,
+    pub(in crate::ui) map_from_intro: bool,
     pub(in crate::ui) map_requests: MapRequests,
     pub(in crate::ui) loaded_portrait: Option<StreakPortrait>,
     pub(in crate::ui) portrait_gen: u64,
@@ -438,6 +440,7 @@ pub struct SharedRuntime {
     pub using_dxgi: bool,
     pub dbd_running: bool,
     pub dbd_foreground: bool,
+    pub(in crate::ui) dbd_unfocused_since: Option<Instant>,
     pub ocr_languages: Vec<String>,
     pub ocr_initialized: bool,
     pub ocr_using_builtin: bool,
@@ -504,7 +507,9 @@ impl SharedRuntime {
             overlay_error: None,
             optical_status: String::new(),
             loaded_map: None,
+            unavailable_map_name: None,
             map_from_startup: false,
+            map_from_intro: false,
             map_requests: MapRequests::default(),
             loaded_portrait,
             portrait_gen: 0,
@@ -519,6 +524,7 @@ impl SharedRuntime {
             using_dxgi: false,
             dbd_running: false,
             dbd_foreground: false,
+            dbd_unfocused_since: None,
             ocr_languages: Vec::new(),
             ocr_initialized: false,
             ocr_using_builtin: false,
@@ -642,12 +648,16 @@ impl SharedRuntime {
         self.overlays_dirty |= self.hex.clear();
         self.hex_revision = self.hex_revision.wrapping_add(1);
         self.match_state.advance_match();
+        self.unavailable_map_name = None;
+        self.map_from_intro = false;
         self.latest_tp_hud = None;
         self.detected_hud_scale_pct = None;
     }
 
     pub(in crate::ui) fn show_map_unavailable(&mut self, name: &str) {
         self.ocr_status = format!("Карта {name} · схема среди выбранных авторов пока недоступна");
+        self.unavailable_map_name = Some(name.to_string());
+        self.map_from_intro = false;
         let had_map = self.loaded_map.take().is_some();
         if self.map_requests.pending || had_map {
             self.map_requests.invalidate();
@@ -703,6 +713,7 @@ impl SharedRuntime {
         self.stop_pablo_detection();
         self.schedule_pablo_post_match_clear(at);
         self.flush_pending_pablo_clear_for_new_match();
+        self.unavailable_map_name = None;
         self.latest_tp_hud = None;
         self.detected_hud_scale_pct = None;
     }
@@ -743,11 +754,15 @@ impl SharedRuntime {
                 // with `map_auto_hide_endgame == false` never re-broadcasts Match 1's map while
                 // still allowing Match 2 (even on the exact same map!) to broadcast cleanly.
                 self.map_from_startup = true;
+                self.map_from_intro = false;
+                self.unavailable_map_name = None;
                 false
             }
             LobbyTransition::CleanedUp { persist_map_hide } => {
                 let ended_at = Instant::now();
                 self.map_from_startup = true;
+                self.map_from_intro = false;
+                self.unavailable_map_name = None;
                 if hide_map {
                     self.match_state.hidden_by_endgame_at = Some(at);
                     self.cfg.map_hidden = true;
@@ -1191,6 +1206,8 @@ fn map_fetch_queue() -> &'static (Mutex<Vec<MapFetchJob>>, Condvar) {
 
 pub(in crate::ui) fn request_map(shared: &Arc<RwLock<SharedRuntime>>, s: &mut SharedRuntime, entry: MapEntry) {
     s.map_from_startup = false;
+    s.map_from_intro = false;
+    s.unavailable_map_name = None;
     if s.loaded_map.as_ref().is_some_and(|loaded| loaded.file_path != entry.file_path) {
         s.loaded_map = None;
     }

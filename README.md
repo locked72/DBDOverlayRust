@@ -25,11 +25,11 @@
 
 ## Showcase
 
-### New Designs (Beta) — v5.1.1
+### New Designs (Beta) — v5.2.0
 
 | Quiet Graphite (Beta) · Search & Reset | OverlayTools Control Panel (Beta) |
 | :---: | :---: |
-| ![DBD Overlay Suite v5.1.1 Quiet Graphite Beta theme, Feature Search Ctrl+K, and Quick Reset](docs/media/quiet-graphite-beta-en.jpg) | ![DBD Overlay Suite v5.1.1 OverlayTools Beta Obsidian control panel and Event Timers](docs/media/overlaytools-beta-en.jpg) |
+| ![DBD Overlay Suite v5.2.0 Quiet Graphite Beta theme, Feature Search Ctrl+K, and Quick Reset](docs/media/quiet-graphite-beta-en.jpg) | ![DBD Overlay Suite v5.2.0 OverlayTools Beta Obsidian control panel and Event Timers](docs/media/overlaytools-beta-en.jpg) |
 
 *Both **Quiet Graphite** and **OverlayTools** are optional new designs currently in **Beta** — switch anytime in **Settings & Keybinds → UI Theme** (**Google UI** remains the default).*
 
@@ -55,10 +55,10 @@
 
 | Module | What it does |
 | --- | --- |
-| **UI Themes: Google UI, Liquid Glass, Quiet Graphite (Beta) & OverlayTools (Beta)** | Default theme is lightweight **Google UI**. **Liquid Glass** adds opt-in D3D11 + DirectComposition + Zero-Copy WGC optical glass (OFF by default). **Quiet Graphite (Beta)** offers a monochrome UI with frameless HUD overlays and idle-dim Pablo. **OverlayTools (Beta)** adds an Obsidian control panel with 7 1v1 themes, 28 accent swatches, 7 Streak themes + 45-Killer World Records / All-Killers / Copycat mode, 14 Event Timers + custom countdowns, Killer/Survivor Spin Wheels, Win/Loss, Scoreboard, Scrims, Tournament, Broadcast, Countdown, DBDLeague Ladder, Transparent/Custom Map mode, Crosshair Hold & preset codes, and Mouse4/Mouse5 bind recording. Zero Electron/WebView2 runtime. |
+| **UI Themes: Google UI, Liquid Glass, Quiet Graphite (Beta) & OverlayTools (Beta)** | Unified **Google Sans** typography (full Cyrillic & Latin) with Windows Light Theme contrast protection across dropdowns and search fields. Default theme is lightweight **Google UI**. **Liquid Glass** adds opt-in D3D11 + DirectComposition + Zero-Copy WGC optical glass (OFF by default). **Quiet Graphite (Beta)** offers a monochrome UI with frameless HUD overlays and idle-dim Pablo. **OverlayTools (Beta)** adds an Obsidian control panel with 7 1v1 themes, 28 accent swatches, 7 Streak themes + 45-Killer World Records / All-Killers / Copycat mode, 14 Event Timers + custom countdowns, Killer/Survivor Spin Wheels, Win/Loss, Scoreboard, Scrims, Tournament, Broadcast, Countdown, DBDLeague Ladder, Transparent/Custom Map mode, Crosshair Hold & preset codes, and Mouse4/Mouse5 bind recording. Zero Electron/WebView2 runtime. |
 | **Map Callouts** | Auto-detects maps from match intro or Tab scoreboard via native WinRT `Windows.Media.Ocr` with a built-in offline RTen PaddleOCR fallback for RU/EN (4K & 32:9 safe). Supports LucaFontanot & Hens333 catalogs, animated GIF/WebP/APNG multi-floor maps, offline cache, `0°/90°/180°/270°` rotation, corner presets, and endgame auto-hide. |
 | **Teammate Perks** | Reads perk diamonds from a quick `Tab` press, matches against the 180-perk bundled library, and pins icons beside each survivor portrait (row or compact 2×2 diamond). Survives occluded portraits, colorblind filters, stretched screens, and duplicate characters via HUD name matching. |
-| **SWF Party** | Share a 6-character code for built-in end-to-end encrypted (E2EE) Cloud room sync of Map, revealed Hexes, Teammate Perks, and live chase status with a compact party mini-overlay and zero-OCR Guest Economy Mode. Also supports Direct TCP (LAN/VPN) and Custom WebSocket Relay (`wss://`). |
+| **SWF Party** | Share a 6-character code for built-in end-to-end encrypted (E2EE) Cloud room sync of Map, revealed Hexes, Teammate Perks, and live chase status with automatic late-load/reconnect catch-up (`SyncReq` + Lobby buffering), compact party mini-overlay, zero-OCR Guest Economy Mode, and a lightweight collapsible **Diagnostics** panel (one-click disabled-overlay enable banner, manual resync, and privacy-sanitized report export). Also supports Direct TCP (LAN/VPN) and Custom WebSocket Relay (`wss://`). |
 | **Pablo & Hex Tracker** | Auto-times survivor chases from HUD cues (or manual controls), splits 1st-hit / down breakdown, keeps last 3 chases, and tracks 23 revealed Hex perks across 15 DBD languages with 4 font styles. |
 | **1v1 Timer** | Tracks two players' rounds & scores with auto-arming in matches, start on `Ctrl` / `LMB`, auto-stop on survivor down/carry/hook, and lobby protection (including 21:9/32:9 ultrawide). |
 | **Decisive Strike (60s)** | Post-unhook countdown in radial **Perk Diamond** or **Capsules** style. Automatically stops when DS triggers, survivor is dropped/saved, and locks out the second hook once spent. |
@@ -159,4 +159,4 @@ Click **Auto-Calibrate from DBD → Sync from DBD** in **Settings & Binds** (or 
 DBD Overlay Suite is an independent fan project. Dead by Daylight and all game assets belong to Behaviour Interactive Inc.
 
 ---
-*Latest release: **v5.1.1** — built in Rust with Google Antigravity (Gemini).*
+*Latest release: **v5.2.0** — built in Rust with Google Antigravity (Gemini).*

@@ -173,10 +173,23 @@ impl EngineState {
                 || s.match_state.in_match_early_intro_burst(now_ocr);
             // SWF Economy Mode: only skip local Map Intro OCR / Hex strip capture when at least one
             // remote teammate is actively scanning that subsystem (prevents 0-detector deadlock!).
+            // If this client already detected a local Hex before the remote scanner loaded in, keep
+            // local Hex scanning active until that Hex naturally cleanses (zero lost/frozen Hexes!).
             let swf_skip_map =
                 s.cfg.swf_economy_mode && s.cfg.swf_sync_map && s.swf.has_remote_map_scanner();
-            let swf_skip_hex =
-                s.cfg.swf_economy_mode && s.cfg.swf_sync_hex && s.swf.has_remote_hex_scanner();
+            let swf_skip_hex = s.cfg.swf_economy_mode
+                && s.cfg.swf_sync_hex
+                && s.swf.has_remote_hex_scanner()
+                && !s.hex.is_locally_active();
+            // Even in SWF Economy Mode with all local detectors delegated, keep lightweight Lobby
+            // HUD watching active while in confirmed Lobby so we detect `Lobby -> InMatch` cleanly
+            // and replay buffered teammate Hexes / Perks / Map immediately on spawn!
+            let swf_lobby_watch = tick.dbd_fg
+                && s.swf.is_connected()
+                && s.match_state.is_confirmed_lobby()
+                && ((s.cfg.pablo_hex_tracker && s.cfg.swf_sync_hex)
+                    || (s.cfg.map.enabled && s.cfg.swf_sync_map)
+                    || (s.cfg.tp_enabled && s.cfg.swf_sync_perks));
             // DBD Map Intro only appears in the first ~18s of a match; stop background lower-left
             // probing once uninterrupted InMatch exceeds 25s (Tab and manual Ctrl+F8 stay active).
             let past_intro_window = s.match_state.in_match_past_intro_window(now_ocr) && !new_match_win;
@@ -205,7 +218,8 @@ impl EngineState {
             let end_watch = tick.dbd_fg
                 && (want_endgame_cleanup
                     || (s.cfg.ds.enabled && s.cfg.ds_always_show_slots)
-                    || n1v1);
+                    || n1v1
+                    || swf_lobby_watch);
             // Match `ocr_hex.rs::check_endgame` 1-to-1 so `endgame_due_soon` never stays latched
             // while live 4v1 HUD is strong (which previously disabled 65ms `pablo_only_tick`!).
             let end_ocr_now =
@@ -1044,7 +1058,7 @@ impl EngineState {
                                     },
                                 );
                             }
-                            if let Some((tab_names, row_mask, taken_hud_slots)) =
+                            if let Some((tab_names, row_mask, taken_hud_slots, allow_slot0)) =
                                 s.tp.pending_lazy_name_ocr_spec()
                             {
                                 let cur_key = (s.tab_revision(), s.match_state.tp_last_tab_at);
@@ -1077,6 +1091,7 @@ impl EngineState {
                                                 row_mask,
                                                 taken_hud_slots,
                                                 excluded_rects: own_occluders.clone(),
+                                                allow_slot0,
                                             });
                                         }
                                     }

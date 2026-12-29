@@ -358,6 +358,12 @@ pub struct SwfMemberWire {
     pub can_scan_map: bool,
     #[serde(default = "default_true")]
     pub can_scan_hex: bool,
+    #[serde(default = "default_true")]
+    pub in_match: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -373,6 +379,8 @@ pub struct SwfMapWire {
     pub unavailable_name: Option<String>,
     #[serde(default)]
     pub sent_ms: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub from_intro: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -414,6 +422,13 @@ pub struct SwfRoomSnapshotWire {
     /// Active owners and their names. Keep the aggregate above for older clients.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hex_by_peer: Vec<(String, Vec<String>)>,
+    /// Per-owner sender timestamps for `hex_by_peer` (same-clock freshness checks across Cloud snapshots).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hex_ts_by_peer: Vec<(String, u64)>,
+    /// When `true` (DirectHost backpressure recovery snapshot), `hex_by_peer` is the complete
+    /// authoritative set of active Hex owners — receivers must clear any remote owner absent here.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub authoritative_hex: bool,
     #[serde(default)]
     pub perks: Option<SwfPerksWire>,
 }
@@ -431,6 +446,8 @@ pub enum SwfWireMsg {
         can_scan_map: bool,
         #[serde(default = "default_true")]
         can_scan_hex: bool,
+        #[serde(default = "default_true")]
+        in_match: bool,
     },
     Welcome {
         room: String,
@@ -490,11 +507,17 @@ pub enum SwfWireMsg {
     },
     ClearSnapshot {
         peer_id: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        lobby_only: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        keep_map: bool,
     },
     Caps {
         peer_id: String,
         can_scan_map: bool,
         can_scan_hex: bool,
+        #[serde(default = "default_true")]
+        in_match: bool,
     },
 }
 

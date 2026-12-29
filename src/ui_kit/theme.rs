@@ -231,106 +231,69 @@ impl UiPalette {
     }
 }
 
-static SHARED_GS_MEDIUM: std::sync::OnceLock<Option<Box<[u8]>>> = std::sync::OnceLock::new();
-static SHARED_GS_BOLD: std::sync::OnceLock<Option<Box<[u8]>>> = std::sync::OnceLock::new();
+const GOOGLE_SANS_MEDIUM_BYTES: &[u8] =
+    include_bytes!("../../assets/fonts/google-sans/GoogleSans-Medium.ttf");
+const GOOGLE_SANS_SEMIBOLD_BYTES: &[u8] =
+    include_bytes!("../../assets/fonts/google-sans/GoogleSans-SemiBold.ttf");
+const GOOGLE_SANS_BOLD_BYTES: &[u8] =
+    include_bytes!("../../assets/fonts/google-sans/GoogleSans-Bold.ttf");
 
-pub(crate) fn shared_google_sans_medium() -> Option<&'static [u8]> {
-    SHARED_GS_MEDIUM
-        .get_or_init(|| {
-            let gs_dir = crate::resolve_project_root().join("assets/fonts/google-sans");
-            std::fs::read(gs_dir.join("GoogleSans-Medium.ttf"))
-                .ok()
-                .map(Vec::into_boxed_slice)
-        })
-        .as_deref()
+pub(crate) fn shared_google_sans_medium() -> &'static [u8] {
+    GOOGLE_SANS_MEDIUM_BYTES
 }
 
-pub(crate) fn shared_google_sans_bold() -> Option<&'static [u8]> {
-    SHARED_GS_BOLD
-        .get_or_init(|| {
-            let gs_dir = crate::resolve_project_root().join("assets/fonts/google-sans");
-            std::fs::read(gs_dir.join("GoogleSans-Bold.ttf"))
-                .ok()
-                .map(Vec::into_boxed_slice)
-        })
-        .as_deref()
+pub(crate) fn shared_google_sans_semibold() -> &'static [u8] {
+    GOOGLE_SANS_SEMIBOLD_BYTES
 }
 
-fn cached_ui_fonts() -> &'static FontDefinitions {
+pub(crate) fn shared_google_sans_bold() -> &'static [u8] {
+    GOOGLE_SANS_BOLD_BYTES
+}
+
+pub(super) fn cached_ui_fonts() -> &'static FontDefinitions {
     static UI_FONTS: std::sync::OnceLock<FontDefinitions> = std::sync::OnceLock::new();
     UI_FONTS.get_or_init(|| {
         let mut fonts = FontDefinitions::empty();
-        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-        let fonts_dir = PathBuf::from(&windir).join("Fonts");
-        let gs_dir = crate::resolve_project_root().join("assets/fonts/google-sans");
-
-        // 1. Register Windows Segoe UI + Segoe UI Symbol + embedded Poppins as guaranteed fallback chain
-        //    (works cleanly with egui `default_fonts` disabled while preserving all arrows/checkmarks/icons).
-        let mut fallback_chain: Vec<String> = Vec::new();
-        if let Ok(bytes) = std::fs::read(fonts_dir.join("segoeui.ttf")) {
-            fonts.font_data.insert("segoe_ui".into(), Arc::new(FontData::from_owned(bytes)));
-            fallback_chain.push("segoe_ui".into());
-        }
-        if let Ok(bytes) = std::fs::read(fonts_dir.join("seguisym.ttf")) {
-            fonts.font_data.insert("segoe_sym".into(), Arc::new(FontData::from_owned(bytes)));
-            fallback_chain.push("segoe_sym".into());
-        }
-        fonts.font_data.insert(
-            "poppins_embedded".into(),
-            Arc::new(FontData::from_static(include_bytes!("../../assets/fonts/Poppins-Regular.ttf"))),
-        );
-        fallback_chain.push("poppins_embedded".into());
-
-        // 2. Load official OFL Google Sans + Google Sans Code (read Regular only if Medium is missing!).
+        // Embed official OFL Google Sans (full Latin + Cyrillic) directly into the binary so
+        // the UI never falls back to system Segoe UI, Consolas, Poppins, or Inter.
         // Because egui rasterizes grayscale glyphs without DirectWrite ClearType stem darkening,
         // stepping up one optical weight (Medium 500 -> body, SemiBold 600 -> emphasis, Bold 700 -> headers)
-        // produces razor-sharp desktop legibility identical to native Chrome/Material 3 at 100%-200% DPI.
-        let gs_med = shared_google_sans_medium();
-        let gs_semi = std::fs::read(gs_dir.join("GoogleSans-SemiBold.ttf")).ok();
-        let gs_bold = shared_google_sans_bold();
-        let gs_code = std::fs::read(gs_dir.join("GoogleSansCode-Regular.ttf")).ok();
+        // produces crisp desktop legibility at 100%-200% DPI.
+        fonts.font_data.insert(
+            "gs_medium_body".into(),
+            Arc::new(FontData::from_static(GOOGLE_SANS_MEDIUM_BYTES)),
+        );
+        fonts.font_data.insert(
+            "gs_semibold_data".into(),
+            Arc::new(FontData::from_static(GOOGLE_SANS_SEMIBOLD_BYTES)),
+        );
+        fonts.font_data.insert(
+            "gs_bold_data".into(),
+            Arc::new(FontData::from_static(GOOGLE_SANS_BOLD_BYTES)),
+        );
 
-        let mut prop_list: Vec<String> = Vec::new();
-        if let Some(bytes) = gs_med {
-            fonts.font_data.insert("gs_medium_body".into(), Arc::new(FontData::from_static(bytes)));
-            prop_list.push("gs_medium_body".into());
-        } else if let Ok(bytes) = std::fs::read(gs_dir.join("GoogleSans-Regular.ttf")) {
-            fonts.font_data.insert("gs_regular".into(), Arc::new(FontData::from_owned(bytes)));
-            prop_list.push("gs_regular".into());
-        } else if let Ok(bytes) = std::fs::read(crate::resolve_project_root().join("assets/fonts/inter/Inter-Variable.ttf")) {
-            fonts.font_data.insert("inter".into(), Arc::new(FontData::from_owned(bytes)));
-            prop_list.push("inter".into());
+        // Symbol-only tail fallback strictly AFTER Google Sans for the few geometric UI symbols
+        // not present in Google Sans (e.g. ↺ ▶ ▸ ▾ ⚠ ◆); all Latin and Cyrillic resolve from Google Sans.
+        let mut symbol_tail: Vec<String> = Vec::new();
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
+        if let Ok(bytes) = std::fs::read(PathBuf::from(&windir).join("Fonts").join("seguisym.ttf")) {
+            fonts.font_data.insert("segoe_sym".into(), Arc::new(FontData::from_owned(bytes)));
+            symbol_tail.push("segoe_sym".into());
         }
-        prop_list.extend(fallback_chain.iter().cloned());
+
+        let mut prop_list = vec!["gs_medium_body".to_owned()];
+        prop_list.extend(symbol_tail.iter().cloned());
         fonts.families.insert(FontFamily::Proportional, prop_list.clone());
+        // Map Monospace to Google Sans too so Cyrillic/Latin hotkeys, readouts, and code spans never use Consolas.
+        fonts.families.insert(FontFamily::Monospace, prop_list.clone());
 
-        let mut med_list: Vec<String> = Vec::new();
-        if let Some(bytes) = gs_semi {
-            fonts.font_data.insert("gs_semibold_data".into(), Arc::new(FontData::from_owned(bytes)));
-            med_list.push("gs_semibold_data".into());
-        }
+        let mut med_list = vec!["gs_semibold_data".to_owned()];
         med_list.extend(prop_list.iter().cloned());
         fonts.families.insert(FontFamily::Name("gs_medium".into()), med_list.clone());
 
-        let mut semi_list: Vec<String> = Vec::new();
-        if let Some(bytes) = gs_bold {
-            fonts.font_data.insert("gs_bold_data".into(), Arc::new(FontData::from_static(bytes)));
-            semi_list.push("gs_bold_data".into());
-        }
-        semi_list.extend(med_list.iter().cloned());
+        let mut semi_list = vec!["gs_bold_data".to_owned()];
+        semi_list.extend(med_list);
         fonts.families.insert(FontFamily::Name("gs_semibold".into()), semi_list);
-
-        let mut mono_list: Vec<String> = Vec::new();
-        if let Some(bytes) = gs_code {
-            fonts.font_data.insert("gs_code".into(), Arc::new(FontData::from_owned(bytes)));
-            mono_list.push("gs_code".into());
-        }
-        if let Ok(bytes) = std::fs::read(fonts_dir.join("consola.ttf")) {
-            fonts.font_data.insert("consolas".into(), Arc::new(FontData::from_owned(bytes)));
-            mono_list.push("consolas".into());
-        }
-        mono_list.extend(prop_list);
-        fonts.families.insert(FontFamily::Monospace, mono_list);
         fonts
     })
 }
@@ -342,9 +305,12 @@ pub fn configure_theme(ctx: &egui::Context, theme: UiTheme) {
         ctx.data_mut(|d| d.insert_temp(Id::new("dbd-ui-fonts-loaded"), true));
     }
 
+    // Force Dark preference and write both Dark & Light style slots so Windows Light Theme
+    // (or persisted ThemePreference::System) can never swap in egui::Visuals::light() on popups/inputs.
+    ctx.set_theme(egui::ThemePreference::Dark);
     ctx.data_mut(|data| data.insert_temp(Id::new("dbd-ui-theme"), theme));
     let palette = theme_palette(theme);
-    let mut style = (*ctx.style()).clone();
+    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
     style.visuals = egui::Visuals::dark();
     style.visuals.window_fill = if palette.glass { Color32::from_rgba_premultiplied(24, 28, 36, 232) } else { palette.card };
     style.visuals.panel_fill = palette.canvas;
@@ -357,8 +323,16 @@ pub fn configure_theme(ctx: &egui::Context, theme: UiTheme) {
         spread: 0,
         color: Color32::from_black_alpha(128),
     };
-    style.visuals.window_stroke = Stroke::new(1.0_f32, palette.border);
+    style.visuals.window_stroke = Stroke::new(
+        1.0_f32,
+        if palette.glass { palette.border } else { palette.strong_border },
+    );
     style.visuals.window_corner_radius = CornerRadius::same(R_CARD);
+    if !palette.glass {
+        style.visuals.menu_corner_radius = CornerRadius::same(R_CARD);
+        style.visuals.code_bg_color = palette.track;
+        style.visuals.text_cursor.stroke = Stroke::new(1.5_f32, palette.accent);
+    }
 
     style.visuals.widgets.noninteractive.bg_fill = palette.card;
     style.visuals.widgets.noninteractive.weak_bg_fill = palette.card;
@@ -411,5 +385,7 @@ pub fn configure_theme(ctx: &egui::Context, theme: UiTheme) {
         active_handle_opacity: 0.34,
         interact_handle_opacity: 0.62,
     };
-    ctx.set_style(style);
+    let style = Arc::new(style);
+    ctx.set_style_of(egui::Theme::Dark, style.clone());
+    ctx.set_style_of(egui::Theme::Light, style);
 }

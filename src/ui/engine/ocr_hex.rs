@@ -309,13 +309,16 @@ impl EngineState {
             && (paired_hex_right.is_some() || now >= self.next_hex_scan)
             && !self.hex_busy.load(Ordering::Acquire)
         {
-            let (hex_job, clear_frozen_local) = {
+            let hex_job = {
                 let s = self.shared.read_or_recover();
-                let swf_skip_hex =
-                    s.cfg.swf_economy_mode && s.cfg.swf_sync_hex && s.swf.has_remote_hex_scanner();
-                let clear_local =
-                    s.cfg.pablo_hex_tracker && swf_skip_hex && s.hex.is_locally_active();
-                let job = (s.cfg.pablo_hex_tracker && !swf_skip_hex).then(|| {
+                // Economy Mode skips local Hex scanning once a remote scanner is active AND we do
+                // not currently own a locally detected Hex (if we detected one before the remote
+                // scanner finished loading, keep observing until it cleanses instead of wiping it!).
+                let swf_skip_hex = s.cfg.swf_economy_mode
+                    && s.cfg.swf_sync_hex
+                    && s.swf.has_remote_hex_scanner()
+                    && !s.hex.is_locally_active();
+                (s.cfg.pablo_hex_tracker && !swf_skip_hex).then(|| {
                     let recent = s.match_state.hex_match_hud_recent(now);
                     let width = hex_strip_width(vp.logical_w, vp.logical_h);
                     let sx0 = vp.phys.x + (vp.logical_w - width);
@@ -342,17 +345,8 @@ impl EngineState {
                         s.hex.local_needs_name(),
                         masked_rects,
                     )
-                });
-                (job, clear_local)
+                })
             };
-            if clear_frozen_local {
-                // Economy Mode handed scanning to a remote teammate: release any locally detected
-                // Hex so `local_active` cannot freeze forever after local observation pauses!
-                let mut s = self.shared.write_or_recover();
-                if s.hex.clear_local_hex() {
-                    s.overlays_dirty = true;
-                }
-            }
             if let Some((revision, scale, recent, active, local_needs_name, masked_rects)) = hex_job {
                 // Prefer zero-stall paired async HUD+Hex capture whenever the HUD scan loop is
                 // active (<= 300ms since last HUD scan), falling back to standalone capture only

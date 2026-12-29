@@ -424,6 +424,8 @@ impl EngineState {
                 s.ocr_reload_gen,
                 s.dbd_running != dbd_running_now
                     || s.dbd_foreground != dbd_fg
+                    || (dbd_running_now && !dbd_fg && s.dbd_unfocused_since.is_none())
+                    || ((!dbd_running_now || dbd_fg) && s.dbd_unfocused_since.is_some())
                     || s.using_dxgi != self.capturer.using_dxgi
                     || s.last_dbd_window != dbd_win,
                 hud_w,
@@ -609,6 +611,11 @@ impl EngineState {
                 if core_status_changed {
                     s.dbd_running = dbd_running_now;
                     s.dbd_foreground = dbd_fg;
+                    if dbd_running_now && !dbd_fg {
+                        s.dbd_unfocused_since.get_or_insert(now_sync);
+                    } else {
+                        s.dbd_unfocused_since = None;
+                    }
                     s.using_dxgi = self.capturer.using_dxgi;
                     s.last_dbd_window = dbd_win;
                     repaint_after = true;

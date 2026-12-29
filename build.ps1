@@ -66,6 +66,9 @@ try {
             'assets/ui/hud/killer-hook-counter-v103.png',
             'assets/fonts/Poppins-Regular.ttf',
             'assets/fonts/Poppins-Medium.ttf',
+            'assets/fonts/google-sans/GoogleSans-Medium.ttf',
+            'assets/fonts/google-sans/GoogleSans-SemiBold.ttf',
+            'assets/fonts/google-sans/GoogleSans-Bold.ttf',
             # Offline generator metadata / unreferenced legacy assets (0 runtime references)
             'assets/data/wiki_manifest.json',
             'assets/data/wiki_active.json',
@@ -77,8 +80,9 @@ try {
             'assets/ui/glass-preview.jpg',
             'assets/ui/hud/bloodpoints_anchor_v46.png',
             'assets/ui/hud/v58_digit_4.png',
-            # Unused fallback fonts (GoogleSans Medium/SemiBold/Bold + Code + Square are shipped)
+            # Unused fonts (GoogleSans Medium/SemiBold/Bold are embedded in DBDOverlaySuite.exe; OFL.txt & Square.ttf are shipped)
             'assets/fonts/google-sans/GoogleSans-Regular.ttf',
+            'assets/fonts/google-sans/GoogleSansCode-Regular.ttf',
             'assets/fonts/inter/Inter-Variable.ttf',
             'assets/fonts/inter/OFL.txt'
         ) | ForEach-Object { [void]$excludedAssets.Add($_) }

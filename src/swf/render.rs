@@ -69,10 +69,11 @@ pub fn render_swf_party_overlay(
         let suppress_local =
             cfg.swf_party_only_in_chase && !preview && (cfg.chase_timer.enabled || snap.members.len() <= 1);
         for m in &snap.members {
-            if cfg.swf_party_only_in_chase && !preview && (!m.in_chase || (suppress_local && m.is_local)) {
+            let active_chase = m.is_active_chase(now);
+            if cfg.swf_party_only_in_chase && !preview && (!active_chase || (suppress_local && m.is_local)) {
                 continue;
             }
-            let right_text = if m.in_chase {
+            let right_text = if active_chase {
                 format!(
                     "{} {}",
                     lang.t("ПОГОНЯ", "CHASE"),
@@ -87,7 +88,7 @@ pub fn render_swf_party_overlay(
             };
             rows.push(Row {
                 nick: m.nick.clone(),
-                in_chase: m.in_chase,
+                in_chase: active_chase,
                 right_text,
                 is_local: m.is_local,
             });

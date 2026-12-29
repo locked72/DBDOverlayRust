@@ -115,6 +115,7 @@ pub struct TeammatePerksState {
     pub status: String,
     pub(super) last_tab_read_complete: bool,
     pub(super) pending_rows: Vec<TabRow>,
+    pub(super) pending_rows_allow_slot0: bool,
     pub(super) own_row: Option<TabRow>,
     pub(super) unresolved_rows: bool,
     pub(super) is_demo: bool,
@@ -132,6 +133,7 @@ impl TeammatePerksState {
             status: "Нажмите Tab в матче за выжившего для считывания перков".into(),
             last_tab_read_complete: false,
             pending_rows: Vec::new(),
+            pending_rows_allow_slot0: false,
             own_row: None,
             unresolved_rows: false,
             is_demo: false,
@@ -199,6 +201,7 @@ impl TeammatePerksState {
         self.hud_obsession = None;
         self.slots = [None, None, None, None];
         self.pending_rows.clear();
+        self.pending_rows_allow_slot0 = false;
         self.own_row = None;
         self.unresolved_rows = false;
         self.last_tab_read_complete = false;
@@ -242,6 +245,7 @@ impl TeammatePerksState {
         }
         self.slots = [None, None, None, None];
         self.pending_rows.clear();
+        self.pending_rows_allow_slot0 = false;
         self.own_row = None;
         self.unresolved_rows = false;
         self.last_tab_read_complete = false;
@@ -261,6 +265,7 @@ impl TeammatePerksState {
         }
         self.generation = self.generation.wrapping_add(1);
         self.pending_rows.clear();
+        self.pending_rows_allow_slot0 = false;
         self.own_row = None;
         self.unresolved_rows = false;
         // Generate 3 distinct realistic demo perk clusters (purple/green/blue diamonds with crisp white center symbols!)
@@ -367,13 +372,18 @@ impl TeammatePerksState {
         self.pending_rows.iter().any(|row| row.bound_slot.is_none()) && self.assign_pending_rows()
     }
 
-    /// Returns cached `(tab_names_per_row, row_mask, taken_hud_slots)` when pending Tab rows still
-    /// need lazy HUD nickname OCR (supports both 3-row local Tab AND 4-row SWF payloads!).
-    pub fn pending_lazy_name_ocr_spec(&self) -> Option<(Vec<Vec<String>>, [bool; 4], u8)> {
-        if !matches!(self.pending_rows.len(), 3 | 4) || !self.unresolved_rows {
+    /// Returns cached `(tab_names_per_row, row_mask, taken_hud_slots, allow_slot0)` when pending
+    /// Tab rows still need lazy HUD nickname OCR (supports 3-row local Tab AND 1–4-row SWF payloads!).
+    pub fn pending_lazy_name_ocr_spec(&self) -> Option<(Vec<Vec<String>>, [bool; 4], u8, bool)> {
+        let allow_slot0 = self.pending_rows.len() == 4 || self.pending_rows_allow_slot0;
+        let valid_len = if allow_slot0 {
+            !self.pending_rows.is_empty() && self.pending_rows.len() <= 4
+        } else {
+            matches!(self.pending_rows.len(), 3 | 4)
+        };
+        if !valid_len || !self.unresolved_rows {
             return None;
         }
-        let is_four = self.pending_rows.len() == 4;
         let mut mask = [false; 4];
         let mut taken = 0u8;
         let mut any = false;
@@ -381,7 +391,7 @@ impl TeammatePerksState {
         for (i, row) in self.pending_rows.iter().enumerate() {
             tab_names.push(row.tab_names.clone());
             if let Some(slot) = row.bound_slot {
-                if (is_four && slot < 4) || (!is_four && (1..=3).contains(&slot)) {
+                if (allow_slot0 && slot < 4) || (!allow_slot0 && (1..=3).contains(&slot)) {
                     taken |= 1 << slot;
                 }
             } else if !row.tab_names.is_empty() && row.tiles.iter().any(Option::is_some) {
@@ -389,20 +399,25 @@ impl TeammatePerksState {
                 any = true;
             }
         }
-        any.then_some((tab_names, mask, taken))
+        any.then_some((tab_names, mask, taken, allow_slot0))
     }
 
     /// Applies lazy HUD nickname OCR matches back into `pending_rows` and triggers re-assignment.
     pub fn apply_lazy_name_slots(&mut self, matched: [Option<usize>; 4]) -> bool {
-        if !matches!(self.pending_rows.len(), 3 | 4) {
+        let allow_slot0 = self.pending_rows.len() == 4 || self.pending_rows_allow_slot0;
+        let valid_len = if allow_slot0 {
+            !self.pending_rows.is_empty() && self.pending_rows.len() <= 4
+        } else {
+            matches!(self.pending_rows.len(), 3 | 4)
+        };
+        if !valid_len {
             return false;
         }
-        let is_four = self.pending_rows.len() == 4;
         let mut updated = false;
         let occupied: Vec<_> = self.pending_rows.iter().filter_map(|row| row.bound_slot).collect();
         let candidates = &matched[..self.pending_rows.len()];
         for (row, slot) in self.pending_rows.iter_mut().zip(matched) {
-            if let Some(s) = slot.filter(|&j| (is_four && j < 4) || (!is_four && (1..=3).contains(&j))) {
+            if let Some(s) = slot.filter(|&j| (allow_slot0 && j < 4) || (!allow_slot0 && (1..=3).contains(&j))) {
                 // Late nickname results must not displace a confirmed owner.
                 if row.bound_slot.is_none() && row.name_slot != Some(s)
                     && !occupied.contains(&s)
@@ -569,7 +584,7 @@ impl TeammatePerksState {
             prev_bound[i] = prev.and_then(|p| p.bound_slot.filter(|&j| valid_slot(j)));
         }
         let (resolved, still_ambig) =
-            self.solve_row_assignments(&analysis.rows, Some(&name_overrides), false);
+            self.solve_row_assignments(&analysis.rows, Some(&name_overrides), false, allow_slot0);
         for (i, row) in analysis.rows.iter().enumerate() {
             let resolved_slot = if still_ambig[i] { None } else { resolved[i] };
             let disagrees = prev_bound[i].zip(resolved_slot).is_some_and(|(old, new)| old != new);
@@ -726,7 +741,7 @@ impl TeammatePerksState {
         backup_rows: &[TabRow],
         backup_slots: &[Option<TeammateSlotPerks>; 4],
     ) -> bool {
-        let allow_slot0 = self.pending_rows.len() == 4;
+        let allow_slot0 = self.pending_rows.len() == 4 || self.pending_rows_allow_slot0;
         let valid = |j: usize| (allow_slot0 && j < 4) || (!allow_slot0 && (1..=3).contains(&j));
         let mut merged_any = false;
         for j in 1..4 {
@@ -889,6 +904,7 @@ impl TeammatePerksState {
         }
 
         let backup_rows = self.pending_rows.clone();
+        let backup_allow_slot0 = self.pending_rows_allow_slot0;
         let backup_own = self.own_row.clone();
         let backup_slots = self.slots.clone();
         let backup_complete = self.last_tab_read_complete;
@@ -901,6 +917,7 @@ impl TeammatePerksState {
         let incoming_weaker = !confirmed_remap && new_total_tiles < prev_assigned_perks;
 
         self.pending_rows = rows;
+        self.pending_rows_allow_slot0 = self.pending_rows.len() == 4;
         if self.pending_rows.len() >= 4 {
             self.own_row = None;
         } else {
@@ -948,6 +965,7 @@ impl TeammatePerksState {
         {
             // Restore previous richer assignment so fading/partial Tab frames NEVER erase displayed perks!
             self.pending_rows = backup_rows;
+            self.pending_rows_allow_slot0 = backup_allow_slot0;
             self.own_row = backup_own;
             self.slots = backup_slots;
             self.last_tab_read_complete = backup_complete;
@@ -1022,11 +1040,12 @@ impl TeammatePerksState {
         rows: &[TabRow],
         name_slot_overrides: Option<&[Option<usize>; 4]>,
         allow_unanchored_pigeonhole: bool,
+        allow_slot0: bool,
     ) -> ([Option<usize>; 4], [bool; 4]) {
         if rows.is_empty() {
             return ([None; 4], [false; 4]);
         }
-        let valid_slot = |j: usize| if rows.len() == 4 { j < 4 } else { (1..=3).contains(&j) };
+        let valid_slot = |j: usize| if allow_slot0 || rows.len() == 4 { j < 4 } else { (1..=3).contains(&j) };
         let effective_name_slot = |i: usize| -> Option<usize> {
             name_slot_overrides
                 .map_or_else(|| rows[i].name_slot, |ov| ov[i])
@@ -1158,8 +1177,11 @@ impl TeammatePerksState {
         }
         // With the local player identified and two distinct owners confirmed (via unique/injured
         // portrait, nickname OCR, or Obsession claws), the 3rd remaining teammate is uniquely determined!
+        // Never run 2-of-3 pigeonhole when `allow_slot0` is true (e.g. partial 3-row SWF payload where
+        // one of the 3 rows may actually be the receiver's own survivor at HUD slot 0!).
         let any_ambiguous = rows.iter().any(|r| r.portrait_ambiguous);
         if (allow_unanchored_pigeonhole || has_explicit_anchor || !any_ambiguous)
+            && !allow_slot0
             && rows.len() == 3
             && slots[..3].iter().flatten().count() == 2
         {
@@ -1522,12 +1544,9 @@ impl TeammatePerksState {
             }
             rows = merged_rows;
         }
-        let allow_slot0 = rows.len() == 4;
+        // Any SWF payload (1..=4 rows) can include the receiver's own survivor (HUD slot 0),
+        // so slot 0 must ALWAYS remain eligible and must NEVER be forced onto slots 1..=3!
         for i in 0..rows.len() {
-            if !allow_slot0 {
-                rows[i].name_slot = rows[i].name_slot.filter(|&j| (1..=3).contains(&j));
-                rows[i].bound_slot = rows[i].bound_slot.filter(|&j| (1..=3).contains(&j));
-            }
             rows[i].portrait_ambiguous = rows[i].portrait.as_ref().is_some_and(|portrait| {
                 rows.iter().enumerate().any(|(j, other)| {
                     j != i
@@ -1540,6 +1559,7 @@ impl TeammatePerksState {
         }
 
         let backup_rows = self.pending_rows.clone();
+        let backup_allow_slot0 = self.pending_rows_allow_slot0;
         let backup_own = self.own_row.clone();
         let backup_slots = self.slots.clone();
         let backup_complete = self.last_tab_read_complete;
@@ -1548,6 +1568,7 @@ impl TeammatePerksState {
         let backup_is_demo = self.is_demo;
 
         self.pending_rows = rows;
+        self.pending_rows_allow_slot0 = true;
         if self.pending_rows.len() >= 4 {
             self.own_row = None;
         }
@@ -1563,6 +1584,7 @@ impl TeammatePerksState {
             || (!backup_is_demo && after_pending_tiles < prev_pending_tiles)
         {
             self.pending_rows = backup_rows;
+            self.pending_rows_allow_slot0 = backup_allow_slot0;
             self.own_row = backup_own;
             self.slots = backup_slots;
             self.last_tab_read_complete = backup_complete;
@@ -1589,12 +1611,15 @@ impl TeammatePerksState {
 
     pub(super) fn assign_pending_rows(&mut self) -> bool {
         if self.pending_rows.is_empty() { return false; }
-        let (slots, _) = self.solve_row_assignments(&self.pending_rows, None, true);
+        let allow_slot0 = self.pending_rows.len() == 4 || self.pending_rows_allow_slot0;
+        let (slots, _) = self.solve_row_assignments(&self.pending_rows, None, true, allow_slot0);
         self.unresolved_rows = self.pending_rows.iter().zip(slots).any(|(row, owner)| {
             owner.is_none() && row.tiles.iter().any(Option::is_some)
         });
+        let full_party_rows = self.pending_rows.len() == 4
+            || (!self.pending_rows_allow_slot0 && self.pending_rows.len() == 3);
         if !self.unresolved_rows
-            && matches!(self.pending_rows.len(), 3 | 4)
+            && full_party_rows
             && self.pending_rows.iter().all(|row| row.tiles.iter().any(Option::is_some))
         {
             self.last_tab_read_complete = true;

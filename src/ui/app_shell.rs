@@ -718,7 +718,7 @@ impl eframe::App for DbdSuiteApp {
         } else {
             self.ui_scale.sync(ctx, app_ui_scale);
         }
-        if configured_theme(ctx) != Some(theme) {
+        if configured_theme(ctx) != Some(theme) || ctx.theme() != egui::Theme::Dark {
             configure_theme(ctx, theme);
             crate::glass_scene::caption(theme);
             if !theme.is_glass() {

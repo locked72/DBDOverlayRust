@@ -72,7 +72,7 @@ pub use surfaces::{
 };
 #[cfg(test)]
 pub use theme::current_theme;
-pub(crate) use theme::{shared_google_sans_bold, shared_google_sans_medium};
+pub(crate) use theme::{shared_google_sans_bold, shared_google_sans_medium, shared_google_sans_semibold};
 pub use theme::{
     configure_theme, configured_theme, current_lang, font_medium, font_semibold, set_lang,
     set_show_recommendations, show_recommendations, sync_frame_font_weights, text_medium,

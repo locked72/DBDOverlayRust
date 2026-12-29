@@ -1113,6 +1113,7 @@ fn swf_sync_tracker_protects_mid_match_clears_stuck_chase_and_respects_manual_hi
         file_path: String::new(),
         unavailable_name: None,
         sent_ms: 100,
+        from_intro: false,
     });
     std::thread::sleep(Duration::from_millis(120));
     tracker.tick(&shared, &egui_ctx);
@@ -1162,6 +1163,7 @@ fn swf_sync_tracker_protects_mid_match_clears_stuck_chase_and_respects_manual_hi
         file_path: String::new(),
         unavailable_name: None,
         sent_ms: 101,
+        from_intro: false,
     });
     std::thread::sleep(Duration::from_millis(120));
     tracker.tick(&shared, &egui_ctx);
@@ -1182,6 +1184,7 @@ fn swf_sync_tracker_protects_mid_match_clears_stuck_chase_and_respects_manual_hi
         file_path: String::new(),
         unavailable_name: None,
         sent_ms: 102,
+        from_intro: false,
     });
     std::thread::sleep(Duration::from_millis(120));
     tracker.tick(&shared, &egui_ctx);
@@ -1418,6 +1421,7 @@ fn swf_early_lobby_exit_releases_hex_and_inbound_intro_map_does_not_echo() {
         file_path: String::new(),
         unavailable_name: None,
         sent_ms: 0,
+        from_intro: true,
     });
     let t_map = Instant::now();
     while t_map.elapsed() < Duration::from_secs(2) {
@@ -1675,6 +1679,66 @@ fn render_visual_redesign_previews() {
         }
         let img = rasterize(&last_prims, &store, w, h, bg_mode);
         img.save(out_dir.join(file)).unwrap();
+    }
+
+    // Render OPEN Winstreak character dropdown under Windows Light Theme (`system_theme = Some(Light)`)
+    // in both Graphite and Liquid Glass so visual QA verifies popup background + Cyrillic search + rows directly.
+    for (file, theme, bg_mode) in [
+        ("preview_streak_dropdown_light_os.png", UiTheme::Graphite, 0u8),
+        ("preview_streak_dropdown_glass_light_os.png", UiTheme::LiquidGlass, 1u8),
+    ] {
+        let drop_ctx = egui::Context::default();
+        let mut drop_store = TexStore(HashMap::new());
+        configure_theme(&drop_ctx, theme);
+        app.shared.write_or_recover().cfg.ui_theme = theme;
+        app.shared.write_or_recover().cfg.streak_character = "The Blight".into();
+        app.streak_char_search = "Вескер".into();
+        app.tab = Tab::StreakCrosshair;
+        let run_light_step = |ctx: &egui::Context,
+                              app: &mut DbdSuiteApp,
+                              frame: &mut eframe::Frame,
+                              store: &mut TexStore,
+                              t: f64,
+                              events: Vec<egui::Event>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                system_theme: Some(egui::Theme::Light),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+            let out = ctx.run(input, |ctx| eframe::App::update(app, ctx, frame));
+            store.apply(&out.textures_delta);
+            out
+        };
+        let mut out0 = run_light_step(&drop_ctx, &mut app, &mut frame, &mut drop_store, 0.0, vec![]);
+        for step in 1..4 {
+            out0 = run_light_step(&drop_ctx, &mut app, &mut frame, &mut drop_store, step as f64 * 0.1, vec![]);
+        }
+        let combo_txt = crate::i18n::format_character_name("The Blight", UiLang::Ru);
+        let mut combo_pt = None;
+        fn find_txt(shape: &egui::Shape, want: &str, out: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(t) if t.galley.job.text == want => *out = Some(t.visual_bounding_rect().center()),
+                egui::Shape::Vec(v) => for s in v { find_txt(s, want, out); },
+                _ => {}
+            }
+        }
+        for cs in &out0.shapes { find_txt(&cs.shape, combo_txt, &mut combo_pt); }
+        let pt = combo_pt.expect("locate Winstreak ComboBox for dropdown preview");
+        let _ = run_light_step(&drop_ctx, &mut app, &mut frame, &mut drop_store, 0.5, vec![
+            egui::Event::PointerMoved(pt),
+            egui::Event::PointerButton { pos: pt, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        ]);
+        let _ = run_light_step(&drop_ctx, &mut app, &mut frame, &mut drop_store, 0.55, vec![
+            egui::Event::PointerMoved(pt),
+            egui::Event::PointerButton { pos: pt, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+        ]);
+        let out_open = run_light_step(&drop_ctx, &mut app, &mut frame, &mut drop_store, 0.6, vec![]);
+        let prims = drop_ctx.tessellate(out_open.shapes, 1.0);
+        rasterize(&prims, &drop_store, w, h, bg_mode).save(out_dir.join(file)).unwrap();
+        app.streak_char_search.clear();
     }
 
     // Also render SWF at minimum 860x580 width & in Connected state, plus Settings UpToDate shortcut state
@@ -7697,4 +7761,1091 @@ fn topbar_tools_regressions_scroll_focus_hotkeys_and_armed_reset() {
         );
         app.dirty_cfg = false;
     }
+}
+
+#[test]
+fn windows_light_theme_keeps_dark_dropdowns_search_and_inputs_across_all_sections() {
+    use eframe::App as _;
+
+    let luminance = |color: Color32| {
+        let lin = |c: u8| {
+            let v = f32::from(c) / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(color.r()) + 0.7152 * lin(color.g()) + 0.0722 * lin(color.b())
+    };
+    let contrast = |a: Color32, b: Color32| {
+        let la = luminance(a);
+        let lb = luminance(b);
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    };
+    let collect = |out: &egui::FullOutput| {
+        fn walk(
+            shape: &egui::Shape,
+            rects: &mut Vec<(egui::Rect, Color32)>,
+            texts: &mut Vec<(String, egui::Rect, Color32)>,
+        ) {
+            match shape {
+                egui::Shape::Rect(rs) if rs.fill.a() > 0 => rects.push((rs.rect, rs.fill)),
+                egui::Shape::Text(t) => {
+                    let col = t
+                        .galley
+                        .job
+                        .sections
+                        .first()
+                        .map(|s| s.format.color)
+                        .filter(|c| *c != Color32::PLACEHOLDER)
+                        .or(t.override_text_color)
+                        .unwrap_or(Color32::WHITE);
+                    texts.push((t.galley.job.text.clone(), t.visual_bounding_rect(), col));
+                }
+                egui::Shape::Vec(v) => {
+                    for child in v {
+                        walk(child, rects, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut rects = Vec::new();
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            walk(&cs.shape, &mut rects, &mut texts);
+        }
+        (rects, texts)
+    };
+    let run_light = |ctx: &egui::Context,
+                     app: &mut DbdSuiteApp,
+                     frame: &mut eframe::Frame,
+                     events: Vec<egui::Event>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 820.0))),
+            system_theme: Some(egui::Theme::Light),
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| app.update(ctx, frame))
+    };
+    let click = |ctx: &egui::Context,
+                 app: &mut DbdSuiteApp,
+                 frame: &mut eframe::Frame,
+                 pt: egui::Pos2| {
+        let _ = run_light(
+            ctx,
+            app,
+            frame,
+            vec![
+                egui::Event::PointerMoved(pt),
+                egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_light(
+            ctx,
+            app,
+            frame,
+            vec![
+                egui::Event::PointerMoved(pt),
+                egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        run_light(ctx, app, frame, vec![])
+    };
+
+    // 1. Winstreak character picker ComboBox + search_input under Windows Light Theme across ALL 4 themes.
+    for theme in [
+        UiTheme::Graphite,
+        UiTheme::QuietGraphite,
+        UiTheme::OverlayTools,
+        UiTheme::LiquidGlass,
+    ] {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, theme);
+        let mut cfg = Config::default();
+        cfg.tutorial_prompt_seen = true;
+        cfg.ui_theme = theme;
+        cfg.ui_lang = UiLang::Ru;
+        cfg.streak_character = "The Blight".into();
+        let mut app = new_test_ui_app(cfg, Tab::StreakCrosshair);
+        let mut frame = eframe::Frame::_new_kittest();
+
+        let _ = run_light(&ctx, &mut app, &mut frame, vec![]);
+        let out0 = run_light(&ctx, &mut app, &mut frame, vec![]);
+        assert_eq!(ctx.theme(), egui::Theme::Dark, "Winstreak must stay Dark ({theme:?})");
+        assert!(ctx.style().visuals.dark_mode);
+
+        let (_, texts0) = collect(&out0);
+        let combo_txt = crate::i18n::format_character_name("The Blight", UiLang::Ru);
+        let (_, combo_r, _) = texts0
+            .iter()
+            .find(|(t, _, _)| t == combo_txt)
+            .unwrap_or_else(|| panic!("locate Winstreak character ComboBox ({theme:?})"));
+
+        // Click to open character dropdown with EMPTY search first (verify hint text contrast),
+        // then verify typed Cyrillic query + filtered character row contrast.
+        app.streak_char_search.clear();
+        let out_hint = click(&ctx, &mut app, &mut frame, combo_r.center());
+        let (hint_rects, hint_texts) = collect(&out_hint);
+        let (_, hint_r, hint_col) = hint_texts
+            .iter()
+            .find(|(t, _, _)| t.contains("Поиск (Nancy"))
+            .unwrap_or_else(|| panic!("expected search hint text in Winstreak popup ({theme:?})"));
+        let hint_bg = hint_rects
+            .iter()
+            .filter(|(r, _)| r.contains(hint_r.center()) && r.height() <= 40.0)
+            .map(|(_, c)| *c)
+            .next_back()
+            .unwrap_or_else(|| panic!("expected search_input bg for hint ({theme:?})"));
+        assert!(
+            luminance(hint_bg) < 0.06 && contrast(*hint_col, hint_bg) >= 4.0,
+            "Winstreak popup search hint must stay readable on dark bg ({theme:?}): fg={hint_col:?}, bg={hint_bg:?}"
+        );
+
+        app.streak_char_search = "Вескер".into();
+        let out_open = run_light(&ctx, &mut app, &mut frame, vec![]);
+        let (rects, texts) = collect(&out_open);
+        let (_, wesker_r, wesker_col) = texts
+            .iter()
+            .find(|(t, _, _)| t.contains("Вескер") && t != "Вескер")
+            .unwrap_or_else(|| panic!("expected filtered Wesker item in Winstreak popup ({theme:?})"));
+        let popup_bg = rects
+            .iter()
+            .filter(|(r, _)| r.contains_rect(*wesker_r) && r.width() >= 220.0 && r.height() >= 60.0)
+            .map(|(_, c)| *c)
+            .next()
+            .unwrap_or_else(|| panic!("expected Winstreak ComboBox popup rect ({theme:?})"));
+        assert!(
+            luminance(popup_bg) < 0.08,
+            "Winstreak ComboBox popup must remain dark under Windows Light Theme ({theme:?}), got {popup_bg:?}"
+        );
+        assert!(
+            contrast(*wesker_col, popup_bg) >= 4.5,
+            "Winstreak character text must stay readable on popup bg ({theme:?}): fg={wesker_col:?}, bg={popup_bg:?}"
+        );
+
+        let (_, query_r, query_col) = texts
+            .iter()
+            .find(|(t, _, _)| t == "Вескер")
+            .unwrap_or_else(|| panic!("expected search query text in Winstreak popup ({theme:?})"));
+        let search_bg = rects
+            .iter()
+            .filter(|(r, _)| r.contains(query_r.center()) && r.height() <= 40.0)
+            .map(|(_, c)| *c)
+            .next_back()
+            .unwrap_or_else(|| panic!("expected search_input background ({theme:?})"));
+        assert!(
+            luminance(search_bg) < 0.06 && contrast(*query_col, search_bg) >= 7.0,
+            "Winstreak popup search field must keep dark bg & bright text ({theme:?}): fg={query_col:?}, bg={search_bg:?}"
+        );
+        app.dirty_cfg = false;
+    }
+
+    // 2. Verify persisted ThemePreference::System + live Dark -> Light OS transition recovers cleanly.
+    {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, UiTheme::Graphite);
+        let mut cfg = Config::default();
+        cfg.tutorial_prompt_seen = true;
+        cfg.ui_theme = UiTheme::Graphite;
+        cfg.ui_lang = UiLang::Ru;
+        let mut app = new_test_ui_app(cfg, Tab::StreakCrosshair);
+        let mut frame = eframe::Frame::_new_kittest();
+        // Start in Dark OS theme, then simulate stale persisted ThemePreference::System + live switch to Light OS.
+        let mut dark_in = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 820.0))),
+            system_theme: Some(egui::Theme::Dark),
+            ..Default::default()
+        };
+        dark_in.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+        let _ = ctx.run(dark_in, |ctx| app.update(ctx, &mut frame));
+        ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::System);
+        let _ = run_light(&ctx, &mut app, &mut frame, vec![]);
+        assert_eq!(ctx.theme(), egui::Theme::Dark, "app must recover from persisted ThemePreference::System on Light OS");
+        assert!(ctx.style().visuals.dark_mode && luminance(ctx.style().visuals.window_fill) < 0.08);
+        app.dirty_cfg = false;
+    }
+
+    // 3. Click open Bloodweb killer ComboBox, OverlayTools Scrims ComboBox, and OverlayTools Tournament ComboBox
+    //    under Windows Light Theme and verify dark popup fill + readable character text on each.
+    {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, UiTheme::Graphite);
+        let mut cfg = Config::default();
+        cfg.tutorial_prompt_seen = true;
+        cfg.ui_theme = UiTheme::Graphite;
+        cfg.ui_lang = UiLang::Ru;
+        cfg.bw_role = "killer".into();
+        let mut app = new_test_ui_app(cfg, Tab::Bloodweb);
+        let first_killer = app.bw_catalog.killers.first().cloned().unwrap_or_else(|| "trapper".into());
+        app.shared.write_or_recover().cfg.bw_character = first_killer.clone();
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = run_light(&ctx, &mut app, &mut frame, vec![]);
+        let out0 = run_light(&ctx, &mut app, &mut frame, vec![]);
+        let (_, texts0) = collect(&out0);
+        let killer_lbl = crate::i18n::format_killer_slug(&first_killer, UiLang::Ru);
+        let (_, bw_combo_r, _) = texts0
+            .iter()
+            .find(|(t, _, _)| t == &killer_lbl)
+            .unwrap_or_else(|| panic!("locate Bloodweb killer ComboBox (`{killer_lbl}`)"));
+        app.bw_killer_search = "Мор".into();
+        let out_bw = click(&ctx, &mut app, &mut frame, bw_combo_r.center());
+        let (bw_rects, bw_texts) = collect(&out_bw);
+        let (_, q_r, q_col) = bw_texts
+            .iter()
+            .find(|(t, _, _)| t == "Мор")
+            .expect("expected search query in Bloodweb killer ComboBox");
+        let bw_search_bg = bw_rects
+            .iter()
+            .filter(|(r, _)| r.contains(q_r.center()) && r.height() <= 40.0)
+            .map(|(_, c)| *c)
+            .next_back()
+            .expect("expected Bloodweb killer search_input bg");
+        let bw_popup_bg = bw_rects
+            .iter()
+            .filter(|(r, _)| r.contains(q_r.center()) && r.width() >= 200.0 && r.height() >= 60.0)
+            .map(|(_, c)| *c)
+            .next()
+            .expect("expected Bloodweb killer ComboBox popup bg");
+        assert!(luminance(bw_popup_bg) < 0.08, "Bloodweb killer popup must stay dark, got {bw_popup_bg:?}");
+        assert!(luminance(bw_search_bg) < 0.06 && contrast(*q_col, bw_search_bg) >= 7.0);
+        app.dirty_cfg = false;
+    }
+
+    // 4. OverlayTools Scrims & Tournament character ComboBoxes + sweep every section of the app under Light Theme.
+    let all_tabs = [
+        Tab::Bloodweb,
+        Tab::Pablo,
+        Tab::Map,
+        Tab::Ds,
+        Tab::TeammatePerks,
+        Tab::Swf,
+        Tab::Timer1v1,
+        Tab::StreakCrosshair,
+        Tab::Settings,
+        Tab::EventTimers,
+        Tab::SpinWheels,
+        Tab::WinLoss,
+        Tab::Scoreboard,
+        Tab::Scrims,
+        Tab::Tournament,
+        Tab::Broadcast,
+        Tab::EventCountdown,
+        Tab::Ladder,
+    ];
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::OverlayTools);
+    let mut cfg = Config::default();
+    cfg.tutorial_prompt_seen = true;
+    cfg.ui_theme = UiTheme::OverlayTools;
+    cfg.ui_lang = UiLang::Ru;
+    let mut app = new_test_ui_app(cfg, Tab::Scrims);
+    let mut frame = eframe::Frame::_new_kittest();
+    {
+        // Click open Scrims character ComboBox under Windows Light Theme
+        let scrim_char = app.shared.read_or_recover().cfg.ot_suite.scrims.character.clone();
+        let scrim_disp = crate::i18n::format_character_name(&scrim_char, UiLang::Ru);
+        let scrim_lbl = scrim_disp.strip_prefix("Surv: ").unwrap_or(scrim_disp);
+        let _ = run_light(&ctx, &mut app, &mut frame, vec![]);
+        let out_sc = run_light(&ctx, &mut app, &mut frame, vec![]);
+        let (_, sc_texts0) = collect(&out_sc);
+        let (_, sc_r, _) = sc_texts0
+            .iter()
+            .find(|(t, _, _)| t == scrim_lbl)
+            .unwrap_or_else(|| panic!("locate OverlayTools Scrims ComboBox (`{scrim_lbl}`)"));
+        let out_sc_open = click(&ctx, &mut app, &mut frame, sc_r.center());
+        let (sc_rects, sc_texts) = collect(&out_sc_open);
+        let sc_roster = crate::overlay_tools::all_killer_roster();
+        let sc_other = sc_roster
+            .iter()
+            .copied()
+            .find(|&k| k != scrim_char)
+            .expect("second killer in roster");
+        let sc_other_lbl = crate::i18n::format_character_name(sc_other, UiLang::Ru);
+        let (_, sc_row_r, sc_row_col) = sc_texts
+            .iter()
+            .find(|(t, _, _)| t == sc_other_lbl)
+            .unwrap_or_else(|| panic!("expected `{sc_other_lbl}` row inside Scrims ComboBox popup"));
+        let sc_popup_bg = sc_rects
+            .iter()
+            .filter(|(r, _)| r.contains_rect(*sc_row_r) && r.width() >= 180.0 && r.height() >= 60.0)
+            .map(|(_, c)| *c)
+            .next_back()
+            .expect("expected Scrims ComboBox popup rect");
+        assert!(
+            luminance(sc_popup_bg) < 0.08 && contrast(*sc_row_col, sc_popup_bg) >= 4.5,
+            "Scrims ComboBox must keep dark bg & readable text under Light Theme: fg={sc_row_col:?}, bg={sc_popup_bg:?}"
+        );
+        // Close popup via Escape before testing Tournament
+        let _ = run_light(&ctx, &mut app, &mut frame, vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+
+        // Click open Tournament killer ComboBox under Windows Light Theme
+        app.tab = Tab::Tournament;
+        let tourn_k = app.shared.read_or_recover().cfg.ot_suite.tournament.killer_character.clone();
+        let tourn_lbl = crate::i18n::format_character_name(&tourn_k, UiLang::Ru);
+        let _ = run_light(&ctx, &mut app, &mut frame, vec![]);
+        let out_tn = run_light(&ctx, &mut app, &mut frame, vec![]);
+        let (_, tn_texts0) = collect(&out_tn);
+        let (_, tn_r, _) = tn_texts0
+            .iter()
+            .find(|(t, _, _)| t == tourn_lbl)
+            .unwrap_or_else(|| panic!("locate OverlayTools Tournament killer ComboBox (`{tourn_lbl}`)"));
+        let out_tn_open = click(&ctx, &mut app, &mut frame, tn_r.center());
+        let (tn_rects, tn_texts) = collect(&out_tn_open);
+        let tn_other = sc_roster
+            .iter()
+            .copied()
+            .find(|&k| k != tourn_k)
+            .expect("second killer in roster");
+        let tn_other_lbl = crate::i18n::format_character_name(tn_other, UiLang::Ru);
+        let (_, tn_row_r, tn_row_col) = tn_texts
+            .iter()
+            .find(|(t, _, _)| t == tn_other_lbl)
+            .unwrap_or_else(|| panic!("expected `{tn_other_lbl}` row inside Tournament ComboBox popup"));
+        let tn_popup_bg = tn_rects
+            .iter()
+            .filter(|(r, _)| r.contains_rect(*tn_row_r) && r.width() >= 150.0 && r.height() >= 60.0)
+            .map(|(_, c)| *c)
+            .next_back()
+            .expect("expected Tournament ComboBox popup rect");
+        assert!(
+            luminance(tn_popup_bg) < 0.08 && contrast(*tn_row_col, tn_popup_bg) >= 4.5,
+            "Tournament ComboBox must keep dark bg & readable text under Light Theme: fg={tn_row_col:?}, bg={tn_popup_bg:?}"
+        );
+        let _ = run_light(&ctx, &mut app, &mut frame, vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+    for tab in all_tabs {
+        app.tab = tab;
+        let _ = run_light(&ctx, &mut app, &mut frame, vec![]);
+        assert_eq!(ctx.theme(), egui::Theme::Dark, "Tab {tab:?} must stay Dark under Windows Light Theme");
+        let visuals = &ctx.style().visuals;
+        assert!(visuals.dark_mode, "Tab {tab:?} visuals.dark_mode must stay true");
+        assert!(
+            luminance(visuals.window_fill) < 0.08 && luminance(visuals.extreme_bg_color) < 0.06,
+            "Tab {tab:?} must keep dark popup/input visuals (window={:?}, extreme={:?})",
+            visuals.window_fill,
+            visuals.extreme_bg_color
+        );
+    }
+    app.dirty_cfg = false;
+}
+
+#[test]
+fn topbar_feature_search_box_respects_disabled_state_and_overlapping_same_layer_clicks() {
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let palette = theme_palette(UiTheme::Graphite);
+    let mut cfg = Config::default();
+    cfg.tutorial_prompt_seen = true;
+    let mut app = new_test_ui_app(cfg, Tab::Map);
+
+    let run = |ctx: &egui::Context,
+               app: &mut DbdSuiteApp,
+               enabled: bool,
+               with_overlap: bool,
+               events: Vec<egui::Event>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(480.0, 120.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.0);
+        let mut box_rect = egui::Rect::NOTHING;
+        let mut overlap_clicked = false;
+        let out = ctx.run(input, |ctx| {
+            sync_frame_font_weights(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.add_enabled_ui(enabled, |ui| {
+                    box_rect = app.draw_topbar_feature_search_box(ui, palette, UiLang::Ru, 220.0);
+                    if with_overlap {
+                        let overlap_rect = egui::Rect::from_min_size(
+                            box_rect.min,
+                            egui::vec2(44.0, box_rect.height()),
+                        );
+                        if ui
+                            .put(overlap_rect, egui::Button::new("Top"))
+                            .clicked()
+                        {
+                            overlap_clicked = true;
+                        }
+                    }
+                });
+            });
+        });
+        (out, box_rect, overlap_clicked)
+    };
+
+    let (_, box_rect, _) = run(&ctx, &mut app, true, false, vec![]);
+    let icon_pt = egui::pos2(box_rect.left() + 14.0, box_rect.center().y);
+
+    let has_rect_stroke = |shapes: &[egui::epaint::ClippedShape], col: Color32, pt: egui::Pos2| {
+        fn walk(shape: &egui::Shape, col: Color32, pt: egui::Pos2) -> bool {
+            match shape {
+                egui::Shape::Rect(rs) => rs.stroke.color == col && rs.rect.contains(pt),
+                egui::Shape::Vec(v) => v.iter().any(|s| walk(s, col, pt)),
+                _ => false,
+            }
+        }
+        shapes.iter().any(|cs| walk(&cs.shape, col, pt))
+    };
+
+    // 1. Disabled topbar search box (behind modal) must not hover-highlight, set Text cursor, or open search on click.
+    let (out_dis_hov, _, _) = run(
+        &ctx,
+        &mut app,
+        false,
+        false,
+        vec![egui::Event::PointerMoved(icon_pt)],
+    );
+    let _ = run(
+        &ctx,
+        &mut app,
+        false,
+        false,
+        vec![
+            egui::Event::PointerMoved(icon_pt),
+            egui::Event::PointerButton {
+                pos: icon_pt,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let _ = run(
+        &ctx,
+        &mut app,
+        false,
+        false,
+        vec![
+            egui::Event::PointerMoved(icon_pt),
+            egui::Event::PointerButton {
+                pos: icon_pt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(
+        !app.topbar_tools.search_open,
+        "disabled topbar search box must not open on click"
+    );
+    assert!(
+        !has_rect_stroke(&out_dis_hov.shapes, palette.strong_border, icon_pt),
+        "disabled topbar search box must not paint strong_border hover stroke"
+    );
+    assert_ne!(
+        out_dis_hov.platform_output.cursor_icon,
+        egui::CursorIcon::Text,
+        "disabled topbar search box must not show Text cursor on hover"
+    );
+
+    // 2. Overlapping same-layer button must own the click and not open/focus topbar search.
+    let _ = run(&ctx, &mut app, true, true, vec![]);
+    let _ = run(
+        &ctx,
+        &mut app,
+        true,
+        true,
+        vec![
+            egui::Event::PointerMoved(icon_pt),
+            egui::Event::PointerButton {
+                pos: icon_pt,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let (_, _, overlap_clicked) = run(
+        &ctx,
+        &mut app,
+        true,
+        true,
+        vec![
+            egui::Event::PointerMoved(icon_pt),
+            egui::Event::PointerButton {
+                pos: icon_pt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(overlap_clicked, "overlapping button over topbar search must receive click");
+    assert!(
+        !app.topbar_tools.search_open,
+        "clicking overlapping same-layer button must not open topbar feature search"
+    );
+    assert!(
+        !ctx.memory(|m| m.has_focus(egui::Id::new("topbar_feature_search_input"))),
+        "clicking overlapping same-layer button must not steal focus into topbar search"
+    );
+
+    // 3. Without overlap, clicking the magnifying glass icon of enabled topbar search opens and focuses it.
+    let _ = run(&ctx, &mut app, true, false, vec![]);
+    let _ = run(
+        &ctx,
+        &mut app,
+        true,
+        false,
+        vec![
+            egui::Event::PointerMoved(icon_pt),
+            egui::Event::PointerButton {
+                pos: icon_pt,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let _ = run(
+        &ctx,
+        &mut app,
+        true,
+        false,
+        vec![
+            egui::Event::PointerMoved(icon_pt),
+            egui::Event::PointerButton {
+                pos: icon_pt,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let _ = run(&ctx, &mut app, true, false, vec![]);
+    assert!(
+        app.topbar_tools.search_open,
+        "clicking icon of enabled topbar search box must open feature search"
+    );
+    assert!(
+        ctx.memory(|m| m.has_focus(egui::Id::new("topbar_feature_search_input"))),
+        "clicking icon of enabled topbar search box must focus topbar TextEdit"
+    );
+    app.dirty_cfg = false;
+}
+
+#[test]
+fn topbar_feature_search_ctrl_k_badge_hover_and_click() {
+    let find_text = |out: &egui::FullOutput, want: &str| -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, want: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.job.text == want => {
+                    Some(t.visual_bounding_rect())
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, want)),
+                _ => None,
+            }
+        }
+        out.shapes.iter().find_map(|cs| walk(&cs.shape, want))
+    };
+    let has_rect_stroke = |shapes: &[egui::epaint::ClippedShape], col: Color32, pt: egui::Pos2| {
+        fn walk(shape: &egui::Shape, col: Color32, pt: egui::Pos2) -> bool {
+            match shape {
+                egui::Shape::Rect(rs) => rs.stroke.color == col && rs.rect.contains(pt),
+                egui::Shape::Vec(v) => v.iter().any(|s| walk(s, col, pt)),
+                _ => false,
+            }
+        }
+        shapes.iter().any(|cs| walk(&cs.shape, col, pt))
+    };
+
+    // 1. Clicking and hovering the "Ctrl+K" shortcut hint badge inside the topbar search box
+    //    must hover-highlight the box and focus/open search (both solid and Liquid Glass).
+    for theme in [UiTheme::Graphite, UiTheme::LiquidGlass] {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, theme);
+        let palette = theme_palette(theme);
+        let mut cfg = Config::default();
+        cfg.tutorial_prompt_seen = true;
+        cfg.ui_theme = theme;
+        let mut app = new_test_ui_app(cfg, Tab::Map);
+
+        let run = |ctx: &egui::Context,
+                   app: &mut DbdSuiteApp,
+                   enabled: bool,
+                   events: Vec<egui::Event>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(480.0, 120.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(1.0);
+            ctx.run(input, |ctx| {
+                sync_frame_font_weights(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.add_enabled_ui(enabled, |ui| {
+                        let _ = app.draw_topbar_feature_search_box(ui, palette, UiLang::Ru, 220.0);
+                    });
+                });
+            })
+        };
+
+        let out0 = run(&ctx, &mut app, true, vec![]);
+        let ctrl_k_rect = find_text(&out0, "Ctrl+K")
+            .unwrap_or_else(|| panic!("expected Ctrl+K hint badge ({theme:?})"));
+        let ctrl_k_pt = ctrl_k_rect.center();
+
+        let out_hov = run(&ctx, &mut app, true, vec![egui::Event::PointerMoved(ctrl_k_pt)]);
+        assert!(
+            has_rect_stroke(&out_hov.shapes, palette.strong_border, ctrl_k_pt),
+            "hovering Ctrl+K badge must keep topbar search strong_border highlight ({theme:?})"
+        );
+
+        let _ = run(
+            &ctx,
+            &mut app,
+            true,
+            vec![
+                egui::Event::PointerMoved(ctrl_k_pt),
+                egui::Event::PointerButton {
+                    pos: ctrl_k_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run(
+            &ctx,
+            &mut app,
+            true,
+            vec![
+                egui::Event::PointerMoved(ctrl_k_pt),
+                egui::Event::PointerButton {
+                    pos: ctrl_k_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run(&ctx, &mut app, true, vec![]);
+        assert!(
+            app.topbar_tools.search_open,
+            "clicking Ctrl+K badge inside topbar search box must open feature search ({theme:?})"
+        );
+        assert!(
+            ctx.memory(|m| m.has_focus(egui::Id::new("topbar_feature_search_input"))),
+            "clicking Ctrl+K badge inside topbar search box must focus topbar TextEdit ({theme:?})"
+        );
+        app.dirty_cfg = false;
+    }
+}
+
+#[test]
+fn topbar_feature_search_disabled_ignores_queued_focus_request() {
+    for theme in [UiTheme::Graphite, UiTheme::LiquidGlass] {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, theme);
+        let palette = theme_palette(theme);
+        let mut cfg = Config::default();
+        cfg.tutorial_prompt_seen = true;
+        cfg.ui_theme = theme;
+        let mut app = new_test_ui_app(cfg, Tab::Map);
+
+        let run = |ctx: &egui::Context, app: &mut DbdSuiteApp, enabled: bool| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(480.0, 120.0),
+                )),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(1.0);
+            ctx.run(input, |ctx| {
+                sync_frame_font_weights(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.add_enabled_ui(enabled, |ui| {
+                        let _ = app.draw_topbar_feature_search_box(ui, palette, UiLang::Ru, 220.0);
+                    });
+                });
+            })
+        };
+
+        let _ = run(&ctx, &mut app, false);
+        app.topbar_tools.search_focus_requested = true;
+        let out_dis = run(&ctx, &mut app, false);
+        let has_accent_stroke = out_dis.shapes.iter().any(|cs| {
+            fn walk(shape: &egui::Shape, col: Color32) -> bool {
+                match shape {
+                    egui::Shape::Rect(rs) => rs.stroke.color == col,
+                    egui::Shape::Vec(v) => v.iter().any(|s| walk(s, col)),
+                    _ => false,
+                }
+            }
+            walk(&cs.shape, palette.accent)
+        });
+        assert!(
+            !app.topbar_tools.search_focus_requested,
+            "stale search_focus_requested must be cleared even while disabled ({theme:?})"
+        );
+        assert!(
+            !ctx.memory(|m| m.has_focus(egui::Id::new("topbar_feature_search_input"))),
+            "disabled topbar search box must NOT gain focus on the frame search_focus_requested is consumed ({theme:?})"
+        );
+        assert!(
+            !has_accent_stroke,
+            "disabled topbar search box must NOT flash accent focus border ({theme:?})"
+        );
+        app.dirty_cfg = false;
+    }
+}
+
+#[test]
+fn swf_diagnostics_drawer_and_overlay_mismatch_banner_fit_860x580_all_themes() {
+    let themes = [
+        UiTheme::Graphite,
+        UiTheme::LiquidGlass,
+        UiTheme::QuietGraphite,
+        UiTheme::OverlayTools,
+    ];
+    let langs = [UiLang::Ru, UiLang::En];
+    let size = egui::vec2(860.0, 580.0);
+
+    for theme in themes {
+        for lang in langs {
+            let ctx = egui::Context::default();
+            configure_theme(&ctx, theme);
+            let mut cfg = Config::default();
+            cfg.ui_theme = theme;
+            cfg.ui_lang = lang;
+            cfg.tutorial_prompt_seen = true;
+            cfg.swf_sync_map = true;
+            cfg.swf_sync_hex = true;
+            cfg.swf_sync_perks = true;
+            cfg.map.enabled = true;
+            cfg.pablo_hex_tracker = false;
+            cfg.tp_enabled = false;
+            let mut app = new_test_ui_app(cfg, Tab::Swf);
+            let mut frame = eframe::Frame::_new_kittest();
+            {
+                let mut s = app.shared.write_or_recover();
+                s.swf
+                    .start_direct_host("127.0.0.1", "127.0.0.1", 0, "Host".into(), Some("DIAG01".into()))
+                    .unwrap();
+                s.swf.note_rx_filtered("hex", "Hex [Ruin] (Friend) skipped: Hex overlay OFF in Pablo");
+                s.swf.note_rx_buffered("perks", "Perks 4r (Friend) buffered in Lobby");
+                s.swf.last_event_note = "Friend → Coal Tower".into();
+            }
+            let wait_start = Instant::now();
+            while !app.shared.read_or_recover().swf.is_connected()
+                && wait_start.elapsed() < Duration::from_secs(3)
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(app.shared.read_or_recover().swf.is_connected());
+
+            let run = |ctx: &egui::Context, app: &mut DbdSuiteApp, frame: &mut eframe::Frame| {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    time: Some(ctx.input(|i| i.time) + 1.0 / 60.0),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(1.0);
+                ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+            };
+
+            let collect_texts = |out: &egui::FullOutput| -> Vec<(String, egui::Rect)> {
+                let mut texts = Vec::new();
+                fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+                    match shape {
+                        egui::Shape::Text(t) => {
+                            out.push((t.galley.job.text.clone(), t.visual_bounding_rect()));
+                        }
+                        egui::Shape::Vec(v) => {
+                            for s in v {
+                                walk(s, out);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for cs in &out.shapes {
+                    walk(&cs.shape, &mut texts);
+                }
+                texts
+            };
+
+            // 1. Collapsed by default: shows "Диагностика !" / "Diagnostics !" and fits horizontally.
+            for _ in 0..3 {
+                let _ = run(&ctx, &mut app, &mut frame);
+            }
+            let out_collapsed = run(&ctx, &mut app, &mut frame);
+            let texts_c = collect_texts(&out_collapsed);
+            let expected_diag_btn = lang.t("Диагностика !", "Diagnostics !");
+            assert!(
+                texts_c.iter().any(|(t, _)| t == expected_diag_btn),
+                "Expected '{expected_diag_btn}' button when rx_filtered > 0 ({theme:?}, {lang:?})"
+            );
+            for (t, r) in &texts_c {
+                if t.is_empty() || !r.is_finite() {
+                    continue;
+                }
+                assert!(
+                    r.right() <= size.x + 2.0,
+                    "SWF collapsed text overflowed 860px ({theme:?}, {lang:?}): '{t}' rect={r:?}"
+                );
+            }
+
+            // 2. Expanded diagnostics drawer: shows Resync / Copy Report + events without horizontal overflow.
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("swf_show_diag"), true));
+            for _ in 0..2 {
+                let _ = run(&ctx, &mut app, &mut frame);
+            }
+            let out_expanded = run(&ctx, &mut app, &mut frame);
+            let texts_e = collect_texts(&out_expanded);
+            let expected_copy = lang.t("Скопировать отчёт", "Copy Report");
+            assert!(
+                texts_e.iter().any(|(t, _)| t == expected_copy),
+                "Expanded SWF diagnostics drawer must render '{expected_copy}' ({theme:?}, {lang:?})"
+            );
+            assert!(
+                texts_e.iter().any(|(t, _)| t.contains("Hex overlay OFF in Pablo")),
+                "Expanded SWF diagnostics drawer must show recorded skip reason ({theme:?}, {lang:?})"
+            );
+            for (t, r) in &texts_e {
+                if t.is_empty() || !r.is_finite() {
+                    continue;
+                }
+                assert!(
+                    r.right() <= size.x + 2.0,
+                    "SWF expanded diag text overflowed 860px ({theme:?}, {lang:?}): '{t}' rect={r:?}"
+                );
+            }
+
+            app.shared.write_or_recover().swf.leave();
+            app.dirty_cfg = false;
+        }
+    }
+}
+
+#[test]
+fn swf_r2_diagnostics_error_state_clean_badge_and_localized_labels_fit_860x580() {
+    let themes = [
+        UiTheme::Graphite,
+        UiTheme::LiquidGlass,
+        UiTheme::QuietGraphite,
+        UiTheme::OverlayTools,
+    ];
+    let langs = [UiLang::Ru, UiLang::En];
+    let size = egui::vec2(860.0, 580.0);
+
+    let collect_texts = |out: &egui::FullOutput| -> Vec<(String, egui::Rect)> {
+        let mut texts = Vec::new();
+        fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push((t.galley.job.text.clone(), t.visual_bounding_rect()));
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            walk(&cs.shape, &mut texts);
+        }
+        texts
+    };
+
+    let run_sized =
+        |ctx: &egui::Context, app: &mut DbdSuiteApp, frame: &mut eframe::Frame, sz: egui::Vec2| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+                time: Some(ctx.input(|i| i.time) + 1.0 / 60.0),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(1.0);
+            ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+        };
+    let run = |ctx: &egui::Context, app: &mut DbdSuiteApp, frame: &mut eframe::Frame| {
+        run_sized(ctx, app, frame, size)
+    };
+
+    // 1. Clean warning badge: routine Lobby snapshot skip (note_rx_filtered) with all overlays ON
+    //    must show plain "Диагностика" / "Diagnostics" (NO "!" alarm!).
+    for lang in langs {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, UiTheme::Graphite);
+        let mut cfg = Config::default();
+        cfg.ui_lang = lang;
+        cfg.tutorial_prompt_seen = true;
+        cfg.swf_sync_map = true;
+        cfg.swf_sync_hex = true;
+        cfg.swf_sync_perks = true;
+        cfg.map.enabled = true;
+        cfg.pablo_hex_tracker = true;
+        cfg.tp_enabled = true;
+        let mut app = new_test_ui_app(cfg, Tab::Swf);
+        let mut frame = eframe::Frame::_new_kittest();
+        {
+            let mut s = app.shared.write_or_recover();
+            s.swf
+                .start_direct_host("127.0.0.1", "127.0.0.1", 0, "Host".into(), Some("CLEAN1".into()))
+                .unwrap();
+            s.swf.note_rx_filtered("hex", "Hex [Ruin] (Friend, snap) skipped in Lobby");
+        }
+        let t0 = Instant::now();
+        while !app.shared.read_or_recover().swf.is_connected() && t0.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for _ in 0..2 {
+            let _ = run(&ctx, &mut app, &mut frame);
+        }
+        let texts = collect_texts(&run(&ctx, &mut app, &mut frame));
+        assert!(
+            texts.iter().any(|(t, _)| t == lang.t("Диагностика", "Diagnostics")),
+            "Routine Lobby snapshot skip must NOT trigger warning '!' ({lang:?})"
+        );
+        assert!(
+            !texts.iter().any(|(t, _)| t == lang.t("Диагностика !", "Diagnostics !")),
+            "Routine Lobby snapshot skip must NOT show 'Диагностика !' ({lang:?})"
+        );
+
+        // Actionable overlay-OFF drop DOES trigger "Диагностика !" / "Diagnostics !"
+        app.shared
+            .read_or_recover()
+            .swf
+            .note_rx_overlay_off("hex", "Hex [Ruin] (Friend) skipped: Hex overlay OFF in Pablo");
+        let texts_warn = collect_texts(&run(&ctx, &mut app, &mut frame));
+        assert!(
+            texts_warn.iter().any(|(t, _)| t == lang.t("Диагностика !", "Diagnostics !")),
+            "Actionable rx_overlay_off must trigger 'Диагностика !' ({lang:?})"
+        );
+        app.shared.write_or_recover().swf.leave();
+        app.dirty_cfg = false;
+    }
+
+    // 2. Item 14 + Item 16: Diagnostics accessible in Error state (e.g. failed Direct host bind)
+    //    AND localized RU/EN labels render cleanly without clipping at 860x580 across all 4 themes!
+    let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy_port = blocker.local_addr().unwrap().port();
+    for theme in themes {
+        for lang in langs {
+            let ctx = egui::Context::default();
+            configure_theme(&ctx, theme);
+            let mut cfg = Config::default();
+            cfg.ui_theme = theme;
+            cfg.ui_lang = lang;
+            cfg.tutorial_prompt_seen = true;
+            let mut app = new_test_ui_app(cfg, Tab::Swf);
+            let mut frame = eframe::Frame::_new_kittest();
+            let err_res = app.shared.write_or_recover().swf.start_direct_host(
+                "127.0.0.1",
+                "127.0.0.1",
+                busy_port,
+                "Host".into(),
+                Some("ERR001".into()),
+            );
+            assert!(err_res.is_err(), "binding busy port must enter SwfConnState::Error");
+            assert_eq!(
+                app.shared.read_or_recover().swf.snapshot().state,
+                crate::swf::SwfConnState::Error
+            );
+
+            for _ in 0..2 {
+                let _ = run(&ctx, &mut app, &mut frame);
+            }
+            let texts_collapsed = collect_texts(&run(&ctx, &mut app, &mut frame));
+            assert!(
+                texts_collapsed
+                    .iter()
+                    .any(|(t, _)| t == lang.t("Диагностика !", "Diagnostics !")),
+                "Error state must expose Diagnostics button ({theme:?}, {lang:?})"
+            );
+
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("swf_show_diag"), true));
+            let err_sz = egui::vec2(860.0, 760.0);
+            for _ in 0..2 {
+                let _ = run_sized(&ctx, &mut app, &mut frame, err_sz);
+            }
+            let texts_err = collect_texts(&run_sized(&ctx, &mut app, &mut frame, err_sz));
+            assert!(
+                texts_err
+                    .iter()
+                    .any(|(t, _)| t == lang.t("Скопировать отчёт", "Copy Report")),
+                "Error-state Diagnostics must expose Copy Report ({theme:?}, {lang:?})"
+            );
+            assert!(
+                texts_err.iter().any(|(t, _)| t.contains(lang.t("Фаза", "Phase"))),
+                "Diagnostics must show localized Phase label ({theme:?}, {lang:?})"
+            );
+            assert!(
+                texts_err.iter().any(|(t, _)| t.contains(lang.t("Сканирование", "Scan"))),
+                "Diagnostics must show localized Scan label ({theme:?}, {lang:?})"
+            );
+            assert!(
+                texts_err.iter().any(|(t, _)| t.contains(lang.t("Потери", "Drop"))),
+                "Diagnostics must show localized Drop label ({theme:?}, {lang:?})"
+            );
+            for (t, r) in &texts_err {
+                if t.is_empty() || !r.is_finite() {
+                    continue;
+                }
+                assert!(
+                    r.right() <= size.x + 2.0,
+                    "SWF Error-state diag text overflowed 860px ({theme:?}, {lang:?}): '{t}' rect={r:?}"
+                );
+            }
+            app.dirty_cfg = false;
+        }
+    }
+    drop(blocker);
 }

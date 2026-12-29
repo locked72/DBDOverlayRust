@@ -16,7 +16,7 @@ use super::codec::{
     MAX_SWF_PEERS, MAX_WIRE_FRAME_BYTES,
 };
 use super::direct::sleep_stoppable;
-use super::{SwfConnState, SwfInboundEvent, SwfManagerState, SwfOutboundCmd};
+use super::{SwfConnState, SwfDiagDir, SwfInboundEvent, SwfManagerState, SwfOutboundCmd};
 
 /// Built-in zero-config TLS brokers (global, free, CA-signed TLS, verified reachable from RU/EU/US).
 /// Standard 6-char codes (`K7M9P2`) route to EMQX; if EMQX is unreachable when creating a room,
@@ -25,7 +25,7 @@ use super::{SwfConnState, SwfInboundEvent, SwfManagerState, SwfOutboundCmd};
 pub(super) const CLOUD_BROKER_PRIMARY: (&str, u16) = ("broker.emqx.io", 8883);
 pub(super) const CLOUD_BROKER_BACKUP: (&str, u16) = ("broker.hivemq.com", 8883);
 
-const MEMBER_STALE_SECS: u64 = 75;
+const MEMBER_STALE_SECS: u64 = 55;
 
 enum MqttTransport {
     Plain(TcpStream),
@@ -355,6 +355,8 @@ pub(super) struct CloudEndpoint {
     pub(super) port: u16,
     pub(super) use_tls: bool,
     pub(super) allow_backup_failover: bool,
+    #[cfg(test)]
+    pub(super) backup_override: Option<(String, u16)>,
 }
 
 /// Zero-config E2EE Cloud SWF room worker: single exact MQTT topic (no wildcards, no retained
@@ -366,7 +368,7 @@ pub(super) fn spawn_cloud_room(
     peer_id: String,
     nick: String,
     is_host: bool,
-    init_caps: (bool, bool),
+    init_caps: (bool, bool, bool),
     stop: Arc<AtomicBool>,
     out_rx: mpsc::Receiver<SwfOutboundCmd>,
     state: Arc<Mutex<SwfManagerState>>,
@@ -378,20 +380,52 @@ pub(super) fn spawn_cloud_room(
         let mut active_port = endpoint.port;
         let use_tls = endpoint.use_tls;
         let mut tried_failover = false;
+        let mut ever_connected = false;
         let nick_clean = sanitize_nick(&nick);
 
-        let mut local_snapshot = SwfRoomSnapshotWire::default();
-        let mut peer_hexes: Vec<(String, Vec<String>)> = Vec::new();
-        let mut local_in_chase = false;
-        let mut local_chase_ms = 0u64;
-        let mut local_chase_updated_at = Instant::now();
-        let mut local_last_chase: Option<f64> = None;
-        let (mut can_scan_map, mut can_scan_hex) = init_caps;
+        let (mut can_scan_map, mut can_scan_hex, mut in_match) = init_caps;
 
         let mut backoff_ms = 1000u64;
+        let mut derived_for_code: Option<(String, String, [u8; 32])> = None;
         while !stop.load(Ordering::Acquire) {
-            let topic_id = room_topic_id(&active_code);
-            let key = room_cipher_key(&active_code);
+            // Fresh per-connection state guarantees stale offline chase/hex/snapshot state
+            // is never re-advertised on reconnect `Hello` heartbeats.
+            let mut local_snapshot = SwfRoomSnapshotWire::default();
+            let mut peer_hexes: Vec<(String, Vec<String>)> = Vec::new();
+            let mut peer_hex_ts: HashMap<String, u64> = HashMap::new();
+            let mut peer_hex_freshness: HashMap<String, (u64, bool)> = HashMap::new();
+            let mut live_map_freshness: HashMap<String, u64> = HashMap::new();
+            let mut live_perks_freshness: HashMap<String, u64> = HashMap::new();
+            let mut last_intro_ms = 0u64;
+            let mut local_in_chase = false;
+            let mut local_chase_ms = 0u64;
+            let mut local_chase_updated_at = Instant::now();
+            let mut local_last_chase: Option<f64> = None;
+
+            // Drain stale pre-disconnect commands while preserving latest scanner/match presence
+            // so initial `Hello` immediately reflects current settings and never executes an old ClearSnapshot.
+            while let Ok(cmd) = out_rx.try_recv() {
+                if let SwfOutboundCmd::UpdateCaps {
+                    can_scan_map: cm,
+                    can_scan_hex: ch,
+                    in_match: im,
+                } = cmd
+                {
+                    can_scan_map = cm;
+                    can_scan_hex = ch;
+                    in_match = im;
+                }
+            }
+
+            let (topic_id, key) = match derived_for_code.as_ref() {
+                Some((code, tid, k)) if code == &active_code => (tid.clone(), *k),
+                _ => {
+                    let tid = room_topic_id(&active_code);
+                    let k = room_cipher_key(&active_code);
+                    derived_for_code = Some((active_code.clone(), tid.clone(), k));
+                    (tid, k)
+                }
+            };
             let room_topic = format!("dbd-swf/v1/{topic_id}");
             let client_id = format!("dbdswf-{peer_id}-{:04x}", now_epoch_ms() & 0xFFFF);
 
@@ -401,6 +435,56 @@ pub(super) fn spawn_cloud_room(
             let leave_sealed = serde_json::to_vec(&leave_wire)
                 .map(|raw| seal_room_payload(&key, &raw))
                 .unwrap_or_default();
+
+            let try_initial_failover = |tried_failover: &mut bool,
+                                        active_host: &mut String,
+                                        active_port: &mut u16,
+                                        active_code: &mut String,
+                                        reason: &str|
+             -> bool {
+                // Fail over to backup broker ONLY before initial connection succeeds; once the
+                // room code has been established & shared, temporary ISP drops must reconnect
+                // to the same broker instead of silently splitting the host onto `H-...`!
+                let backup_target = if use_tls {
+                    Some((CLOUD_BROKER_BACKUP.0.to_string(), CLOUD_BROKER_BACKUP.1))
+                } else {
+                    #[cfg(test)]
+                    {
+                        endpoint.backup_override.clone()
+                    }
+                    #[cfg(not(test))]
+                    {
+                        None
+                    }
+                };
+                if endpoint.allow_backup_failover && !ever_connected && !*tried_failover {
+                    if let Some((b_host, b_port)) = backup_target {
+                        *tried_failover = true;
+                        *active_host = b_host;
+                        *active_port = b_port;
+                        if !active_code.starts_with("H-") {
+                            *active_code = format!("H-{active_code}");
+                        }
+                        if !stop.load(Ordering::Acquire) {
+                            let mut st = state.lock_or_recover();
+                            st.room_code = active_code.clone();
+                            st.invite_text = active_code.clone();
+                            st.failover_used = true;
+                            st.push_diag(
+                                SwfDiagDir::Warn,
+                                "conn",
+                                format!(
+                                    "primary broker {reason}, switching to {active_host}:{active_port}"
+                                ),
+                            );
+                            drop(st);
+                            crate::ui::notify_ui_repaint_if_visible();
+                        }
+                        return true;
+                    }
+                }
+                false
+            };
 
             let mut mqtt = match MqttClient::connect(
                 &active_host,
@@ -412,21 +496,13 @@ pub(super) fn spawn_cloud_room(
             ) {
                 Ok(c) => c,
                 Err(err) => {
-                    if endpoint.allow_backup_failover && !tried_failover && use_tls {
-                        tried_failover = true;
-                        active_host = CLOUD_BROKER_BACKUP.0.to_string();
-                        active_port = CLOUD_BROKER_BACKUP.1;
-                        if !active_code.starts_with("H-") {
-                            active_code = format!("H-{active_code}");
-                        }
-                        if !stop.load(Ordering::Acquire) {
-                            let mut st = state.lock_or_recover();
-                            st.room_code = active_code.clone();
-                            st.invite_text = active_code.clone();
-                            st.failover_used = true;
-                            drop(st);
-                            crate::ui::notify_ui_repaint_if_visible();
-                        }
+                    if try_initial_failover(
+                        &mut tried_failover,
+                        &mut active_host,
+                        &mut active_port,
+                        &mut active_code,
+                        "connect failed",
+                    ) {
                         continue;
                     }
                     if stop.load(Ordering::Acquire) {
@@ -434,7 +510,8 @@ pub(super) fn spawn_cloud_room(
                     }
                     let mut st = state.lock_or_recover();
                     st.state = SwfConnState::Reconnecting;
-                    st.error = Some(err);
+                    st.error = Some(err.clone());
+                    st.push_diag(SwfDiagDir::Warn, "conn", format!("connect failed: {err}"));
                     drop(st);
                     crate::ui::notify_ui_repaint_if_visible();
                     sleep_stoppable(&stop, backoff_ms);
@@ -450,12 +527,22 @@ pub(super) fn spawn_cloud_room(
 
             if let Err(err) = mqtt.subscribe_and_wait(1, &room_topic) {
                 mqtt.disconnect_clean(&room_topic, &leave_sealed);
+                if try_initial_failover(
+                    &mut tried_failover,
+                    &mut active_host,
+                    &mut active_port,
+                    &mut active_code,
+                    "subscribe failed",
+                ) {
+                    continue;
+                }
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
                 let mut st = state.lock_or_recover();
                 st.state = SwfConnState::Reconnecting;
-                st.error = Some(err);
+                st.error = Some(err.clone());
+                st.push_diag(SwfDiagDir::Warn, "conn", format!("subscribe failed: {err}"));
                 drop(st);
                 crate::ui::notify_ui_repaint_if_visible();
                 sleep_stoppable(&stop, backoff_ms);
@@ -476,7 +563,8 @@ pub(super) fn spawn_cloud_room(
                  chase_at: Instant,
                  last_sec: Option<f64>,
                  cmap: bool,
-                 chex: bool| {
+                 chex: bool,
+                 im: bool| {
                     let live_ms = if in_chase {
                         elapsed_ms.saturating_add(chase_at.elapsed().as_millis() as u64)
                     } else {
@@ -491,6 +579,7 @@ pub(super) fn spawn_cloud_room(
                         last_chase_sec: last_sec,
                         can_scan_map: cmap,
                         can_scan_hex: chex,
+                        in_match: im,
                     }
                 };
 
@@ -508,6 +597,7 @@ pub(super) fn spawn_cloud_room(
                         local_last_chase,
                         can_scan_map,
                         can_scan_hex,
+                        in_match,
                     ),
                     connected_at,
                     local_chase_updated_at,
@@ -518,14 +608,21 @@ pub(super) fn spawn_cloud_room(
                 if stop.load(Ordering::Acquire) {
                     return;
                 }
+                let list_now = Instant::now();
                 let mut list: Vec<SwfMemberWire> = roster
                     .values()
                     .map(|(m, _, chase_at)| {
                         let mut item = m.clone();
                         if item.in_chase {
-                            item.chase_elapsed_ms = item
-                                .chase_elapsed_ms
-                                .saturating_add(chase_at.elapsed().as_millis() as u64);
+                            let elapsed = list_now.saturating_duration_since(*chase_at);
+                            if item.peer_id != peer_id && elapsed >= super::REMOTE_CHASE_STALE {
+                                item.in_chase = false;
+                                item.chase_elapsed_ms = 0;
+                            } else {
+                                item.chase_elapsed_ms = item
+                                    .chase_elapsed_ms
+                                    .saturating_add(elapsed.as_millis() as u64);
+                            }
                         }
                         item
                     })
@@ -536,7 +633,10 @@ pub(super) fn spawn_cloud_room(
                         .then_with(|| a.peer_id.cmp(&b.peer_id))
                 });
                 let mut st = state.lock_or_recover();
-                st.set_members_from_wire(list);
+                let departed = st.set_members_from_wire(list);
+                for pid in departed {
+                    st.inbound.push(SwfInboundEvent::PeerLeft { peer_id: pid });
+                }
                 st.inbound.push(SwfInboundEvent::MembersChanged);
             };
 
@@ -549,6 +649,7 @@ pub(super) fn spawn_cloud_room(
                     local_last_chase,
                     can_scan_map,
                     can_scan_hex,
+                    in_match,
                 ),
                 want_reply: true,
             };
@@ -559,11 +660,26 @@ pub(super) fn spawn_cloud_room(
             }
 
             if !stop.load(Ordering::Acquire) {
+                ever_connected = true;
                 let mut st = state.lock_or_recover();
-                st.state = SwfConnState::Connected;
-                st.error = None;
+                let is_reconnect = st.mark_connected();
                 st.room_code = active_code.clone();
                 st.invite_text = active_code.clone();
+                st.endpoint_label = format!(
+                    "{active_host}:{active_port}{}",
+                    if use_tls { " (TLS)" } else { "" }
+                );
+                let label = st.endpoint_label.clone();
+                let generation = st.conn_gen;
+                st.push_diag(
+                    SwfDiagDir::Sys,
+                    "conn",
+                    if is_reconnect {
+                        format!("reconnected (#{generation}) via {label}")
+                    } else {
+                        format!("connected via {label}")
+                    },
+                );
             }
             push_roster(&roster);
             if !stop.load(Ordering::Acquire) {
@@ -578,27 +694,154 @@ pub(super) fn spawn_cloud_room(
             let mut last_ping = Instant::now();
             let mut last_pong = Instant::now();
             let mut last_hello_hb = Instant::now();
+            let mut solo_retry_sent = false;
             let mut room_full_abort = false;
+
+            let is_any_member_active =
+                |roster: &HashMap<String, (SwfMemberWire, Instant, Instant)>,
+                 peer_hexes: &[(String, Vec<String>)],
+                 self_in_match: bool,
+                 self_in_chase: bool|
+                 -> bool {
+                    if self_in_match || self_in_chase || !peer_hexes.is_empty() {
+                        return true;
+                    }
+                    let now = Instant::now();
+                    roster.iter().any(|(id, (m, _, chase_at))| {
+                        id != &peer_id
+                            && (m.in_match
+                                || (m.in_chase
+                                    && now.saturating_duration_since(*chase_at)
+                                        < super::REMOTE_CHASE_STALE))
+                    })
+                };
+
+            let prune_freshness_maps =
+                |roster: &HashMap<String, (SwfMemberWire, Instant, Instant)>,
+                 peer_hex_freshness: &mut HashMap<String, (u64, bool)>,
+                 live_map_freshness: &mut HashMap<String, u64>,
+                 live_perks_freshness: &mut HashMap<String, u64>| {
+                    live_map_freshness.retain(|id, _| roster.contains_key(id));
+                    live_perks_freshness.retain(|id, _| roster.contains_key(id));
+                    if peer_hex_freshness.len() > 16 {
+                        peer_hex_freshness.retain(|id, _| roster.contains_key(id));
+                    }
+                };
+
+            let bound_u64_map =
+                |roster: &HashMap<String, (SwfMemberWire, Instant, Instant)>,
+                 map: &mut HashMap<String, u64>,
+                 key: &str| {
+                    if map.len() >= 16 && !map.contains_key(key) {
+                        map.retain(|id, _| roster.contains_key(id));
+                        if map.len() >= 16 {
+                            map.clear();
+                        }
+                    }
+                };
+
+            let perks_richness = |p: &super::SwfPerksWire| -> (usize, usize) {
+                let perk_count: usize = p
+                    .rows
+                    .iter()
+                    .map(|r| r.perk_ids.iter().filter(|id| id.is_some()).count())
+                    .sum();
+                (perk_count, p.rows.len())
+            };
+
+            let perks_replaces_cached = |cur: &super::SwfPerksWire, incoming: &super::SwfPerksWire| -> bool {
+                if cur.sent_ms > 0 && incoming.sent_ms == 0 {
+                    return false;
+                }
+                let cur_r = perks_richness(cur);
+                let inc_r = perks_richness(incoming);
+                if inc_r != cur_r {
+                    return inc_r > cur_r;
+                }
+                cur.sent_ms == 0 || (incoming.sent_ms > 0 && incoming.sent_ms >= cur.sent_ms)
+            };
+
+            let bound_hex_map =
+                |roster: &HashMap<String, (SwfMemberWire, Instant, Instant)>,
+                 map: &mut HashMap<String, (u64, bool)>,
+                 key: &str| {
+                    if map.len() >= 16 && !map.contains_key(key) {
+                        map.retain(|id, _| roster.contains_key(id));
+                        if map.len() >= 16 {
+                            map.clear();
+                        }
+                    }
+                };
 
             while !stop.load(Ordering::Acquire) {
                 // 1. Drain outbound publishes & control commands from Engine/UI.
                 let mut send_failed = false;
                 while let Ok(cmd) = out_rx.try_recv() {
                     match cmd {
-                        SwfOutboundCmd::ClearSnapshot => {
-                            local_snapshot = SwfRoomSnapshotWire::default();
+                        SwfOutboundCmd::ClearSnapshot { keep_map } => {
+                            let kept_map = keep_map.then(|| local_snapshot.map.take()).flatten();
+                            local_snapshot = SwfRoomSnapshotWire {
+                                map: kept_map,
+                                ..SwfRoomSnapshotWire::default()
+                            };
                             peer_hexes.clear();
+                            peer_hex_ts.clear();
+                            peer_hex_freshness.clear();
+                            if !keep_map {
+                                live_map_freshness.clear();
+                                last_intro_ms = 0;
+                            }
+                            live_perks_freshness.clear();
+                        }
+                        SwfOutboundCmd::ReleaseLobbySnapshot => {
+                            in_match = false;
+                            if let Some((m, _, _)) = roster.get_mut(&peer_id) {
+                                m.in_match = false;
+                            }
+                            local_snapshot.hex = super::remove_peer_hex_snapshot(
+                                &mut peer_hexes,
+                                &peer_id,
+                                now_epoch_ms(),
+                            );
+                            peer_hex_ts.remove(&peer_id);
+                            peer_hex_freshness
+                                .entry(peer_id.clone())
+                                .and_modify(|e| e.1 = false)
+                                .or_insert((0, false));
+                            if !is_any_member_active(&roster, &peer_hexes, in_match, local_in_chase)
+                            {
+                                local_snapshot = SwfRoomSnapshotWire::default();
+                                peer_hexes.clear();
+                                peer_hex_ts.clear();
+                                peer_hex_freshness.clear();
+                                live_map_freshness.clear();
+                                live_perks_freshness.clear();
+                                last_intro_ms = 0;
+                            }
+                        }
+                        SwfOutboundCmd::RequestSync => {
+                            let req = SwfWireMsg::SyncReq {
+                                peer_id: peer_id.clone(),
+                            };
+                            if publish_msg(&mut mqtt, &req).is_err() {
+                                send_failed = true;
+                                break;
+                            }
+                            state.lock_or_recover().tx_count += 1;
                         }
                         SwfOutboundCmd::UpdateCaps {
                             can_scan_map: cm,
                             can_scan_hex: ch,
+                            in_match: im,
                         } => {
-                            if can_scan_map != cm || can_scan_hex != ch {
+                            if can_scan_map != cm || can_scan_hex != ch || in_match != im {
                                 can_scan_map = cm;
                                 can_scan_hex = ch;
+                                in_match = im;
                                 if let Some((m, at, _)) = roster.get_mut(&peer_id) {
                                     m.can_scan_map = cm;
                                     m.can_scan_hex = ch;
+                                    m.in_match = im;
                                     *at = Instant::now();
                                 }
                                 let hb = SwfWireMsg::Hello {
@@ -609,6 +852,7 @@ pub(super) fn spawn_cloud_room(
                                         local_last_chase,
                                         can_scan_map,
                                         can_scan_hex,
+                                        in_match,
                                     ),
                                     want_reply: false,
                                 };
@@ -619,12 +863,58 @@ pub(super) fn spawn_cloud_room(
                                 push_roster(&roster);
                             }
                         }
-                        SwfOutboundCmd::Send(msg) => {
-                            match msg.as_ref() {
+                        SwfOutboundCmd::Send(mut msg) => {
+                            match msg.as_mut() {
                                 SwfWireMsg::Map { data, .. } => {
-                                    local_snapshot.map = Some(data.clone());
+                                    // Lamport-clamp outbound Map timestamp >= `last_intro_ms`,
+                                    // own previous Map, and current cached Map so fresh local
+                                    // maps/intros survive cross-PC clock skew against `stale_vs_cur`.
+                                    let min_ts = last_intro_ms
+                                        .max(
+                                            live_map_freshness
+                                                .get(&peer_id)
+                                                .map_or(0, |&ts| ts.saturating_add(1)),
+                                        )
+                                        .max(
+                                            local_snapshot
+                                                .map
+                                                .as_ref()
+                                                .map_or(0, |cur| cur.sent_ms.saturating_add(1)),
+                                        );
+                                    if data.sent_ms > 0 && data.sent_ms < min_ts {
+                                        data.sent_ms = min_ts;
+                                    }
+                                    let replace = local_snapshot.map.as_ref().is_none_or(|cur| {
+                                        cur.sent_ms == 0
+                                            || (data.sent_ms > 0 && data.sent_ms >= cur.sent_ms)
+                                    });
+                                    if replace {
+                                        if data.from_intro {
+                                            local_snapshot.perks = None;
+                                            local_snapshot.hex = None;
+                                            peer_hexes.clear();
+                                            peer_hex_ts.clear();
+                                            peer_hex_freshness.clear();
+                                            live_perks_freshness.clear();
+                                            last_intro_ms = last_intro_ms.max(data.sent_ms);
+                                        }
+                                        local_snapshot.map = Some(data.clone());
+                                    }
+                                    bound_u64_map(&roster, &mut live_map_freshness, &peer_id);
+                                    live_map_freshness.insert(peer_id.clone(), data.sent_ms);
                                 }
                                 SwfWireMsg::Hex { data, .. } => {
+                                    // Lamport-clamp outbound timestamp >= `last_intro_ms` and strictly
+                                    // monotonic vs our previous Hex so post-intro republishes survive
+                                    // cross-PC clock skew against `older_than_intro` / `stale_hex`.
+                                    let min_ts = last_intro_ms.max(
+                                        peer_hex_freshness
+                                            .get(&peer_id)
+                                            .map_or(0, |&(ts, _)| ts.saturating_add(1)),
+                                    );
+                                    if data.sent_ms > 0 && data.sent_ms < min_ts {
+                                        data.sent_ms = min_ts;
+                                    }
                                     local_snapshot.hex = super::update_peer_hex_snapshot(
                                         &mut peer_hexes,
                                         &peer_id,
@@ -632,9 +922,44 @@ pub(super) fn spawn_cloud_room(
                                         &data.names,
                                         data.sent_ms,
                                     );
+                                    bound_hex_map(&roster, &mut peer_hex_freshness, &peer_id);
+                                    peer_hex_freshness
+                                        .insert(peer_id.clone(), (data.sent_ms, data.active));
+                                    if data.active {
+                                        bound_u64_map(&roster, &mut peer_hex_ts, &peer_id);
+                                        peer_hex_ts.insert(peer_id.clone(), data.sent_ms);
+                                    } else {
+                                        peer_hex_ts.remove(&peer_id);
+                                    }
                                 }
                                 SwfWireMsg::Perks { data, .. } => {
-                                    local_snapshot.perks = Some(data.clone());
+                                    // NEW-11: Include current cached Perks timestamp from any sender
+                                    // (`local_snapshot.perks`) so a peer with a slower PC clock
+                                    // publishing richer Match 2 Perks is never rejected by `stale_vs_cur`.
+                                    let min_ts = last_intro_ms
+                                        .max(
+                                            live_perks_freshness
+                                                .get(&peer_id)
+                                                .map_or(0, |&ts| ts.saturating_add(1)),
+                                        )
+                                        .max(
+                                            local_snapshot
+                                                .perks
+                                                .as_ref()
+                                                .map_or(0, |cur| cur.sent_ms.saturating_add(1)),
+                                        );
+                                    if data.sent_ms > 0 && data.sent_ms < min_ts {
+                                        data.sent_ms = min_ts;
+                                    }
+                                    let replace = local_snapshot.perks.as_ref().is_none_or(|cur| {
+                                        cur.sent_ms == 0
+                                            || (data.sent_ms > 0 && data.sent_ms >= cur.sent_ms)
+                                    });
+                                    if replace {
+                                        local_snapshot.perks = Some(data.clone());
+                                    }
+                                    bound_u64_map(&roster, &mut live_perks_freshness, &peer_id);
+                                    live_perks_freshness.insert(peer_id.clone(), data.sent_ms);
                                 }
                                 SwfWireMsg::Chase {
                                     in_chase,
@@ -656,6 +981,22 @@ pub(super) fn spawn_cloud_room(
                                         *at = now;
                                         *chase_at = now;
                                     }
+                                    if !*in_chase
+                                        && !is_any_member_active(
+                                            &roster,
+                                            &peer_hexes,
+                                            in_match,
+                                            local_in_chase,
+                                        )
+                                    {
+                                        local_snapshot = SwfRoomSnapshotWire::default();
+                                        peer_hexes.clear();
+                                        peer_hex_ts.clear();
+                                        peer_hex_freshness.clear();
+                                        live_map_freshness.clear();
+                                        live_perks_freshness.clear();
+                                        last_intro_ms = 0;
+                                    }
                                 }
                                 _ => {}
                             }
@@ -671,18 +1012,42 @@ pub(super) fn spawn_cloud_room(
                     break;
                 }
 
-                // 2. Periodic MQTT keepalive + RTT ping (15s) and presence heartbeat (20s).
-                if last_ping.elapsed() >= Duration::from_secs(15) {
+                // 2. Periodic MQTT keepalive + RTT ping (12s), fast dead-socket detection (10s unacked ping / 28s idle),
+                //    one-shot 2.5s solo discovery retry for simultaneous joins, and 15s presence heartbeat.
+                if last_ping.elapsed() >= Duration::from_secs(12) {
                     if mqtt.ping().is_err() {
                         break;
                     }
                     last_ping = Instant::now();
                     ping_sent_at = Some(Instant::now());
                 }
-                if last_pong.elapsed() >= Duration::from_secs(40) {
+                if ping_sent_at.is_some_and(|sent| sent.elapsed() >= Duration::from_secs(10))
+                    || last_pong.elapsed() >= Duration::from_secs(28)
+                {
                     break;
                 }
-                if last_hello_hb.elapsed() >= Duration::from_secs(20) {
+                if !solo_retry_sent
+                    && roster.len() <= 1
+                    && connected_at.elapsed() >= Duration::from_millis(2500)
+                {
+                    solo_retry_sent = true;
+                    let retry_hello = SwfWireMsg::Hello {
+                        member: make_self_member(
+                            local_in_chase,
+                            local_chase_ms,
+                            local_chase_updated_at,
+                            local_last_chase,
+                            can_scan_map,
+                            can_scan_hex,
+                            in_match,
+                        ),
+                        want_reply: true,
+                    };
+                    if publish_msg(&mut mqtt, &retry_hello).is_err() {
+                        break;
+                    }
+                }
+                if last_hello_hb.elapsed() >= Duration::from_secs(15) {
                     let hb = SwfWireMsg::Hello {
                         member: make_self_member(
                             local_in_chase,
@@ -691,6 +1056,7 @@ pub(super) fn spawn_cloud_room(
                             local_last_chase,
                             can_scan_map,
                             can_scan_hex,
+                            in_match,
                         ),
                         want_reply: false,
                     };
@@ -704,8 +1070,24 @@ pub(super) fn spawn_cloud_room(
                     });
                     if roster.len() != before {
                         peer_hexes.retain(|(id, _)| id.is_empty() || roster.contains_key(id));
+                        peer_hex_ts.retain(|id, _| id.is_empty() || roster.contains_key(id));
+                        prune_freshness_maps(
+                            &roster,
+                            &mut peer_hex_freshness,
+                            &mut live_map_freshness,
+                            &mut live_perks_freshness,
+                        );
                         local_snapshot.hex =
                             super::recompute_peer_hex_snapshot(&peer_hexes, now_epoch_ms());
+                        if !is_any_member_active(&roster, &peer_hexes, in_match, local_in_chase) {
+                            local_snapshot = SwfRoomSnapshotWire::default();
+                            peer_hexes.clear();
+                            peer_hex_ts.clear();
+                            peer_hex_freshness.clear();
+                            live_map_freshness.clear();
+                            live_perks_freshness.clear();
+                            last_intro_ms = 0;
+                        }
                         push_roster(&roster);
                         crate::ui::notify_ui_repaint_if_visible();
                     }
@@ -771,9 +1153,9 @@ pub(super) fn spawn_cloud_room(
                                         room_full_abort = true;
                                         let mut st = state.lock_or_recover();
                                         st.state = SwfConnState::Error;
-                                        st.error = Some(
-                                            "Комната заполнена (максимум 4 игрока)".into(),
-                                        );
+                                        let msg = "Комната заполнена (максимум 4 игрока)".to_string();
+                                        st.push_diag(SwfDiagDir::Warn, "conn", msg.clone());
+                                        st.error = Some(msg);
                                         drop(st);
                                         crate::ui::notify_ui_repaint_if_visible();
                                         break;
@@ -787,6 +1169,7 @@ pub(super) fn spawn_cloud_room(
                                                 local_last_chase,
                                                 can_scan_map,
                                                 can_scan_hex,
+                                                in_match,
                                             ),
                                             want_reply: false,
                                         };
@@ -810,6 +1193,11 @@ pub(super) fn spawn_cloud_room(
                                         &peer_for_snap,
                                         sent_ms,
                                     );
+                                    peer_hex_ts.remove(&peer_for_snap);
+                                    peer_hex_freshness
+                                        .entry(peer_for_snap.clone())
+                                        .and_modify(|e| e.1 = false)
+                                        .or_insert((0, false));
                                     let mut st = state.lock_or_recover();
                                     st.inbound.push(SwfInboundEvent::Hex {
                                         from_peer_id: peer_for_snap.clone(),
@@ -822,6 +1210,9 @@ pub(super) fn spawn_cloud_room(
                                         from_snapshot: false,
                                     });
                                 }
+                                let prev_in_match = roster
+                                    .get(&member.peer_id)
+                                    .is_some_and(|(old, _, _)| old.in_match);
                                 let prev_chase_at = roster
                                     .get(&member.peer_id)
                                     .filter(|(old, _, _)| {
@@ -830,7 +1221,34 @@ pub(super) fn spawn_cloud_room(
                                     })
                                     .map(|(_, _, cat)| *cat)
                                     .unwrap_or(now);
+                                let peer_exited_match = prev_in_match && !member.in_match;
                                 roster.insert(member.peer_id.clone(), (member, now, prev_chase_at));
+                                if peer_exited_match {
+                                    local_snapshot.hex = super::remove_peer_hex_snapshot(
+                                        &mut peer_hexes,
+                                        &peer_for_snap,
+                                        now_epoch_ms(),
+                                    );
+                                    peer_hex_ts.remove(&peer_for_snap);
+                                    peer_hex_freshness
+                                        .entry(peer_for_snap.clone())
+                                        .and_modify(|e| e.1 = false)
+                                        .or_insert((0, false));
+                                    if !is_any_member_active(
+                                        &roster,
+                                        &peer_hexes,
+                                        in_match,
+                                        local_in_chase,
+                                    ) {
+                                        local_snapshot = SwfRoomSnapshotWire::default();
+                                        peer_hexes.clear();
+                                        peer_hex_ts.clear();
+                                        peer_hex_freshness.clear();
+                                        live_map_freshness.clear();
+                                        live_perks_freshness.clear();
+                                        last_intro_ms = 0;
+                                    }
+                                }
                                 push_roster(&roster);
                                 crate::ui::notify_ui_repaint_if_visible();
 
@@ -845,6 +1263,7 @@ pub(super) fn spawn_cloud_room(
                                             local_last_chase,
                                             can_scan_map,
                                             can_scan_hex,
+                                            in_match,
                                         ),
                                         want_reply: false,
                                     };
@@ -867,12 +1286,20 @@ pub(super) fn spawn_cloud_room(
                                         || local_snapshot.hex.as_ref().is_some_and(|h| h.active)
                                         || local_snapshot.perks.is_some();
                                     if has_snap {
+                                        let hex_ts_by_peer = peer_hexes
+                                            .iter()
+                                            .filter_map(|(id, _)| {
+                                                peer_hex_ts.get(id).copied().map(|ts| (id.clone(), ts))
+                                            })
+                                            .collect();
                                         let snap_msg = SwfWireMsg::Snapshot {
                                             peer_id: peer_id.clone(),
                                             target_peer_id: Some(peer_for_snap),
                                             snapshot: SwfRoomSnapshotWire {
                                                 map: local_snapshot.map.clone(),
                                                 hex_by_peer: peer_hexes.clone(),
+                                                hex_ts_by_peer,
+                                                authoritative_hex: false,
                                                 hex: local_snapshot
                                                     .hex
                                                     .clone()
@@ -895,39 +1322,202 @@ pub(super) fn spawn_cloud_room(
                             {
                                 // Mirror received welcome snapshot into `local_snapshot` so if the
                                 // original host leaves and this peer becomes the new snapshot leader,
-                                // later joiners still inherit the active room state!
+                                // later joiners still inherit the active room state! Filter out any
+                                // older Map/Perks or already-cleansed Hex owners BEFORE forwarding
+                                // so a lagging leader can never resurrect cleansed Hexes or clobber
+                                // newer live updates!
+                                let mut deliver_snap = SwfRoomSnapshotWire::default();
                                 if let Some(ref map) = snapshot.map {
+                                    let replace = local_snapshot.map.as_ref().is_none_or(|cur| {
+                                        cur.sent_ms == 0
+                                            || (map.sent_ms > 0 && map.sent_ms >= cur.sent_ms)
+                                    });
+                                    if !replace {
+                                        // Stale cross-match snapshot (older/undated Map): reject
+                                        // the ENTIRE snapshot so Match 1 Perks/Hex cannot bleed
+                                        // into an empty Match 2 cache!
+                                        continue;
+                                    }
+                                    let is_newer_intro = map.from_intro
+                                        && (local_snapshot.map.as_ref().is_none_or(|cur| {
+                                            cur.sent_ms == 0 || map.sent_ms > cur.sent_ms
+                                        }));
+                                    if is_newer_intro {
+                                        local_snapshot.perks = None;
+                                        local_snapshot.hex = None;
+                                        peer_hexes.clear();
+                                        peer_hex_ts.clear();
+                                        peer_hex_freshness.clear();
+                                        live_perks_freshness.clear();
+                                        last_intro_ms = last_intro_ms.max(map.sent_ms);
+                                    }
                                     local_snapshot.map = Some(map.clone());
+                                    deliver_snap.map = Some(map.clone());
                                 }
-                                // Retain our own live observation across reconnects. A newer
-                                // leader provides owners, a legacy leader only an aggregate.
-                                peer_hexes.retain(|(id, _)| id == &peer_id);
-                                let sent_ms = snapshot.hex.as_ref().map_or(0, |h| h.sent_ms);
-                                if snapshot.hex_by_peer.is_empty() {
-                                    if let Some(hex) = snapshot.hex.as_ref().filter(|h| h.active) {
+                                let snap_sent_ms = snapshot.hex.as_ref().map_or(0, |h| h.sent_ms);
+                                if !snapshot.hex_by_peer.is_empty() {
+                                    for (id, names) in snapshot.hex_by_peer.iter().take(8) {
+                                        if id == &peer_id {
+                                            continue;
+                                        }
+                                        // Forwarded anonymous `""` bucket has no owner attribution;
+                                        // block it whenever ANY cleanse/Leave tombstone exists!
+                                        if id.is_empty()
+                                            && peer_hex_freshness
+                                                .values()
+                                                .any(|&(_, active)| !active)
+                                        {
+                                            continue;
+                                        }
+                                        // Never substitute another owner's aggregate timestamp for
+                                        // a missing per-owner timestamp in multi-owner legacy snapshots!
+                                        let explicit_owner_ts = snapshot
+                                            .hex_ts_by_peer
+                                            .iter()
+                                            .find(|(k, _)| k == id)
+                                            .map(|(_, ts)| *ts);
+                                        let entry_ts = explicit_owner_ts.unwrap_or(
+                                            if snapshot.hex_by_peer.len() <= 1 {
+                                                snap_sent_ms
+                                            } else {
+                                                0
+                                            },
+                                        );
+                                        if last_intro_ms > 0
+                                            && (entry_ts == 0 || entry_ts < last_intro_ms)
+                                        {
+                                            continue;
+                                        }
+                                        let stale_owner = peer_hex_freshness.get(id).is_some_and(
+                                            |&(seen_ts, seen_active)| {
+                                                if !seen_active {
+                                                    // Never resurrect a live cleanse / Leave unless
+                                                    // the snapshot carries an EXPLICIT strictly newer
+                                                    // per-owner timestamp from that owner's clock.
+                                                    !explicit_owner_ts.is_some_and(|ts| {
+                                                        ts > 0 && seen_ts > 0 && ts > seen_ts
+                                                    })
+                                                } else {
+                                                    // Allow equal timestamps so SyncReq / Lobby->Match
+                                                    // catch-up snapshots deliver active Hex cleanly, while
+                                                    // blocking older or undated downgrades.
+                                                    seen_ts > 0
+                                                        && (entry_ts == 0 || entry_ts < seen_ts)
+                                                }
+                                            },
+                                        );
+                                        if stale_owner {
+                                            continue;
+                                        }
                                         super::update_peer_hex_snapshot(
-                                            &mut peer_hexes, "", true, &hex.names, sent_ms,
+                                            &mut peer_hexes, id, true, names, entry_ts,
+                                        );
+                                        bound_u64_map(&roster, &mut peer_hex_ts, id);
+                                        peer_hex_ts.insert(id.clone(), entry_ts);
+                                        bound_hex_map(&roster, &mut peer_hex_freshness, id);
+                                        peer_hex_freshness.insert(id.clone(), (entry_ts, true));
+                                        deliver_snap.hex_by_peer.push((id.clone(), names.clone()));
+                                    }
+                                    if !deliver_snap.hex_by_peer.is_empty() {
+                                        deliver_snap.hex = snapshot.hex.clone().filter(|h| h.active);
+                                    }
+                                    local_snapshot.hex =
+                                        super::recompute_peer_hex_snapshot(&peer_hexes, snap_sent_ms);
+                                } else if let Some(hex) = snapshot.hex.as_ref().filter(|h| h.active) {
+                                    // An aggregate-only legacy snapshot lacks per-owner attribution
+                                    // and per-owner timestamps; never let it resurrect into `""`
+                                    // once any peer has recorded a live cleanse/Leave tombstone
+                                    // or across a Match 2 intro boundary!
+                                    let blocked_by_cleanse =
+                                        peer_hex_freshness.values().any(|&(_, active)| !active)
+                                            || (last_intro_ms > 0
+                                                && (snap_sent_ms == 0
+                                                    || snap_sent_ms < last_intro_ms));
+                                    if !blocked_by_cleanse {
+                                        super::update_peer_hex_snapshot(
+                                            &mut peer_hexes, "", true, &hex.names, snap_sent_ms,
+                                        );
+                                        deliver_snap.hex = Some(hex.clone());
+                                        local_snapshot.hex = super::recompute_peer_hex_snapshot(
+                                            &peer_hexes,
+                                            snap_sent_ms,
                                         );
                                     }
-                                } else {
-                                    for (id, names) in snapshot.hex_by_peer.iter().take(8) {
-                                        if id != &peer_id {
-                                            super::update_peer_hex_snapshot(
-                                                &mut peer_hexes, id, true, names, sent_ms,
-                                            );
-                                        }
+                                }
+                                if let Some(ref perks) = snapshot.perks {
+                                    let older_than_intro = last_intro_ms > 0
+                                        && (perks.sent_ms == 0 || perks.sent_ms < last_intro_ms);
+                                    let cur_ts = local_snapshot.perks.as_ref().map_or(0, |c| c.sent_ms);
+                                    let replace = !older_than_intro
+                                        && local_snapshot
+                                            .perks
+                                            .as_ref()
+                                            .is_none_or(|cur| perks_replaces_cached(cur, perks));
+                                    if replace {
+                                        let mut stored = perks.clone();
+                                        stored.sent_ms = stored.sent_ms.max(cur_ts);
+                                        local_snapshot.perks = Some(stored);
+                                        deliver_snap.perks = Some(perks.clone());
                                     }
                                 }
-                                local_snapshot.hex =
-                                    super::recompute_peer_hex_snapshot(&peer_hexes, sent_ms);
-                                if let Some(ref perks) = snapshot.perks {
-                                    local_snapshot.perks = Some(perks.clone());
+                                let has_delivery = deliver_snap.map.is_some()
+                                    || deliver_snap.hex.is_some()
+                                    || !deliver_snap.hex_by_peer.is_empty()
+                                    || deliver_snap.perks.is_some();
+                                if has_delivery {
+                                    let mut st = state.lock_or_recover();
+                                    st.rx_count = st.rx_count.saturating_add(1);
+                                    st.push_welcome_snapshot(deliver_snap);
+                                    drop(st);
+                                    crate::ui::notify_ui_repaint_if_visible();
+                                }
+                            }
+                            SwfWireMsg::SyncReq { peer_id: from } if from != peer_id => {
+                                let is_snap_leader = is_host
+                                    || (!roster
+                                        .iter()
+                                        .any(|(k, (m, _, _))| k != &from && m.is_host)
+                                        && roster
+                                            .keys()
+                                            .filter(|k| *k != &from)
+                                            .min()
+                                            .is_some_and(|k| k == &peer_id));
+                                if is_snap_leader {
+                                    let has_snap = local_snapshot.map.is_some()
+                                        || local_snapshot.hex.as_ref().is_some_and(|h| h.active)
+                                        || local_snapshot.perks.is_some();
+                                    if has_snap {
+                                        let hex_ts_by_peer = peer_hexes
+                                            .iter()
+                                            .filter_map(|(id, _)| {
+                                                peer_hex_ts.get(id).copied().map(|ts| (id.clone(), ts))
+                                            })
+                                            .collect();
+                                        let snap_msg = SwfWireMsg::Snapshot {
+                                            peer_id: peer_id.clone(),
+                                            target_peer_id: Some(from.clone()),
+                                            snapshot: SwfRoomSnapshotWire {
+                                                map: local_snapshot.map.clone(),
+                                                hex_by_peer: peer_hexes.clone(),
+                                                hex_ts_by_peer,
+                                                authoritative_hex: false,
+                                                hex: local_snapshot
+                                                    .hex
+                                                    .clone()
+                                                    .filter(|h| h.active),
+                                                perks: local_snapshot.perks.clone(),
+                                            },
+                                        };
+                                        let _ = publish_msg(&mut mqtt, &snap_msg);
+                                    }
                                 }
                                 let mut st = state.lock_or_recover();
-                                st.rx_count = st.rx_count.saturating_add(1);
-                                st.push_welcome_snapshot(snapshot);
+                                st.diag_summary.sync_req_rx =
+                                    st.diag_summary.sync_req_rx.saturating_add(1);
+                                st.inbound.push(SwfInboundEvent::SyncRequested {
+                                    from_peer_id: from,
+                                });
                                 drop(st);
-                                crate::ui::notify_ui_repaint_if_visible();
                             }
                             SwfWireMsg::Leave { peer_id: from } if from != peer_id => {
                                 local_snapshot.hex = super::remove_peer_hex_snapshot(
@@ -935,12 +1525,72 @@ pub(super) fn spawn_cloud_room(
                                     &from,
                                     now_epoch_ms(),
                                 );
-                                if roster.remove(&from).is_some() {
-                                    push_roster(&roster);
-                                    crate::ui::notify_ui_repaint_if_visible();
+                                peer_hex_ts.remove(&from);
+                                live_map_freshness.remove(&from);
+                                live_perks_freshness.remove(&from);
+                                peer_hex_freshness
+                                    .entry(from.clone())
+                                    .and_modify(|e| e.1 = false)
+                                    .or_insert((0, false));
+                                let removed = roster.remove(&from).is_some();
+                                prune_freshness_maps(
+                                    &roster,
+                                    &mut peer_hex_freshness,
+                                    &mut live_map_freshness,
+                                    &mut live_perks_freshness,
+                                );
+                                // R01: If the last active peer disconnects while remaining peers
+                                // are in Lobby, wipe shared Map/Perks immediately!
+                                if !is_any_member_active(
+                                    &roster,
+                                    &peer_hexes,
+                                    in_match,
+                                    local_in_chase,
+                                ) {
+                                    local_snapshot = SwfRoomSnapshotWire::default();
+                                    peer_hexes.clear();
+                                    peer_hex_ts.clear();
+                                    peer_hex_freshness.clear();
+                                    live_map_freshness.clear();
+                                    live_perks_freshness.clear();
+                                    last_intro_ms = 0;
                                 }
+                                if removed {
+                                    push_roster(&roster);
+                                } else {
+                                    let mut st = state.lock_or_recover();
+                                    st.inbound.push(SwfInboundEvent::PeerLeft { peer_id: from });
+                                }
+                                crate::ui::notify_ui_repaint_if_visible();
                             }
                             SwfWireMsg::Map { peer_id: from, data } if from != peer_id => {
+                                let stale_same_sender = live_map_freshness
+                                    .get(&from)
+                                    .is_some_and(|&prev| {
+                                        prev > 0 && (data.sent_ms == 0 || data.sent_ms < prev)
+                                    });
+                                // Consistent freshness check across BOTH live and snapshot Map
+                                // messages (never allow older or undated Map to replace dated state!).
+                                let stale_vs_cur = local_snapshot.map.as_ref().is_some_and(|cur| {
+                                    cur.sent_ms > 0
+                                        && (data.sent_ms == 0 || data.sent_ms < cur.sent_ms)
+                                });
+                                let older_than_intro = last_intro_ms > 0
+                                    && (data.sent_ms == 0 || data.sent_ms < last_intro_ms);
+                                if stale_same_sender || stale_vs_cur || older_than_intro {
+                                    continue;
+                                }
+                                if data.from_intro {
+                                    local_snapshot.perks = None;
+                                    local_snapshot.hex = None;
+                                    peer_hexes.clear();
+                                    peer_hex_ts.clear();
+                                    peer_hex_freshness.clear();
+                                    live_perks_freshness.clear();
+                                    last_intro_ms = last_intro_ms.max(data.sent_ms);
+                                }
+                                bound_u64_map(&roster, &mut live_map_freshness, &from);
+                                live_map_freshness.insert(from.clone(), data.sent_ms);
                                 local_snapshot.map = Some(data.clone());
                                 let mut st = state.lock_or_recover();
                                 st.rx_count = st.rx_count.saturating_add(1);
@@ -954,6 +1604,31 @@ pub(super) fn spawn_cloud_room(
                                 crate::ui::notify_ui_repaint_if_visible();
                             }
                             SwfWireMsg::Hex { peer_id: from, data } if from != peer_id => {
+                                let stale_hex = peer_hex_freshness.get(&from).is_some_and(
+                                    |&(seen_ts, seen_active)| {
+                                        seen_ts > 0
+                                            && (data.sent_ms == 0
+                                                || data.sent_ms < seen_ts
+                                                || (data.sent_ms == seen_ts
+                                                    && data.active
+                                                    && !seen_active))
+                                    },
+                                );
+                                let older_than_intro = data.active
+                                    && last_intro_ms > 0
+                                    && (data.sent_ms == 0 || data.sent_ms < last_intro_ms);
+                                if stale_hex || older_than_intro {
+                                    continue;
+                                }
+                                bound_hex_map(&roster, &mut peer_hex_freshness, &from);
+                                peer_hex_freshness
+                                    .insert(from.clone(), (data.sent_ms, data.active));
+                                if data.active {
+                                    bound_u64_map(&roster, &mut peer_hex_ts, &from);
+                                    peer_hex_ts.insert(from.clone(), data.sent_ms);
+                                } else {
+                                    peer_hex_ts.remove(&from);
+                                }
                                 local_snapshot.hex = super::update_peer_hex_snapshot(
                                     &mut peer_hexes,
                                     &from,
@@ -974,11 +1649,44 @@ pub(super) fn spawn_cloud_room(
                                 crate::ui::notify_ui_repaint_if_visible();
                             }
                             SwfWireMsg::Perks { peer_id: from, data } if from != peer_id => {
-                                local_snapshot.perks = Some(data.clone());
+                                let stale_same_sender = live_perks_freshness
+                                    .get(&from)
+                                    .is_some_and(|&prev| {
+                                        prev > 0 && (data.sent_ms == 0 || data.sent_ms < prev)
+                                    });
+                                let undated_vs_dated = local_snapshot
+                                    .perks
+                                    .as_ref()
+                                    .is_some_and(|cur| cur.sent_ms > 0 && data.sent_ms == 0);
+                                let older_than_intro = last_intro_ms > 0
+                                    && (data.sent_ms == 0 || data.sent_ms < last_intro_ms);
+                                if stale_same_sender || undated_vs_dated || older_than_intro {
+                                    continue;
+                                }
+                                bound_u64_map(&roster, &mut live_perks_freshness, &from);
+                                live_perks_freshness.insert(from.clone(), data.sent_ms);
+                                // NEW-11a: Within the same match (`!older_than_intro`), strictly
+                                // richer concurrent Perks from a slower-clock peer ALWAYS upgrade
+                                // `local_snapshot.perks` (preserving `max(sent_ms)`), while weaker
+                                // concurrent partial Perks never downgrade the cached snapshot yet
+                                // still forward to `st.inbound` so disjoint rows can merge locally!
+                                let cur_ts = local_snapshot.perks.as_ref().map_or(0, |c| c.sent_ms);
+                                if local_snapshot
+                                    .perks
+                                    .as_ref()
+                                    .is_none_or(|cur| perks_replaces_cached(cur, &data))
+                                {
+                                    let mut stored = data.clone();
+                                    stored.sent_ms = stored.sent_ms.max(cur_ts);
+                                    local_snapshot.perks = Some(stored);
+                                } else if let Some(cur) = local_snapshot.perks.as_mut() {
+                                    cur.sent_ms = cur.sent_ms.max(data.sent_ms);
+                                }
                                 let mut st = state.lock_or_recover();
                                 st.rx_count = st.rx_count.saturating_add(1);
                                 let from_nick = st.nick_for(&from);
                                 st.inbound.push(SwfInboundEvent::Perks {
+                                    from_peer_id: from,
                                     from_nick,
                                     data,
                                     from_snapshot: false,
@@ -1002,6 +1710,22 @@ pub(super) fn spawn_cloud_room(
                                     *seen = now;
                                     *chase_at = now;
                                 }
+                                if !in_chase
+                                    && !is_any_member_active(
+                                        &roster,
+                                        &peer_hexes,
+                                        in_match,
+                                        local_in_chase,
+                                    )
+                                {
+                                    local_snapshot = SwfRoomSnapshotWire::default();
+                                    peer_hexes.clear();
+                                    peer_hex_ts.clear();
+                                    peer_hex_freshness.clear();
+                                    live_map_freshness.clear();
+                                    live_perks_freshness.clear();
+                                    last_intro_ms = 0;
+                                }
                                 let mut st = state.lock_or_recover();
                                 st.rx_count = st.rx_count.saturating_add(1);
                                 st.apply_member_chase(&from, in_chase, elapsed_ms, last_sec);
@@ -1017,11 +1741,6 @@ pub(super) fn spawn_cloud_room(
             }
 
             mqtt.disconnect_clean(&room_topic, &leave_sealed);
-            local_in_chase = false;
-            local_chase_ms = 0;
-            local_last_chase = None;
-            local_snapshot = SwfRoomSnapshotWire::default();
-            peer_hexes.clear();
             if room_full_abort || stop.load(Ordering::Acquire) {
                 break;
             }
@@ -1030,6 +1749,7 @@ pub(super) fn spawn_cloud_room(
                 st.state = SwfConnState::Reconnecting;
                 st.rtt_ms = None;
                 st.error = Some("Связь с облаком потеряна — переподключение…".into());
+                st.push_diag(SwfDiagDir::Warn, "conn", "cloud link lost — reconnecting");
             }
             crate::ui::notify_ui_repaint_if_visible();
             sleep_stoppable(&stop, backoff_ms);

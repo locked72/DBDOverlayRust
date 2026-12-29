@@ -1,11 +1,438 @@
 use super::super::*;
+use crate::match_state::MatchPhase;
 use crate::swf::{
-    detect_local_ips, sanitize_nick, LocalIpCandidate, SwfConnState, SwfMode, SWF_DEFAULT_PORT,
+    detect_local_ips, sanitize_nick, LocalIpCandidate, SwfConnState, SwfDiagDir, SwfMode,
+    SWF_DEFAULT_PORT,
 };
 
 fn format_chase_mm_ss(sec: f64) -> String {
     let total = sec.max(0.0).floor() as u64;
     format!("{}:{:02}", total / 60, total % 60)
+}
+
+fn format_diag_elapsed(ms: u64) -> String {
+    let sec = ms / 1000;
+    format!("+{:02}:{:02}", sec / 60, sec % 60)
+}
+
+fn mask_room_code(code: &str) -> String {
+    if code.trim().is_empty() {
+        "-".to_string()
+    } else {
+        "******".to_string()
+    }
+}
+
+fn is_builtin_cloud_broker(host: &str) -> bool {
+    host.eq_ignore_ascii_case("broker.emqx.io") || host.eq_ignore_ascii_case("broker.hivemq.com")
+}
+
+fn looks_like_domain(host: &str) -> bool {
+    if host.is_empty()
+        || !host.contains('.')
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+    {
+        return false;
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return false;
+    }
+    let mut parts = host.split('.');
+    let mut count = 0usize;
+    let mut last = "";
+    for p in &mut parts {
+        if p.is_empty() || p.starts_with('-') || p.ends_with('-') {
+            return false;
+        }
+        count += 1;
+        last = p;
+    }
+    count >= 2 && (2..=12).contains(&last.len()) && last.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+fn redact_url_token(core: &str) -> Option<String> {
+    let lower = core.to_ascii_lowercase();
+    if lower.starts_with("dbdswf://") {
+        return Some("dbdswf://<redacted>".to_string());
+    }
+    let scheme_len = if lower.starts_with("wss://") {
+        6
+    } else if lower.starts_with("ws://") {
+        5
+    } else if lower.starts_with("https://") {
+        8
+    } else if lower.starts_with("http://") {
+        7
+    } else {
+        return None;
+    };
+    let scheme = &core[..scheme_len];
+    let rest = &core[scheme_len..];
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, hp)| hp);
+    let redacted_auth = if let Some(after_lb) = host_port.strip_prefix('[') {
+        if let Some((ip_part, tail)) = after_lb.split_once(']') {
+            if ip_part.parse::<std::net::Ipv6Addr>().is_ok() {
+                format!("[<ip>]{tail}")
+            } else {
+                format!("<custom-relay>{tail}")
+            }
+        } else {
+            "<custom-relay>".to_string()
+        }
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
+        if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+            let masked_h = if h.parse::<std::net::Ipv4Addr>().is_ok() {
+                "<ip>"
+            } else if is_builtin_cloud_broker(h) {
+                h
+            } else {
+                "<custom-relay>"
+            };
+            format!("{masked_h}:{p}")
+        } else if host_port.parse::<std::net::Ipv6Addr>().is_ok() {
+            "<ip>".to_string()
+        } else if is_builtin_cloud_broker(host_port) {
+            host_port.to_string()
+        } else {
+            "<custom-relay>".to_string()
+        }
+    } else if host_port.parse::<std::net::Ipv4Addr>().is_ok() {
+        "<ip>".to_string()
+    } else if is_builtin_cloud_broker(host_port) {
+        host_port.to_string()
+    } else {
+        "<custom-relay>".to_string()
+    };
+    Some(format!("{scheme}{redacted_auth}"))
+}
+
+fn is_sensitive_key(k: &str) -> bool {
+    let trimmed = k.trim_start_matches(['(', '"', '\'', '<', '[']);
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "token"
+            | "auth"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "key"
+            | "api_key"
+            | "apikey"
+            | "sig"
+            | "signature"
+            | "room"
+            | "code"
+            | "invite"
+            | "cookie"
+            | "authorization"
+            | "bearer"
+    )
+}
+
+fn redact_host_or_endpoint(trimmed: &str) -> Option<String> {
+    if trimmed.parse::<std::net::IpAddr>().is_ok() {
+        // Parse full IPv4/IPv6 BEFORE splitting on `:` so bare IPv6 like `2001:db8::1` is caught!
+        return Some("<ip>".to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        return rest.split_once(']').and_then(|(ip_part, tail)| {
+            ip_part
+                .parse::<std::net::IpAddr>()
+                .ok()
+                .map(|_| format!("[<ip>]{tail}"))
+        });
+    }
+    if let Some((host, port)) = trimmed.rsplit_once(':') {
+        if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+            if host.parse::<std::net::Ipv4Addr>().is_ok() {
+                return Some(format!("<ip>:{port}"));
+            }
+            if is_builtin_cloud_broker(host) {
+                return None;
+            }
+            if looks_like_domain(host) {
+                return Some(format!("<custom-relay>:{port}"));
+            }
+            return None;
+        }
+    }
+    if !is_builtin_cloud_broker(trimmed) && looks_like_domain(trimmed) {
+        return Some("<custom-relay>".to_string());
+    }
+    None
+}
+
+fn redact_value_core(tok: &str) -> String {
+    let lead_len = tok
+        .bytes()
+        .take_while(|b| matches!(b, b'(' | b'"' | b'\'' | b'<'))
+        .count();
+    let prefix = &tok[..lead_len];
+    let after_lead = &tok[lead_len..];
+    let mut trimmed = after_lead;
+    loop {
+        let next = trimmed.trim_end_matches([',', '.', ';', ')', '"', '\'', '>']);
+        if next.len() != trimmed.len() {
+            trimmed = next;
+            continue;
+        }
+        if trimmed.ends_with(':') && trimmed.parse::<std::net::Ipv6Addr>().is_err() {
+            trimmed = trimmed.trim_end_matches(':');
+            continue;
+        }
+        break;
+    }
+    let suffix = &after_lead[trimmed.len()..];
+
+    let replaced = if let Some(u) = redact_url_token(trimmed) {
+        Some(u)
+    } else if trimmed.starts_with('/') || trimmed.contains('?') || trimmed.contains('/') {
+        // Redact relative URL paths (`/ws/ROOM?token=secret`), schemeless `IP:port/ws/ROOM`,
+        // `domain/ws/ROOM`, and bare `IP:port?query` / `[IPv6]:port?query` while leaving harmless
+        // ratios like `3/3` or `4/4` untouched!
+        let base = trimmed.split(['?', '#']).next().unwrap_or("");
+        let has_query = trimmed.contains('?');
+        let masked_base = if let Some(rest) = base.strip_prefix("/ws/") {
+            if !rest.is_empty() {
+                Some("/ws/<redacted>".to_string())
+            } else {
+                None
+            }
+        } else if let Some((host_part, path_part)) = base.split_once('/') {
+            let host_opt = redact_host_or_endpoint(host_part);
+            let is_ws_path = path_part.starts_with("ws/") && path_part.len() > 3;
+            if host_opt.is_some() || is_ws_path || has_query {
+                let host_redacted = host_opt.unwrap_or_else(|| host_part.to_string());
+                let path_redacted = if is_ws_path { "ws/<redacted>" } else { path_part };
+                Some(format!("{host_redacted}/{path_redacted}"))
+            } else {
+                None
+            }
+        } else {
+            redact_host_or_endpoint(base)
+        };
+        if has_query {
+            Some(format!(
+                "{}?<redacted>",
+                masked_base.as_deref().unwrap_or(base)
+            ))
+        } else {
+            masked_base
+        }
+    } else {
+        redact_host_or_endpoint(trimmed)
+    };
+
+    match replaced {
+        Some(r) => format!("{prefix}{r}{suffix}"),
+        None => tok.to_string(),
+    }
+}
+
+fn redact_ips_for_report(text: &str) -> String {
+    // Tokenize across ALL whitespace (`\n`, `\r`, `\t`, space) while preserving exact separators
+    // so multiline logs, tab-separated errors, `Authorization:Bearer <secret>`, and multi-pair
+    // `Cookie: session=abc; sid=private` headers are all fully redacted.
+    let mut out = String::with_capacity(text.len());
+    let mut idx = 0usize;
+    let mut redact_next_secret = false;
+    let mut redact_cookie_pairs = false;
+    while idx < text.len() {
+        let rest = &text[idx..];
+        let ws_len = rest
+            .find(|c: char| !c.is_whitespace())
+            .unwrap_or(rest.len());
+        if ws_len > 0 {
+            let ws = &rest[..ws_len];
+            if ws.contains('\n') || ws.contains('\r') {
+                redact_next_secret = false;
+                redact_cookie_pairs = false;
+            }
+            out.push_str(ws);
+            idx += ws_len;
+            continue;
+        }
+        let tok_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let tok = &rest[..tok_len];
+        idx += tok_len;
+
+        if redact_cookie_pairs {
+            if let Some((k, v)) = tok.split_once('=') {
+                if !k.is_empty() && !v.is_empty() {
+                    let core = v.trim_end_matches([',', '.', ';', ')', '"', '\'', '>', ']']);
+                    let trail = &v[core.len()..];
+                    out.push_str(k);
+                    out.push_str("=<redacted>");
+                    out.push_str(trail);
+                    continue;
+                }
+            }
+            redact_cookie_pairs = false;
+        }
+
+        if redact_next_secret {
+            let clean = tok.trim_matches(['(', ')', '"', '\'', '<', '>', ',', ';', ':']);
+            if clean.eq_ignore_ascii_case("bearer")
+                || clean.eq_ignore_ascii_case("basic")
+                || clean.eq_ignore_ascii_case("token")
+            {
+                out.push_str(tok);
+                continue;
+            }
+            let lead_len = tok
+                .bytes()
+                .take_while(|b| matches!(b, b'(' | b'"' | b'\'' | b'<'))
+                .count();
+            let after_lead = &tok[lead_len..];
+            let core = after_lead.trim_end_matches([',', '.', ';', ')', '"', '\'', '>', ']']);
+            let trail = &after_lead[core.len()..];
+            out.push_str(&tok[..lead_len]);
+            out.push_str("<redacted>");
+            out.push_str(trail);
+            redact_next_secret = false;
+            continue;
+        }
+
+        // Catch header/scheme prefixes BEFORE URL classification: both separated
+        // (`Authorization: Bearer secret`, `Cookie: session=abc; sid=private`) and attached
+        // (`Authorization:Bearer secret`, `Cookie:next=https://example.org/; sid=private`).
+        if let Some((hdr, tail)) = tok.split_once(':') {
+            let hdr_clean = hdr.trim_start_matches(['(', '"', '\'', '<', '[']);
+            let hdr_lower = hdr_clean.to_ascii_lowercase();
+            if matches!(hdr_lower.as_str(), "cookie" | "set-cookie") {
+                out.push_str(hdr);
+                out.push(':');
+                redact_cookie_pairs = true;
+                if !tail.is_empty() {
+                    if let Some((ck, cv)) = tail.split_once('=') {
+                        let core =
+                            cv.trim_end_matches([',', '.', ';', ')', '"', '\'', '>', ']']);
+                        let trail = &cv[core.len()..];
+                        out.push_str(ck);
+                        out.push_str("=<redacted>");
+                        out.push_str(trail);
+                    } else {
+                        let core =
+                            tail.trim_end_matches([',', '.', ';', ')', '"', '\'', '>', ']']);
+                        let trail = &tail[core.len()..];
+                        out.push_str("<redacted>");
+                        out.push_str(trail);
+                    }
+                }
+                continue;
+            }
+            if matches!(
+                hdr_lower.as_str(),
+                "authorization" | "proxy-authorization" | "bearer" | "token" | "x-api-key"
+            ) {
+                out.push_str(hdr);
+                out.push(':');
+                if tail.is_empty() {
+                    redact_next_secret = true;
+                } else if tail.eq_ignore_ascii_case("bearer")
+                    || tail.eq_ignore_ascii_case("basic")
+                    || tail.eq_ignore_ascii_case("token")
+                {
+                    out.push_str(tail);
+                    redact_next_secret = true;
+                } else {
+                    let core = tail.trim_end_matches([',', '.', ';', ')', '"', '\'', '>', ']']);
+                    let trail = &tail[core.len()..];
+                    out.push_str("<redacted>");
+                    out.push_str(trail);
+                }
+                continue;
+            }
+        } else {
+            let bare_clean = tok.trim_matches(['(', ')', '"', '\'', '<', '>']);
+            if bare_clean.eq_ignore_ascii_case("bearer") {
+                out.push_str(tok);
+                redact_next_secret = true;
+                continue;
+            }
+        }
+
+        if let Some((k, v)) = tok.split_once('=') {
+            if !k.contains("://")
+                && !k.contains('/')
+                && !k.contains('?')
+                && !k.is_empty()
+                && !v.is_empty()
+            {
+                out.push_str(k);
+                out.push('=');
+                if is_sensitive_key(k) {
+                    let core = v.trim_end_matches([',', '.', ';', ')', '"', '\'', '>', ']']);
+                    let trail = &v[core.len()..];
+                    out.push_str("<redacted>");
+                    out.push_str(trail);
+                } else {
+                    out.push_str(&redact_value_core(v));
+                }
+                continue;
+            }
+        }
+        out.push_str(&redact_value_core(tok));
+    }
+    out
+}
+
+fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() || !needle.is_ascii() {
+        return haystack.replace(needle, replacement);
+    }
+    let h_bytes = haystack.as_bytes();
+    let n_bytes = needle.as_bytes();
+    let n_len = n_bytes.len();
+    if n_len > h_bytes.len() {
+        return haystack.to_string();
+    }
+    let mut out = String::with_capacity(haystack.len());
+    let mut i = 0usize;
+    while i < h_bytes.len() {
+        if i + n_len <= h_bytes.len()
+            && haystack.is_char_boundary(i)
+            && haystack.is_char_boundary(i + n_len)
+            && h_bytes[i..i + n_len].eq_ignore_ascii_case(n_bytes)
+        {
+            out.push_str(replacement);
+            i += n_len;
+        } else {
+            let ch = haystack[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn redact_report_text(text: &str, room_code: &str) -> String {
+    let mut out = redact_ips_for_report(text);
+    let code = room_code.trim();
+    if !code.is_empty() {
+        out = replace_ascii_case_insensitive(&out, code, "******");
+        if let Some(body) = code
+            .strip_prefix("H-")
+            .or_else(|| code.strip_prefix("h-"))
+            .or_else(|| code.strip_prefix("E-"))
+            .or_else(|| code.strip_prefix("e-"))
+        {
+            if body.len() >= 4 {
+                out = replace_ascii_case_insensitive(&out, body, "******");
+            }
+        }
+    }
+    out
 }
 
 impl DbdSuiteApp {
@@ -19,14 +446,24 @@ impl DbdSuiteApp {
         let last_copied_code_id = egui::Id::new("swf_last_copied_code");
         let err_id = egui::Id::new("swf_action_err");
         let adv_id = egui::Id::new("swf_show_advanced");
+        let diag_id = egui::Id::new("swf_show_diag");
+        let diag_copied_id = egui::Id::new("swf_diag_copied_at");
+        let manual_resync_id = egui::Id::new("swf_manual_resync_at");
 
         let copied_recently = ctx
             .data(|d| d.get_temp::<Instant>(copied_id))
             .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
+        let diag_copied_recently = ctx
+            .data(|d| d.get_temp::<Instant>(diag_copied_id))
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
+        let manual_resync_cooling = ctx
+            .data(|d| d.get_temp::<Instant>(manual_resync_id))
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(1500));
         let mut action_err: Option<String> = ctx
             .data(|d| d.get_temp::<Option<String>>(err_id))
             .flatten();
         let mut show_advanced: bool = ctx.data(|d| d.get_temp::<bool>(adv_id)).unwrap_or(false);
+        let mut show_diag: bool = ctx.data(|d| d.get_temp::<bool>(diag_id)).unwrap_or(false);
 
         if !palette.overlay_tools {
             page_header(
@@ -44,8 +481,20 @@ impl DbdSuiteApp {
         let (
             snap,
             last_event_note,
+            diag_summary,
+            has_diag_events,
+            diag_full,
+            local_caps,
             has_map_peer,
             has_hex_peer,
+            master_map_on,
+            master_hex_on,
+            master_tp_on,
+            match_phase_code,
+            match_phase_label,
+            local_hex_active,
+            remote_hex_active,
+            tp_hud_summary,
             mut swf_nick,
             mut swf_last_invite,
             mut swf_relay_url,
@@ -61,11 +510,29 @@ impl DbdSuiteApp {
             mut swf_party_opacity,
         ) = {
             let s = self.shared.read_or_recover();
+            let (phase_code, phase_label) = match s.match_state.phase {
+                MatchPhase::Unknown => ("Unknown", lang.t("Неизвестно", "Unknown")),
+                MatchPhase::Lobby { .. } => ("Lobby", lang.t("Лобби", "Lobby")),
+                MatchPhase::InMatch { .. } => ("InMatch", lang.t("В матче", "InMatch")),
+                MatchPhase::HudAbsent { .. } => ("HudAbsent", lang.t("Без HUD", "HudAbsent")),
+            };
             (
                 s.swf.snapshot(),
                 s.swf.last_event_note.clone(),
+                s.swf.diag_summary(),
+                s.swf.has_diag_events(),
+                show_diag.then(|| s.swf.diagnostics()),
+                s.swf.local_capabilities(),
                 s.swf.has_remote_map_scanner(),
                 s.swf.has_remote_hex_scanner(),
+                s.cfg.map.enabled,
+                s.cfg.pablo_hex_tracker,
+                s.cfg.tp_enabled,
+                phase_code,
+                phase_label,
+                s.hex.is_locally_active(),
+                s.hex.is_active(),
+                s.tp.hud_summary(),
                 s.cfg.swf_nick.clone(),
                 s.cfg.swf_last_invite.clone(),
                 s.cfg.swf_relay_url.clone(),
@@ -88,6 +555,8 @@ impl DbdSuiteApp {
             JoinAuto,
             StartDirectHost { adv_ip: String },
             SetAdvertisedIp(String),
+            RequestResync,
+            EnableMissingOverlays { map: bool, hex: bool, tp: bool },
         }
 
         let mut changed_cfg = false;
@@ -379,30 +848,8 @@ impl DbdSuiteApp {
                         );
                     });
 
-                if !last_event_note.is_empty() || snap.tx_count > 0 || snap.rx_count > 0 {
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if !last_event_note.is_empty() {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}: {}",
-                                    lang.t("Последнее событие", "Last sync"),
-                                    last_event_note
-                                ))
-                                .size(11.0)
-                                .color(palette.secondary),
-                            );
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!("TX {} · RX {}", snap.tx_count, snap.rx_count))
-                                    .monospace()
-                                    .size(10.5)
-                                    .color(palette.muted),
-                            );
-                        });
-                    });
-                }
+                // Footer + Diagnostics moved below `if active { ... } else { ... }` so Error
+                // and post-disconnect diagnostic reports remain accessible!
             } else {
                 // Disconnected state: two balanced equal-height action pods (Create Room | Join by Code)
                 // Account for 1px Frame stroke on each side (+2px per pod) so pods align flush with the header input.
@@ -527,6 +974,328 @@ impl DbdSuiteApp {
                         });
                 });
             }
+
+            let has_diag_data = active
+                || snap.state == SwfConnState::Error
+                || snap.error.is_some()
+                || action_err.is_some()
+                || has_diag_events
+                || diag_summary.reconnect_count > 0
+                || diag_summary.tx_dropped > 0
+                || diag_summary.rx_filtered > 0
+                || diag_summary.rx_buffered > 0
+                || diag_summary.sync_req_sent > 0
+                || diag_summary.sync_req_rx > 0;
+
+            if has_diag_data {
+                let mut diag_copy_report: Option<String> = None;
+                let missing_any_overlay = snap.state == SwfConnState::Connected
+                    && ((swf_sync_map && !master_map_on)
+                        || (swf_sync_hex && !master_hex_on)
+                        || (swf_sync_perks && !master_tp_on));
+                let has_diag_warn = diag_summary.tx_dropped > 0
+                    || diag_summary.rx_overlay_off > 0
+                    || snap.state == SwfConnState::Error
+                    || snap.error.is_some()
+                    || missing_any_overlay;
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if !last_event_note.is_empty() {
+                        let note_max_w = (ui.available_width() - 210.0).max(80.0);
+                        ui.add_sized(
+                            [note_max_w, 18.0],
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{}: {}",
+                                    lang.t("Последнее событие", "Last sync"),
+                                    last_event_note
+                                ))
+                                .size(11.0)
+                                .color(palette.secondary),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&last_event_note);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let diag_lbl = if show_diag {
+                            lang.t("Скрыть лог", "Hide Log")
+                        } else if has_diag_warn {
+                            lang.t("Диагностика !", "Diagnostics !")
+                        } else {
+                            lang.t("Диагностика", "Diagnostics")
+                        };
+                        if secondary_button(ui, diag_lbl, Vec2::new(0.0, 22.0)).clicked() {
+                            show_diag = !show_diag;
+                        }
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!("TX {} · RX {}", snap.tx_count, snap.rx_count))
+                                .monospace()
+                                .size(10.5)
+                                .color(palette.muted),
+                        );
+                    });
+                });
+
+                if show_diag {
+                    if let Some(ref diag) = diag_full {
+                        ui.add_space(8.0);
+                        egui::Frame::new()
+                            .fill(pod_fill)
+                            .stroke(pod_stroke)
+                            .corner_radius(CornerRadius::same(R_CONTROL))
+                            .inner_margin(egui::Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let ep = if diag.endpoint_label.is_empty() {
+                                        "—"
+                                    } else {
+                                        diag.endpoint_label.as_str()
+                                    };
+                                    let rtt = snap
+                                        .rtt_ms
+                                        .map_or_else(|| "—".to_string(), |ms| format!("{ms}ms"));
+                                    ui.label(
+                                        RichText::new(ep)
+                                            .monospace()
+                                            .size(10.4)
+                                            .color(palette.text),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("· RTT {rtt}"))
+                                            .monospace()
+                                            .size(10.4)
+                                            .color(palette.text),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "· {}: {match_phase_label}",
+                                            lang.t("Фаза", "Phase")
+                                        ))
+                                        .monospace()
+                                        .size(10.4)
+                                        .color(palette.text),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "· {}: {}",
+                                            lang.t("Переподкл.", "Rec"),
+                                            diag.summary.reconnect_count
+                                        ))
+                                        .monospace()
+                                        .size(10.4)
+                                        .color(palette.text),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let yn = |b: bool| if b { "ON" } else { "OFF" };
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}: {}(M:{} H:{}) {}(M:{} H:{})",
+                                            lang.t("Сканирование", "Scan"),
+                                            lang.t("лок.", "loc"),
+                                            yn(local_caps.0),
+                                            yn(local_caps.1),
+                                            lang.t("тим.", "rem"),
+                                            yn(has_map_peer),
+                                            yn(has_hex_peer),
+                                        ))
+                                        .monospace()
+                                        .size(10.0)
+                                        .color(palette.muted),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "· {}({}:{} {}:{})",
+                                            lang.t("Порчи", "Hex"),
+                                            lang.t("лок.", "loc"),
+                                            yn(local_hex_active),
+                                            lang.t("всего", "any"),
+                                            yn(remote_hex_active),
+                                        ))
+                                        .monospace()
+                                        .size(10.0)
+                                        .color(palette.muted),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "· {}({}/12, {}/3, HUD:{}/4)",
+                                            lang.t("Перки", "Perks"),
+                                            tp_hud_summary.0,
+                                            tp_hud_summary.1,
+                                            tp_hud_summary.2,
+                                        ))
+                                        .monospace()
+                                        .size(10.0)
+                                        .color(palette.muted),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "· {}:{} {}:{} {}:{}",
+                                            lang.t("Потери", "Drop"),
+                                            diag.summary.tx_dropped,
+                                            lang.t("Пропущено", "Skip"),
+                                            diag.summary.rx_filtered,
+                                            lang.t("Буфер", "Buf"),
+                                            diag.summary.rx_buffered,
+                                        ))
+                                        .monospace()
+                                        .size(10.0)
+                                        .color(palette.muted),
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    let resync_lbl = if manual_resync_cooling {
+                                        lang.t("Запрос отправлен…", "Sync requested…")
+                                    } else {
+                                        lang.t("Пересинхронизировать", "Resync now")
+                                    };
+                                    let resync_clicked = ui
+                                        .add_enabled_ui(
+                                            snap.state == SwfConnState::Connected
+                                                && !manual_resync_cooling,
+                                            |ui| secondary_button(ui, resync_lbl, Vec2::new(0.0, 24.0)),
+                                        )
+                                        .inner
+                                        .clicked();
+                                    if resync_clicked {
+                                        pending_action = Some(SwfUiAction::RequestResync);
+                                    }
+                                    let copy_diag_lbl = if diag_copied_recently {
+                                        lang.t("Отчёт скопирован!", "Report Copied!")
+                                    } else {
+                                        lang.t("Скопировать отчёт", "Copy Report")
+                                    };
+                                    if secondary_button(ui, copy_diag_lbl, Vec2::new(0.0, 24.0))
+                                        .clicked()
+                                    {
+                                        let in_match_members = snap.members.iter().filter(|m| m.in_match).count();
+                                        let mut rep = String::with_capacity(1024);
+                                        rep.push_str(&format!(
+                                            "SWF Diagnostics | mode={:?} state={:?} room={} ep={} rtt={:?} members={}/4(m={})\n",
+                                            snap.mode,
+                                            snap.state,
+                                            mask_room_code(&snap.room_code),
+                                            redact_report_text(&diag.endpoint_label, &snap.room_code),
+                                            snap.rtt_ms,
+                                            snap.members.len(),
+                                            in_match_members
+                                        ));
+                                        if let Some(ref err) = snap.error {
+                                            rep.push_str(&format!(
+                                                "error={}\n",
+                                                redact_report_text(err, &snap.room_code)
+                                            ));
+                                        }
+                                        rep.push_str(&format!(
+                                            "phase={match_phase_code} overlays(map={},hex={},tp={}) sync(map={},hex={},perks={},chase={},econ={}) caps(loc={:?},rem=({},{}))\n",
+                                            master_map_on,
+                                            master_hex_on,
+                                            master_tp_on,
+                                            swf_sync_map,
+                                            swf_sync_hex,
+                                            swf_sync_perks,
+                                            swf_sync_chase,
+                                            swf_economy_mode,
+                                            local_caps,
+                                            has_map_peer,
+                                            has_hex_peer
+                                        ));
+                                        rep.push_str(&format!(
+                                            "counts: tx={} rx={} rec={} drop={} skip={} ov_off={} buf={} sync_tx={} sync_rx={} hex(loc={},any={}) perks({}/12,{}/3,hud={}/4)\n",
+                                            snap.tx_count,
+                                            snap.rx_count,
+                                            diag.summary.reconnect_count,
+                                            diag.summary.tx_dropped,
+                                            diag.summary.rx_filtered,
+                                            diag.summary.rx_overlay_off,
+                                            diag.summary.rx_buffered,
+                                            diag.summary.sync_req_sent,
+                                            diag.summary.sync_req_rx,
+                                            local_hex_active,
+                                            remote_hex_active,
+                                            tp_hud_summary.0,
+                                            tp_hud_summary.1,
+                                            tp_hud_summary.2
+                                        ));
+                                        for ev in &diag.events {
+                                            rep.push_str(&format!(
+                                                "{} [{}] {} · {}\n",
+                                                format_diag_elapsed(ev.elapsed_ms),
+                                                ev.dir.tag(),
+                                                ev.kind,
+                                                redact_report_text(&ev.detail, &snap.room_code)
+                                            ));
+                                        }
+                                        diag_copy_report = Some(rep);
+                                    }
+                                });
+                                if !diag.events.is_empty() {
+                                    ui.add_space(6.0);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("swf_diag_events_scroll")
+                                        .max_height(130.0)
+                                        .stick_to_bottom(true)
+                                        .show(ui, |ui| {
+                                            for ev in &diag.events {
+                                                let col = match ev.dir {
+                                                    SwfDiagDir::Rx => palette.status_ok,
+                                                    SwfDiagDir::Tx => palette.secondary,
+                                                    SwfDiagDir::Sys => palette.muted,
+                                                    SwfDiagDir::Skip => {
+                                                        if ev.detail.contains("overlay OFF") {
+                                                            palette.status_warn
+                                                        } else {
+                                                            palette.muted
+                                                        }
+                                                    }
+                                                    SwfDiagDir::Warn => palette.status_warn,
+                                                };
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "{} [{}] {} · {}",
+                                                            format_diag_elapsed(ev.elapsed_ms),
+                                                            ev.dir.tag(),
+                                                            ev.kind,
+                                                            ev.detail
+                                                        ))
+                                                        .monospace()
+                                                        .size(10.0)
+                                                        .color(col),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            }
+                                        });
+                                } else {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(lang.t(
+                                            "Событий пока нет — здесь появятся все TX/RX, переподключения и причины фильтрации.",
+                                            "No events yet — all TX/RX, reconnects, and filter reasons will appear here.",
+                                        ))
+                                        .size(10.5)
+                                        .color(palette.muted),
+                                    );
+                                }
+                            });
+                    }
+                }
+                if let Some(report) = diag_copy_report {
+                    ctx.copy_text(report);
+                    ctx.data_mut(|d| {
+                        d.insert_temp(diag_copied_id, Instant::now());
+                    });
+                }
+            }
         });
 
         // ── Card 2: Live Party Roster (when connected) ──
@@ -540,7 +1309,8 @@ impl DbdSuiteApp {
                         row_divider(ui);
                     }
                     ui.horizontal(|ui| {
-                        let dot_col = if m.in_chase {
+                        let active_chase = m.is_active_chase(now);
+                        let dot_col = if active_chase {
                             if palette.quiet {
                                 palette.status_ok
                             } else {
@@ -561,7 +1331,7 @@ impl DbdSuiteApp {
                         }
                         ui.label(text_medium(&title, 12.8, palette.text));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if m.in_chase {
+                            if active_chase {
                                 let txt = format!(
                                     "{} {}",
                                     lang.t("В ПОГОНЕ", "IN CHASE"),
@@ -699,6 +1469,49 @@ impl DbdSuiteApp {
                         .size(11.0)
                         .color(palette.status_warn),
                     );
+                }
+            }
+            if snap.state == SwfConnState::Connected {
+                let missing_map = swf_sync_map && !master_map_on;
+                let missing_hex = swf_sync_hex && !master_hex_on;
+                let missing_tp = swf_sync_perks && !master_tp_on;
+                if missing_map || missing_hex || missing_tp {
+                    let mut names: Vec<&str> = Vec::with_capacity(3);
+                    if missing_map {
+                        names.push(lang.t("Карта", "Map"));
+                    }
+                    if missing_hex {
+                        names.push(lang.t("Порчи (Pablo)", "Hexes (Pablo)"));
+                    }
+                    if missing_tp {
+                        names.push(lang.t("Перки тиммейтов", "Teammate Perks"));
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "⚠ {}: {}",
+                                lang.t(
+                                    "Входящие события не отобразятся — выключены оверлеи",
+                                    "Incoming sync hidden — master overlays are OFF"
+                                ),
+                                names.join(", ")
+                            ))
+                            .size(11.0)
+                            .color(palette.status_warn),
+                        );
+                        if secondary_button(ui, lang.t("Включить", "Enable"), Vec2::new(0.0, 22.0))
+                            .clicked()
+                        {
+                            pending_action = Some(SwfUiAction::EnableMissingOverlays {
+                                map: missing_map,
+                                hex: missing_hex,
+                                tp: missing_tp,
+                            });
+                            changed_cfg = true;
+                            overlays_dirty = true;
+                        }
+                    });
                 }
             }
         });
@@ -917,6 +1730,7 @@ impl DbdSuiteApp {
         });
 
         let mut clipboard_copy: Option<(String, bool)> = None;
+        let mut resync_sent = false;
         if changed_cfg || overlays_dirty || pending_action.is_some() {
             let mut s = self.shared.write_or_recover();
             if changed_cfg {
@@ -987,8 +1801,43 @@ impl DbdSuiteApp {
                     SwfUiAction::SetAdvertisedIp(ip) => {
                         s.swf.set_host_advertised_ip(&ip);
                     }
+                    SwfUiAction::RequestResync => {
+                        if s.swf.request_room_sync("manual") {
+                            resync_sent = true;
+                            action_err = None;
+                        } else {
+                            action_err = Some(
+                                lang.t(
+                                    "Не удалось отправить запрос синхронизации — проверьте подключение к комнате",
+                                    "Failed to send resync request — check room connection",
+                                )
+                                .to_string(),
+                            );
+                        }
+                    }
+                    SwfUiAction::EnableMissingOverlays { map, hex, tp } => {
+                        if map {
+                            s.cfg.map.enabled = true;
+                            s.cfg.map_hidden = false;
+                            s.cfg.map_auto_hidden = false;
+                            s.match_state.hidden_by_endgame_at = None;
+                        }
+                        if hex {
+                            s.cfg.pablo_hex_tracker = true;
+                        }
+                        if tp {
+                            s.cfg.tp_enabled = true;
+                            s.cfg.teammate_perks.enabled = true;
+                        }
+                        s.overlays_dirty = true;
+                    }
                 }
             }
+        }
+        if resync_sent {
+            ctx.data_mut(|d| {
+                d.insert_temp(manual_resync_id, Instant::now());
+            });
         }
         if let Some((text, track_code)) = clipboard_copy {
             ctx.copy_text(text.clone());
@@ -1002,9 +1851,110 @@ impl DbdSuiteApp {
         ctx.data_mut(|d| {
             d.insert_temp(err_id, action_err);
             d.insert_temp(adv_id, show_advanced);
+            d.insert_temp(diag_id, show_diag);
         });
         if changed_cfg {
             self.mark_dirty();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mask_room_code, redact_ips_for_report, redact_report_text};
+
+    #[test]
+    fn swf_report_masks_room_codes_and_direct_ips_while_keeping_broker_hosts() {
+        assert_eq!(mask_room_code("K7M9P2"), "******");
+        assert_eq!(mask_room_code("H-K7M9P2"), "******");
+        assert_eq!(mask_room_code("AB"), "******");
+        assert_eq!(mask_room_code(""), "-");
+        assert_eq!(
+            redact_ips_for_report("TCP 26.10.20.30:37420"),
+            "TCP <ip>:37420"
+        );
+        assert_eq!(
+            redact_ips_for_report("connected to [fe80::1]:37420"),
+            "connected to [<ip>]:37420"
+        );
+        assert_eq!(
+            redact_ips_for_report("connect failed (26.10.20.30:37420)"),
+            "connect failed (<ip>:37420)"
+        );
+        assert_eq!(
+            redact_ips_for_report("peer=26.10.20.30:37420 url=wss://26.10.20.30:443/ws/K7M9P2?token=secret"),
+            "peer=<ip>:37420 url=wss://<ip>:443"
+        );
+        assert_eq!(
+            redact_ips_for_report("connected via wss://my-relay.workers.dev:443/ws/K7M9P2?token=abc"),
+            "connected via wss://<custom-relay>:443"
+        );
+        assert_eq!(
+            redact_ips_for_report("relay connect failed: Не удалось подключиться к Relay (my-relay.workers.dev): refused"),
+            "relay connect failed: Не удалось подключиться к Relay (<custom-relay>): refused"
+        );
+        assert_eq!(
+            redact_ips_for_report("dbdswf://26.10.20.30:37420/K7M9P2"),
+            "dbdswf://<redacted>"
+        );
+        assert_eq!(
+            redact_ips_for_report("broker.emqx.io:8883 (TLS)"),
+            "broker.emqx.io:8883 (TLS)"
+        );
+        assert_eq!(
+            redact_ips_for_report("broker.hivemq.com:8883 (TLS)"),
+            "broker.hivemq.com:8883 (TLS)"
+        );
+        assert_eq!(
+            redact_ips_for_report("Perks 4r (Alice) → bound 12 (3/3, hud=4/4)"),
+            "Perks 4r (Alice) → bound 12 (3/3, hud=4/4)"
+        );
+        assert_eq!(
+            redact_report_text("failed room K7M9P2 on my-relay.example.com:443", "K7M9P2"),
+            "failed room ****** on <custom-relay>:443"
+        );
+        // R06: bare IPv6 (including trailing numeric segment & `::`), relative URL path/query
+        // credentials, and differently cased / prefixed room codes must all be redacted.
+        assert_eq!(
+            redact_report_text("peer 2001:db8::1 failed at 2001:db8::", "K7M9P2"),
+            "peer <ip> failed at <ip>"
+        );
+        assert_eq!(
+            redact_report_text(
+                "GET /ws/K7M9P2?token=secret path=/ws/k7m9p2?auth=12345 room=k7m9p2",
+                "K7M9P2"
+            ),
+            "GET /ws/<redacted>?<redacted> path=/ws/<redacted>?<redacted> room=<redacted>"
+        );
+        assert_eq!(
+            redact_report_text(
+                "failover room k7m9p2 and h-k7m9p2 on my-relay.example.com/ws/K7M9P2?sig=xyz",
+                "H-K7M9P2"
+            ),
+            "failover room ****** and ****** on <custom-relay>/ws/<redacted>?<redacted>"
+        );
+        // R06 round-4/5 edge cases: IP:port?query, standalone token=secret, Authorization: Bearer,
+        // bracketed IPv4 `[10.0.0.1]`, schemeless `10.0.0.1:37420/ws/ROOM`, and multiline/tab tokens!
+        assert_eq!(
+            redact_report_text(
+                "10.0.0.1:37420?token=secret\n[2001:db8::1]:37420?auth=abc\ttoken=supersecret (sig=deadbeef)",
+                "K7M9P2"
+            ),
+            "<ip>:37420?<redacted>\n[<ip>]:37420?<redacted>\ttoken=<redacted> (sig=<redacted>)"
+        );
+        assert_eq!(
+            redact_report_text(
+                "Authorization: Bearer topsecret [10.0.0.1] 10.0.0.1:37420/ws/ROOM99",
+                "K7M9P2"
+            ),
+            "Authorization: Bearer <redacted> [<ip>] <ip>:37420/ws/<redacted>"
+        );
+        assert_eq!(
+            redact_report_text(
+                "Authorization:Bearer topsecret\nCookie: session=abc; sid=private\nCookie:next=https://example.org/; sid=private",
+                "K7M9P2"
+            ),
+            "Authorization:Bearer <redacted>\nCookie: session=<redacted>; sid=<redacted>\nCookie:next=<redacted>; sid=<redacted>"
+        );
     }
 }

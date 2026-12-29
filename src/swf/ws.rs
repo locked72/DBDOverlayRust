@@ -14,7 +14,7 @@ use super::codec::{
     SwfWireMsg, MAX_WIRE_FRAME_BYTES, SWF_PROTOCOL_VERSION,
 };
 use super::direct::sleep_stoppable;
-use super::{SwfConnState, SwfInboundEvent, SwfManagerState, SwfOutboundCmd};
+use super::{SwfConnState, SwfDiagDir, SwfInboundEvent, SwfManagerState, SwfOutboundCmd};
 
 enum WsTransport {
     Plain(TcpStream),
@@ -438,19 +438,20 @@ pub(super) fn spawn_relay_client(
     room_code: String,
     peer_id: String,
     nick: String,
-    initial_caps: (bool, bool),
+    initial_caps: (bool, bool, bool),
     stop: Arc<AtomicBool>,
     out_rx: mpsc::Receiver<SwfOutboundCmd>,
     state: Arc<Mutex<SwfManagerState>>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         crate::set_background_thread_priority(false);
-        let (mut can_scan_map, mut can_scan_hex) = initial_caps;
+        let (mut can_scan_map, mut can_scan_hex, mut in_match) = initial_caps;
         let parsed_url = match parse_relay_ws_url(&relay_url, &room_code) {
             Ok(u) => u,
             Err(err) => {
                 let mut st = state.lock_or_recover();
                 st.state = SwfConnState::Error;
+                st.push_diag(SwfDiagDir::Warn, "conn", format!("relay url error: {err}"));
                 st.error = Some(err);
                 drop(st);
                 crate::ui::notify_ui_repaint_if_visible();
@@ -458,14 +459,34 @@ pub(super) fn spawn_relay_client(
             }
         };
 
+        let endpoint_desc = format!(
+            "{}://{}:{}",
+            if parsed_url.tls { "wss" } else { "ws" },
+            parsed_url.host,
+            parsed_url.port
+        );
         let mut backoff_ms = 1000u64;
         while !stop.load(Ordering::Acquire) {
+            while let Ok(cmd) = out_rx.try_recv() {
+                if let SwfOutboundCmd::UpdateCaps {
+                    can_scan_map: m,
+                    can_scan_hex: h,
+                    in_match: im,
+                } = cmd
+                {
+                    can_scan_map = m;
+                    can_scan_hex = h;
+                    in_match = im;
+                }
+            }
+
             let mut ws = match WsClient::connect(&parsed_url) {
                 Ok(c) => c,
                 Err(err) => {
                     let mut st = state.lock_or_recover();
                     st.state = SwfConnState::Reconnecting;
-                    st.error = Some(err);
+                    st.error = Some(err.clone());
+                    st.push_diag(SwfDiagDir::Warn, "conn", format!("relay connect failed: {err}"));
                     drop(st);
                     crate::ui::notify_ui_repaint_if_visible();
                     sleep_stoppable(&stop, backoff_ms);
@@ -481,6 +502,7 @@ pub(super) fn spawn_relay_client(
                 protocol: SWF_PROTOCOL_VERSION,
                 can_scan_map,
                 can_scan_hex,
+                in_match,
             };
             if ws.send_json(&join).is_err() {
                 ws.close();
@@ -498,42 +520,74 @@ pub(super) fn spawn_relay_client(
 
             while !stop.load(Ordering::Acquire) {
                 let mut send_failed = false;
-                while let Ok(cmd) = out_rx.try_recv() {
-                    match cmd {
-                        SwfOutboundCmd::Send(msg) => {
-                            if ws.send_json(&msg).is_err() {
-                                send_failed = true;
-                                break;
+                if welcomed {
+                    while let Ok(cmd) = out_rx.try_recv() {
+                        match cmd {
+                            SwfOutboundCmd::Send(msg) => {
+                                if ws.send_json(&msg).is_err() {
+                                    send_failed = true;
+                                    break;
+                                }
+                                state.lock_or_recover().tx_count += 1;
                             }
-                            state.lock_or_recover().tx_count += 1;
-                        }
-                        SwfOutboundCmd::UpdateCaps {
-                            can_scan_map: m,
-                            can_scan_hex: h,
-                        } => {
-                            can_scan_map = m;
-                            can_scan_hex = h;
-                            if ws
-                                .send_json(&SwfWireMsg::Caps {
-                                    peer_id: peer_id.clone(),
-                                    can_scan_map,
-                                    can_scan_hex,
-                                })
-                                .is_err()
-                            {
-                                send_failed = true;
-                                break;
+                            SwfOutboundCmd::UpdateCaps {
+                                can_scan_map: m,
+                                can_scan_hex: h,
+                                in_match: im,
+                            } => {
+                                can_scan_map = m;
+                                can_scan_hex = h;
+                                in_match = im;
+                                if ws
+                                    .send_json(&SwfWireMsg::Caps {
+                                        peer_id: peer_id.clone(),
+                                        can_scan_map,
+                                        can_scan_hex,
+                                        in_match,
+                                    })
+                                    .is_err()
+                                {
+                                    send_failed = true;
+                                    break;
+                                }
                             }
-                        }
-                        SwfOutboundCmd::ClearSnapshot => {
-                            if ws
-                                .send_json(&SwfWireMsg::ClearSnapshot {
-                                    peer_id: peer_id.clone(),
-                                })
-                                .is_err()
-                            {
-                                send_failed = true;
-                                break;
+                            SwfOutboundCmd::RequestSync => {
+                                if ws
+                                    .send_json(&SwfWireMsg::SyncReq {
+                                        peer_id: peer_id.clone(),
+                                    })
+                                    .is_err()
+                                {
+                                    send_failed = true;
+                                    break;
+                                }
+                                state.lock_or_recover().tx_count += 1;
+                            }
+                            SwfOutboundCmd::ClearSnapshot { keep_map } => {
+                                if ws
+                                    .send_json(&SwfWireMsg::ClearSnapshot {
+                                        peer_id: peer_id.clone(),
+                                        lobby_only: false,
+                                        keep_map,
+                                    })
+                                    .is_err()
+                                {
+                                    send_failed = true;
+                                    break;
+                                }
+                            }
+                            SwfOutboundCmd::ReleaseLobbySnapshot => {
+                                if ws
+                                    .send_json(&SwfWireMsg::ClearSnapshot {
+                                        peer_id: peer_id.clone(),
+                                        lobby_only: true,
+                                        keep_map: false,
+                                    })
+                                    .is_err()
+                                {
+                                    send_failed = true;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -554,7 +608,7 @@ pub(super) fn spawn_relay_client(
                     last_ping = Instant::now();
                     last_ping_sent = Some((ts, Instant::now()));
                 }
-                if welcomed && last_pong.elapsed() >= Duration::from_secs(32) {
+                if welcomed && last_pong.elapsed() >= Duration::from_secs(24) {
                     break;
                 }
 
@@ -582,11 +636,21 @@ pub(super) fn spawn_relay_client(
                                 welcomed = true;
                                 backoff_ms = 1000;
                                 let mut st = state.lock_or_recover();
-                                st.state = SwfConnState::Connected;
-                                st.error = None;
+                                let is_reconnect = st.mark_connected();
+                                st.endpoint_label = endpoint_desc.clone();
+                                let generation = st.conn_gen;
                                 st.set_members_from_wire(members);
                                 st.push_welcome_snapshot(snapshot);
                                 st.inbound.push(SwfInboundEvent::MembersChanged);
+                                st.push_diag(
+                                    SwfDiagDir::Sys,
+                                    "conn",
+                                    if is_reconnect {
+                                        format!("reconnected (#{generation}) via {endpoint_desc}")
+                                    } else {
+                                        format!("connected via {endpoint_desc}")
+                                    },
+                                );
                                 drop(st);
                                 crate::ui::notify_ui_repaint_if_visible();
                                 let ts = now_epoch_ms();
@@ -597,7 +661,10 @@ pub(super) fn spawn_relay_client(
                             }
                             SwfWireMsg::Members { members } => {
                                 let mut st = state.lock_or_recover();
-                                st.set_members_from_wire(members);
+                                let departed = st.set_members_from_wire(members);
+                                for pid in departed {
+                                    st.inbound.push(SwfInboundEvent::PeerLeft { peer_id: pid });
+                                }
                                 st.inbound.push(SwfInboundEvent::MembersChanged);
                                 drop(st);
                                 crate::ui::notify_ui_repaint_if_visible();
@@ -637,6 +704,7 @@ pub(super) fn spawn_relay_client(
                                     st.rx_count = st.rx_count.saturating_add(1);
                                     let from_nick = st.nick_for(&from);
                                     st.inbound.push(SwfInboundEvent::Perks {
+                                        from_peer_id: from,
                                         from_nick,
                                         data,
                                         from_snapshot: false,
@@ -673,6 +741,11 @@ pub(super) fn spawn_relay_client(
                             SwfWireMsg::Error { code, message } => {
                                 let mut st = state.lock_or_recover();
                                 st.state = SwfConnState::Error;
+                                st.push_diag(
+                                    SwfDiagDir::Warn,
+                                    "conn",
+                                    format!("relay error ({code}): {message}"),
+                                );
                                 st.error = Some(message);
                                 drop(st);
                                 crate::ui::notify_ui_repaint_if_visible();
@@ -683,6 +756,29 @@ pub(super) fn spawn_relay_client(
                                     fatal_err = true;
                                 }
                                 break;
+                            }
+                            SwfWireMsg::Snapshot {
+                                peer_id: from,
+                                target_peer_id,
+                                snapshot,
+                            } if from != peer_id
+                                && target_peer_id
+                                    .as_deref()
+                                    .is_none_or(|t| t == peer_id) =>
+                            {
+                                let mut st = state.lock_or_recover();
+                                st.rx_count = st.rx_count.saturating_add(1);
+                                st.push_welcome_snapshot(snapshot);
+                                drop(st);
+                                crate::ui::notify_ui_repaint_if_visible();
+                            }
+                            SwfWireMsg::SyncReq { peer_id: from } if from != peer_id => {
+                                let mut st = state.lock_or_recover();
+                                st.diag_summary.sync_req_rx =
+                                    st.diag_summary.sync_req_rx.saturating_add(1);
+                                st.inbound.push(SwfInboundEvent::SyncRequested {
+                                    from_peer_id: from,
+                                });
                             }
                             SwfWireMsg::Join { .. }
                             | SwfWireMsg::SyncReq { .. }
@@ -706,6 +802,7 @@ pub(super) fn spawn_relay_client(
                 st.state = SwfConnState::Reconnecting;
                 st.rtt_ms = None;
                 st.error = Some("Relay отключился — переподключение…".into());
+                st.push_diag(SwfDiagDir::Warn, "conn", "relay link lost — reconnecting");
             }
             crate::ui::notify_ui_repaint_if_visible();
             sleep_stoppable(&stop, backoff_ms);

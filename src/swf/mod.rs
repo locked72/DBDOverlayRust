@@ -7,10 +7,15 @@ mod ws;
 #[cfg(test)]
 mod tests;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+const MAX_SWF_DIAG_EVENTS: usize = 32;
+const MAX_SWF_DIAG_DETAIL_CHARS: usize = 160;
+pub(super) const REMOTE_CHASE_STALE: Duration = Duration::from_secs(45);
 
 use crate::sync_util::MutexExt;
 
@@ -42,11 +47,63 @@ pub enum SwfConnState {
 
 pub(super) enum SwfOutboundCmd {
     Send(Box<SwfWireMsg>),
-    ClearSnapshot,
+    ClearSnapshot {
+        keep_map: bool,
+    },
+    ReleaseLobbySnapshot,
+    RequestSync,
     UpdateCaps {
         can_scan_map: bool,
         can_scan_hex: bool,
+        in_match: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwfDiagDir {
+    Tx,
+    Rx,
+    Sys,
+    Skip,
+    Warn,
+}
+
+impl SwfDiagDir {
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Tx => "TX",
+            Self::Rx => "RX",
+            Self::Sys => "SYS",
+            Self::Skip => "SKIP",
+            Self::Warn => "WARN",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SwfDiagEvent {
+    pub elapsed_ms: u64,
+    pub dir: SwfDiagDir,
+    pub kind: &'static str,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SwfDiagSummary {
+    pub reconnect_count: u32,
+    pub tx_dropped: u64,
+    pub rx_filtered: u64,
+    pub rx_overlay_off: u64,
+    pub rx_buffered: u64,
+    pub sync_req_sent: u64,
+    pub sync_req_rx: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SwfDiagnosticsSnapshot {
+    pub endpoint_label: String,
+    pub summary: SwfDiagSummary,
+    pub events: Vec<SwfDiagEvent>,
 }
 
 #[derive(Debug, Clone)]
@@ -61,12 +118,19 @@ pub struct SwfMemberView {
     pub last_chase_sec: Option<f64>,
     pub can_scan_map: bool,
     pub can_scan_hex: bool,
+    pub in_match: bool,
 }
 
 impl SwfMemberView {
+    pub fn is_active_chase(&self, now: Instant) -> bool {
+        self.in_chase
+            && (self.is_local
+                || now.saturating_duration_since(self.chase_updated_at) < REMOTE_CHASE_STALE)
+    }
+
     pub fn live_chase_sec(&self, now: Instant) -> f64 {
         let base = self.chase_elapsed_ms as f64 / 1000.0;
-        if self.in_chase {
+        if self.is_active_chase(now) {
             base + now.saturating_duration_since(self.chase_updated_at).as_secs_f64()
         } else {
             base
@@ -117,14 +181,15 @@ impl SwfStatusSnapshot {
         mix(self.rtt_ms.map_or(u64::MAX, u64::from));
         let suppress_solo_local = only_in_chase && !preview && (pablo_enabled || self.members.len() <= 1);
         for m in &self.members {
-            if only_in_chase && !preview && (!m.in_chase || (suppress_solo_local && m.is_local)) {
+            let active_chase = m.is_active_chase(now);
+            if only_in_chase && !preview && (!active_chase || (suppress_solo_local && m.is_local)) {
                 continue;
             }
             for &b in m.nick.as_bytes() {
                 mix(u64::from(b));
             }
-            mix(u64::from(m.in_chase));
-            if m.in_chase {
+            mix(u64::from(active_chase));
+            if active_chase {
                 mix(m.live_chase_sec(now).max(0.0).floor() as u64);
             } else if let Some(last) = m.last_chase_sec {
                 mix(last.max(0.0).floor() as u64);
@@ -148,28 +213,50 @@ pub enum SwfInboundEvent {
         data: SwfHexWire,
         from_snapshot: bool,
     },
+    /// Authoritative recovery snapshot prune: remove every tracked remote Hex owner not listed here,
+    /// independent of whether that owner was present in the local roster. When `republish_local_*`
+    /// is set, an actively in-match peer invalidates local publish dedup so contributions erased
+    /// by a dropped live intro are immediately restored (NEW-10).
+    HexPruneExcept {
+        keep_peers: Vec<String>,
+        republish_local_hex: bool,
+        republish_local_perks: bool,
+    },
     Perks {
+        from_peer_id: String,
         from_nick: String,
         data: SwfPerksWire,
         from_snapshot: bool,
     },
     MembersChanged,
+    PeerLeft {
+        peer_id: String,
+    },
+    SyncRequested {
+        from_peer_id: String,
+    },
 }
 
 pub(super) struct SwfManagerState {
     pub(super) mode: SwfMode,
     pub(super) state: SwfConnState,
+    pub(super) conn_gen: u64,
     pub(super) room_code: String,
     pub(super) peer_id: String,
     pub(super) host_port: u16,
     pub(super) invite_text: String,
+    pub(super) endpoint_label: String,
     pub(super) rtt_ms: Option<u32>,
     pub(super) error: Option<String>,
     pub(super) members: Vec<SwfMemberView>,
+    pub(super) last_roster_rev: u64,
     pub(super) inbound: Vec<SwfInboundEvent>,
     pub(super) tx_count: u64,
     pub(super) rx_count: u64,
     pub(super) failover_used: bool,
+    pub(super) diag_started_at: Instant,
+    pub(super) diag_summary: SwfDiagSummary,
+    pub(super) diag_events: VecDeque<SwfDiagEvent>,
 }
 
 impl SwfManagerState {
@@ -177,21 +264,74 @@ impl SwfManagerState {
         Self {
             mode: SwfMode::Disconnected,
             state: SwfConnState::Disconnected,
+            conn_gen: 0,
             room_code: String::new(),
             peer_id: String::new(),
             host_port: SWF_DEFAULT_PORT,
             invite_text: String::new(),
+            endpoint_label: String::new(),
             rtt_ms: None,
             error: None,
             members: Vec::new(),
+            last_roster_rev: 0,
             inbound: Vec::new(),
             tx_count: 0,
             rx_count: 0,
             failover_used: false,
+            diag_started_at: Instant::now(),
+            diag_summary: SwfDiagSummary::default(),
+            diag_events: VecDeque::with_capacity(MAX_SWF_DIAG_EVENTS),
         }
     }
 
-    pub(super) fn set_members_from_wire(&mut self, wire: Vec<SwfMemberWire>) {
+    pub(super) fn push_diag(&mut self, dir: SwfDiagDir, kind: &'static str, detail: impl Into<String>) {
+        if self.diag_events.len() >= MAX_SWF_DIAG_EVENTS {
+            self.diag_events.pop_front();
+        }
+        let mut detail = detail.into();
+        if detail.chars().count() > MAX_SWF_DIAG_DETAIL_CHARS {
+            let truncated: String = detail
+                .chars()
+                .take(MAX_SWF_DIAG_DETAIL_CHARS.saturating_sub(1))
+                .collect();
+            detail = format!("{truncated}…");
+        }
+        self.diag_events.push_back(SwfDiagEvent {
+            elapsed_ms: self.diag_started_at.elapsed().as_millis() as u64,
+            dir,
+            kind,
+            detail,
+        });
+    }
+
+    pub(super) fn mark_connected(&mut self) -> bool {
+        let is_reconnect = self.conn_gen > 0;
+        self.conn_gen = self.conn_gen.wrapping_add(1);
+        if is_reconnect {
+            self.diag_summary.reconnect_count = self.diag_summary.reconnect_count.saturating_add(1);
+        }
+        self.state = SwfConnState::Connected;
+        self.error = None;
+        is_reconnect
+    }
+
+    /// Replaces `self.members` only if `rev` is strictly newer than `self.last_roster_rev`,
+    /// preventing concurrent DirectHost client threads from overwriting a newer roster with an older one.
+    pub(super) fn set_members_from_wire_rev(
+        &mut self,
+        rev: u64,
+        wire: Vec<SwfMemberWire>,
+    ) -> Option<Vec<String>> {
+        if rev <= self.last_roster_rev {
+            return None;
+        }
+        self.last_roster_rev = rev;
+        Some(self.set_members_from_wire(wire))
+    }
+
+    /// Replaces `self.members` from wire data and returns non-local `peer_id`s that disappeared
+    /// from the roster so callers can emit ordered `SwfInboundEvent::PeerLeft` events.
+    pub(super) fn set_members_from_wire(&mut self, wire: Vec<SwfMemberWire>) -> Vec<String> {
         let now = Instant::now();
         let local_id = self.peer_id.clone();
         let prev_members = std::mem::take(&mut self.members);
@@ -220,9 +360,17 @@ impl SwfManagerState {
                     last_chase_sec: m.last_chase_sec,
                     can_scan_map: m.can_scan_map,
                     can_scan_hex: m.can_scan_hex,
+                    in_match: m.in_match,
                 }
             })
             .collect();
+        prev_members
+            .into_iter()
+            .filter(|p| {
+                !p.is_local && !self.members.iter().any(|cur| cur.peer_id == p.peer_id)
+            })
+            .map(|p| p.peer_id)
+            .collect()
     }
 
     pub(super) fn apply_member_chase(
@@ -259,6 +407,25 @@ impl SwfManagerState {
                 from_snapshot: true,
             });
         }
+        if snap.authoritative_hex {
+            // Authoritative recovery snapshot: prune EVERY tracked remote owner not listed in
+            // `snap.hex_by_peer` (including owners absent from a stale local roster and `""`),
+            // then deliver any remaining active remote owners below!
+            let keep_peers: Vec<String> = snap
+                .hex_by_peer
+                .iter()
+                .take(8)
+                .filter(|(id, _)| id != &self.peer_id && !id.is_empty())
+                .map(|(id, _)| id.clone())
+                .collect();
+            let republish_local_hex = !snap.hex_by_peer.iter().any(|(id, _)| id == &self.peer_id);
+            let republish_local_perks = true;
+            self.inbound.push(SwfInboundEvent::HexPruneExcept {
+                keep_peers,
+                republish_local_hex,
+                republish_local_perks,
+            });
+        }
         if !snap.hex_by_peer.is_empty() {
             let sent_ms = snap.hex.as_ref().map_or(0, |h| h.sent_ms);
             for (id, names) in snap.hex_by_peer.into_iter().take(8) {
@@ -272,16 +439,19 @@ impl SwfManagerState {
                     from_snapshot: true,
                 });
             }
-        } else if let Some(hex) = snap.hex {
-            self.inbound.push(SwfInboundEvent::Hex {
-                from_peer_id: String::new(),
-                from_nick: "SWF".to_string(),
-                data: hex,
-                from_snapshot: true,
-            });
+        } else if !snap.authoritative_hex {
+            if let Some(hex) = snap.hex.filter(|h| h.active) {
+                self.inbound.push(SwfInboundEvent::Hex {
+                    from_peer_id: String::new(),
+                    from_nick: "SWF".to_string(),
+                    data: hex,
+                    from_snapshot: true,
+                });
+            }
         }
         if let Some(perks) = snap.perks {
             self.inbound.push(SwfInboundEvent::Perks {
+                from_peer_id: String::new(),
                 from_nick: "SWF".to_string(),
                 data: perks,
                 from_snapshot: true,
@@ -290,6 +460,18 @@ impl SwfManagerState {
     }
 
     fn to_snapshot(&self) -> SwfStatusSnapshot {
+        let now = Instant::now();
+        let members = self
+            .members
+            .iter()
+            .map(|m| {
+                let mut out = m.clone();
+                if !out.is_active_chase(now) {
+                    out.in_chase = false;
+                }
+                out
+            })
+            .collect();
         SwfStatusSnapshot {
             mode: self.mode,
             state: self.state,
@@ -298,7 +480,7 @@ impl SwfManagerState {
             invite_text: self.invite_text.clone(),
             rtt_ms: self.rtt_ms,
             error: self.error.clone(),
-            members: self.members.clone(),
+            members,
             tx_count: self.tx_count,
             rx_count: self.rx_count,
             failover_used: self.failover_used,
@@ -417,8 +599,19 @@ pub struct SwfManager {
     worker: Option<thread::JoinHandle<()>>,
     peer_id: String,
     session_id: u64,
-    local_caps: (bool, bool),
+    local_caps: (bool, bool, bool),
+    local_caps_bits: Arc<AtomicU8>,
+    #[cfg(test)]
+    fail_next_map_sends: std::sync::atomic::AtomicUsize,
     pub last_event_note: String,
+}
+
+pub(super) fn encode_caps_bits(can_scan_map: bool, can_scan_hex: bool, in_match: bool) -> u8 {
+    u8::from(can_scan_map) | (u8::from(can_scan_hex) << 1) | (u8::from(in_match) << 2)
+}
+
+pub(super) fn decode_caps_bits(bits: u8) -> (bool, bool, bool) {
+    ((bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0)
 }
 
 impl Default for SwfManager {
@@ -442,7 +635,10 @@ impl SwfManager {
             worker: None,
             peer_id: String::new(),
             session_id: 0,
-            local_caps: (true, true),
+            local_caps: (true, true, true),
+            local_caps_bits: Arc::new(AtomicU8::new(encode_caps_bits(true, true, true))),
+            #[cfg(test)]
+            fail_next_map_sends: std::sync::atomic::AtomicUsize::new(0),
             last_event_note: String::new(),
         }
     }
@@ -500,6 +696,53 @@ impl SwfManager {
         self.session_id
     }
 
+    pub fn connection_gen(&self) -> u64 {
+        if self.out_tx.is_none() {
+            return 0;
+        }
+        self.state.lock_or_recover().conn_gen
+    }
+
+    pub fn diag_summary(&self) -> SwfDiagSummary {
+        self.state.lock_or_recover().diag_summary
+    }
+
+    pub fn has_diag_events(&self) -> bool {
+        !self.state.lock_or_recover().diag_events.is_empty()
+    }
+
+    pub fn diagnostics(&self) -> SwfDiagnosticsSnapshot {
+        let st = self.state.lock_or_recover();
+        SwfDiagnosticsSnapshot {
+            endpoint_label: st.endpoint_label.clone(),
+            summary: st.diag_summary,
+            events: st.diag_events.iter().cloned().collect(),
+        }
+    }
+
+    pub fn record_diag(&self, dir: SwfDiagDir, kind: &'static str, detail: impl Into<String>) {
+        self.state.lock_or_recover().push_diag(dir, kind, detail);
+    }
+
+    pub fn note_rx_filtered(&self, kind: &'static str, detail: impl Into<String>) {
+        let mut st = self.state.lock_or_recover();
+        st.diag_summary.rx_filtered = st.diag_summary.rx_filtered.saturating_add(1);
+        st.push_diag(SwfDiagDir::Skip, kind, detail);
+    }
+
+    pub fn note_rx_overlay_off(&self, kind: &'static str, detail: impl Into<String>) {
+        let mut st = self.state.lock_or_recover();
+        st.diag_summary.rx_filtered = st.diag_summary.rx_filtered.saturating_add(1);
+        st.diag_summary.rx_overlay_off = st.diag_summary.rx_overlay_off.saturating_add(1);
+        st.push_diag(SwfDiagDir::Skip, kind, detail);
+    }
+
+    pub fn note_rx_buffered(&self, kind: &'static str, detail: impl Into<String>) {
+        let mut st = self.state.lock_or_recover();
+        st.diag_summary.rx_buffered = st.diag_summary.rx_buffered.saturating_add(1);
+        st.push_diag(SwfDiagDir::Sys, kind, detail);
+    }
+
     pub fn is_connected(&self) -> bool {
         if self.out_tx.is_none() {
             return false;
@@ -545,14 +788,16 @@ impl SwfManager {
         if self.out_tx.is_none() {
             return false;
         }
+        let now = Instant::now();
         let st = self.state.lock_or_recover();
-        st.state == SwfConnState::Connected && st.members.iter().any(|m| m.in_chase)
+        st.state == SwfConnState::Connected && st.members.iter().any(|m| m.is_active_chase(now))
     }
 
     pub fn any_visible_chase_for_overlay(&self, only_in_chase: bool, pablo_enabled: bool) -> bool {
         if self.out_tx.is_none() {
             return false;
         }
+        let now = Instant::now();
         let st = self.state.lock_or_recover();
         if st.state != SwfConnState::Connected {
             return false;
@@ -560,29 +805,58 @@ impl SwfManager {
         let suppress_local = only_in_chase && (pablo_enabled || st.members.len() <= 1);
         st.members
             .iter()
-            .any(|m| m.in_chase && (!suppress_local || !m.is_local))
+            .any(|m| m.is_active_chase(now) && (!suppress_local || !m.is_local))
     }
 
     pub fn local_capabilities(&self) -> (bool, bool) {
+        (self.local_caps.0, self.local_caps.1)
+    }
+
+    pub fn local_presence(&self) -> (bool, bool, bool) {
         self.local_caps
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_local_capabilities(&mut self, can_scan_map: bool, can_scan_hex: bool) {
-        if self.local_caps == (can_scan_map, can_scan_hex) {
+        let in_match = self.local_caps.2;
+        self.set_local_presence(can_scan_map, can_scan_hex, in_match);
+    }
+
+    pub fn set_local_presence(&mut self, can_scan_map: bool, can_scan_hex: bool, in_match: bool) {
+        let next = (can_scan_map, can_scan_hex, in_match);
+        if self.local_caps == next {
             return;
         }
-        self.local_caps = (can_scan_map, can_scan_hex);
-        if let Some(tx) = &self.out_tx {
-            let _ = tx.try_send(SwfOutboundCmd::UpdateCaps {
+        let committed = if let Some(tx) = &self.out_tx {
+            tx.try_send(SwfOutboundCmd::UpdateCaps {
                 can_scan_map,
                 can_scan_hex,
-            });
+                in_match,
+            })
+            .is_ok()
+        } else {
+            true
+        };
+        if committed {
+            self.local_caps = next;
+            self.local_caps_bits.store(
+                encode_caps_bits(can_scan_map, can_scan_hex, in_match),
+                Ordering::Release,
+            );
         }
     }
 
     pub fn clear_local_snapshot(&self) {
         if let Some(tx) = &self.out_tx {
-            let _ = tx.try_send(SwfOutboundCmd::ClearSnapshot);
+            let _ = tx.try_send(SwfOutboundCmd::ClearSnapshot { keep_map: false });
+        }
+    }
+
+    /// Releases only the local peer's own Hex/Chase contribution on returning to Lobby without
+    /// wiping live remote teammates' Hexes/Map/Perks while other peers still have active state.
+    pub fn release_lobby_snapshot(&self) {
+        if let Some(tx) = &self.out_tx {
+            let _ = tx.try_send(SwfOutboundCmd::ReleaseLobbySnapshot);
         }
     }
 
@@ -632,6 +906,7 @@ impl SwfManager {
             peer_id.clone(),
             nick,
             self.local_caps,
+            Arc::clone(&self.local_caps_bits),
             Arc::clone(&stop),
             out_rx,
             Arc::clone(&self.state),
@@ -642,6 +917,7 @@ impl SwfManager {
                 st.mode = SwfMode::Disconnected;
                 st.state = SwfConnState::Error;
                 st.error = Some(e.clone());
+                st.push_diag(SwfDiagDir::Warn, "conn", format!("direct host bind failed: {e}"));
                 return Err(e);
             }
         };
@@ -749,6 +1025,8 @@ impl SwfManager {
                 port,
                 use_tls: true,
                 allow_backup_failover: allow_failover,
+                #[cfg(test)]
+                backup_override: None,
             },
             code.clone(),
             nick,
@@ -768,6 +1046,8 @@ impl SwfManager {
                 port,
                 use_tls: true,
                 allow_backup_failover: false,
+                #[cfg(test)]
+                backup_override: None,
             },
             code.clone(),
             nick,
@@ -792,10 +1072,35 @@ impl SwfManager {
                 port,
                 use_tls,
                 allow_backup_failover: false,
+                backup_override: None,
             },
             room_code,
             nick,
             is_host,
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn create_cloud_endpoint_with_backup(
+        &mut self,
+        host: &str,
+        port: u16,
+        backup_host: &str,
+        backup_port: u16,
+        room_code: String,
+        nick: String,
+    ) {
+        self.start_cloud_internal(
+            cloud::CloudEndpoint {
+                host: host.to_string(),
+                port,
+                use_tls: false,
+                allow_backup_failover: true,
+                backup_override: Some((backup_host.to_string(), backup_port)),
+            },
+            room_code,
+            nick,
+            true,
         );
     }
 
@@ -871,41 +1176,102 @@ impl SwfManager {
         }
     }
 
-    fn send_outbound(&self, msg: SwfWireMsg) {
+    fn send_outbound(&self, kind: &'static str, msg: SwfWireMsg) -> bool {
         if let Some(tx) = &self.out_tx {
-            let _ = tx.try_send(SwfOutboundCmd::Send(Box::new(msg)));
+            if tx.try_send(SwfOutboundCmd::Send(Box::new(msg))).is_ok() {
+                return true;
+            }
+            let mut st = self.state.lock_or_recover();
+            st.diag_summary.tx_dropped = st.diag_summary.tx_dropped.saturating_add(1);
+            st.push_diag(
+                SwfDiagDir::Warn,
+                kind,
+                format!("outbound queue full/closed ({kind})"),
+            );
         }
+        false
     }
 
-    pub fn publish_map(&self, mut data: SwfMapWire) {
+    pub fn request_room_sync(&self, reason: &str) -> bool {
         if self.peer_id.is_empty() || !self.is_connected() {
-            return;
+            return false;
+        }
+        if let Some(tx) = &self.out_tx {
+            if tx.try_send(SwfOutboundCmd::RequestSync).is_ok() {
+                let mut st = self.state.lock_or_recover();
+                st.diag_summary.sync_req_sent = st.diag_summary.sync_req_sent.saturating_add(1);
+                st.push_diag(SwfDiagDir::Tx, "sync", format!("SyncReq ({reason})"));
+                return true;
+            }
+            let mut st = self.state.lock_or_recover();
+            st.diag_summary.tx_dropped = st.diag_summary.tx_dropped.saturating_add(1);
+            st.push_diag(SwfDiagDir::Warn, "sync", "SyncReq dropped (queue full)");
+        }
+        false
+    }
+
+    pub fn publish_map(&self, mut data: SwfMapWire) -> bool {
+        if self.peer_id.is_empty() || !self.is_connected() {
+            return false;
+        }
+        #[cfg(test)]
+        if self.fail_next_map_sends.load(Ordering::Acquire) > 0 {
+            self.fail_next_map_sends.fetch_sub(1, Ordering::AcqRel);
+            return false;
         }
         if data.sent_ms == 0 {
             data.sent_ms = now_epoch_ms();
         }
-        self.send_outbound(SwfWireMsg::Map {
-            peer_id: self.peer_id.clone(),
-            data,
-        });
+        let label = if let Some(ref unavail) = data.unavailable_name {
+            format!("Map [{}] (no local PNG)", unavail)
+        } else {
+            format!("Map [{}]", data.name_en)
+        };
+        let ok = self.send_outbound(
+            "map",
+            SwfWireMsg::Map {
+                peer_id: self.peer_id.clone(),
+                data,
+            },
+        );
+        if ok {
+            self.record_diag(SwfDiagDir::Tx, "map", label);
+        }
+        ok
     }
 
-    pub fn publish_hex(&self, mut data: SwfHexWire) {
+    pub fn publish_hex(&self, mut data: SwfHexWire) -> bool {
         if self.peer_id.is_empty() || !self.is_connected() {
-            return;
+            return false;
         }
         if data.sent_ms == 0 {
             data.sent_ms = now_epoch_ms();
         }
-        self.send_outbound(SwfWireMsg::Hex {
-            peer_id: self.peer_id.clone(),
-            data,
-        });
+        let label = if data.active {
+            if data.names.is_empty() {
+                "Hex [icon only]".to_string()
+            } else {
+                format!("Hex [{}]", data.names.join(", "))
+            }
+        } else {
+            "Hex cleared".to_string()
+        };
+        let ok = self.send_outbound(
+            "hex",
+            SwfWireMsg::Hex {
+                peer_id: self.peer_id.clone(),
+                data,
+            },
+        );
+        if ok {
+            self.record_diag(SwfDiagDir::Tx, "hex", label);
+        }
+        ok
     }
 
-    pub fn publish_perks(&self, mut data: SwfPerksWire) {
+    pub fn publish_perks(&self, mut data: SwfPerksWire) -> bool {
         if self.peer_id.is_empty() || !self.is_connected() {
-            return;
+            return false;
         }
         if data.sent_ms == 0 {
             data.sent_ms = now_epoch_ms();
@@ -913,27 +1279,47 @@ impl SwfManager {
         if data.rows.len() > 4 {
             data.rows.truncate(4);
         }
-        self.send_outbound(SwfWireMsg::Perks {
-            peer_id: self.peer_id.clone(),
-            data,
-        });
+        let rows_len = data.rows.len();
+        let perks_cnt: usize = data
+            .rows
+            .iter()
+            .flat_map(|r| r.perk_ids.iter().flatten())
+            .count();
+        let ok = self.send_outbound(
+            "perks",
+            SwfWireMsg::Perks {
+                peer_id: self.peer_id.clone(),
+                data,
+            },
+        );
+        if ok {
+            self.record_diag(
+                SwfDiagDir::Tx,
+                "perks",
+                format!("Perks ({rows_len} rows, {perks_cnt} perks)"),
+            );
+        }
+        ok
     }
 
-    pub fn publish_chase(&self, in_chase: bool, elapsed_ms: u64, last_sec: Option<f64>) {
+    pub fn publish_chase(&self, in_chase: bool, elapsed_ms: u64, last_sec: Option<f64>) -> bool {
         if self.peer_id.is_empty() || !self.is_connected() {
-            return;
+            return false;
         }
         {
             let mut st = self.state.lock_or_recover();
             let pid = st.peer_id.clone();
             st.apply_member_chase(&pid, in_chase, elapsed_ms, last_sec);
         }
-        self.send_outbound(SwfWireMsg::Chase {
-            peer_id: self.peer_id.clone(),
-            in_chase,
-            elapsed_ms,
-            last_sec,
-        });
+        self.send_outbound(
+            "chase",
+            SwfWireMsg::Chase {
+                peer_id: self.peer_id.clone(),
+                in_chase,
+                elapsed_ms,
+                last_sec,
+            },
+        )
     }
 
     pub fn poll_inbound(&self) -> Vec<SwfInboundEvent> {
@@ -948,7 +1334,48 @@ impl SwfManager {
     }
 
     #[cfg(test)]
+    pub fn set_fail_next_map_sends(&self, count: usize) {
+        self.fail_next_map_sends.store(count, Ordering::Release);
+    }
+
+    #[cfg(test)]
     pub fn push_test_inbound(&self, ev: SwfInboundEvent) {
         self.state.lock_or_recover().inbound.push(ev);
+    }
+
+    #[cfg(test)]
+    pub fn attach_test_connected_queue(&mut self, cap: usize) -> TestSwfOutboundRx {
+        self.leave();
+        self.session_id = self.session_id.wrapping_add(1).max(1);
+        self.peer_id = "test-peer".to_string();
+        let (out_tx, out_rx) = mpsc::sync_channel::<SwfOutboundCmd>(cap);
+        self.out_tx = Some(out_tx);
+        {
+            let mut st = self.state.lock_or_recover();
+            st.mode = SwfMode::DirectHost;
+            st.state = SwfConnState::Connected;
+            st.conn_gen = 1;
+            st.peer_id = self.peer_id.clone();
+            st.room_code = "TSTQ01".to_string();
+        }
+        TestSwfOutboundRx(out_rx)
+    }
+}
+
+#[cfg(test)]
+pub struct TestSwfOutboundRx(mpsc::Receiver<SwfOutboundCmd>);
+
+#[cfg(test)]
+impl TestSwfOutboundRx {
+    pub fn drain_all(&self) -> Vec<SwfMapWire> {
+        let mut maps = Vec::new();
+        while let Ok(cmd) = self.0.try_recv() {
+            if let SwfOutboundCmd::Send(msg) = cmd {
+                if let SwfWireMsg::Map { data, .. } = *msg {
+                    maps.push(data);
+                }
+            }
+        }
+        maps
     }
 }

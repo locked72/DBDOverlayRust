@@ -12,9 +12,12 @@ mod rendering_tests {
     };
     use super::super::surfaces::{
         glass_surface, lerp_color, list_item_row, recommended_badge, recommended_badge_colors,
-        search_input, settings_group,
+        search_input, settings_group, styled_text_input,
     };
-    use super::super::theme::{configure_theme, set_show_recommendations, theme_palette};
+    use super::super::theme::{
+        cached_ui_fonts, configure_theme, font_medium, font_semibold, set_show_recommendations,
+        sync_frame_font_weights, theme_palette,
+    };
     use crate::config::UiTheme;
 
 
@@ -866,6 +869,1274 @@ mod rendering_tests {
         assert!(
             !nav_out.shapes.iter().any(|cs| matches!(&cs.shape, egui::Shape::Text(t) if t.galley.job.text == "Рекомендуется")),
             "QuietGraphite sidebar must use a quiet marker instead of noisy 2nd-line text"
+        );
+    }
+
+    #[test]
+    fn ui_fonts_use_google_sans_everywhere_with_full_cyrillic_and_latin_no_standard_fonts() {
+        let defs = cached_ui_fonts();
+        for forbidden in ["segoe_ui", "consolas", "poppins_embedded", "inter", "gs_code"] {
+            assert!(
+                !defs.font_data.contains_key(forbidden),
+                "standard/fallback font `{forbidden}` must not be registered in UI fonts"
+            );
+        }
+
+        for (fam, expected_first) in [
+            (egui::FontFamily::Proportional, "gs_medium_body"),
+            (egui::FontFamily::Monospace, "gs_medium_body"),
+            (egui::FontFamily::Name("gs_medium".into()), "gs_semibold_data"),
+            (egui::FontFamily::Name("gs_semibold".into()), "gs_bold_data"),
+        ] {
+            let chain = defs
+                .families
+                .get(&fam)
+                .unwrap_or_else(|| panic!("missing font family {fam:?}"));
+            assert_eq!(
+                chain.first().map(String::as_str),
+                Some(expected_first),
+                "font family {fam:?} must resolve to Google Sans `{expected_first}` first, got {chain:?}"
+            );
+            assert!(
+                !chain.iter().any(|name| matches!(
+                    name.as_str(),
+                    "segoe_ui" | "consolas" | "poppins_embedded" | "inter" | "gs_code"
+                )),
+                "font family {fam:?} must not reference non-Google-Sans text fonts: {chain:?}"
+            );
+        }
+
+        // Verify every Russian Cyrillic + Latin + digit glyph exists directly in every Google Sans weight.
+        let sample_cyr = "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюя";
+        let sample_lat = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        for key in ["gs_medium_body", "gs_semibold_data", "gs_bold_data"] {
+            let data = defs
+                .font_data
+                .get(key)
+                .unwrap_or_else(|| panic!("missing embedded Google Sans data `{key}`"));
+            let face = ab_glyph::FontRef::try_from_slice(&data.font)
+                .unwrap_or_else(|e| panic!("invalid TTF bytes for `{key}`: {e}"));
+            for ch in sample_cyr.chars().chain(sample_lat.chars()) {
+                assert_ne!(
+                    ab_glyph::Font::glyph_id(&face, ch),
+                    ab_glyph::GlyphId(0),
+                    "Google Sans `{key}` is missing glyph for '{ch}' (U+{:04X})",
+                    ch as u32
+                );
+            }
+        }
+
+        // Verify egui renders Cyrillic + Latin cleanly across Proportional, Monospace, Medium, Semibold.
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, UiTheme::Graphite);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            sync_frame_font_weights(ctx);
+        });
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            sync_frame_font_weights(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("Винстрик / Winstreak Ёё");
+                ui.label(egui::RichText::new("Использован / Used 42.5 с").monospace());
+                ui.label(egui::RichText::new("Нэнси Уилер").font(font_medium(13.0)));
+                ui.label(egui::RichText::new("Заголовок 1v1").font(font_semibold(18.0)));
+            });
+        });
+        assert!(
+            out.shapes
+                .iter()
+                .filter(|cs| matches!(&cs.shape, egui::Shape::Text(_)))
+                .count()
+                >= 4,
+            "expected all 4 Google Sans text shapes to render"
+        );
+    }
+
+    #[test]
+    fn windows_light_theme_never_turns_popups_comboboxes_or_search_inputs_light() {
+        let luminance = |color: Color32| {
+            let linear = |channel: u8| {
+                let v = f32::from(channel) / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+        };
+        let contrast = |a: Color32, b: Color32| {
+            let la = luminance(a);
+            let lb = luminance(b);
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        };
+        let collect_shapes = |out: &egui::FullOutput| {
+            fn walk<'a>(
+                shape: &'a egui::Shape,
+                rects: &mut Vec<(Rect, Color32)>,
+                texts: &mut Vec<(String, Rect, Color32)>,
+            ) {
+                match shape {
+                    egui::Shape::Rect(rs) if rs.fill.a() > 0 => rects.push((rs.rect, rs.fill)),
+                    egui::Shape::Text(t) => {
+                        let col = t
+                            .galley
+                            .job
+                            .sections
+                            .first()
+                            .map(|s| s.format.color)
+                            .filter(|c| *c != Color32::PLACEHOLDER)
+                            .or(t.override_text_color)
+                            .unwrap_or(Color32::WHITE);
+                        texts.push((t.galley.job.text.clone(), t.visual_bounding_rect(), col));
+                    }
+                    egui::Shape::Vec(v) => {
+                        for child in v {
+                            walk(child, rects, texts);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut rects = Vec::new();
+            let mut texts = Vec::new();
+            for cs in &out.shapes {
+                walk(&cs.shape, &mut rects, &mut texts);
+            }
+            (rects, texts)
+        };
+
+        for theme in [
+            UiTheme::Graphite,
+            UiTheme::QuietGraphite,
+            UiTheme::OverlayTools,
+            UiTheme::LiquidGlass,
+        ] {
+            let ctx = egui::Context::default();
+            let palette = theme_palette(theme);
+            // Exact startup sequence of DbdSuiteApp::new: configure_theme runs BEFORE Frame 0
+            // delivers `system_theme = Some(Theme::Light)` from Windows Light Mode!
+            configure_theme(&ctx, theme);
+
+            let mut search_query = "Вескер".to_owned();
+            let mut title_text = "4K STREAK".to_owned();
+            let mut styled_val = "Survivor1".to_owned();
+            let mut counter = 12i32;
+
+            let run_light_frame = |ctx: &egui::Context,
+                                   events: Vec<egui::Event>,
+                                   search_query: &mut String,
+                                   title_text: &mut String,
+                                   styled_val: &mut String,
+                                   counter: &mut i32| {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 540.0))),
+                    system_theme: Some(egui::Theme::Light),
+                    events,
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(1.0);
+                let mut combo_rect = Rect::NOTHING;
+                let mut search_rect = Rect::NOTHING;
+                let mut bare_te_rect = Rect::NOTHING;
+                let mut dv_rect = Rect::NOTHING;
+                let out = ctx.run(input, |ctx| {
+                    sync_frame_font_weights(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let combo = egui::ComboBox::from_id_salt("streak_char_light_test")
+                            .selected_text("Нэнси Уилер (Nancy Wheeler)")
+                            .width(240.0)
+                            .height(260.0)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .show_ui(ui, |ui| {
+                                ui.set_min_width(248.0);
+                                search_rect =
+                                    search_input(ui, search_query, "Поиск (Нэнси, Вескер...)", 248.0)
+                                        .rect;
+                                ui.add_space(6.0);
+                                let _ = list_item_row(ui, false, "Альберт Вескер (The Mastermind)", None);
+                                let _ = list_item_row(ui, true, "Нэнси Уилер (Nancy Wheeler)", None);
+                            });
+                        combo_rect = combo.response.rect;
+                        bare_te_rect = ui
+                            .add(egui::TextEdit::singleline(title_text).desired_width(200.0))
+                            .rect;
+                        let _ = styled_text_input(ui, styled_val, "Nickname", 180.0, 28.0, false, None);
+                        dv_rect = ui
+                            .add_sized([74.0, 24.0], egui::DragValue::new(counter).prefix("WR "))
+                            .rect;
+                    });
+                });
+                (out, combo_rect, search_rect, bare_te_rect, dv_rect)
+            };
+
+            let (_, combo_rect, _, _, _) = run_light_frame(
+                &ctx,
+                vec![],
+                &mut search_query,
+                &mut title_text,
+                &mut styled_val,
+                &mut counter,
+            );
+            let click_pt = combo_rect.center();
+            let _ = run_light_frame(
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(click_pt),
+                    egui::Event::PointerButton {
+                        pos: click_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut search_query,
+                &mut title_text,
+                &mut styled_val,
+                &mut counter,
+            );
+            let _ = run_light_frame(
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(click_pt),
+                    egui::Event::PointerButton {
+                        pos: click_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut search_query,
+                &mut title_text,
+                &mut styled_val,
+                &mut counter,
+            );
+            let (out, _, search_rect, bare_te_rect, dv_rect) = run_light_frame(
+                &ctx,
+                vec![],
+                &mut search_query,
+                &mut title_text,
+                &mut styled_val,
+                &mut counter,
+            );
+
+            assert_eq!(
+                ctx.theme(),
+                egui::Theme::Dark,
+                "app must stay in Dark egui theme under Windows Light Mode ({theme:?})"
+            );
+            assert!(
+                ctx.style().visuals.dark_mode && ctx.style_of(egui::Theme::Light).visuals.dark_mode,
+                "both Dark and Light egui style slots must enforce dark visuals ({theme:?})"
+            );
+
+            let (rects, texts) = collect_shapes(&out);
+
+            // 1. ComboBox popup background must be dark (NEVER Visuals::light() #F8F8F8!),
+            //    so character list items maintain strong contrast.
+            let (_, row_rect, row_col) = texts
+                .iter()
+                .find(|(txt, _, _)| txt == "Альберт Вескер (The Mastermind)")
+                .unwrap_or_else(|| panic!("expected character row inside ComboBox popup ({theme:?})"));
+            let popup_bg = rects
+                .iter()
+                .filter(|(r, _)| r.contains_rect(*row_rect) && r.width() >= 220.0 && r.height() >= 60.0)
+                .map(|(_, c)| *c)
+                .next()
+                .unwrap_or_else(|| panic!("expected ComboBox popup background rect ({theme:?})"));
+            assert!(
+                luminance(popup_bg) < 0.08,
+                "ComboBox popup fill must stay dark under Windows Light Theme ({theme:?}), got {popup_bg:?}"
+            );
+            assert!(
+                contrast(*row_col, popup_bg) >= 4.5,
+                "ComboBox item text must keep >=4.5:1 contrast on popup bg ({theme:?}): fg={row_col:?}, bg={popup_bg:?}, ratio={:.2}",
+                contrast(*row_col, popup_bg)
+            );
+
+            // 2. Typed search text inside search_input must keep high contrast on palette.track
+            //    (NEVER dark-gray light-theme text on dark track!).
+            let (_, _, query_col) = texts
+                .iter()
+                .find(|(txt, _, _)| txt == "Вескер")
+                .unwrap_or_else(|| panic!("expected typed search query inside search_input ({theme:?})"));
+            let _ = palette;
+            let search_bg = rects
+                .iter()
+                .filter(|(r, _)| r.contains(search_rect.center()) && r.height() <= 40.0)
+                .map(|(_, c)| *c)
+                .next_back()
+                .unwrap_or_else(|| panic!("expected search_input background ({theme:?})"));
+            assert!(
+                luminance(search_bg) < 0.06,
+                "search_input background must stay dark under Windows Light Theme ({theme:?}), got {search_bg:?}"
+            );
+            assert!(
+                contrast(*query_col, search_bg) >= 7.0,
+                "search_input typed text must keep >=7:1 contrast on search bg ({theme:?}): fg={query_col:?}, bg={search_bg:?}, ratio={:.2}",
+                contrast(*query_col, search_bg)
+            );
+
+            // 3. Bare TextEdit::singleline must paint dark extreme_bg_color (NEVER white #FFFFFF!).
+            let bare_bg = rects
+                .iter()
+                .filter(|(r, _)| r.contains(bare_te_rect.center()) && r.height() <= 40.0)
+                .map(|(_, c)| *c)
+                .next_back()
+                .unwrap_or_else(|| panic!("expected bare TextEdit background ({theme:?})"));
+            assert!(
+                luminance(bare_bg) < 0.06,
+                "TextEdit background must stay dark under Windows Light Theme ({theme:?}), got {bare_bg:?}"
+            );
+
+            // 4. DragValue must paint dark control fill (NEVER light #EFEFEF!).
+            let dv_bg = rects
+                .iter()
+                .filter(|(r, _)| r.contains(dv_rect.center()) && r.height() <= 40.0)
+                .map(|(_, c)| *c)
+                .next_back()
+                .unwrap_or_else(|| panic!("expected DragValue background ({theme:?})"));
+            assert!(
+                luminance(dv_bg) < 0.08,
+                "DragValue background must stay dark under Windows Light Theme ({theme:?}), got {dv_bg:?}"
+            );
+
+            // 5. Color picker popup (used by Crosshair) must also stay dark under Windows Light Theme.
+            let mut cross_col = Color32::from_rgba_unmultiplied(0, 255, 102, 220);
+            let run_color = |ctx: &egui::Context, events: Vec<egui::Event>, col: &mut Color32| {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 540.0))),
+                    system_theme: Some(egui::Theme::Light),
+                    events,
+                    ..Default::default()
+                };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+                let mut btn_r = Rect::NOTHING;
+                let out = ctx.run(input, |ctx| {
+                    sync_frame_font_weights(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        btn_r = ui.color_edit_button_srgba(col).rect;
+                    });
+                });
+                (out, btn_r)
+            };
+            let (_, color_btn_rect) = run_color(&ctx, vec![], &mut cross_col);
+            let cp_pt = color_btn_rect.center();
+            let _ = run_color(
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(cp_pt),
+                    egui::Event::PointerButton {
+                        pos: cp_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut cross_col,
+            );
+            let _ = run_color(
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(cp_pt),
+                    egui::Event::PointerButton {
+                        pos: cp_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut cross_col,
+            );
+            let (cp_out, _) = run_color(&ctx, vec![], &mut cross_col);
+            let (cp_rects, _) = collect_shapes(&cp_out);
+            let cp_popup_bg = cp_rects
+                .iter()
+                .filter(|(r, _)| r.width() >= 180.0 && r.height() >= 180.0 && r.min.x > 0.0)
+                .map(|(_, c)| *c)
+                .next()
+                .unwrap_or_else(|| panic!("expected color picker popup fill ({theme:?})"));
+            assert!(
+                luminance(cp_popup_bg) < 0.08,
+                "Color picker popup must stay dark under Windows Light Theme ({theme:?}), got {cp_popup_bg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_input_focuses_on_icon_click_and_respects_disabled_modal_state() {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, UiTheme::Graphite);
+        let palette = theme_palette(UiTheme::Graphite);
+        let mut query = String::new();
+
+        let run = |ctx: &egui::Context, enabled: bool, events: Vec<egui::Event>, q: &mut String| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0))),
+                events,
+                ..Default::default()
+            };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+            let mut text_rect = Rect::NOTHING;
+            let mut has_focus = false;
+            let out = ctx.run(input, |ctx| {
+                sync_frame_font_weights(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.add_enabled_ui(enabled, |ui| {
+                        let r = search_input(ui, q, "Поиск...", 220.0);
+                        text_rect = r.rect;
+                        has_focus = r.has_focus();
+                    });
+                });
+            });
+            (out, text_rect, has_focus)
+        };
+
+        let (_, text_rect, _) = run(&ctx, true, vec![], &mut query);
+        // Point inside the magnifying glass icon to the left of the inner TextEdit.
+        let icon_pt = Pos2::new(text_rect.left() - 12.0, text_rect.center().y);
+
+        // 1. When disabled (behind foreground modal), hovering must NOT paint strong_border and click must NOT focus.
+        let (out_dis, _, focus_dis) = run(
+            &ctx,
+            false,
+            vec![
+                egui::Event::PointerMoved(icon_pt),
+                egui::Event::PointerButton {
+                    pos: icon_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut query,
+        );
+        let _ = run(
+            &ctx,
+            false,
+            vec![
+                egui::Event::PointerMoved(icon_pt),
+                egui::Event::PointerButton {
+                    pos: icon_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut query,
+        );
+        let (_, _, focus_dis_after) = run(&ctx, false, vec![], &mut query);
+        assert!(!focus_dis && !focus_dis_after, "disabled search_input must not steal focus on icon click");
+        fn has_stroke_recursive(shape: &egui::Shape, col: Color32, pt: Pos2) -> bool {
+            match shape {
+                egui::Shape::Rect(rs) => rs.stroke.color == col && rs.rect.contains(pt),
+                egui::Shape::Vec(v) => v.iter().any(|s| has_stroke_recursive(s, col, pt)),
+                _ => false,
+            }
+        }
+        let has_hover_stroke = out_dis
+            .shapes
+            .iter()
+            .any(|cs| has_stroke_recursive(&cs.shape, palette.strong_border, icon_pt));
+        assert!(!has_hover_stroke, "disabled search_input must not highlight hover border behind modal");
+        assert_ne!(
+            out_dis.platform_output.cursor_icon,
+            egui::CursorIcon::Text,
+            "disabled search_input must not show Text cursor behind modal"
+        );
+
+        // 2. After modal closes (widget renders enabled), clicking the magnifying glass icon must focus TextEdit.
+        let _ = run(&ctx, true, vec![], &mut query);
+        let (out_en_hov, _, _) = run(&ctx, true, vec![egui::Event::PointerMoved(icon_pt)], &mut query);
+        assert_eq!(
+            out_en_hov.platform_output.cursor_icon,
+            egui::CursorIcon::Text,
+            "hovering magnifying glass area of enabled search_input must show Text cursor"
+        );
+        let _ = run(
+            &ctx,
+            true,
+            vec![
+                egui::Event::PointerMoved(icon_pt),
+                egui::Event::PointerButton {
+                    pos: icon_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut query,
+        );
+        let _ = run(
+            &ctx,
+            true,
+            vec![
+                egui::Event::PointerMoved(icon_pt),
+                egui::Event::PointerButton {
+                    pos: icon_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut query,
+        );
+        let (_, _, focus_en) = run(&ctx, true, vec![], &mut query);
+        assert!(focus_en, "clicking magnifying glass area of enabled search_input must focus TextEdit");
+    }
+
+    #[test]
+    fn liquid_glass_palette_and_window_fill_remain_unchanged() {
+        let p = theme_palette(UiTheme::LiquidGlass);
+        assert!(p.glass && !p.quiet && !p.overlay_tools);
+        assert_eq!(p.sidebar, Color32::from_rgba_premultiplied(9, 12, 18, 158));
+        assert_eq!(p.canvas, Color32::from_rgba_premultiplied(7, 9, 14, 128));
+        assert_eq!(p.card, Color32::from_rgba_premultiplied(12, 16, 24, 176));
+        assert_eq!(p.track, Color32::from_rgba_premultiplied(9, 12, 18, 188));
+        assert_eq!(p.control, Color32::from_rgba_premultiplied(24, 30, 42, 188));
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, UiTheme::LiquidGlass);
+        assert_eq!(
+            ctx.style().visuals.window_fill,
+            Color32::from_rgba_premultiplied(24, 28, 36, 232)
+        );
+    }
+
+    #[test]
+    fn search_input_preserves_exact_frame_geometry_across_glass_and_solid_themes() {
+        let mut sizes = Vec::new();
+        for theme in [
+            UiTheme::LiquidGlass,
+            UiTheme::Graphite,
+            UiTheme::QuietGraphite,
+            UiTheme::OverlayTools,
+        ] {
+            let ctx = egui::Context::default();
+            configure_theme(&ctx, theme);
+            let mut query = String::new();
+            let mut outer_rect = Rect::NOTHING;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    outer_rect = ui
+                        .scope(|ui| {
+                            let _ = search_input(ui, &mut query, "Поиск...", 220.0);
+                        })
+                        .response
+                        .rect;
+                });
+            });
+            sizes.push((theme, outer_rect.size()));
+        }
+        let glass_size = sizes[0].1;
+        assert!(
+            (glass_size.x - 220.0).abs() <= 0.1 && (glass_size.y - 30.0).abs() <= 0.1,
+            "expected LiquidGlass search_input outer size 220x30, got {glass_size:?}"
+        );
+        for (theme, sz) in &sizes[1..] {
+            assert!(
+                (sz.x - glass_size.x).abs() <= 0.1 && (sz.y - glass_size.y).abs() <= 0.1,
+                "{theme:?} search_input outer size {sz:?} must match LiquidGlass {glass_size:?} (no 2pt shrink)"
+            );
+        }
+    }
+
+    #[test]
+    fn search_input_and_styled_text_input_ignore_overlapping_same_layer_clicks_and_disabled_hover() {
+        // 1. Overlapping same-layer control over search_input must own click and not steal focus.
+        {
+            let ctx = egui::Context::default();
+            configure_theme(&ctx, UiTheme::Graphite);
+            let mut query = String::new();
+
+            let run = |ctx: &egui::Context, events: Vec<egui::Event>, q: &mut String| {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0))),
+                    events,
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(1.0);
+                let mut outer_rect = Rect::NOTHING;
+                let mut search_focused = false;
+                let mut overlap_clicked = false;
+                let out = ctx.run(input, |ctx| {
+                    sync_frame_font_weights(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let scope = ui.scope(|ui| search_input(ui, q, "Поиск...", 220.0));
+                        outer_rect = scope.response.rect;
+                        search_focused = scope.inner.has_focus();
+                        // Same-layer control overlapping the magnifying glass icon & left padding.
+                        let overlap_rect = Rect::from_min_size(
+                            outer_rect.min,
+                            Vec2::new(44.0, outer_rect.height()),
+                        );
+                        if ui
+                            .put(overlap_rect, egui::Button::new("Top"))
+                            .clicked()
+                        {
+                            overlap_clicked = true;
+                        }
+                    });
+                });
+                (out, outer_rect, search_focused, overlap_clicked)
+            };
+
+            let (_, outer_rect, _, _) = run(&ctx, vec![], &mut query);
+            let icon_pt = Pos2::new(outer_rect.left() + 14.0, outer_rect.center().y);
+            let _ = run(
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(icon_pt),
+                    egui::Event::PointerButton {
+                        pos: icon_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut query,
+            );
+            let (_, _, focused_on_release, overlap_clicked) = run(
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(icon_pt),
+                    egui::Event::PointerButton {
+                        pos: icon_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut query,
+            );
+            let (_, _, focused_after, _) = run(&ctx, vec![], &mut query);
+            assert!(overlap_clicked, "overlapping same-layer button must receive click");
+            assert!(
+                !focused_on_release && !focused_after,
+                "clicking an overlapping same-layer control must not steal focus into search_input"
+            );
+        }
+
+        // 2. styled_text_input: overlapping same-layer control & disabled hover/click guard.
+        {
+            let ctx = egui::Context::default();
+            configure_theme(&ctx, UiTheme::Graphite);
+            let palette = theme_palette(UiTheme::Graphite);
+            let mut val = String::new();
+
+            let run = |ctx: &egui::Context,
+                       enabled: bool,
+                       with_overlap: bool,
+                       events: Vec<egui::Event>,
+                       v: &mut String| {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0))),
+                    events,
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(1.0);
+                let mut outer_rect = Rect::NOTHING;
+                let mut focused = false;
+                let mut overlap_clicked = false;
+                let out = ctx.run(input, |ctx| {
+                    sync_frame_font_weights(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.add_enabled_ui(enabled, |ui| {
+                            let scope = ui.scope(|ui| {
+                                styled_text_input(ui, v, "Ник...", 200.0, 30.0, false, None)
+                            });
+                            outer_rect = scope.response.rect;
+                            focused = scope.inner.has_focus();
+                            if with_overlap {
+                                let overlap_rect = Rect::from_min_size(
+                                    outer_rect.min,
+                                    Vec2::new(40.0, outer_rect.height()),
+                                );
+                                if ui
+                                    .put(overlap_rect, egui::Button::new("Top"))
+                                    .clicked()
+                                {
+                                    overlap_clicked = true;
+                                }
+                            }
+                        });
+                    });
+                });
+                (out, outer_rect, focused, overlap_clicked)
+            };
+
+            let (_, outer_rect, _, _) = run(&ctx, true, false, vec![], &mut val);
+            let pad_pt = Pos2::new(outer_rect.left() + 5.0, outer_rect.center().y);
+
+            let has_rect_stroke = |shapes: &[egui::epaint::ClippedShape], col: Color32, pt: Pos2| {
+                fn walk(shape: &egui::Shape, col: Color32, pt: Pos2) -> bool {
+                    match shape {
+                        egui::Shape::Rect(rs) => rs.stroke.color == col && rs.rect.contains(pt),
+                        egui::Shape::Vec(v) => v.iter().any(|s| walk(s, col, pt)),
+                        _ => false,
+                    }
+                }
+                shapes.iter().any(|cs| walk(&cs.shape, col, pt))
+            };
+            // Disabled state: hovering must not paint strong_border or Text cursor and clicking must not focus.
+            let (out_dis_hov, _, _, _) = run(
+                &ctx,
+                false,
+                false,
+                vec![egui::Event::PointerMoved(pad_pt)],
+                &mut val,
+            );
+            let _ = run(
+                &ctx,
+                false,
+                false,
+                vec![
+                    egui::Event::PointerMoved(pad_pt),
+                    egui::Event::PointerButton {
+                        pos: pad_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut val,
+            );
+            let _ = run(
+                &ctx,
+                false,
+                false,
+                vec![
+                    egui::Event::PointerMoved(pad_pt),
+                    egui::Event::PointerButton {
+                        pos: pad_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut val,
+            );
+            let (_, _, focused_dis, _) = run(&ctx, false, false, vec![], &mut val);
+            assert!(!focused_dis, "disabled styled_text_input must not gain focus");
+            assert!(
+                !has_rect_stroke(&out_dis_hov.shapes, palette.strong_border, pad_pt),
+                "disabled styled_text_input must not highlight strong_border on hover"
+            );
+            assert_ne!(
+                out_dis_hov.platform_output.cursor_icon,
+                egui::CursorIcon::Text,
+                "disabled styled_text_input must not show Text cursor on hover"
+            );
+
+            // Overlapping same-layer button over left padding must not focus styled_text_input.
+            let _ = run(&ctx, true, true, vec![], &mut val);
+            let _ = run(
+                &ctx,
+                true,
+                true,
+                vec![
+                    egui::Event::PointerMoved(pad_pt),
+                    egui::Event::PointerButton {
+                        pos: pad_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut val,
+            );
+            let (_, _, focused_rel, overlap_clicked) = run(
+                &ctx,
+                true,
+                true,
+                vec![
+                    egui::Event::PointerMoved(pad_pt),
+                    egui::Event::PointerButton {
+                        pos: pad_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut val,
+            );
+            let (_, _, focused_after, _) = run(&ctx, true, true, vec![], &mut val);
+            assert!(overlap_clicked, "overlapping button over styled_text_input must receive click");
+            assert!(
+                !focused_rel && !focused_after,
+                "clicking overlapping same-layer button must not steal focus into styled_text_input"
+            );
+
+            // Without overlap, clicking left padding of enabled styled_text_input must focus it.
+            let _ = run(&ctx, true, false, vec![], &mut val);
+            let _ = run(
+                &ctx,
+                true,
+                false,
+                vec![
+                    egui::Event::PointerMoved(pad_pt),
+                    egui::Event::PointerButton {
+                        pos: pad_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut val,
+            );
+            let _ = run(
+                &ctx,
+                true,
+                false,
+                vec![
+                    egui::Event::PointerMoved(pad_pt),
+                    egui::Event::PointerButton {
+                        pos: pad_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut val,
+            );
+            let (_, _, focused_pad, _) = run(&ctx, true, false, vec![], &mut val);
+            assert!(
+                focused_pad,
+                "clicking left padding of enabled styled_text_input must focus TextEdit"
+            );
+        }
+    }
+
+    #[test]
+    fn search_input_clear_button_clears_text_and_accepts_typing_next_frame() {
+        for theme in [
+            UiTheme::Graphite,
+            UiTheme::QuietGraphite,
+            UiTheme::OverlayTools,
+        ] {
+            let ctx = egui::Context::default();
+            configure_theme(&ctx, theme);
+            let mut query = "Вескер".to_owned();
+
+            let run = |ctx: &egui::Context, events: Vec<egui::Event>, q: &mut String| {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 260.0))),
+                    events,
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(1.0);
+                let mut focused = false;
+                let out = ctx.run(input, |ctx| {
+                    sync_frame_font_weights(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let r = search_input(ui, q, "Поиск...", 240.0);
+                        focused = r.has_focus();
+                    });
+                });
+                (out, focused)
+            };
+
+            let find_text = |out: &egui::FullOutput, want: &str| -> Option<Rect> {
+                fn walk(shape: &egui::Shape, want: &str) -> Option<Rect> {
+                    match shape {
+                        egui::Shape::Text(t) if t.galley.job.text == want => {
+                            Some(t.visual_bounding_rect())
+                        }
+                        egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, want)),
+                        _ => None,
+                    }
+                }
+                out.shapes.iter().find_map(|cs| walk(&cs.shape, want))
+            };
+
+            let (out0, _) = run(&ctx, vec![], &mut query);
+            let x_rect = find_text(&out0, "×")
+                .unwrap_or_else(|| panic!("expected × clear button ({theme:?})"));
+            let x_pt = x_rect.center();
+
+            let _ = run(
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(x_pt),
+                    egui::Event::PointerButton {
+                        pos: x_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut query,
+            );
+            let _ = run(
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(x_pt),
+                    egui::Event::PointerButton {
+                        pos: x_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut query,
+            );
+            assert!(
+                query.is_empty(),
+                "clicking × must clear query immediately ({theme:?}), got `{query}`"
+            );
+
+            // Next frame: typing characters must land immediately in search_input without re-clicking.
+            let (_, focused_next) = run(
+                &ctx,
+                vec![egui::Event::Text("Нэнси".into())],
+                &mut query,
+            );
+            assert!(
+                focused_next,
+                "search_input must retain focus on the frame after clicking × ({theme:?})"
+            );
+            assert_eq!(
+                query, "Нэнси",
+                "search_input must immediately accept typed characters on the next frame after × ({theme:?})"
+            );
+        }
+
+        // Also verify clicking × inside an open ComboBox (CloseOnClickOutside, as in Winstreak)
+        // clears text without dismissing the popup and immediately accepts typing on the next frame.
+        {
+            let ctx = egui::Context::default();
+            configure_theme(&ctx, UiTheme::Graphite);
+            let mut query = "Вескер".to_owned();
+            let run_combo = |ctx: &egui::Context, events: Vec<egui::Event>, q: &mut String| {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(480.0, 360.0))),
+                    system_theme: Some(egui::Theme::Light),
+                    events,
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(1.0);
+                let mut combo_rect = Rect::NOTHING;
+                let mut popup_open = false;
+                let out = ctx.run(input, |ctx| {
+                    sync_frame_font_weights(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let combo = egui::ComboBox::from_id_salt("clear_combo_regression")
+                            .selected_text("Мор (The Blight)")
+                            .width(240.0)
+                            .height(260.0)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .show_ui(ui, |ui| {
+                                popup_open = true;
+                                ui.set_min_width(248.0);
+                                let _ = search_input(ui, q, "Поиск...", 248.0);
+                                ui.add_space(6.0);
+                                let _ = list_item_row(ui, false, "Нэнси Уилер", None);
+                            });
+                        combo_rect = combo.response.rect;
+                    });
+                });
+                (out, combo_rect, popup_open)
+            };
+            let find_text = |out: &egui::FullOutput, want: &str| -> Option<Rect> {
+                fn walk(shape: &egui::Shape, want: &str) -> Option<Rect> {
+                    match shape {
+                        egui::Shape::Text(t) if t.galley.job.text == want => {
+                            Some(t.visual_bounding_rect())
+                        }
+                        egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, want)),
+                        _ => None,
+                    }
+                }
+                out.shapes.iter().find_map(|cs| walk(&cs.shape, want))
+            };
+            let (_, combo_rect, _) = run_combo(&ctx, vec![], &mut query);
+            let pt = combo_rect.center();
+            let _ = run_combo(
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(pt),
+                    egui::Event::PointerButton {
+                        pos: pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut query,
+            );
+            let _ = run_combo(
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(pt),
+                    egui::Event::PointerButton {
+                        pos: pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut query,
+            );
+            let (out_open, _, open0) = run_combo(&ctx, vec![], &mut query);
+            assert!(open0, "ComboBox popup must be open");
+            let x_pt = find_text(&out_open, "×").expect("× inside ComboBox").center();
+            let _ = run_combo(
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(x_pt),
+                    egui::Event::PointerButton {
+                        pos: x_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut query,
+            );
+            let (_, _, open_after_clear) = run_combo(
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(x_pt),
+                    egui::Event::PointerButton {
+                        pos: x_pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut query,
+            );
+            assert!(open_after_clear, "clicking × must not dismiss ComboBox popup");
+            assert!(query.is_empty(), "clicking × inside ComboBox must clear query");
+            let (_, _, open_next) =
+                run_combo(&ctx, vec![egui::Event::Text("Нэнси".into())], &mut query);
+            assert!(open_next, "ComboBox popup must remain open while typing after ×");
+            assert_eq!(query, "Нэнси");
+        }
+    }
+
+    #[test]
+    fn liquid_glass_search_input_preserves_original_frame_and_interaction() {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, UiTheme::LiquidGlass);
+        let palette = theme_palette(UiTheme::LiquidGlass);
+        let mut query = String::new();
+
+        let run = |ctx: &egui::Context, events: Vec<egui::Event>, q: &mut String| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0))),
+                system_theme: Some(egui::Theme::Light),
+                events,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(1.0);
+            let mut outer_rect = Rect::NOTHING;
+            let mut focused = false;
+            let out = ctx.run(input, |ctx| {
+                sync_frame_font_weights(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let scope = ui.scope(|ui| search_input(ui, q, "Поиск...", 220.0));
+                    outer_rect = scope.response.rect;
+                    focused = scope.inner.has_focus();
+                });
+            });
+            (out, outer_rect, focused)
+        };
+
+        let (_, outer_rect, _) = run(&ctx, vec![], &mut query);
+        let icon_pt = Pos2::new(outer_rect.left() + 14.0, outer_rect.center().y);
+
+        // Liquid Glass must preserve its pre-existing frame border and icon interaction
+        // (no non-glass hover/focus stroke or icon click-to-focus override).
+        let (out_hov, _, _) = run(
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(icon_pt),
+                egui::Event::PointerButton {
+                    pos: icon_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut query,
+        );
+        let _ = run(
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(icon_pt),
+                egui::Event::PointerButton {
+                    pos: icon_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut query,
+        );
+        let (_, _, focused_after) = run(&ctx, vec![], &mut query);
+        assert!(
+            !focused_after,
+            "Liquid Glass search_input must keep its original icon interaction untouched"
+        );
+        let has_glass_border = out_hov.shapes.iter().any(|cs| {
+            matches!(&cs.shape, egui::Shape::Rect(rs) if rs.fill == palette.track && rs.stroke.color == palette.border)
+        });
+        assert!(
+            has_glass_border,
+            "Liquid Glass search_input must keep original palette.track fill and palette.border stroke"
+        );
+    }
+
+    #[test]
+    fn search_and_styled_inputs_have_no_phantom_tab_stop_and_keep_focus_on_icon_reclick() {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, UiTheme::Graphite);
+        let mut q = String::new();
+        let mut nick = String::new();
+
+        let run = |ctx: &egui::Context,
+                   events: Vec<egui::Event>,
+                   q: &mut String,
+                   nick: &mut String| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 220.0))),
+                events,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(1.0);
+            let mut search_rect = Rect::NOTHING;
+            let mut search_focused = false;
+            let mut nick_focused = false;
+            let _ = ctx.run(input, |ctx| {
+                sync_frame_font_weights(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let s = ui.scope(|ui| search_input(ui, q, "Поиск...", 220.0));
+                    search_rect = s.response.rect;
+                    search_focused = s.inner.has_focus();
+                    ui.add_space(6.0);
+                    let n = styled_text_input(ui, nick, "Ник...", 220.0, 30.0, false, None);
+                    nick_focused = n.has_focus();
+                });
+            });
+            (search_rect, search_focused, nick_focused)
+        };
+
+        let (search_rect, _, _) = run(&ctx, vec![], &mut q, &mut nick);
+        let icon_pt = Pos2::new(search_rect.left() + 14.0, search_rect.center().y);
+
+        // 1. Focus search_input via icon click.
+        let _ = run(
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(icon_pt),
+                egui::Event::PointerButton {
+                    pos: icon_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut q,
+            &mut nick,
+        );
+        let _ = run(
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(icon_pt),
+                egui::Event::PointerButton {
+                    pos: icon_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut q,
+            &mut nick,
+        );
+        let (_, sf0, nf0) = run(&ctx, vec![], &mut q, &mut nick);
+        assert!(sf0 && !nf0, "initial icon click must focus search_input");
+
+        // 2. Re-clicking the magnifying glass icon while search_input ALREADY has focus
+        //    must keep search_input focused and ready to accept Cyrillic typing.
+        let _ = run(
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(icon_pt),
+                egui::Event::PointerButton {
+                    pos: icon_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut q,
+            &mut nick,
+        );
+        let _ = run(
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(icon_pt),
+                egui::Event::PointerButton {
+                    pos: icon_pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut q,
+            &mut nick,
+        );
+        let (_, sf1, _) = run(&ctx, vec![egui::Event::Text("Вескер".into())], &mut q, &mut nick);
+        assert!(sf1, "re-clicking icon of already-focused search_input must retain focus");
+        assert_eq!(q, "Вескер", "already-focused search_input must accept Cyrillic after icon re-click");
+
+        // 3. Clear search_input so no × button is present, refocus search_input, then press Tab ONCE:
+        //    focus must jump directly to styled_text_input with ZERO phantom Tab stops from bg_resp.
+        q.clear();
+        let _ = run(&ctx, vec![], &mut q, &mut nick);
+        let _ = run(
+            &ctx,
+            vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut q,
+            &mut nick,
+        );
+        let (_, sf2, nf2) = run(&ctx, vec![], &mut q, &mut nick);
+        assert!(
+            !sf2 && nf2,
+            "single Tab from empty search_input must jump directly to styled_text_input (no phantom Tab stop)"
         );
     }
 }

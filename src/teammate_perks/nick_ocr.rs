@@ -808,8 +808,8 @@ impl TabReadAnalysis {
 }
 
 /// Runs HUD-only nickname OCR against already-cached Tab nicknames for unresolved duplicate-portrait
-/// rows (supports both 3-row local Tab reads on HUD slots `1..=3` AND 4-row SWF synced payloads on
-/// HUD slots `0..=3`!).
+/// rows (supports both 3-row local Tab reads on HUD slots `1..=3` AND 1–4-row SWF synced payloads
+/// on HUD slots `0..=3` when `allow_slot0 == true`!).
 pub fn resolve_cached_tab_names_against_hud(
     tab_names_per_row: &[Vec<String>],
     hud: &Frame,
@@ -818,12 +818,18 @@ pub fn resolve_cached_tab_names_against_hud(
     row_mask: [bool; 4],
     taken_hud_slots: u8,
     excluded_rects: &[(i32, i32, i32, i32)],
+    allow_slot0: bool,
 ) -> [Option<usize>; 4] {
     let n = tab_names_per_row.len();
-    if !hud.is_valid() || !matches!(n, 3 | 4) || !(0..n).any(|i| row_mask[i]) {
+    let valid_len = if allow_slot0 {
+        (1..=4).contains(&n)
+    } else {
+        matches!(n, 3 | 4)
+    };
+    if !hud.is_valid() || !valid_len || !(0..n).any(|i| row_mask[i]) {
         return [None; 4];
     }
-    let start_slot = if n == 4 { 0 } else { 1 };
+    let start_slot = if allow_slot0 || n == 4 { 0 } else { 1 };
     let hud_names =
         read_hud_slot_names_range(hud, hud_scale, ocr, taken_hud_slots, excluded_rects, start_slot);
     match_tab_names_to_hud_slots_n(tab_names_per_row, &hud_names, row_mask, start_slot)

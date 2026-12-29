@@ -355,14 +355,18 @@ where
                             }
                             // Preserve user's preferred `s.cfg.map_creator` even when fallback creator matched!
                             request_map(&shared, &mut s, e);
+                            s.map_from_intro = !force_ocr;
                             s.save_config();
                         } else if unhide_same {
                             s.match_state.hidden_by_endgame_at = None;
                             s.cfg.map.enabled = true;
                             s.cfg.map_hidden = false;
                             s.cfg.map_auto_hidden = false;
+                            s.map_from_intro = !force_ocr;
                             s.overlays_dirty = true;
                             s.save_config();
+                        } else {
+                            s.map_from_intro = !force_ocr;
                         }
                     } else if let Some(name) = s.map_catalog.match_ocr_name(&lines)
                         .or_else(|| s.map_catalog.match_ocr_name(&fallback_lines)).map(str::to_owned) {
@@ -373,6 +377,7 @@ where
                         s.show_map_unavailable(&name);
                         s.match_state.map_read_for_match = true;
                         s.map_from_startup = false;
+                        s.map_from_intro = !force_ocr;
                     } else if force_ocr {
                         let preview_txt = if lines.is_empty() {
                             "текст не распознан".to_string()

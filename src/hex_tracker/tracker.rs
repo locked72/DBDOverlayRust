@@ -113,6 +113,7 @@ impl HexTracker {
 
     /// Clears locally detected Hex state (e.g. when SWF Economy Mode hands scanning to a remote
     /// teammate) while keeping remote teammates' Hexes intact so local state never freezes forever.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn clear_local_hex(&mut self) -> bool {
         if !self.local_active && self.local_names.is_empty() && self.present_streak.is_none() {
             return false;
@@ -149,6 +150,24 @@ impl HexTracker {
         }
         let before = self.remote_hexes.len();
         self.remote_hexes.retain(|(id, _)| id != peer_id);
+        if self.remote_hexes.len() == before {
+            return false;
+        }
+        let changed = self.recompute_active_and_names();
+        if !self.active {
+            self.last_notice.clear();
+            self.missing = None;
+        }
+        changed
+    }
+
+    /// Prunes every tracked remote Hex owner not present in `keep_peers` (including the anonymous
+    /// `""` welcome-snapshot bucket) without touching locally detected Hexes. Used for authoritative
+    /// DirectHost recovery snapshots so stale owners clear even if absent from a lagging roster.
+    pub fn retain_remote_peers(&mut self, keep_peers: &[String]) -> bool {
+        let before = self.remote_hexes.len();
+        self.remote_hexes
+            .retain(|(id, _)| !id.is_empty() && keep_peers.iter().any(|k| k == id));
         if self.remote_hexes.len() == before {
             return false;
         }

@@ -280,6 +280,7 @@ fn audit_select_map(shared: &Arc<RwLock<SharedRuntime>>, name: &str) -> crate::s
         file_path: e.file_path.clone(),
         unavailable_name: None,
         sent_ms: 0,
+        from_intro: true,
     };
     rt.cfg.map_last_key = e.file_path.clone();
     rt.loaded_map = Some(LoadedMapImage {
@@ -491,19 +492,21 @@ fn hex_swf_disable_new_match_lobby_caps_and_lobby_inbound_filter() {
         let mut tracker = SwfSyncTracker::default();
         tracker.tick(&shared, &ctx);
         {
+            let past_hud = Instant::now() - Duration::from_secs(60);
             let mut rt = shared.write_or_recover();
-            rt.match_state.observe_hud(Some(HudObservation::strong_4v1()), false, t0);
-            assert!(rt.hex.observe_positioned(t0, HexSignal::Present, Some(&ruin_page)));
+            rt.match_state.observe_hud(Some(HudObservation::strong_4v1()), false, past_hud);
+            assert!(rt.hex.observe_positioned(past_hud, HexSignal::Present, Some(&ruin_page)));
         }
         tracker.tick(&shared, &ctx);
         assert!(wait(|| guest
             .poll_inbound()
             .into_iter()
             .any(|ev| matches!(ev, SwfInboundEvent::Hex { data, .. } if data.active))));
-        // Simulate missed endgame: HUD goes absent (no confirmed Lobby!), Match 2 starts and Bob sends Map!
+        // Simulate missed endgame: HUD went absent 10s ago (no confirmed Lobby!), Match 2 starts and Bob sends Map!
         {
             let mut rt = shared.write_or_recover();
-            rt.match_state.observe_hud(None, false, t0 + Duration::from_secs(60));
+            rt.match_state
+                .observe_hud(None, false, Instant::now() - Duration::from_secs(10));
             rt.match_state.map_read_for_match = false;
         }
         let map_wire = audit_select_map(&shared, "Nostromo Wreckage");
@@ -1180,4 +1183,2293 @@ fn hex_worker_b1_burst_cap_b2_occlusion_m3_stacked_stage2_and_m7_cold_start_retr
             vec!["Погибель (Ruin)".to_string()]
         );
     }
+}
+
+#[test]
+fn swf_end_to_end_late_load_lobby_replay_mid_match_enable_unavailable_map_and_diag_log() {
+    use crate::hex_tracker::HexSignal;
+    use crate::match_state::{HudObservation, LobbyReason, MatchPhase};
+    use crate::swf::SwfDiagDir;
+    use crate::vision::OcrLine;
+
+    let ctx = egui::Context::default();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let t0 = Instant::now();
+    let hex_pages = |texts: &[&str]| -> Vec<Vec<OcrLine>> {
+        let mut lines = vec![OcrLine {
+            text: "CURSED".into(),
+            bounds: (40.0, 20.0, 160.0, 40.0),
+        }];
+        for (i, &t) in texts.iter().enumerate() {
+            let y = 44.0 + i as f32 * 26.0;
+            lines.push(OcrLine {
+                text: t.into(),
+                bounds: (40.0, y, 240.0, y + 20.0),
+            });
+        }
+        vec![lines]
+    };
+
+    let make_peer = |nick: &str, host_code: Option<&str>, connect_to: Option<(u16, String)>| {
+        let mut cfg = Config::default();
+        cfg.swf_sync_map = true;
+        cfg.swf_sync_hex = true;
+        cfg.swf_sync_perks = true;
+        cfg.swf_sync_chase = true;
+        cfg.map.enabled = true;
+        cfg.map_creator = "Hens333".into();
+        cfg.map_auto_show_on_detect = true;
+        cfg.pablo_hex_tracker = true;
+        cfg.tp_enabled = true;
+        cfg.teammate_perks.enabled = true;
+        let mut rt = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+        rt.dbd_running = true;
+        rt.dbd_foreground = true;
+        if let Some(code) = host_code {
+            rt.swf
+                .start_direct_host("127.0.0.1", "127.0.0.1", 0, nick.into(), Some(code.into()))
+                .unwrap();
+        } else if let Some((port, code)) = connect_to {
+            rt.swf
+                .join_direct("127.0.0.1".into(), port, code, nick.into());
+        }
+        Arc::new(RwLock::new(rt))
+    };
+
+    let alice = make_peer("Alice", Some("LATE01"), None);
+    assert!(wait(|| alice.read_or_recover().swf.is_connected()));
+    let snap_a = alice.read_or_recover().swf.snapshot();
+    let bob = make_peer("Bob", None, Some((snap_a.host_port, snap_a.room_code.clone())));
+    assert!(wait(|| {
+        bob.read_or_recover().swf.is_connected()
+            && alice.read_or_recover().swf.snapshot().members.len() == 2
+            && bob.read_or_recover().swf.snapshot().members.len() == 2
+    }));
+
+    let mut tr_a = SwfSyncTracker::default();
+    let mut tr_b = SwfSyncTracker::default();
+
+    // 1. Exact user-reported bug: Alice spawns into match first and detects Ruin + Undying while
+    //    Bob is still in confirmed Lobby (loading screen / camera pan).
+    alice
+        .write_or_recover()
+        .match_state
+        .observe_hud(Some(HudObservation::strong_4v1()), false, t0);
+    bob.write_or_recover()
+        .match_state
+        .enter_lobby(t0, LobbyReason::EndgameOcr, false);
+    tr_a.tick(&alice, &ctx);
+    tr_b.tick(&bob, &ctx);
+
+    {
+        let pages = hex_pages(&["HEX: RUIN", "HEX: UNDYING"]);
+        let mut rt = alice.write_or_recover();
+        assert!(rt.hex.observe_positioned(t0, HexSignal::Present, Some(&pages)));
+    }
+    tr_a.tick(&alice, &ctx);
+    assert!(wait(|| bob.read_or_recover().swf.snapshot().rx_count > 0));
+    tr_b.tick(&bob, &ctx);
+
+    // While still in Lobby, Bob's overlay stays clean AND the Hex is buffered!
+    {
+        let rt_b = bob.read_or_recover();
+        assert!(!rt_b.hex.is_active(), "Hex must NOT flash in Lobby before Bob enters match");
+        assert!(
+            rt_b.swf.diag_summary().rx_buffered >= 1,
+            "Live Hex received in Lobby must be recorded as buffered"
+        );
+    }
+
+    // Even if Bob transitions Lobby -> Unknown (e.g. Map Intro) -> InMatch, buffered Hex MUST replay!
+    bob.write_or_recover().match_state.phase = MatchPhase::Unknown;
+    tr_b.tick(&bob, &ctx);
+    bob.write_or_recover().match_state.observe_hud(
+        Some(HudObservation::strong_4v1()),
+        false,
+        t0 + Duration::from_secs(2),
+    );
+    tr_b.tick(&bob, &ctx);
+    {
+        let rt_b = bob.read_or_recover();
+        assert!(
+            rt_b.hex.is_active(),
+            "Buffered Hex must immediately appear when Bob enters InMatch (even via Lobby -> Unknown -> InMatch)"
+        );
+        let names = rt_b.hex.names_snapshot();
+        assert!(names.iter().any(|n| n.contains("Ruin")), "missing Ruin in {names:?}");
+        assert!(names.iter().any(|n| n.contains("Undying")), "missing Undying in {names:?}");
+        assert!(
+            !rt_b.swf.last_event_note.is_empty(),
+            "last_event_note must display replayed Hex sync event"
+        );
+    }
+
+    // 2. If Alice detects a fresh Hex while Bob is in Lobby and then returns to Lobby (releasing
+    //    her Hex) before Bob loads into Match 2, Bob must NOT replay a stale Hex in Match 2!
+    let t1 = t0 + Duration::from_secs(10);
+    bob.write_or_recover()
+        .enter_lobby_and_cleanup(t1, LobbyReason::EndgameOcr, "Lobby");
+    tr_b.tick(&bob, &ctx);
+    let rx_before_devour = bob.read_or_recover().swf.snapshot().rx_count;
+    {
+        let pages = hex_pages(&["HEX: DEVOUR HOPE"]);
+        let mut rt_a = alice.write_or_recover();
+        assert!(rt_a.hex.observe_positioned(t1, HexSignal::Present, Some(&pages)));
+    }
+    tr_a.tick(&alice, &ctx);
+    assert!(wait(|| bob.read_or_recover().swf.snapshot().rx_count > rx_before_devour));
+    tr_b.tick(&bob, &ctx); // Bob buffers Devour Hope while in Lobby!
+    let rx_before_release = bob.read_or_recover().swf.snapshot().rx_count;
+    alice.write_or_recover().enter_lobby_and_cleanup(
+        t1 + Duration::from_secs(1),
+        LobbyReason::EndgameOcr,
+        "Lobby",
+    );
+    tr_a.tick(&alice, &ctx);
+    assert!(wait(|| bob.read_or_recover().swf.snapshot().rx_count > rx_before_release));
+    tr_b.tick(&bob, &ctx); // Bob processes active=false and clears buffered Devour Hope!
+    bob.write_or_recover().match_state.observe_hud(
+        Some(HudObservation::strong_4v1()),
+        false,
+        t1 + Duration::from_secs(2),
+    );
+    tr_b.tick(&bob, &ctx);
+    assert!(
+        !bob.read_or_recover().hex.is_active(),
+        "Cleared Lobby Hex must NEVER leak into Match 2"
+    );
+
+    // 3. Mid-match enabling `pablo_hex_tracker` (`false -> true`) triggers SyncReq and pulls
+    //    Alice's live Plaything automatically!
+    let t2 = t1 + Duration::from_secs(10);
+    alice
+        .write_or_recover()
+        .match_state
+        .observe_hud(Some(HudObservation::strong_4v1()), false, t2);
+    bob.write_or_recover().cfg.pablo_hex_tracker = false;
+    tr_a.tick(&alice, &ctx);
+    tr_b.tick(&bob, &ctx);
+
+    {
+        let pages = hex_pages(&["HEX: PLAYTHING"]);
+        let mut rt_a = alice.write_or_recover();
+        assert!(rt_a.hex.observe_positioned(t2, HexSignal::Present, Some(&pages)));
+    }
+    let rx_b_before = bob.read_or_recover().swf.snapshot().rx_count;
+    tr_a.tick(&alice, &ctx);
+    assert!(wait(|| bob.read_or_recover().swf.snapshot().rx_count > rx_b_before));
+    tr_b.tick(&bob, &ctx);
+    {
+        let rt_b = bob.read_or_recover();
+        assert!(!rt_b.hex.is_active());
+        assert!(rt_b.swf.diag_summary().rx_filtered >= 1);
+        let diag = rt_b.swf.diagnostics();
+        assert!(
+            diag.events.iter().any(|e| {
+                e.dir == SwfDiagDir::Skip && e.detail.contains("Hex overlay OFF in Pablo")
+            }),
+            "Diagnostic log must explain why incoming Hex was skipped: {:?}",
+            diag.events
+        );
+    }
+
+    // Bob enables Hex overlay mid-match -> SyncReq -> Alice replies -> Bob receives Plaything!
+    // Wait past SYNC_REQ_SEND_COOLDOWN (3s) so Bob's toggle_enabled SyncReq is not debounced.
+    std::thread::sleep(Duration::from_millis(3100));
+    bob.write_or_recover().cfg.pablo_hex_tracker = true;
+    tr_b.tick(&bob, &ctx);
+    assert!(
+        wait(|| {
+            tr_a.tick(&alice, &ctx);
+            tr_b.tick(&bob, &ctx);
+            bob.read_or_recover()
+                .hex
+                .names_snapshot()
+                .iter()
+                .any(|n| n.contains("Plaything"))
+        }),
+        "Enabling pablo_hex_tracker mid-match must send SyncReq and pull Alice's live Plaything"
+    );
+
+    // 4. Late-joining Carol (Unknown -> InMatch) STILL gets Alice's live Hex via SyncReq even if
+    //    Alice's host snapshot was cleared right before Carol joined!
+    alice.read_or_recover().swf.clear_local_snapshot();
+    std::thread::sleep(Duration::from_millis(80));
+    let carol = make_peer("Carol", None, Some((snap_a.host_port, snap_a.room_code.clone())));
+    assert!(wait(|| carol.read_or_recover().swf.is_connected()));
+    let mut tr_c = SwfSyncTracker::default();
+    tr_c.tick(&carol, &ctx); // Unknown phase
+    std::thread::sleep(Duration::from_millis(2100)); // clear Alice's 2s SyncReq reply cooldown
+    carol.write_or_recover().match_state.observe_hud(
+        Some(HudObservation::strong_4v1()),
+        false,
+        Instant::now(),
+    );
+    tr_c.tick(&carol, &ctx);
+    assert!(
+        wait(|| {
+            tr_a.tick(&alice, &ctx);
+            tr_c.tick(&carol, &ctx);
+            carol
+                .read_or_recover()
+                .hex
+                .names_snapshot()
+                .iter()
+                .any(|n| n.contains("Plaything"))
+        }),
+        "Unknown -> InMatch transition must send SyncReq('entered_match') and rescue live Hex"
+    );
+
+    // 5. `can_scan_map` requires `dbd_running == true`; unavailable map & hidden confirmed match
+    //    map still publish to teammates!
+    alice.write_or_recover().dbd_running = false;
+    tr_a.tick(&alice, &ctx);
+    assert!(
+        !alice.read_or_recover().swf.local_capabilities().0,
+        "can_scan_map must be false when DBD is not running"
+    );
+    alice.write_or_recover().dbd_running = true;
+    tr_a.tick(&alice, &ctx);
+    assert!(alice.read_or_recover().swf.local_capabilities().0);
+
+    {
+        let mut rt_a = alice.write_or_recover();
+        rt_a.cfg.map_hidden = true;
+        rt_a.match_state.map_read_for_match = true;
+        rt_a.map_from_startup = false;
+        rt_a.show_map_unavailable("NoSuchMapUnavailable");
+    }
+    let rx_b_map = bob.read_or_recover().swf.snapshot().rx_count;
+    tr_a.tick(&alice, &ctx);
+    assert!(
+        wait(|| bob.read_or_recover().swf.snapshot().rx_count > rx_b_map),
+        "Unavailable map must publish even when sender's map overlay is hidden"
+    );
+    tr_b.tick(&bob, &ctx);
+    assert_eq!(
+        bob.read_or_recover().unavailable_map_name.as_deref(),
+        Some("NoSuchMapUnavailable"),
+        "Bob must receive Alice's unavailable map name"
+    );
+    assert!(
+        bob.read_or_recover().swf.last_event_note.contains("NoSuchMapUnavailable"),
+        "Bob last_event_note must display unavailable map name: got {:?}",
+        bob.read_or_recover().swf.last_event_note
+    );
+
+    // 6. Privacy-safe DiagLog::record_swf: writes nothing when disabled, writes ASCII metrics when enabled.
+    let tmp = std::env::temp_dir().join(format!(
+        "dbd_swf_diag_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let log_path = tmp.join("recognition_diag.log");
+    {
+        let mut dlog = crate::diag_log::DiagLog::with_path_and_limit(log_path.clone(), 16 * 1024);
+        dlog.record_swf(false, 1, "rx", "hex", "applied", 2);
+        assert!(
+            !log_path.exists(),
+            "DiagLog::record_swf must not create log file when diag_log_enabled == false"
+        );
+        dlog.record_swf(true, 1, "rx", "hex", "applied", 2);
+        let text = std::fs::read_to_string(&log_path).expect("read diag log");
+        assert!(text.is_ascii(), "SWF diag log must be pure ASCII");
+        assert!(text.contains("SWF dir=rx kind=hex count=2 outcome=applied"));
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    carol.write_or_recover().swf.leave();
+    bob.write_or_recover().swf.leave();
+    alice.write_or_recover().swf.leave();
+}
+
+#[test]
+fn swf_review_reconnect_after_reconnecting_per_peer_reply_burst_toggle_and_cloud_hex_before_hello() {
+    use crate::hex_tracker::HexSignal;
+    use crate::match_state::{HudObservation, LobbyReason, MatchPhase};
+    use crate::swf::{SwfConnState, SwfDiagDir};
+    use crate::vision::OcrLine;
+
+    let ctx = egui::Context::default();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let t0 = Instant::now();
+    let hex_pages = |name: &str| -> Vec<Vec<OcrLine>> {
+        vec![vec![
+            OcrLine { text: "CURSED".into(), bounds: (40.0, 20.0, 160.0, 40.0) },
+            OcrLine { text: name.into(), bounds: (40.0, 44.0, 240.0, 64.0) },
+        ]]
+    };
+
+    let make_peer = |nick: &str, host_code: Option<&str>, connect_to: Option<(u16, String)>| {
+        let mut cfg = Config::default();
+        cfg.swf_sync_map = true;
+        cfg.swf_sync_hex = true;
+        cfg.swf_sync_perks = true;
+        cfg.swf_sync_chase = true;
+        cfg.map.enabled = true;
+        cfg.map_creator = "Hens333".into();
+        cfg.map_auto_show_on_detect = true;
+        cfg.pablo_hex_tracker = true;
+        cfg.tp_enabled = true;
+        cfg.teammate_perks.enabled = true;
+        let mut rt = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+        rt.dbd_running = true;
+        rt.dbd_foreground = true;
+        if let Some(code) = host_code {
+            rt.swf
+                .start_direct_host("127.0.0.1", "127.0.0.1", 0, nick.into(), Some(code.into()))
+                .unwrap();
+        } else if let Some((port, code)) = connect_to {
+            rt.swf
+                .join_direct("127.0.0.1".into(), port, code, nick.into());
+        }
+        Arc::new(RwLock::new(rt))
+    };
+
+    let alice = make_peer("Alice", Some("REV001"), None);
+    assert!(wait(|| alice.read_or_recover().swf.is_connected()));
+    let snap_a = alice.read_or_recover().swf.snapshot();
+    let port = snap_a.host_port;
+    let code = snap_a.room_code.clone();
+
+    let bob = make_peer("Bob", None, Some((port, code.clone())));
+    let carol = make_peer("Carol", None, Some((port, code.clone())));
+    let dave = make_peer("Dave", None, Some((port, code.clone())));
+    assert!(wait(|| {
+        bob.read_or_recover().swf.is_connected()
+            && carol.read_or_recover().swf.is_connected()
+            && dave.read_or_recover().swf.is_connected()
+            && alice.read_or_recover().swf.snapshot().members.len() == 4
+    }));
+
+    let mut tr_a = SwfSyncTracker::default();
+    let mut tr_b = SwfSyncTracker::default();
+    let mut tr_c = SwfSyncTracker::default();
+    let mut tr_d = SwfSyncTracker::default();
+
+    // 1. Per-peer SyncReq reply cooldown (4-player SWF):
+    //    Alice is in-match with Ruin, host snapshot cleared; Carol & Dave request sync 100ms apart
+    //    (well under 2s!). Alice MUST reply to BOTH Carol AND Dave without starving Dave!
+    alice
+        .write_or_recover()
+        .match_state
+        .observe_hud(Some(HudObservation::strong_4v1()), false, t0);
+    bob.write_or_recover().cfg.pablo_hex_tracker = false;
+    carol.write_or_recover().cfg.pablo_hex_tracker = false;
+    dave.write_or_recover().cfg.pablo_hex_tracker = false;
+    tr_a.tick(&alice, &ctx);
+    tr_b.tick(&bob, &ctx);
+    tr_c.tick(&carol, &ctx);
+    tr_d.tick(&dave, &ctx);
+
+    {
+        let pages = hex_pages("HEX: RUIN");
+        let mut rt = alice.write_or_recover();
+        assert!(rt.hex.observe_positioned(t0, HexSignal::Present, Some(&pages)));
+    }
+    tr_a.tick(&alice, &ctx);
+    assert!(wait(|| carol.read_or_recover().swf.snapshot().rx_count > 0));
+    tr_b.tick(&bob, &ctx);
+    tr_c.tick(&carol, &ctx);
+    tr_d.tick(&dave, &ctx);
+    // Wipe Alice's host snapshot so ONLY Alice's live SyncReq reply can deliver Ruin!
+    alice.read_or_recover().swf.clear_local_snapshot();
+    std::thread::sleep(Duration::from_millis(80));
+
+    // Carol enables Hex overlay -> sends SyncReq -> Alice replies!
+    carol.write_or_recover().cfg.pablo_hex_tracker = true;
+    tr_c.tick(&carol, &ctx);
+    assert!(
+        wait(|| {
+            tr_a.tick(&alice, &ctx);
+            tr_c.tick(&carol, &ctx);
+            carol
+                .read_or_recover()
+                .hex
+                .names_snapshot()
+                .iter()
+                .any(|n| n.contains("Ruin"))
+        }),
+        "Carol must receive Alice's Ruin via SyncReq"
+    );
+    // Only 80ms later (< 2s cooldown!), wipe host snapshot again and let Dave enable Hex overlay!
+    alice.read_or_recover().swf.clear_local_snapshot();
+    std::thread::sleep(Duration::from_millis(80));
+    dave.write_or_recover().cfg.pablo_hex_tracker = true;
+    tr_d.tick(&dave, &ctx);
+    assert!(
+        wait(|| {
+            tr_a.tick(&alice, &ctx);
+            tr_d.tick(&dave, &ctx);
+            dave.read_or_recover()
+                .hex
+                .names_snapshot()
+                .iter()
+                .any(|n| n.contains("Ruin"))
+        }),
+        "Per-peer reply cooldown must NOT starve Dave when Carol requested sync < 2s earlier"
+    );
+
+    // 2. Distinct-reason burst floor (`entered_match` -> 350ms later `toggle_enabled`):
+    //    Bob enters match with Hex OFF (`entered_match` SyncReq), then enables Hex 350ms later
+    //    (NOT waiting 3.1s!) -> Bob MUST send `toggle_enabled` SyncReq and receive Ruin!
+    alice.read_or_recover().swf.clear_local_snapshot();
+    std::thread::sleep(Duration::from_millis(80));
+    bob.write_or_recover()
+        .match_state
+        .observe_hud(Some(HudObservation::strong_4v1()), false, t0);
+    tr_b.tick(&bob, &ctx); // sends SyncReq("entered_match") while Hex is OFF
+    std::thread::sleep(Duration::from_millis(350));
+    bob.write_or_recover().cfg.pablo_hex_tracker = true;
+    tr_b.tick(&bob, &ctx); // MUST send SyncReq("toggle_enabled") without 3s cooldown block!
+    assert!(
+        wait(|| {
+            tr_a.tick(&alice, &ctx);
+            tr_b.tick(&bob, &ctx);
+            bob.read_or_recover()
+                .hex
+                .names_snapshot()
+                .iter()
+                .any(|n| n.contains("Ruin"))
+        }),
+        "Enabling pablo_hex_tracker 350ms after entered_match must NOT be dropped by 3s cooldown"
+    );
+
+    // 3. Cloud Hex-before-Hello + MembersChanged race in Lobby MUST NOT wipe buffered Hex!
+    {
+        let mut rt_b = bob.write_or_recover();
+        rt_b.enter_lobby_and_cleanup(t0 + Duration::from_secs(5), LobbyReason::EndgameOcr, "Lobby");
+        rt_b.swf.push_test_inbound(SwfInboundEvent::Hex {
+            from_peer_id: "unseen-cloud-peer".into(),
+            from_nick: "CloudMate".into(),
+            data: SwfHexWire {
+                active: true,
+                names: vec!["Plaything".into()],
+                sent_ms: 9000,
+            },
+            from_snapshot: false,
+        });
+        rt_b.swf.push_test_inbound(SwfInboundEvent::MembersChanged);
+    }
+    tr_b.tick(&bob, &ctx);
+    bob.write_or_recover().match_state.observe_hud(
+        Some(HudObservation::strong_4v1()),
+        false,
+        t0 + Duration::from_secs(6),
+    );
+    tr_b.tick(&bob, &ctx);
+    assert!(
+        bob.read_or_recover()
+            .hex
+            .names_snapshot()
+            .iter()
+            .any(|n| n.contains("Plaything")),
+        "Buffered Hex arriving before peer's Hello must survive MembersChanged and replay on InMatch"
+    );
+
+    // 4. `local_cleanse` while in `HudAbsent` MUST still release remote Hex (not stay stuck!),
+    //    AND missed-endgame `apply_inbound_map` with `map_read_for_match == true` + `HudAbsent >= 6s`
+    //    MUST clear Match 1's stale Hex!
+    {
+        let mut rt_a = alice.write_or_recover();
+        rt_a.match_state.phase = MatchPhase::HudAbsent {
+            absent_since: Instant::now() - Duration::from_secs(2),
+            last_hud_entered_at: Instant::now() - Duration::from_secs(30),
+        };
+        rt_a.hex.clear();
+    }
+    let rx_c_before = carol.read_or_recover().swf.snapshot().rx_count;
+    tr_a.tick(&alice, &ctx);
+    assert!(
+        wait(|| carol.read_or_recover().swf.snapshot().rx_count > rx_c_before),
+        "Clearing local Hex in HudAbsent must publish active=false to teammates"
+    );
+    tr_c.tick(&carol, &ctx);
+    assert!(
+        !carol.read_or_recover().hex.is_active(),
+        "Carol must clear Alice's Hex after Alice cleared it in HudAbsent"
+    );
+
+    // Missed-endgame Match 2 Map arrival while Carol is in HudAbsent >= 6s with map_read_for_match=true:
+    {
+        let mut rt_c = carol.write_or_recover();
+        rt_c.match_state.map_read_for_match = true;
+        rt_c.match_state.phase = MatchPhase::HudAbsent {
+            absent_since: Instant::now() - Duration::from_secs(7),
+            last_hud_entered_at: Instant::now() - Duration::from_secs(90),
+        };
+        assert!(rt_c.hex.apply_remote_hex_state_from("stale-m1", true, &["Ruin".into()]));
+    }
+    let map_wire = audit_select_map(&alice, "Nostromo Wreckage");
+    let rx_c_map = carol.read_or_recover().swf.snapshot().rx_count;
+    alice.read_or_recover().swf.publish_map(map_wire);
+    assert!(wait(|| carol.read_or_recover().swf.snapshot().rx_count > rx_c_map));
+    tr_c.tick(&carol, &ctx);
+    assert!(
+        !carol.read_or_recover().hex.is_active(),
+        "Missed-endgame Match 2 Map arrival after >=6s HudAbsent must wipe Match 1 stale Hex even when map_read_for_match was true"
+    );
+
+    // 5. Real reconnect AFTER ticking in `SwfConnState::Reconnecting` (which resets `was_connected`!)
+    //    while in `MatchPhase::HudAbsent` MUST detect `conn_gen > 1` and send `SyncReq("reconnect")`!
+    carol.write_or_recover().swf.leave();
+    dave.write_or_recover().swf.leave();
+    bob.write_or_recover().match_state.phase = MatchPhase::HudAbsent {
+        absent_since: Instant::now() - Duration::from_secs(1),
+        last_hud_entered_at: Instant::now() - Duration::from_secs(10),
+    };
+    let req_before_drop = bob.read_or_recover().swf.diag_summary().sync_req_sent;
+    // Drop Alice's DirectHost -> wait until Bob enters `Reconnecting` AND tick `tr_b` while disconnected!
+    alice.write_or_recover().swf.leave();
+    assert!(wait_for(Duration::from_secs(4), || {
+        bob.read_or_recover().swf.snapshot().state == SwfConnState::Reconnecting
+    }));
+    tr_b.tick(&bob, &ctx); // Resets `was_connected = false` during Reconnecting!
+
+    // Restart Alice on the exact same port with an active local Hex (no snapshot yet).
+    let alice2 = make_peer("Alice", None, None);
+    alice2
+        .write_or_recover()
+        .swf
+        .start_direct_host("127.0.0.1", "127.0.0.1", port, "Alice".into(), Some(code.clone()))
+        .unwrap();
+    alice2
+        .write_or_recover()
+        .match_state
+        .observe_hud(Some(HudObservation::strong_4v1()), false, Instant::now());
+    let mut tr_a2 = SwfSyncTracker::default();
+    tr_a2.tick(&alice2, &ctx);
+    {
+        let pages = hex_pages("HEX: UNDYING");
+        let mut rt = alice2.write_or_recover();
+        assert!(rt.hex.observe_positioned(Instant::now(), HexSignal::Present, Some(&pages)));
+    }
+
+    assert!(
+        wait_for(Duration::from_secs(6), || {
+            bob.read_or_recover().swf.is_connected()
+                && bob.read_or_recover().swf.connection_gen() >= 2
+        }),
+        "Bob must reconnect to restarted DirectHost with conn_gen >= 2"
+    );
+    tr_b.tick(&bob, &ctx);
+    let bob_diag = bob.read_or_recover().swf.diagnostics();
+    assert!(
+        bob_diag.summary.sync_req_sent > req_before_drop
+            && bob_diag
+                .events
+                .iter()
+                .any(|e| e.dir == SwfDiagDir::Tx && e.detail.contains("SyncReq (reconnect)")),
+        "Reconnecting after Reconnecting state in HudAbsent must still send SyncReq(reconnect)! diag={:?}",
+        bob_diag.events
+    );
+    assert!(
+        wait(|| {
+            tr_a2.tick(&alice2, &ctx);
+            tr_b.tick(&bob, &ctx);
+            bob.read_or_recover()
+                .hex
+                .names_snapshot()
+                .iter()
+                .any(|n| n.contains("Undying"))
+        }),
+        "Bob must recover Alice's live Undying after Reconnecting -> Connected in HudAbsent"
+    );
+
+    bob.write_or_recover().swf.leave();
+    alice2.write_or_recover().swf.leave();
+}
+
+#[test]
+fn swf_r2_sync_races_host_early_death_map_intro_perks_retry_and_economy_hud_warmup() {
+    use crate::hex_tracker::HexSignal;
+    use crate::match_state::{HudObservation, LobbyReason, MatchPhase};
+    use crate::swf::{SwfConnState, SwfHexWire, SwfInboundEvent, SwfMapWire, SwfPerkRowWire, SwfPerksWire};
+    use crate::teammate_perks::analyze_tab_for_overlay;
+    use crate::vision::OcrLine;
+
+    let ctx = egui::Context::default();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let t0 = Instant::now();
+    let hex_pages = |name: &str| -> Vec<Vec<OcrLine>> {
+        vec![vec![
+            OcrLine { text: "CURSED".into(), bounds: (40.0, 20.0, 160.0, 40.0) },
+            OcrLine { text: name.into(), bounds: (40.0, 44.0, 240.0, 64.0) },
+        ]]
+    };
+
+    let make_peer = |nick: &str, host_code: Option<&str>, connect_to: Option<(u16, String)>| {
+        let mut cfg = Config::default();
+        cfg.swf_sync_map = true;
+        cfg.swf_sync_hex = true;
+        cfg.swf_sync_perks = true;
+        cfg.swf_sync_chase = true;
+        cfg.map.enabled = true;
+        cfg.map_creator = "Hens333".into();
+        cfg.map_auto_show_on_detect = true;
+        cfg.pablo_hex_tracker = true;
+        cfg.tp_enabled = true;
+        cfg.teammate_perks.enabled = true;
+        cfg.chase_timer.enabled = true;
+        let mut rt = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+        rt.dbd_running = true;
+        rt.dbd_foreground = true;
+        if let Some(code) = host_code {
+            rt.swf
+                .start_direct_host("127.0.0.1", "127.0.0.1", 0, nick.into(), Some(code.into()))
+                .unwrap();
+        } else if let Some((port, code)) = connect_to {
+            rt.swf
+                .join_direct("127.0.0.1".into(), port, code, nick.into());
+        }
+        Arc::new(RwLock::new(rt))
+    };
+
+    let alice = make_peer("Alice", Some("R2TEST"), None);
+    assert!(wait(|| alice.read_or_recover().swf.is_connected()));
+    let snap_a = alice.read_or_recover().swf.snapshot();
+    let port = snap_a.host_port;
+    let code = snap_a.room_code.clone();
+    let bob = make_peer("Bob", None, Some((port, code.clone())));
+    assert!(wait(|| {
+        bob.read_or_recover().swf.is_connected()
+            && alice.read_or_recover().swf.snapshot().members.len() == 2
+            && bob.read_or_recover().swf.snapshot().members.len() == 2
+    }));
+    let mut tr_a = SwfSyncTracker::default();
+    let mut tr_b = SwfSyncTracker::default();
+    tr_a.tick(&alice, &ctx);
+    tr_b.tick(&bob, &ctx);
+
+    // 1. H01: Cleanse-vs-buffer resurrection race on FIRST InMatch tick!
+    //    Bob buffers Alice's Ruin while in Lobby, then enters InMatch on the EXACT same tick that
+    //    Alice's live `active: false` cleanse arrives -> Step 2 must NOT resurrect Ruin!
+    bob.write_or_recover()
+        .match_state
+        .enter_lobby(t0, LobbyReason::EndgameOcr, false);
+    tr_b.tick(&bob, &ctx);
+    bob.read_or_recover().swf.push_test_inbound(SwfInboundEvent::Hex {
+        from_peer_id: "alice-p1".into(),
+        from_nick: "Alice".into(),
+        data: SwfHexWire {
+            active: true,
+            names: vec!["Ruin".into()],
+            sent_ms: 100,
+        },
+        from_snapshot: false,
+    });
+    tr_b.tick(&bob, &ctx);
+    assert!(!bob.read_or_recover().hex.is_active());
+    assert!(bob.read_or_recover().swf.diag_summary().rx_buffered >= 1);
+
+    // First InMatch tick + live cleanse arriving BEFORE Step 2 replays deferred_remote_hexes!
+    {
+        let mut rt_b = bob.write_or_recover();
+        rt_b.match_state
+            .observe_hud(Some(HudObservation::strong_4v1()), false, t0 + Duration::from_secs(2));
+        rt_b.swf.push_test_inbound(SwfInboundEvent::Hex {
+            from_peer_id: "alice-p1".into(),
+            from_nick: "Alice".into(),
+            data: SwfHexWire {
+                active: false,
+                names: Vec::new(),
+                sent_ms: 105,
+            },
+            from_snapshot: false,
+        });
+    }
+    tr_b.tick(&bob, &ctx);
+    assert!(
+        !bob.read_or_recover().hex.is_active(),
+        "H01: live Hex cleanse on first InMatch tick must clear deferred buffer and NEVER resurrect Ruin"
+    );
+
+    // 2. H06: Match-boundary clears Match 1 deferred Hex/Perks so they never leak into Match 2,
+    //    AND overflow beyond cap (8) evicts oldest entry instead of dropping newest!
+    bob.write_or_recover()
+        .enter_lobby_and_cleanup(t0 + Duration::from_secs(5), LobbyReason::EndgameOcr, "Lobby");
+    tr_b.tick(&bob, &ctx);
+    {
+        let rt_b = bob.read_or_recover();
+        rt_b.swf.push_test_inbound(SwfInboundEvent::Hex {
+            from_peer_id: "m1-peer".into(),
+            from_nick: "Mate".into(),
+            data: SwfHexWire {
+                active: true,
+                names: vec!["Devour Hope".into()],
+                sent_ms: 200,
+            },
+            from_snapshot: false,
+        });
+        rt_b.swf.push_test_inbound(SwfInboundEvent::Perks {
+            from_peer_id: "m1-peer".into(),
+            from_nick: "Mate".into(),
+            data: SwfPerksWire {
+                rows: vec![SwfPerkRowWire {
+                    portrait_q: None,
+                    perk_ids: [Some("perk_survivor_lithe".into()), None, None, None],
+                    perk_bgs: [[0; 3]; 4],
+                    tab_names: vec!["Mate".into()],
+                    is_obsession: false,
+                }],
+                sent_ms: 201,
+            },
+            from_snapshot: false,
+        });
+    }
+    tr_b.tick(&bob, &ctx); // buffered in Lobby
+    // New match epoch boundary!
+    bob.write_or_recover().advance_match();
+    tr_b.tick(&bob, &ctx);
+    bob.write_or_recover().match_state.observe_hud(
+        Some(HudObservation::strong_4v1()),
+        false,
+        t0 + Duration::from_secs(8),
+    );
+    tr_b.tick(&bob, &ctx);
+    assert!(
+        !bob.read_or_recover().hex.is_active() && !bob.read_or_recover().tp.has_match_perks(),
+        "H06: Match 1 buffered Hex/Perks must be wiped on match boundary and never leak into Match 2"
+    );
+
+    // Cap overflow eviction: 9 distinct peers buffered in Lobby -> 9th peer (newest) survives!
+    bob.write_or_recover()
+        .enter_lobby_and_cleanup(t0 + Duration::from_secs(10), LobbyReason::EndgameOcr, "Lobby");
+    tr_b.tick(&bob, &ctx);
+    for i in 0..9u8 {
+        let name = if i == 8 { "Plaything" } else { "Ruin" };
+        bob.read_or_recover().swf.push_test_inbound(SwfInboundEvent::Hex {
+            from_peer_id: format!("peer-{i}"),
+            from_nick: format!("P{i}"),
+            data: SwfHexWire {
+                active: true,
+                names: vec![name.into()],
+                sent_ms: 300 + u64::from(i),
+            },
+            from_snapshot: false,
+        });
+        tr_b.tick(&bob, &ctx);
+    }
+    bob.write_or_recover().match_state.observe_hud(
+        Some(HudObservation::strong_4v1()),
+        false,
+        t0 + Duration::from_secs(12),
+    );
+    tr_b.tick(&bob, &ctx);
+    assert!(
+        bob.read_or_recover()
+            .hex
+            .names_snapshot()
+            .iter()
+            .any(|n| n.contains("Plaything")),
+        "H06: overflow eviction must keep newest buffered Hex instead of silently dropping it"
+    );
+
+    // 3. H02: Receiver master overlay OFF updates last_event_note + increments rx_overlay_off,
+    //    whereas routine Lobby snapshot skip only increments rx_filtered (NOT rx_overlay_off).
+    {
+        let mut rt_b = bob.write_or_recover();
+        rt_b.cfg.ui_lang = UiLang::Ru;
+        rt_b.cfg.pablo_hex_tracker = false;
+        rt_b.cfg.map.enabled = false;
+        rt_b.cfg.tp_enabled = false;
+        rt_b.swf.last_event_note.clear();
+        rt_b.swf.push_test_inbound(SwfInboundEvent::Hex {
+            from_peer_id: "a1".into(),
+            from_nick: "Alice".into(),
+            data: SwfHexWire {
+                active: true,
+                names: vec!["Ruin".into()],
+                sent_ms: 400,
+            },
+            from_snapshot: false,
+        });
+    }
+    let ov_before = bob.read_or_recover().swf.diag_summary().rx_overlay_off;
+    tr_b.tick(&bob, &ctx);
+    {
+        let rt_b = bob.read_or_recover();
+        assert_eq!(rt_b.swf.diag_summary().rx_overlay_off, ov_before + 1);
+        assert!(
+            rt_b.swf.last_event_note.contains("Alice")
+                && rt_b.swf.last_event_note.contains("оверлей Порч выкл."),
+            "H02: Hex overlay OFF must explain reason in last_event_note, got {:?}",
+            rt_b.swf.last_event_note
+        );
+    }
+    // Same for Map & Perks in EN:
+    {
+        let mut rt_b = bob.write_or_recover();
+        rt_b.cfg.ui_lang = UiLang::En;
+        rt_b.swf.push_test_inbound(SwfInboundEvent::Map {
+            from_nick: "Alice".into(),
+            data: SwfMapWire {
+                name_en: "Coal Tower".into(),
+                name_ru: String::new(),
+                realm: "MacMillan Estate".into(),
+                file_path: String::new(),
+                unavailable_name: None,
+                sent_ms: 401,
+                from_intro: false,
+            },
+            from_snapshot: false,
+        });
+    }
+    tr_b.tick(&bob, &ctx);
+    assert!(
+        bob.read_or_recover()
+            .swf
+            .last_event_note
+            .contains("Map overlay OFF"),
+        "H02: Map overlay OFF must explain reason in last_event_note"
+    );
+    {
+        let rt_b = bob.read_or_recover();
+        rt_b.swf.push_test_inbound(SwfInboundEvent::Perks {
+            from_peer_id: "a1".into(),
+            from_nick: "Alice".into(),
+            data: SwfPerksWire {
+                rows: vec![SwfPerkRowWire {
+                    portrait_q: None,
+                    perk_ids: [Some("perk_survivor_lithe".into()), None, None, None],
+                    perk_bgs: [[0; 3]; 4],
+                    tab_names: vec![],
+                    is_obsession: false,
+                }],
+                sent_ms: 402,
+            },
+            from_snapshot: false,
+        });
+    }
+    tr_b.tick(&bob, &ctx);
+    assert!(
+        bob.read_or_recover()
+            .swf
+            .last_event_note
+            .contains("Perks overlay OFF"),
+        "H02: Perks overlay OFF must explain reason in last_event_note"
+    );
+    assert_eq!(bob.read_or_recover().swf.diag_summary().rx_overlay_off, ov_before + 3);
+
+    // Routine Lobby snapshot skip must NOT bump rx_overlay_off!
+    {
+        let mut rt_b = bob.write_or_recover();
+        rt_b.cfg.pablo_hex_tracker = true;
+        rt_b.cfg.map.enabled = true;
+        rt_b.cfg.tp_enabled = true;
+        rt_b.enter_lobby_and_cleanup(t0 + Duration::from_secs(15), LobbyReason::EndgameOcr, "Lobby");
+    }
+    tr_b.tick(&bob, &ctx);
+    let ov_snap_before = bob.read_or_recover().swf.diag_summary().rx_overlay_off;
+    bob.read_or_recover().swf.push_test_inbound(SwfInboundEvent::Hex {
+        from_peer_id: "a1".into(),
+        from_nick: "Alice".into(),
+        data: SwfHexWire {
+            active: true,
+            names: vec!["Ruin".into()],
+            sent_ms: 403,
+        },
+        from_snapshot: true,
+    });
+    tr_b.tick(&bob, &ctx);
+    assert_eq!(
+        bob.read_or_recover().swf.diag_summary().rx_overlay_off,
+        ov_snap_before,
+        "Routine Lobby snapshot skip must NOT increment actionable rx_overlay_off"
+    );
+
+    // 4. H03 (DirectHost): Host Alice dies early and enters Lobby while Bob is still in-match
+    //    with Plaything -> Host's room snapshot MUST preserve Map + Bob's Plaything for late Carol!
+    let t2 = t0 + Duration::from_secs(20);
+    alice
+        .write_or_recover()
+        .match_state
+        .observe_hud(Some(HudObservation::strong_4v1()), false, t2);
+    bob.write_or_recover()
+        .match_state
+        .observe_hud(Some(HudObservation::strong_4v1()), false, t2);
+    tr_a.tick(&alice, &ctx);
+    tr_b.tick(&bob, &ctx);
+    let _ = audit_select_map(&alice, "Nostromo Wreckage");
+    {
+        let mut rt_a = alice.write_or_recover();
+        rt_a.match_state.map_read_for_match = true;
+        rt_a.map_from_intro = true;
+        assert!(rt_a.hex.observe_positioned(t2, HexSignal::Present, Some(&hex_pages("HEX: RUIN"))));
+    }
+    {
+        let mut rt_b = bob.write_or_recover();
+        assert!(rt_b.hex.observe_positioned(t2, HexSignal::Present, Some(&hex_pages("HEX: PLAYTHING"))));
+    }
+    tr_a.tick(&alice, &ctx);
+    tr_b.tick(&bob, &ctx);
+    assert!(wait(|| {
+        tr_a.tick(&alice, &ctx);
+        tr_b.tick(&bob, &ctx);
+        alice
+            .read_or_recover()
+            .hex
+            .names_snapshot()
+            .iter()
+            .any(|n| n.contains("Plaything"))
+    }));
+    // Host Alice dies early and enters Lobby -> releases ONLY Alice's Ruin, keeping Bob's Plaything + Map!
+    alice
+        .write_or_recover()
+        .enter_lobby_and_cleanup(t2 + Duration::from_secs(2), LobbyReason::EndgameOcr, "Lobby");
+    tr_a.tick(&alice, &ctx);
+    std::thread::sleep(Duration::from_millis(80));
+    let carol = make_peer("Carol", None, Some((port, code.clone())));
+    assert!(wait(|| carol.read_or_recover().swf.is_connected()));
+    let (mut c_map, mut c_plaything, mut c_ruin) = (false, false, false);
+    assert!(
+        wait(|| {
+            for ev in carol.read_or_recover().swf.poll_inbound() {
+                match ev {
+                    SwfInboundEvent::Map { data, from_snapshot: true, .. }
+                        if data.name_en == "Nostromo Wreckage" => c_map = true,
+                    SwfInboundEvent::Hex { data, from_snapshot: true, .. } => {
+                        if data.names.iter().any(|n| n.contains("Plaything")) {
+                            c_plaything = true;
+                        }
+                        if data.names.iter().any(|n| n.contains("Ruin")) {
+                            c_ruin = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            c_map && c_plaything
+        }),
+        "H03: Host early death must NOT wipe live teammate Plaything ({c_plaything}) or Map ({c_map})"
+    );
+    assert!(!c_ruin, "H03: Host early death must release Host's own Ruin");
+    carol.write_or_recover().swf.leave();
+
+    // 5. H07: Bounded SyncReq retry (+2.5s and +7s, max 2 retries, cancelled on live sync / Lobby).
+    {
+        let mut rt_b = bob.write_or_recover();
+        rt_b.advance_match();
+        rt_b.hex.clear();
+    }
+    tr_b.tick(&bob, &ctx);
+    let sent0 = bob.read_or_recover().swf.diag_summary().sync_req_sent;
+    bob.write_or_recover().match_state.observe_hud(
+        Some(HudObservation::strong_4v1()),
+        false,
+        t2 + Duration::from_secs(5),
+    );
+    tr_b.tick(&bob, &ctx); // initial entered_match SyncReq
+    assert_eq!(bob.read_or_recover().swf.diag_summary().sync_req_sent, sent0 + 1);
+    tr_b.advance_sync_retry_for_test(Duration::from_millis(2600));
+    tr_b.tick(&bob, &ctx); // retry #1
+    assert_eq!(
+        bob.read_or_recover().swf.diag_summary().sync_req_sent,
+        sent0 + 2,
+        "H07: 1st bounded SyncReq retry must fire at +2.5s"
+    );
+    tr_b.advance_sync_retry_for_test(Duration::from_millis(4600));
+    tr_b.tick(&bob, &ctx); // retry #2
+    assert_eq!(
+        bob.read_or_recover().swf.diag_summary().sync_req_sent,
+        sent0 + 3,
+        "H07: 2nd bounded SyncReq retry must fire at +7.0s"
+    );
+    tr_b.advance_sync_retry_for_test(Duration::from_secs(10));
+    tr_b.tick(&bob, &ctx); // NO 3rd retry!
+    assert_eq!(
+        bob.read_or_recover().swf.diag_summary().sync_req_sent,
+        sent0 + 3,
+        "H07: SyncReq retries must be strictly capped at 2"
+    );
+    // R08: Unmatched Map and Map-only (while Hex/Perks still missing) do NOT cancel retries;
+    // satisfying all enabled categories DOES cancel retries cleanly!
+    bob.write_or_recover().advance_match();
+    tr_b.tick(&bob, &ctx);
+    let sent1 = bob.read_or_recover().swf.diag_summary().sync_req_sent;
+    bob.write_or_recover().match_state.observe_hud(
+        Some(HudObservation::strong_4v1()),
+        false,
+        t2 + Duration::from_secs(6),
+    );
+    tr_b.tick(&bob, &ctx);
+    assert_eq!(bob.read_or_recover().swf.diag_summary().sync_req_sent, sent1 + 1);
+    // Unmatched Map must NOT cancel retries:
+    bob.read_or_recover().swf.push_test_inbound(SwfInboundEvent::Map {
+        from_nick: "Alice".into(),
+        data: SwfMapWire {
+            name_en: "Nonexistent Phantom Map XYZ".into(),
+            name_ru: String::new(),
+            realm: String::new(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 499,
+            from_intro: false,
+        },
+        from_snapshot: false,
+    });
+    tr_b.tick(&bob, &ctx);
+    tr_b.advance_sync_retry_for_test(Duration::from_millis(2600));
+    tr_b.tick(&bob, &ctx);
+    assert_eq!(
+        bob.read_or_recover().swf.diag_summary().sync_req_sent,
+        sent1 + 2,
+        "R08: unmatched Map must NOT cancel pending SyncReq retries"
+    );
+    // Satisfy all enabled categories (Map + Hex + Perks) -> cancels remaining retry!
+    {
+        let rt_b = bob.read_or_recover();
+        rt_b.swf.push_test_inbound(SwfInboundEvent::Map {
+            from_nick: "Alice".into(),
+            data: SwfMapWire {
+                name_en: "Nostromo Wreckage".into(),
+                name_ru: String::new(),
+                realm: "Dvarka Deepwood".into(),
+                file_path: String::new(),
+                unavailable_name: None,
+                sent_ms: 500,
+                from_intro: false,
+            },
+            from_snapshot: false,
+        });
+        rt_b.swf.push_test_inbound(SwfInboundEvent::Hex {
+            from_peer_id: "live-p".into(),
+            from_nick: "Alice".into(),
+            data: SwfHexWire {
+                active: true,
+                names: vec!["Ruin".into()],
+                sent_ms: 501,
+            },
+            from_snapshot: false,
+        });
+        rt_b.swf.push_test_inbound(SwfInboundEvent::Perks {
+            from_peer_id: "live-p".into(),
+            from_nick: "Alice".into(),
+            data: SwfPerksWire {
+                rows: vec![SwfPerkRowWire {
+                    portrait_q: None,
+                    perk_ids: [Some("perk_survivor_lithe".into()), None, None, None],
+                    perk_bgs: [[0; 3]; 4],
+                    tab_names: vec!["Alice".into()],
+                    is_obsession: false,
+                }],
+                sent_ms: 502,
+            },
+            from_snapshot: false,
+        });
+    }
+    tr_b.tick(&bob, &ctx);
+    tr_b.advance_sync_retry_for_test(Duration::from_secs(5));
+    tr_b.tick(&bob, &ctx);
+    assert_eq!(
+        bob.read_or_recover().swf.diag_summary().sync_req_sent,
+        sent1 + 2,
+        "R08: receiving all enabled sync categories must cancel remaining SyncReq retries"
+    );
+
+    // 6. H11: Map `from_intro` guard + consecutive same-map reset + Lobby `map_auto_hidden` guard + SyncReq dedup.
+    {
+        let _ = audit_select_map(&bob, "Nostromo Wreckage");
+        let mut rt_b = bob.write_or_recover();
+        rt_b.hex.clear();
+        rt_b.match_state.map_read_for_match = true;
+        rt_b.match_state.phase = MatchPhase::HudAbsent {
+            absent_since: Instant::now() - Duration::from_secs(7),
+            last_hud_entered_at: Instant::now() - Duration::from_secs(60),
+        };
+        assert!(rt_b.hex.apply_remote_hex_state_from("m1-hex", true, &["Ruin".into()]));
+    }
+    // Non-intro Map (e.g. SyncReq reply or manual Lobby pick) MUST NOT wipe active match during 7s Esc pause!
+    bob.read_or_recover().swf.push_test_inbound(SwfInboundEvent::Map {
+        from_nick: "Alice".into(),
+        data: SwfMapWire {
+            name_en: "Midwich Elementary School".into(),
+            name_ru: String::new(),
+            realm: "Silent Hill".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 600,
+            from_intro: false,
+        },
+        from_snapshot: false,
+    });
+    tr_b.tick(&bob, &ctx);
+    assert!(
+        bob.read_or_recover().hex.is_active(),
+        "H11: non-intro Map (from_intro=false) must NEVER wipe active player's Hex during 7s HudAbsent"
+    );
+    // Consecutive Match 2 on the EXACT SAME already-loaded map with `from_intro: true` MUST wipe Match 1 Hex!
+    {
+        let _ = audit_select_map(&bob, "Nostromo Wreckage");
+        let mut rt_b = bob.write_or_recover();
+        rt_b.match_state.map_read_for_match = true;
+        rt_b.match_state.phase = MatchPhase::HudAbsent {
+            absent_since: Instant::now() - Duration::from_secs(7),
+            last_hud_entered_at: Instant::now() - Duration::from_secs(60),
+        };
+    }
+    bob.read_or_recover().swf.push_test_inbound(SwfInboundEvent::Map {
+        from_nick: "Alice".into(),
+        data: SwfMapWire {
+            name_en: "Nostromo Wreckage".into(),
+            name_ru: String::new(),
+            realm: "Dvarka Deepwood".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 601,
+            from_intro: true,
+        },
+        from_snapshot: false,
+    });
+    tr_b.tick(&bob, &ctx);
+    assert!(
+        !bob.read_or_recover().hex.is_active(),
+        "H11: consecutive same-map intro (same_loaded=true, from_intro=true) must still reset Match 1 Hex"
+    );
+    // Confirmed Lobby with `map_auto_hidden = true` must NOT unhide on non-intro Map!
+    {
+        let mut rt_b = bob.write_or_recover();
+        rt_b.enter_lobby_and_cleanup(Instant::now(), LobbyReason::EndgameOcr, "Lobby");
+        rt_b.cfg.map_hidden = true;
+        rt_b.cfg.map_auto_hidden = true;
+    }
+    tr_b.tick(&bob, &ctx);
+    bob.read_or_recover().swf.push_test_inbound(SwfInboundEvent::Map {
+        from_nick: "Alice".into(),
+        data: SwfMapWire {
+            name_en: "Midwich Elementary School".into(),
+            name_ru: String::new(),
+            realm: "Silent Hill".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 602,
+            from_intro: false,
+        },
+        from_snapshot: false,
+    });
+    tr_b.tick(&bob, &ctx);
+    assert!(
+        bob.read_or_recover().cfg.map_hidden && bob.read_or_recover().cfg.map_auto_hidden,
+        "H11: non-intro Map must not undo map_auto_hidden while in confirmed Lobby"
+    );
+    // Same-tick SyncReq map reply deduplication: sender with fresh map + SyncRequested in the
+    // exact same tick must publish the map ONCE (not twice via SyncReq reply + Step 3!).
+    {
+        let mut rt_a = alice.write_or_recover();
+        rt_a.match_state.observe_hud(Some(HudObservation::strong_4v1()), false, Instant::now());
+        rt_a.loaded_map = None;
+    }
+    tr_a.tick(&alice, &ctx);
+    let _ = audit_select_map(&alice, "Midwich Elementary School");
+    {
+        let mut rt_a = alice.write_or_recover();
+        rt_a.match_state.map_read_for_match = true;
+        rt_a.map_from_intro = true;
+        rt_a.swf.push_test_inbound(SwfInboundEvent::SyncRequested {
+            from_peer_id: "dedup-req".into(),
+        });
+    }
+    let tx_before_dedup = alice.read_or_recover().swf.snapshot().tx_count;
+    tr_a.tick(&alice, &ctx);
+    assert!(wait(|| alice.read_or_recover().swf.snapshot().tx_count > tx_before_dedup));
+    std::thread::sleep(Duration::from_millis(80));
+    let tx_map_count = alice
+        .read_or_recover()
+        .swf
+        .diagnostics()
+        .events
+        .iter()
+        .filter(|e| {
+            e.dir == crate::swf::SwfDiagDir::Tx
+                && e.kind == "map"
+                && e.detail.contains("Midwich Elementary School")
+        })
+        .count();
+    assert_eq!(
+        tx_map_count, 1,
+        "H11: same-tick SyncReq map reply + Step 3 must publish Midwich exactly once (got {tx_map_count})"
+    );
+
+    // 7. Item 11: Economy Mode scanner availability drops after >15s unfocused and restores on focus!
+    {
+        let mut rt_a = alice.write_or_recover();
+        rt_a.match_state.observe_hud(Some(HudObservation::strong_4v1()), false, Instant::now());
+        rt_a.dbd_running = true;
+        rt_a.dbd_foreground = false;
+        rt_a.dbd_unfocused_since = Some(Instant::now() - Duration::from_secs(16));
+    }
+    tr_a.tick(&alice, &ctx);
+    assert_eq!(
+        alice.read_or_recover().swf.local_capabilities(),
+        (false, false),
+        "Item 11: minimizing/unfocusing DBD for >15s must drop scanner capabilities so Economy guests take over"
+    );
+    {
+        let mut rt_a = alice.write_or_recover();
+        rt_a.dbd_foreground = true;
+        rt_a.dbd_unfocused_since = None;
+    }
+    tr_a.tick(&alice, &ctx);
+    assert_eq!(alice.read_or_recover().swf.local_capabilities(), (true, true));
+
+    // 8. H13 + Economy Mode Guest integration test (REAL pair02 fixture, guest NEVER presses Tab!):
+    //    - Multi-sender Lobby buffering replays richest 4-row scan FIRST before a partial 2-row scan.
+    //    - Economy Mode guest receives 4 remote rows BEFORE HUD portraits warm up -> shows waiting note,
+    //      then HUD portraits warm up -> automatically binds slots 1..=3 & updates note to "Alice → Perks (3/3)"!
+    let pair02_img = image::open(root.join("tests/fixtures/teammate-perks/pair02.png"))
+        .unwrap()
+        .to_rgba8();
+    let mut bgra = pair02_img.into_raw();
+    for p in bgra.chunks_exact_mut(4) {
+        p.swap(0, 2);
+    }
+    let pair02_frame = crate::capture::Frame::from_bgra(1920, 1080, bgra);
+    let analysis = analyze_tab_for_overlay(&pair02_frame, 100);
+    {
+        let mut rt_a = alice.write_or_recover();
+        rt_a.tp.clear();
+        rt_a.tp.update_hud_portraits(&pair02_frame, 100, [false; 4]);
+        let sum = rt_a.tp.apply_tab_analysis(analysis);
+        assert_eq!(sum.assigned_teammates, 3);
+        assert_eq!(sum.assigned_perks, 12);
+    }
+    let (_, full_4_rows) = alice
+        .read_or_recover()
+        .tp
+        .export_swf_perks()
+        .expect("Alice exports 4 rows");
+    assert_eq!(full_4_rows.rows.len(), 4);
+    let partial_2_rows = SwfPerksWire {
+        rows: full_4_rows.rows.iter().take(2).cloned().collect(),
+        sent_ms: full_4_rows.sent_ms + 10,
+    };
+
+    // Configure Bob as Economy Mode guest in Lobby with 0 HUD portraits and RU UI.
+    {
+        let mut rt_b = bob.write_or_recover();
+        rt_b.cfg.ui_lang = UiLang::Ru;
+        rt_b.cfg.swf_economy_mode = true;
+        rt_b.tp.clear();
+        rt_b.enter_lobby_and_cleanup(Instant::now(), LobbyReason::EndgameOcr, "Lobby");
+    }
+    tr_b.tick(&bob, &ctx);
+    // Buffer Alice's 4-row scan FIRST, then a partial 2-row scan from Carol SECOND (two senders!).
+    {
+        let rt_b = bob.read_or_recover();
+        rt_b.swf.push_test_inbound(SwfInboundEvent::Perks {
+            from_peer_id: "alice-id".into(),
+            from_nick: "Alice".into(),
+            data: full_4_rows.clone(),
+            from_snapshot: false,
+        });
+        rt_b.swf.push_test_inbound(SwfInboundEvent::Perks {
+            from_peer_id: "carol-id".into(),
+            from_nick: "Carol".into(),
+            data: partial_2_rows,
+            from_snapshot: false,
+        });
+    }
+    tr_b.tick(&bob, &ctx);
+    // Bob spawns into match BEFORE HUD portraits warm up!
+    bob.write_or_recover().match_state.observe_hud(
+        Some(HudObservation::strong_4v1()),
+        false,
+        Instant::now(),
+    );
+    tr_b.tick(&bob, &ctx);
+    {
+        let rt_b = bob.read_or_recover();
+        assert_eq!(rt_b.tp.hud_summary().1, 0, "no HUD portraits yet");
+        assert!(
+            rt_b.swf.last_event_note.contains("Перки (ожидание HUD)"),
+            "Economy guest before HUD warmup must show waiting-HUD note, got {:?}",
+            rt_b.swf.last_event_note
+        );
+    }
+    // HUD portraits warm up on Economy guest Bob (NEVER pressed Tab!) -> auto-binds slots 1..=3!
+    assert!(bob
+        .write_or_recover()
+        .tp
+        .update_hud_portraits(&pair02_frame, 100, [false; 4]));
+    tr_b.tick(&bob, &ctx);
+    {
+        let rt_b = bob.read_or_recover();
+        let (perks, mates, hud_slots) = rt_b.tp.hud_summary();
+        assert_eq!(hud_slots, 4);
+        assert_eq!(mates, 3, "Economy Mode guest must auto-bind all 3 teammates once HUD warms up");
+        assert!(perks >= 11, "Economy Mode guest must preserve richest 4-row scan (got {perks} perks)");
+        assert_eq!(
+            rt_b.swf.last_event_note, "Alice → Perks (3/3)",
+            "last_event_note must transition from waiting-HUD to 'Alice → Perks (3/3)'"
+        );
+    }
+
+    // H13 local merge non-suppression: receiver has 2 local rows, receives 2 disjoint remote rows
+    // -> `apply_swf_perks` merges into 4 rows -> Step 3 MUST publish the richer 4-row union instead
+    // of suppressing it via `last_pub_perks_sig`!
+    {
+        let mut rt_b = bob.write_or_recover();
+        rt_b.cfg.swf_economy_mode = false;
+        rt_b.tp.clear();
+        let first_two = SwfPerksWire {
+            rows: full_4_rows.rows.iter().take(2).cloned().collect(),
+            sent_ms: 800,
+        };
+        assert!(rt_b.tp.apply_swf_perks(&first_two, "LocalSeed"));
+    }
+    tr_b.tick(&bob, &ctx); // publishes initial 2 rows
+    std::thread::sleep(Duration::from_millis(60));
+    let _ = alice.read_or_recover().swf.poll_inbound();
+    {
+        let last_two = SwfPerksWire {
+            rows: full_4_rows.rows.iter().skip(2).take(2).cloned().collect(),
+            sent_ms: 810,
+        };
+        bob.read_or_recover().swf.push_test_inbound(SwfInboundEvent::Perks {
+            from_peer_id: "mate-p".into(),
+            from_nick: "Mate".into(),
+            data: last_two,
+            from_snapshot: false,
+        });
+    }
+    tr_b.tick(&bob, &ctx);
+    assert!(
+        wait(|| {
+            alice.read_or_recover().swf.poll_inbound().iter().any(|ev| {
+                matches!(ev, SwfInboundEvent::Perks { data, .. } if data.rows.len() == 4)
+            })
+        }),
+        "H13: merging disjoint inbound Perks with pre-existing local rows must publish the richer 4-row union"
+    );
+
+    // 9. H05: Reconnect clears Hex & Chase that were cleansed/stopped locally while offline!
+    {
+        let mut rt_b = bob.write_or_recover();
+        rt_b.cfg.swf_economy_mode = false;
+        rt_b.chase_timer.toggle_manual();
+        assert!(rt_b.chase_timer.running);
+        assert!(rt_b.hex.observe_positioned(Instant::now(), HexSignal::Present, Some(&hex_pages("HEX: UNDYING"))));
+    }
+    tr_b.tick(&bob, &ctx);
+    assert!(wait(|| {
+        tr_a.tick(&alice, &ctx);
+        alice.read_or_recover().swf.any_in_chase()
+            && alice
+                .read_or_recover()
+                .hex
+                .names_snapshot()
+                .iter()
+                .any(|n| n.contains("Undying"))
+    }));
+    // Drop host -> Bob enters Reconnecting -> tick while disconnected -> Bob cleanses Hex & stops Chase offline!
+    alice.write_or_recover().swf.leave();
+    assert!(wait_for(Duration::from_secs(4), || {
+        bob.read_or_recover().swf.snapshot().state == SwfConnState::Reconnecting
+    }));
+    tr_b.tick(&bob, &ctx); // resets was_connected
+    {
+        let mut rt_b = bob.write_or_recover();
+        rt_b.hex.clear();
+        rt_b.chase_timer.finish();
+        assert!(!rt_b.hex.is_locally_active());
+        assert!(!rt_b.chase_timer.running);
+    }
+    // Restart host on same port; observe that reconnecting Bob explicitly sends Hex(false) + Chase(false)!
+    let alice2 = make_peer("Alice", None, None);
+    alice2
+        .write_or_recover()
+        .swf
+        .start_direct_host("127.0.0.1", "127.0.0.1", port, "Alice".into(), Some(code.clone()))
+        .unwrap();
+    assert!(wait_for(Duration::from_secs(6), || {
+        bob.read_or_recover().swf.is_connected()
+            && bob.read_or_recover().swf.connection_gen() >= 2
+    }));
+    let _ = alice2.read_or_recover().swf.poll_inbound();
+    tr_b.tick(&bob, &ctx);
+    let mut saw_hex_clear = false;
+    assert!(
+        wait(|| {
+            for ev in alice2.read_or_recover().swf.poll_inbound() {
+                if matches!(ev, SwfInboundEvent::Hex { data, from_snapshot: false, .. } if !data.active) {
+                    saw_hex_clear = true;
+                }
+            }
+            saw_hex_clear && !alice2.read_or_recover().swf.any_in_chase()
+        }),
+        "H05: reconnecting peer must publish Hex(active=false) and Chase(in_chase=false) to reconcile offline cleanse"
+    );
+
+    bob.write_or_recover().swf.leave();
+    alice2.write_or_recover().swf.leave();
+}
+
+#[test]
+fn swf_r3_p1_reconnect_intro_offline_toggle_perks_richness_and_fg_map_cap() {
+    use crate::hex_tracker::HexSignal;
+    use crate::match_state::{HudObservation, LobbyReason, MatchPhase};
+    use crate::swf::{SwfConnState, SwfInboundEvent, SwfPerksWire};
+    use crate::teammate_perks::analyze_tab_for_overlay;
+    use crate::vision::OcrLine;
+
+    let ctx = egui::Context::default();
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let hex_pages = |name: &str| -> Vec<Vec<OcrLine>> {
+        vec![vec![
+            OcrLine { text: "CURSED".into(), bounds: (40.0, 20.0, 160.0, 40.0) },
+            OcrLine { text: name.into(), bounds: (40.0, 44.0, 240.0, 64.0) },
+        ]]
+    };
+
+    let make_peer = |nick: &str, host_code: Option<&str>, connect_to: Option<(u16, String)>| {
+        let mut cfg = Config::default();
+        cfg.swf_sync_map = true;
+        cfg.swf_sync_hex = true;
+        cfg.swf_sync_perks = true;
+        cfg.swf_sync_chase = true;
+        cfg.map.enabled = true;
+        cfg.map_creator = "Hens333".into();
+        cfg.map_auto_show_on_detect = true;
+        cfg.pablo_hex_tracker = true;
+        cfg.tp_enabled = true;
+        cfg.teammate_perks.enabled = true;
+        cfg.chase_timer.enabled = true;
+        let mut rt = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+        rt.dbd_running = true;
+        rt.dbd_foreground = true;
+        if let Some(code) = host_code {
+            rt.swf
+                .start_direct_host("127.0.0.1", "127.0.0.1", 0, nick.into(), Some(code.into()))
+                .unwrap();
+        } else if let Some((port, code)) = connect_to {
+            rt.swf
+                .join_direct("127.0.0.1".into(), port, code, nick.into());
+        }
+        Arc::new(RwLock::new(rt))
+    };
+
+    let alice = make_peer("Alice", Some("R3P100"), None);
+    assert!(wait(|| alice.read_or_recover().swf.is_connected()));
+    let snap_a = alice.read_or_recover().swf.snapshot();
+    let port = snap_a.host_port;
+    let code = snap_a.room_code.clone();
+    let bob = make_peer("Bob", None, Some((port, code.clone())));
+    assert!(wait(|| {
+        bob.read_or_recover().swf.is_connected()
+            && alice.read_or_recover().swf.snapshot().members.len() == 2
+            && bob.read_or_recover().swf.snapshot().members.len() == 2
+    }));
+    let mut tr_a = SwfSyncTracker::default();
+    let mut tr_b = SwfSyncTracker::default();
+    tr_a.tick(&alice, &ctx);
+    tr_b.tick(&bob, &ctx);
+
+    // 1. R09: Immediately dropping DBD foreground drops `can_scan_map` to `false` (time-sensitive
+    //    18s Map Intro cannot wait 15s for Alt-Tabbed scanners).
+    {
+        let mut rt_a = alice.write_or_recover();
+        rt_a.dbd_foreground = false;
+        rt_a.dbd_unfocused_since = Some(Instant::now());
+    }
+    tr_a.tick(&alice, &ctx);
+    assert_eq!(
+        alice.read_or_recover().swf.local_capabilities().0,
+        false,
+        "R09: losing DBD foreground must withdraw can_scan_map immediately"
+    );
+    {
+        let mut rt_a = alice.write_or_recover();
+        rt_a.dbd_foreground = true;
+        rt_a.dbd_unfocused_since = None;
+    }
+    tr_a.tick(&alice, &ctx);
+    assert!(alice.read_or_recover().swf.local_capabilities().0);
+
+    // 2. R10: Same sender delivers a 4-row perks scan then a weaker 2-row scan during Lobby ->
+    //    the richer 4-row scan MUST be preserved and replayed on match spawn!
+    let pair02_img = image::open(root.join("tests/fixtures/teammate-perks/pair02.png"))
+        .unwrap()
+        .to_rgba8();
+    let mut bgra = pair02_img.into_raw();
+    for p in bgra.chunks_exact_mut(4) {
+        p.swap(0, 2);
+    }
+    let pair02_frame = crate::capture::Frame::from_bgra(1920, 1080, bgra);
+    let analysis = analyze_tab_for_overlay(&pair02_frame, 100);
+    {
+        let mut rt_a = alice.write_or_recover();
+        rt_a.tp.clear();
+        rt_a.tp.update_hud_portraits(&pair02_frame, 100, [false; 4]);
+        let _ = rt_a.tp.apply_tab_analysis(analysis);
+    }
+    let (_, full_4_rows) = alice.read_or_recover().tp.export_swf_perks().unwrap();
+    let weak_1_row = SwfPerksWire {
+        rows: full_4_rows.rows.iter().take(1).cloned().collect(),
+        sent_ms: full_4_rows.sent_ms + 50,
+    };
+    {
+        let mut rt_b = bob.write_or_recover();
+        rt_b.tp.clear();
+        rt_b.enter_lobby_and_cleanup(Instant::now(), LobbyReason::EndgameOcr, "Lobby");
+    }
+    tr_b.tick(&bob, &ctx);
+    {
+        let rt_b = bob.read_or_recover();
+        rt_b.swf.push_test_inbound(SwfInboundEvent::Perks {
+            from_peer_id: "alice-same".into(),
+            from_nick: "Alice".into(),
+            data: full_4_rows.clone(),
+            from_snapshot: false,
+        });
+        rt_b.swf.push_test_inbound(SwfInboundEvent::Perks {
+            from_peer_id: "alice-same".into(),
+            from_nick: "Alice".into(),
+            data: weak_1_row,
+            from_snapshot: false,
+        });
+    }
+    tr_b.tick(&bob, &ctx);
+    {
+        let mut rt_b = bob.write_or_recover();
+        rt_b.match_state
+            .observe_hud(Some(HudObservation::strong_4v1()), false, Instant::now());
+        rt_b.tp.update_hud_portraits(&pair02_frame, 100, [false; 4]);
+    }
+    tr_b.tick(&bob, &ctx);
+    assert_eq!(
+        bob.read_or_recover().tp.hud_summary().1,
+        3,
+        "R10: weaker partial scan from same sender during Lobby must NOT overwrite earlier 4-row scan"
+    );
+
+    // 3. R04 & R07: Bob is in-match with `map_from_intro = true`, active local Hex (`Undying`),
+    //    and active Chase. Host drops -> Bob enters Reconnecting -> while offline, Bob disables
+    //    BOTH `swf_sync_hex` and `swf_sync_chase`!
+    //    Host restarts while Alice2 sits in a 7s `HudAbsent` menu pause holding a live Hex (`Ruin`).
+    //    When Bob reconnects:
+    //    - R04: Bob republishes Map with `from_intro: false`, so Alice2's `Ruin` is NOT wiped!
+    //    - R07: Bob STILL publishes `Hex(active: false)` and `Chase(in_chase: false)` even though
+    //      both sharing toggles were turned OFF offline!
+    let _ = audit_select_map(&bob, "Nostromo Wreckage");
+    {
+        let mut rt_b = bob.write_or_recover();
+        rt_b.match_state.map_read_for_match = true;
+        rt_b.map_from_intro = true;
+        rt_b.chase_timer.toggle_manual();
+        assert!(rt_b.chase_timer.running);
+        assert!(rt_b.hex.observe_positioned(
+            Instant::now(),
+            HexSignal::Present,
+            Some(&hex_pages("HEX: UNDYING"))
+        ));
+    }
+    tr_b.tick(&bob, &ctx); // initial intro publish (`from_intro: true`) + Hex + Chase!
+    assert!(wait(|| {
+        tr_a.tick(&alice, &ctx);
+        alice.read_or_recover().swf.any_in_chase()
+            && alice
+                .read_or_recover()
+                .hex
+                .names_snapshot()
+                .iter()
+                .any(|n| n.contains("Undying"))
+    }));
+
+    // Drop host -> Bob disconnects -> disable Hex & Chase sharing toggles while offline!
+    alice.write_or_recover().swf.leave();
+    assert!(wait_for(Duration::from_secs(4), || {
+        bob.read_or_recover().swf.snapshot().state == SwfConnState::Reconnecting
+    }));
+    tr_b.tick(&bob, &ctx);
+    {
+        let mut rt_b = bob.write_or_recover();
+        rt_b.cfg.swf_sync_hex = false;
+        rt_b.cfg.swf_sync_chase = false;
+    }
+
+    // Restart Host on same port; put Alice2 into a 7s HudAbsent pause holding active Ruin!
+    let alice2 = make_peer("Alice", None, None);
+    alice2
+        .write_or_recover()
+        .swf
+        .start_direct_host("127.0.0.1", "127.0.0.1", port, "Alice".into(), Some(code.clone()))
+        .unwrap();
+    assert!(wait_for(Duration::from_secs(6), || {
+        bob.read_or_recover().swf.is_connected()
+            && bob.read_or_recover().swf.connection_gen() >= 2
+    }));
+    let mut tr_a2 = SwfSyncTracker::default();
+    {
+        let _ = audit_select_map(&alice2, "Nostromo Wreckage");
+        let mut rt_a2 = alice2.write_or_recover();
+        rt_a2.match_state.map_read_for_match = true;
+        rt_a2.match_state.phase = MatchPhase::HudAbsent {
+            absent_since: Instant::now() - Duration::from_secs(7),
+            last_hud_entered_at: Instant::now() - Duration::from_secs(60),
+        };
+        assert!(rt_a2.hex.apply_remote_hex_state_from("m1-ruin", true, &["Ruin".into()]));
+    }
+    let _ = alice2.read_or_recover().swf.poll_inbound();
+    let rx_before_reconn = alice2.read_or_recover().swf.snapshot().rx_count;
+    tr_b.tick(&bob, &ctx);
+
+    let (mut saw_map_non_intro, mut saw_hex_clear, mut saw_chase_members) = (false, false, false);
+    assert!(
+        wait(|| {
+            for ev in alice2.read_or_recover().swf.poll_inbound() {
+                match ev {
+                    SwfInboundEvent::Map { data, .. } => {
+                        assert!(
+                            !data.from_intro,
+                            "R04: reconnect mid-match MUST republish Map with from_intro=false"
+                        );
+                        saw_map_non_intro = true;
+                        alice2
+                            .read_or_recover()
+                            .swf
+                            .push_test_inbound(SwfInboundEvent::Map {
+                                from_nick: "Bob".into(),
+                                data,
+                                from_snapshot: false,
+                            });
+                    }
+                    SwfInboundEvent::Hex { data, from_snapshot: false, .. } if !data.active => {
+                        saw_hex_clear = true;
+                    }
+                    SwfInboundEvent::MembersChanged => {
+                        saw_chase_members = true;
+                    }
+                    _ => {}
+                }
+            }
+            tr_a2.tick(&alice2, &ctx);
+            // Expect rx_count to receive all 3 explicit packets (Map + Hex(false) + Chase(false))!
+            saw_map_non_intro
+                && saw_hex_clear
+                && saw_chase_members
+                && alice2.read_or_recover().swf.snapshot().rx_count >= rx_before_reconn + 3
+                && !alice2.read_or_recover().swf.any_in_chase()
+        }),
+        "R04/R07: reconnect must explicitly publish non-intro Map ({saw_map_non_intro}), Hex(false) ({saw_hex_clear}), AND Chase(false) (rx_delta={})",
+        alice2
+            .read_or_recover()
+            .swf
+            .snapshot()
+            .rx_count
+            .saturating_sub(rx_before_reconn)
+    );
+    assert!(
+        alice2.read_or_recover().hex.is_active(),
+        "R04: reconnected peer's non-intro Map must NOT wipe teammate's Ruin during 7s HudAbsent pause"
+    );
+
+    // 4. N02: Genuine fresh Map Intro coinciding with an incoming SyncReq on the exact same tick
+    //    must still be published ONCE with `from_intro: true` (never suppressed as `from_intro: false`)!
+    {
+        let mut rt_a2 = alice2.write_or_recover();
+        rt_a2.advance_match();
+        rt_a2.match_state
+            .observe_hud(Some(HudObservation::strong_4v1()), false, Instant::now());
+        rt_a2.loaded_map = None;
+    }
+    tr_a2.tick(&alice2, &ctx);
+    let _ = audit_select_map(&alice2, "Midwich Elementary School");
+    {
+        let mut rt_a2 = alice2.write_or_recover();
+        rt_a2.match_state.map_read_for_match = true;
+        rt_a2.map_from_intro = true;
+        rt_a2.swf.push_test_inbound(SwfInboundEvent::SyncRequested {
+            from_peer_id: "n02-req".into(),
+        });
+    }
+    let _ = bob.read_or_recover().swf.poll_inbound();
+    tr_a2.tick(&alice2, &ctx);
+    let mut saw_fresh_intro = false;
+    assert!(
+        wait(|| {
+            for ev in bob.read_or_recover().swf.poll_inbound() {
+                if let SwfInboundEvent::Map { data, .. } = ev {
+                    if data.name_en == "Midwich Elementary School" && data.from_intro {
+                        saw_fresh_intro = true;
+                    }
+                }
+            }
+            saw_fresh_intro
+        }),
+        "N02: genuine fresh Map Intro coinciding with SyncReq must publish with from_intro=true"
+    );
+
+    // 5. NEW-01a/b: DirectHost Alice2 holds Match 1 Perks in hub snapshot and sits in 7s HudAbsent.
+    //    Bob sends Match 2 Map (`from_intro: true`) AND fresh Match 2 Perks BEFORE Alice2 ticks ->
+    //    transport synchronously clears Match 1 Perks, installs Match 2 Map + Match 2 Perks, and
+    //    Alice2's engine tick MUST preserve fresh Match 2 Perks (no delayed race wipe)!
+    assert!(alice2.read_or_recover().swf.publish_perks(SwfPerksWire {
+        rows: vec![crate::swf::SwfPerkRowWire {
+            portrait_q: None,
+            perk_ids: [Some("perk_survivor_lithe".into()), None, None, None],
+            perk_bgs: [[0; 3]; 4],
+            tab_names: vec!["OldM1".into()],
+            is_obsession: false,
+        }],
+        sent_ms: 9000,
+    }));
+    std::thread::sleep(Duration::from_millis(60));
+    {
+        let mut rt_a2 = alice2.write_or_recover();
+        rt_a2.match_state.map_read_for_match = true;
+        rt_a2.match_state.phase = MatchPhase::HudAbsent {
+            absent_since: Instant::now() - Duration::from_secs(7),
+            last_hud_entered_at: Instant::now() - Duration::from_secs(60),
+        };
+        assert!(rt_a2.hex.apply_remote_hex_state_from("old-m1-hex", true, &["Ruin".into()]));
+    }
+    let rx_before_m2 = alice2.read_or_recover().swf.snapshot().rx_count;
+    assert!(bob.read_or_recover().swf.publish_map(crate::swf::SwfMapWire {
+        name_en: "Nostromo Wreckage".into(),
+        name_ru: String::new(),
+        realm: "Dvarka Deepwood".into(),
+        file_path: String::new(),
+        unavailable_name: None,
+        sent_ms: 9500,
+        from_intro: true,
+    }));
+    // Wait until Match 2 Map reaches DirectHost, then send fresh Match 2 Perks and wait until
+    // BOTH reach DirectHost BEFORE Alice2 runs her engine tick (deterministic NEW-01b ordering!).
+    assert!(wait(|| alice2.read_or_recover().swf.snapshot().rx_count >= rx_before_m2 + 1));
+    assert!(bob.read_or_recover().swf.publish_perks(SwfPerksWire {
+        rows: vec![crate::swf::SwfPerkRowWire {
+            portrait_q: None,
+            perk_ids: [Some("perk_survivor_dead_hard".into()), None, None, None],
+            perk_bgs: [[0; 3]; 4],
+            tab_names: vec!["FreshM2".into()],
+            is_obsession: false,
+        }],
+        sent_ms: 9600,
+    }));
+    assert!(wait(|| alice2.read_or_recover().swf.snapshot().rx_count >= rx_before_m2 + 2));
+    assert!(wait(|| {
+        tr_a2.tick(&alice2, &ctx);
+        !alice2.read_or_recover().hex.is_active()
+    }));
+    std::thread::sleep(Duration::from_millis(80));
+    let carol_new01 = make_peer("CarolN01", None, Some((port, code.clone())));
+    assert!(wait(|| carol_new01.read_or_recover().swf.is_connected()));
+    let (mut got_m2_map, mut got_m2_perks, mut got_m1_perks) = (false, false, false);
+    assert!(wait(|| {
+        for ev in carol_new01.read_or_recover().swf.poll_inbound() {
+            match ev {
+                SwfInboundEvent::Map { data, from_snapshot: true, .. }
+                    if data.name_en == "Nostromo Wreckage" => got_m2_map = true,
+                SwfInboundEvent::Perks { data, from_snapshot: true, .. } => {
+                    if data.rows.iter().any(|r| r.tab_names.iter().any(|n| n == "FreshM2")) {
+                        got_m2_perks = true;
+                    }
+                    if data.rows.iter().any(|r| r.tab_names.iter().any(|n| n == "OldM1")) {
+                        got_m1_perks = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        got_m2_map && got_m2_perks
+    }));
+    assert!(
+        !got_m1_perks,
+        "NEW-01: DirectHost must drop Match 1 Perks and preserve fresh Match 2 Perks arriving before engine tick"
+    );
+    carol_new01.write_or_recover().swf.leave();
+
+    // 6. NEW-08: Bob is ALREADY actively playing Match 2 (strong HUD) with active local Hex (Ruin)
+    //    AND Perks (`BobM2`) already published. Alice2 publishes a delayed live Match 2 intro Map
+    //    (`from_intro: true`), wiping ALL peers' Hex/Perks from the transport snapshot.
+    //    Bob MUST preserve his active gameplay state AND immediately republish BOTH Hex & Perks
+    //    without any local state change or SyncReq — BOTH when Map overlay is ON and when Map
+    //    overlay is OFF!
+    for map_enabled_on_bob in [true, false] {
+        {
+            let mut rt_b = bob.write_or_recover();
+            rt_b.cfg.map.enabled = map_enabled_on_bob;
+            rt_b.cfg.swf_sync_map = true;
+            rt_b.cfg.pablo_hex_tracker = true;
+            rt_b.cfg.swf_sync_hex = true;
+            rt_b.cfg.tp_enabled = true;
+            rt_b.cfg.swf_sync_perks = true;
+            rt_b.advance_match();
+            rt_b.hex.clear();
+            rt_b.tp.clear();
+            let now_m2 = Instant::now();
+            rt_b.match_state
+                .observe_hud(Some(HudObservation::strong_4v1()), false, now_m2);
+            let pages = hex_pages("HEX: RUIN");
+            assert!(rt_b.hex.observe_positioned(now_m2, HexSignal::Present, Some(&pages)));
+            let mut bob_row = full_4_rows.rows[0].clone();
+            bob_row.tab_names = vec!["BobM2".into()];
+            assert!(rt_b.tp.apply_swf_perks(
+                &SwfPerksWire {
+                    rows: vec![bob_row],
+                    sent_ms: 10_000,
+                },
+                "BobLocal"
+            ));
+        }
+        let _ = alice2.read_or_recover().swf.poll_inbound();
+        tr_b.tick(&bob, &ctx);
+        let (mut init_hex, mut init_perks) = (false, false);
+        assert!(
+            wait(|| {
+                for ev in alice2.read_or_recover().swf.poll_inbound() {
+                    match ev {
+                        SwfInboundEvent::Hex { data, .. }
+                            if data.active && data.names.iter().any(|n| n.contains("Ruin")) => init_hex = true,
+                        SwfInboundEvent::Perks { data, .. }
+                            if data.rows.iter().any(|r| r.tab_names.iter().any(|n| n == "BobM2")) => init_perks = true,
+                        _ => {}
+                    }
+                }
+                init_hex && init_perks
+            }),
+            "NEW-08 setup (map_enabled={map_enabled_on_bob}): Bob's initial Match 2 Hex ({init_hex}) + Perks ({init_perks}) must reach host"
+        );
+        let _ = bob.read_or_recover().swf.poll_inbound();
+        let _ = alice2.read_or_recover().swf.poll_inbound();
+        let map_name = if map_enabled_on_bob {
+            "Coal Tower"
+        } else {
+            "Midwich Elementary School"
+        };
+        assert!(alice2.read_or_recover().swf.publish_map(crate::swf::SwfMapWire {
+            name_en: map_name.into(),
+            name_ru: String::new(),
+            realm: String::new(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 11_000,
+            from_intro: true,
+        }));
+        let (mut repub_hex, mut repub_perks) = (false, false);
+        assert!(
+            wait(|| {
+                tr_b.tick(&bob, &ctx);
+                for ev in alice2.read_or_recover().swf.poll_inbound() {
+                    match ev {
+                        SwfInboundEvent::Hex { data, .. }
+                            if data.active && data.names.iter().any(|n| n.contains("Ruin")) => repub_hex = true,
+                        SwfInboundEvent::Perks { data, .. }
+                            if data.rows.iter().any(|r| r.tab_names.iter().any(|n| n == "BobM2")) => repub_perks = true,
+                        _ => {}
+                    }
+                }
+                repub_hex && repub_perks
+            }),
+            "NEW-08 (map_enabled={map_enabled_on_bob}): Bob must immediately republish active Match 2 Hex ({repub_hex}) & Perks ({repub_perks}) after receiving live from_intro Map"
+        );
+        assert!(
+            bob.read_or_recover().hex.is_locally_active(),
+            "NEW-08 (map_enabled={map_enabled_on_bob}): Bob's active Match 2 Hex must be preserved"
+        );
+        assert!(
+            bob.read_or_recover().tp.export_swf_perks().is_some(),
+            "NEW-08 (map_enabled={map_enabled_on_bob}): Bob's active Match 2 Perks must be preserved"
+        );
+        let carol_n08 = make_peer("CarolN08", None, Some((port, code.clone())));
+        assert!(wait(|| carol_n08.read_or_recover().swf.is_connected()));
+        let (mut got_map, mut got_hex, mut got_perks) = (false, false, false);
+        assert!(
+            wait(|| {
+                for ev in carol_n08.read_or_recover().swf.poll_inbound() {
+                    match ev {
+                        SwfInboundEvent::Map { data, from_snapshot: true, .. }
+                            if data.name_en == map_name => got_map = true,
+                        SwfInboundEvent::Hex { data, from_snapshot: true, .. }
+                            if data.active && data.names.iter().any(|n| n.contains("Ruin")) => got_hex = true,
+                        SwfInboundEvent::Perks { data, from_snapshot: true, .. }
+                            if data.rows.iter().any(|r| r.tab_names.iter().any(|n| n == "BobM2")) => got_perks = true,
+                        _ => {}
+                    }
+                }
+                got_map && got_hex && got_perks
+            }),
+            "NEW-08 (map_enabled={map_enabled_on_bob}): late-joining Carol must get intro Map ({got_map}), Bob's Hex ({got_hex}), AND Bob's Perks ({got_perks}) from snapshot"
+        );
+        carol_n08.write_or_recover().swf.leave();
+    }
+
+    // 7. NEW-07 & NEW-09:
+    //    - NEW-07 (mid-tick capacity release): initial intro attempt fails (`fail_next_map_sends(1)`),
+    //      then queue capacity is IMMEDIATELY available when simultaneous SyncReq runs -> SyncReq
+    //      MUST NOT emit `from_intro: false` or commit dedup keys; Step 3 publishes `from_intro: true`!
+    //    - NEW-09 (cross-tick inbound non-intro Map): BOTH intro attempts fail on tick 1
+    //      (`fail_next_map_sends(2)`), then an inbound non-intro Map arrives before tick 2 ->
+    //      tick 2 MUST preserve pending local intro intent and publish `"Coal Tower"` with `from_intro: true`!
+    {
+        // NEW-07: exact mid-tick capacity release race (fails 1st publish_map, succeeds on 2nd!)
+        let qpeer = make_peer("QueuePeer7", None, None);
+        let qrx = qpeer.write_or_recover().swf.attach_test_connected_queue(8);
+        let mut tr_q = SwfSyncTracker::default();
+        {
+            let mut rt_q = qpeer.write_or_recover();
+            rt_q.match_state
+                .observe_hud(Some(HudObservation::strong_4v1()), false, Instant::now());
+            rt_q.loaded_map = None;
+        }
+        tr_q.tick(&qpeer, &ctx);
+        let _ = qrx.drain_all();
+        let _ = audit_select_map(&qpeer, "Coal Tower");
+        {
+            let mut rt_q = qpeer.write_or_recover();
+            rt_q.match_state.map_read_for_match = true;
+            rt_q.map_from_intro = true;
+            // Fail ONLY the pre-SyncReq intro publish so capacity is FREE for SyncReq & Step 3!
+            rt_q.swf.set_fail_next_map_sends(1);
+            rt_q.swf.push_test_inbound(SwfInboundEvent::SyncRequested {
+                from_peer_id: "late-peer".into(),
+            });
+        }
+        tr_q.tick(&qpeer, &ctx);
+        let maps = qrx.drain_all();
+        assert_eq!(
+            maps.len(),
+            1,
+            "NEW-07: exactly one Map must publish after mid-tick capacity frees up"
+        );
+        assert!(
+            maps[0].from_intro && maps[0].name_en == "Coal Tower",
+            "NEW-07: SyncReq must NOT steal the freed slot with from_intro=false; Step 3 must emit from_intro=true"
+        );
+
+        // NEW-09: both intro attempts fail on tick 1 -> inbound non-intro Map on tick 2 MUST NOT
+        // clobber `s.map_from_intro` or seed dedup keys before retry!
+        let qpeer9 = make_peer("QueuePeer9", None, None);
+        let qrx9 = qpeer9.write_or_recover().swf.attach_test_connected_queue(8);
+        let mut tr_q9 = SwfSyncTracker::default();
+        {
+            let mut rt_q9 = qpeer9.write_or_recover();
+            rt_q9
+                .match_state
+                .observe_hud(Some(HudObservation::strong_4v1()), false, Instant::now());
+            rt_q9.loaded_map = None;
+        }
+        tr_q9.tick(&qpeer9, &ctx);
+        let _ = qrx9.drain_all();
+        let _ = audit_select_map(&qpeer9, "Coal Tower");
+        {
+            let mut rt_q9 = qpeer9.write_or_recover();
+            rt_q9.match_state.map_read_for_match = true;
+            rt_q9.map_from_intro = true;
+            // Fail BOTH pre-SyncReq intro AND Step 3 intro on tick 1!
+            rt_q9.swf.set_fail_next_map_sends(2);
+            rt_q9.swf.push_test_inbound(SwfInboundEvent::SyncRequested {
+                from_peer_id: "late-peer-9".into(),
+            });
+        }
+        tr_q9.tick(&qpeer9, &ctx);
+        assert!(
+            qrx9.drain_all().is_empty(),
+            "NEW-09: tick 1 with 2 failed sends must not queue any Map"
+        );
+        // Before tick 2, an inbound non-intro Map arrives for another map -> must be skipped!
+        qpeer9
+            .read_or_recover()
+            .swf
+            .push_test_inbound(SwfInboundEvent::Map {
+                from_nick: "Mate".into(),
+                data: crate::swf::SwfMapWire {
+                    name_en: "Midwich Elementary School".into(),
+                    name_ru: String::new(),
+                    realm: "Silent Hill".into(),
+                    file_path: String::new(),
+                    unavailable_name: None,
+                    sent_ms: 12_000,
+                    from_intro: false,
+                },
+                from_snapshot: false,
+            });
+        tr_q9.tick(&qpeer9, &ctx);
+        let maps9 = qrx9.drain_all();
+        assert_eq!(maps9.len(), 1, "NEW-09: tick 2 must retry and publish pending intro Map");
+        assert!(
+            maps9[0].from_intro && maps9[0].name_en == "Coal Tower",
+            "NEW-09: inbound non-intro Map must NOT suppress pending local Coal Tower intro (got {:?})",
+            maps9[0]
+        );
+
+        // NEW-09a: Previously seeded identical `last_pub_map_id` (from a non-intro selection)
+        // MUST NOT suppress a genuine unpublished Match Intro for the same map, and once that
+        // intro publishes (`published_intro_epoch` set), subsequent inbound non-intro maps apply!
+        let qpeer9a = make_peer("QueuePeer9a", None, None);
+        let qrx9a = qpeer9a.write_or_recover().swf.attach_test_connected_queue(8);
+        let mut tr_q9a = SwfSyncTracker::default();
+        {
+            let mut rt = qpeer9a.write_or_recover();
+            rt.match_state
+                .observe_hud(Some(HudObservation::strong_4v1()), false, Instant::now());
+            rt.loaded_map = None;
+        }
+        tr_q9a.tick(&qpeer9a, &ctx);
+        let _ = qrx9a.drain_all();
+        // Step A: Publish Coal Tower as non-intro -> seeds `last_pub_map_id` & `last_checked_map_path`!
+        let _ = audit_select_map(&qpeer9a, "Coal Tower");
+        {
+            let mut rt = qpeer9a.write_or_recover();
+            rt.match_state.map_read_for_match = true;
+            rt.map_from_intro = false;
+        }
+        tr_q9a.tick(&qpeer9a, &ctx);
+        let seed_maps = qrx9a.drain_all();
+        assert_eq!(seed_maps.len(), 1);
+        assert!(!seed_maps[0].from_intro && seed_maps[0].name_en == "Coal Tower");
+        // Step B: Genuine intro OCR now fires for identical Coal Tower -> MUST still publish
+        // `from_intro: true` and set `published_intro_epoch`!
+        qpeer9a.write_or_recover().map_from_intro = true;
+        tr_q9a.tick(&qpeer9a, &ctx);
+        let intro_maps = qrx9a.drain_all();
+        assert_eq!(
+            intro_maps.len(),
+            1,
+            "NEW-09a: genuine unpublished intro must bypass prior non-intro same-map dedup"
+        );
+        assert!(
+            intro_maps[0].from_intro && intro_maps[0].name_en == "Coal Tower",
+            "NEW-09a: published map must carry from_intro=true"
+        );
+        // Step C: Subsequent inbound non-intro map must NOT be blocked by stuck `local_intro_pending`!
+        qpeer9a
+            .read_or_recover()
+            .swf
+            .push_test_inbound(SwfInboundEvent::Map {
+                from_nick: "Mate".into(),
+                data: crate::swf::SwfMapWire {
+                    name_en: "Midwich Elementary School".into(),
+                    name_ru: String::new(),
+                    realm: "Silent Hill".into(),
+                    file_path: String::new(),
+                    unavailable_name: None,
+                    sent_ms: 12_500,
+                    from_intro: false,
+                },
+                from_snapshot: false,
+            });
+        tr_q9a.tick(&qpeer9a, &ctx);
+        assert!(
+            {
+                let note = &qpeer9a.read_or_recover().swf.last_event_note;
+                note.contains("Midwich") || note.contains("Мидвич")
+            },
+            "NEW-09a: once intro published, later non-intro teammate map must apply (note={:?})",
+            qpeer9a.read_or_recover().swf.last_event_note
+        );
+    }
+
+    // 8. NEW-08a (recent-HUD brief absence with `map_read_for_match == false`) +
+    //    NEW-10 (congested Direct guest misses live intro, receives authoritative recovery
+    //    snapshot `HexPruneExcept { republish_local_hex: true, republish_local_perks: true }`):
+    //    Both MUST preserve Bob's active Match 2 Hex + Perks AND immediately republish them!
+    {
+        // First re-establish Bob in Match 2 with strong HUD, local Ruin, and BobM2 Perks.
+        {
+            let mut rt_b = bob.write_or_recover();
+            rt_b.cfg.map.enabled = true;
+            rt_b.cfg.swf_sync_map = true;
+            rt_b.advance_match();
+            rt_b.hex.clear();
+            rt_b.tp.clear();
+            let now_m2 = Instant::now();
+            rt_b.match_state
+                .observe_hud(Some(HudObservation::strong_4v1()), false, now_m2);
+            let pages = hex_pages("HEX: RUIN");
+            assert!(rt_b.hex.observe_positioned(now_m2, HexSignal::Present, Some(&pages)));
+            let mut bob_row = full_4_rows.rows[0].clone();
+            bob_row.tab_names = vec!["BobM2".into()];
+            assert!(rt_b.tp.apply_swf_perks(
+                &SwfPerksWire {
+                    rows: vec![bob_row],
+                    sent_ms: 13_000,
+                },
+                "BobLocal"
+            ));
+        }
+        let _ = alice2.read_or_recover().swf.poll_inbound();
+        tr_b.tick(&bob, &ctx);
+        let (mut init_hex, mut init_perks) = (false, false);
+        assert!(wait(|| {
+            for ev in alice2.read_or_recover().swf.poll_inbound() {
+                match ev {
+                    SwfInboundEvent::Hex { data, .. }
+                        if data.active && data.names.iter().any(|n| n.contains("Ruin")) => init_hex = true,
+                    SwfInboundEvent::Perks { data, .. }
+                        if data.rows.iter().any(|r| r.tab_names.iter().any(|n| n == "BobM2")) => init_perks = true,
+                    _ => {}
+                }
+            }
+            init_hex && init_perks
+        }));
+
+        // NEW-08a: Bob briefly pauses HUD (2s < 6s) while `map_read_for_match == false`.
+        // Live `from_intro: true` from Alice2 MUST NOT wipe Bob's state and MUST trigger republish!
+        {
+            let mut rt_b = bob.write_or_recover();
+            rt_b.match_state.map_read_for_match = false;
+            rt_b.match_state.phase = MatchPhase::HudAbsent {
+                absent_since: Instant::now() - Duration::from_secs(2),
+                last_hud_entered_at: Instant::now() - Duration::from_secs(15),
+            };
+        }
+        let _ = bob.read_or_recover().swf.poll_inbound();
+        let _ = alice2.read_or_recover().swf.poll_inbound();
+        assert!(alice2.read_or_recover().swf.publish_map(crate::swf::SwfMapWire {
+            name_en: "Nostromo Wreckage".into(),
+            name_ru: String::new(),
+            realm: "Dvarka Deepwood".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 14_000,
+            from_intro: true,
+        }));
+        let (mut repub_hex, mut repub_perks) = (false, false);
+        assert!(
+            wait(|| {
+                tr_b.tick(&bob, &ctx);
+                for ev in alice2.read_or_recover().swf.poll_inbound() {
+                    match ev {
+                        SwfInboundEvent::Hex { data, .. }
+                            if data.active && data.names.iter().any(|n| n.contains("Ruin")) => repub_hex = true,
+                        SwfInboundEvent::Perks { data, .. }
+                            if data.rows.iter().any(|r| r.tab_names.iter().any(|n| n == "BobM2")) => repub_perks = true,
+                        _ => {}
+                    }
+                }
+                repub_hex && repub_perks
+            }),
+            "NEW-08a: brief 2s HUD pause with map_read_for_match=false must preserve active Match 2 state and republish Hex ({repub_hex}) & Perks ({repub_perks})"
+        );
+        assert!(bob.read_or_recover().hex.is_locally_active());
+        assert!(bob.read_or_recover().tp.export_swf_perks().is_some());
+
+        // NEW-10: Congested Direct guest misses live `from_intro: true` Map and instead receives
+        // an authoritative recovery snapshot (`from_snapshot: true` Map + `HexPruneExcept` with
+        // `republish_local_hex: true, republish_local_perks: true`). Host snapshot is cleared
+        // (`clear_local_snapshot`) simulating host intro cleanup; Bob MUST immediately republish!
+        alice2.read_or_recover().swf.clear_local_snapshot();
+        std::thread::sleep(Duration::from_millis(60));
+        let _ = alice2.read_or_recover().swf.poll_inbound();
+        {
+            let rt_b = bob.read_or_recover();
+            rt_b.swf.push_test_inbound(SwfInboundEvent::Map {
+                from_nick: "SWF".into(),
+                data: crate::swf::SwfMapWire {
+                    name_en: "Nostromo Wreckage".into(),
+                    name_ru: String::new(),
+                    realm: "Dvarka Deepwood".into(),
+                    file_path: String::new(),
+                    unavailable_name: None,
+                    sent_ms: 14_500,
+                    from_intro: true,
+                },
+                from_snapshot: true,
+            });
+            rt_b.swf.push_test_inbound(SwfInboundEvent::HexPruneExcept {
+                keep_peers: Vec::new(),
+                republish_local_hex: true,
+                republish_local_perks: true,
+            });
+        }
+        let (mut rec_hex, mut rec_perks) = (false, false);
+        assert!(
+            wait(|| {
+                tr_b.tick(&bob, &ctx);
+                for ev in alice2.read_or_recover().swf.poll_inbound() {
+                    match ev {
+                        SwfInboundEvent::Hex { data, .. }
+                            if data.active && data.names.iter().any(|n| n.contains("Ruin")) => rec_hex = true,
+                        SwfInboundEvent::Perks { data, .. }
+                            if data.rows.iter().any(|r| r.tab_names.iter().any(|n| n == "BobM2")) => rec_perks = true,
+                        _ => {}
+                    }
+                }
+                rec_hex && rec_perks
+            }),
+            "NEW-10: authoritative recovery snapshot (HexPruneExcept) must trigger active Match 2 Hex ({rec_hex}) & Perks ({rec_perks}) republish"
+        );
+
+        // NEW-08b: Reconnect during a brief 2s HUD pause with `map_read_for_match == false`!
+        // `reset_connection()` MUST preserve recent match-HUD evidence so a subsequent live
+        // `from_intro: true` Map does NOT wipe Bob's active Match 2 Hex/Perks and DOES trigger
+        // immediate republish!
+        {
+            let mut rt_b = bob.write_or_recover();
+            rt_b.match_state.map_read_for_match = false;
+            rt_b.match_state.phase = MatchPhase::HudAbsent {
+                absent_since: Instant::now() - Duration::from_secs(2),
+                last_hud_entered_at: Instant::now() - Duration::from_secs(15),
+            };
+        }
+        // Trigger a real same-port reconnect (`conn_gen` increments + `reset_connection()` runs)
+        // while Bob is STILL in the brief 2s HudAbsent pause!
+        alice2.write_or_recover().swf.leave();
+        assert!(wait(|| !bob.read_or_recover().swf.is_connected()));
+        tr_b.tick(&bob, &ctx); // runs `reset_connection()` while disconnected!
+        let alice3 = make_peer("Alice", None, None);
+        alice3
+            .write_or_recover()
+            .swf
+            .start_direct_host("127.0.0.1", "127.0.0.1", port, "Alice".into(), Some(code.clone()))
+            .unwrap();
+        assert!(wait(|| {
+            alice3.read_or_recover().swf.is_connected()
+                && bob.read_or_recover().swf.is_connected()
+                && alice3.read_or_recover().swf.snapshot().members.len() == 2
+        }));
+        let _ = alice3.read_or_recover().swf.poll_inbound();
+        tr_b.tick(&bob, &ctx); // reconnects during 2s HudAbsent pause & publishes initial Hex+Perks
+        let (mut r8b_init_hex, mut r8b_init_perks) = (false, false);
+        assert!(wait(|| {
+            for ev in alice3.read_or_recover().swf.poll_inbound() {
+                match ev {
+                    SwfInboundEvent::Hex { data, .. }
+                        if data.active && data.names.iter().any(|n| n.contains("Ruin")) => r8b_init_hex = true,
+                    SwfInboundEvent::Perks { data, .. }
+                        if data.rows.iter().any(|r| r.tab_names.iter().any(|n| n == "BobM2")) => r8b_init_perks = true,
+                    _ => {}
+                }
+            }
+            r8b_init_hex && r8b_init_perks
+        }));
+        let _ = bob.read_or_recover().swf.poll_inbound();
+        let _ = alice3.read_or_recover().swf.poll_inbound();
+        // Now Alice3 sends a live `from_intro: true` Map while Bob is still in the 2s HudAbsent
+        // pause with `map_read_for_match == false`!
+        assert!(alice3.read_or_recover().swf.publish_map(crate::swf::SwfMapWire {
+            name_en: "Coal Tower".into(),
+            name_ru: String::new(),
+            realm: "The MacMillan Estate".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 15_000,
+            from_intro: true,
+        }));
+        let (mut r8b_hex, mut r8b_perks) = (false, false);
+        assert!(
+            wait(|| {
+                tr_b.tick(&bob, &ctx);
+                for ev in alice3.read_or_recover().swf.poll_inbound() {
+                    match ev {
+                        SwfInboundEvent::Hex { data, .. }
+                            if data.active && data.names.iter().any(|n| n.contains("Ruin")) => r8b_hex = true,
+                        SwfInboundEvent::Perks { data, .. }
+                            if data.rows.iter().any(|r| r.tab_names.iter().any(|n| n == "BobM2")) => r8b_perks = true,
+                        _ => {}
+                    }
+                }
+                r8b_hex && r8b_perks
+            }),
+            "NEW-08b: reconnect during brief 2s HUD pause must preserve active Match 2 state and republish Hex ({r8b_hex}) & Perks ({r8b_perks}) on live intro"
+        );
+        assert!(bob.read_or_recover().hex.is_locally_active());
+        assert!(bob.read_or_recover().tp.export_swf_perks().is_some());
+        alice3.write_or_recover().swf.leave();
+    }
+
+    bob.write_or_recover().swf.leave();
 }

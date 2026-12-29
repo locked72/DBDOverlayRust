@@ -3016,3 +3016,89 @@ fn state_machine_guards_own_row_metadata_partial_slot_upgrades_and_swf_per_slot_
         assert!((ox - vx) + pm.width() as i32 <= clear_right);
     }
 }
+
+#[test]
+fn swf_partial_three_row_payload_excludes_own_slot0_and_never_misbinds_pigeonhole() {
+    // Player A reads a real 4-survivor DBD Tab scoreboard (`pair02`).
+    let frame = sample("pair02");
+    let analysis = analyze_tab_for_overlay(&frame, 100);
+    assert_eq!(analysis.rows.len(), 3);
+    assert!(analysis.own_row.is_some());
+
+    let mut tp_a = TeammatePerksState::new();
+    tp_a.update_hud_portraits(&frame, 100, [false; 4]);
+    let _ = tp_a.apply_tab_analysis(analysis);
+    let (_sig, full_wire) = tp_a.export_swf_perks().expect("export 4-row SWF perks");
+    assert_eq!(full_wire.rows.len(), 4);
+
+    // Simulate Player A failing to extract `own_row` (gold band occluded/dimmed), so SWF wire only
+    // contains the 3 teammate rows: [A.slot1 (=B), A.slot2 (=C), A.slot3 (=D)] — MISSING A itself!
+    let partial_3_wire = crate::swf::SwfPerksWire {
+        rows: full_wire.rows[..3].to_vec(),
+        sent_ms: full_wire.sent_ms,
+    };
+    assert_eq!(partial_3_wire.rows.len(), 3);
+
+    // Player B's HUD has:
+    //   slot 0 = Player B (self — MUST match row 0 and be excluded, NEVER pigeonholed onto slot 1!)
+    //   slot 1 = Player A (missing from 3-row payload — MUST remain empty!)
+    //   slot 2 = Teammate C
+    //   slot 3 = Teammate D
+    let mut tp_b = TeammatePerksState::new();
+    tp_b.hud_portraits[0] = tp_a.hud_portraits[1].clone();
+    tp_b.hud_portraits[1] = tp_a.hud_portraits[0].clone();
+    tp_b.hud_portraits[2] = tp_a.hud_portraits[2].clone();
+    tp_b.hud_portraits[3] = tp_a.hud_portraits[3].clone();
+
+    assert!(tp_b.apply_swf_perks(&partial_3_wire, "PlayerA"));
+    assert!(tp_b.slots[0].is_none(), "Player B's own slot 0 must stay empty");
+    assert!(
+        tp_b.slots[1].is_none(),
+        "Missing sender row (slot 1) must stay empty instead of misbinding Player B's own perks via 2-of-3 pigeonhole!"
+    );
+    assert!(tp_b.slots[2].is_some(), "Teammate C (slot 2) must bind");
+    assert!(tp_b.slots[3].is_some(), "Teammate D (slot 3) must bind");
+    let (b_perks, b_teammates, _) = tp_b.hud_summary();
+    assert_eq!(b_teammates, 2, "only the 2 non-self teammates in the 3-row payload may bind");
+    assert!(b_perks >= 7, "expected >= 7 perks across 2 teammates, got {b_perks}");
+    assert!(
+        !tp_b.scoreboard_read_complete(),
+        "partial 3-row SWF payload (2/3 teammates) must NOT mark local Tab read complete"
+    );
+
+    // Verify the lazy-name OCR path on a 3-row SWF payload ALSO includes slot 0 so receiver's own
+    // nickname excludes their own row instead of pigeonholing onto the missing sender slot!
+    let mut named_wire = partial_3_wire.clone();
+    // Strip portraits so matching MUST go through lazy-name OCR!
+    for row in &mut named_wire.rows {
+        row.portrait_q = None;
+        row.tab_names.clear();
+    }
+    named_wire.rows[0].tab_names = vec!["playerb".into()];
+    named_wire.rows[1].tab_names = vec!["teammatec".into()];
+    named_wire.rows[2].tab_names = vec!["teammated".into()];
+
+    let mut tp_lazy = TeammatePerksState::new();
+    tp_lazy.hud_portraits[0] = tp_a.hud_portraits[1].clone();
+    tp_lazy.hud_portraits[1] = tp_a.hud_portraits[0].clone();
+    tp_lazy.hud_portraits[2] = tp_a.hud_portraits[2].clone();
+    tp_lazy.hud_portraits[3] = tp_a.hud_portraits[3].clone();
+    let _ = tp_lazy.apply_swf_perks(&named_wire, "PlayerA");
+    let (tab_names, row_mask, _taken, allow_slot0) = tp_lazy
+        .pending_lazy_name_ocr_spec()
+        .expect("3-row SWF payload without portraits must request lazy name OCR");
+    assert_eq!(tab_names.len(), 3);
+    assert!(allow_slot0, "3-row SWF lazy name OCR MUST set allow_slot0 = true");
+    assert_eq!(row_mask, [true, true, true, false]);
+
+    // Simulated HUD nickname OCR results: row 0 -> slot 0 (self), row 1 -> slot 2, row 2 -> slot 3.
+    let _ = tp_lazy.apply_lazy_name_slots([Some(0), Some(2), Some(3), None]);
+    assert!(tp_lazy.slots[0].is_none(), "slot 0 must stay empty");
+    assert!(
+        tp_lazy.slots[1].is_none(),
+        "missing sender slot 1 must stay empty after lazy name OCR (never pigeonhole own row!)"
+    );
+    assert!(tp_lazy.slots[2].is_some(), "slot 2 must bind by lazy name OCR");
+    assert!(tp_lazy.slots[3].is_some(), "slot 3 must bind by lazy name OCR");
+    assert!(!tp_lazy.scoreboard_read_complete());
+}

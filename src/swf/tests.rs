@@ -109,6 +109,7 @@ fn e2ee_mqtt_cloud_room_syncs_two_clients_and_clears_presence_on_leave() {
             file_path: String::new(),
             unavailable_name: None,
             sent_ms: 1000,
+            from_intro: false,
         });
         alice.publish_chase(true, 15_000, None);
 
@@ -157,6 +158,7 @@ fn audit_cloud_snapshot_after_host_leaves() {
             file_path: String::new(),
             unavailable_name: None,
             sent_ms: 0,
+            from_intro: false,
         });
         assert!(wait_until(Duration::from_secs(3), || alice
             .snapshot()
@@ -404,6 +406,7 @@ fn direct_tcp_host_and_two_clients_sync_all_four_subsystems_and_snapshot() {
         file_path: "maps/Hens333/The MacMillan Estate/Coal Tower.webp".into(),
         unavailable_name: None,
         sent_ms: 1000,
+        from_intro: false,
     });
     host.publish_hex(SwfHexWire {
         active: true,
@@ -608,6 +611,7 @@ fn rfc6455_websocket_client_handshake_and_bidirectional_sync_work_on_loopback() 
                         last_chase_sec: None,
                         can_scan_map: true,
                         can_scan_hex: true,
+                        in_match: true,
                     },
                     SwfMemberWire {
                         peer_id: "remote01".into(),
@@ -618,6 +622,7 @@ fn rfc6455_websocket_client_handshake_and_bidirectional_sync_work_on_loopback() 
                         last_chase_sec: None,
                         can_scan_map: true,
                         can_scan_hex: true,
+                        in_match: true,
                     },
                 ],
                 snapshot: SwfRoomSnapshotWire::default(),
@@ -634,6 +639,7 @@ fn rfc6455_websocket_client_handshake_and_bidirectional_sync_work_on_loopback() 
                     file_path: String::new(),
                     unavailable_name: None,
                     sent_ms: 2000,
+                    from_intro: false,
                 },
             },
         );
@@ -720,6 +726,7 @@ fn party_overlay_renders_cleanly_in_both_themes_and_languages() {
                 last_chase_sec: None,
                 can_scan_map: true,
                 can_scan_hex: true,
+                in_match: true,
             },
             SwfMemberView {
                 peer_id: "peer2".into(),
@@ -732,6 +739,7 @@ fn party_overlay_renders_cleanly_in_both_themes_and_languages() {
                 last_chase_sec: None,
                 can_scan_map: true,
                 can_scan_hex: true,
+                in_match: true,
             },
         ],
         tx_count: 1,
@@ -835,6 +843,7 @@ fn swf_bugfixes_snapshot_clear_fast_leave_isolation_and_economy_capabilities() {
         file_path: String::new(),
         unavailable_name: None,
         sent_ms: 1000,
+        from_intro: false,
     });
     host.publish_hex(SwfHexWire {
         active: true,
@@ -989,6 +998,7 @@ fn swf_hardening_split_ndjson_fragmented_ws_cloud_5th_peer_rehost_and_chase_rese
             last_chase_sec: Some(22.0),
             can_scan_map: true,
             can_scan_hex: true,
+            in_match: true,
         }]);
         let t_first = st.members[0].chase_updated_at;
         thread::sleep(Duration::from_millis(20));
@@ -1002,6 +1012,7 @@ fn swf_hardening_split_ndjson_fragmented_ws_cloud_5th_peer_rehost_and_chase_rese
             last_chase_sec: Some(22.0),
             can_scan_map: true,
             can_scan_hex: true,
+            in_match: true,
         }]);
         assert_eq!(st.members[0].chase_updated_at, t_first);
         // Clearing chase with `last_sec = None` must wipe stale `last_chase_sec`!
@@ -1183,6 +1194,7 @@ fn live_cloud_six_char_room_syncs_two_peers_over_tls() {
         file_path: String::new(),
         unavailable_name: None,
         sent_ms: now_epoch_ms(),
+        from_intro: false,
     });
     friend.publish_chase(true, 11_000, None);
 
@@ -1339,6 +1351,7 @@ fn cloud_reconnect_with_same_peer_id_clears_stale_hex_and_snapshot() {
                 last_chase_sec: None,
                 can_scan_map: true,
                 can_scan_hex: true,
+                in_match: true,
             },
             want_reply: true,
         };
@@ -1377,4 +1390,1610 @@ fn cloud_reconnect_with_same_peer_id_clears_stale_hex_and_snapshot() {
         bob.leave();
         alice.leave();
     });
+}
+
+#[test]
+fn swf_sync_req_peer_left_guest_clear_guard_and_reconnect_gen() {
+    // 1. Cloud MQTT loopback: SyncReq triggers both targeted Snapshot & SyncRequested on leader,
+    //    and clean Leave emits SwfInboundEvent::PeerLeft to remaining teammates.
+    with_loopback_broker(|port| {
+        let mut alice = SwfManager::new();
+        let mut bob = SwfManager::new();
+        alice.join_cloud_endpoint("127.0.0.1", port, false, "S9N3Q2".into(), "Alice".into(), true);
+        assert!(wait_until(Duration::from_secs(4), || alice.is_connected()));
+        assert_eq!(alice.connection_gen(), 1);
+        assert!(alice.publish_map(SwfMapWire {
+            name_en: "Coal Tower".into(),
+            name_ru: "Угольная башня".into(),
+            realm: "MacMillan Estate".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 1000,
+            from_intro: false,
+        }));
+        assert!(alice.publish_hex(SwfHexWire {
+            active: true,
+            names: vec!["Погибель (Ruin)".into()],
+            sent_ms: 1001,
+        }));
+        // Ensure Alice's worker has processed both publishes into `local_snapshot` BEFORE Bob
+        // connects and requests the initial Welcome snapshot!
+        assert!(wait_until(Duration::from_secs(3), || {
+            alice.snapshot().tx_count >= 2
+        }));
+
+        bob.join_cloud_endpoint("127.0.0.1", port, false, "S9N3Q2".into(), "Bob".into(), false);
+        assert!(wait_until(Duration::from_secs(4), || {
+            bob.is_connected() && bob.snapshot().members.len() == 2 && alice.snapshot().members.len() == 2
+        }));
+        // Drain initial Welcome snapshot before testing explicit SyncReq!
+        assert!(wait_until(Duration::from_secs(3), || {
+            bob.poll_inbound()
+                .iter()
+                .any(|e| matches!(e, SwfInboundEvent::Hex { data, from_snapshot: true, .. } if data.active))
+        }));
+        let _ = alice.poll_inbound();
+        let _ = bob.poll_inbound();
+
+        assert!(bob.request_room_sync("test_cloud"));
+        assert_eq!(bob.diag_summary().sync_req_sent, 1);
+
+        let mut alice_got_sync_req = false;
+        let mut bob_got_snap_hex = false;
+        assert!(
+            wait_until(Duration::from_secs(4), || {
+                for ev in alice.poll_inbound() {
+                    if matches!(ev, SwfInboundEvent::SyncRequested { .. }) {
+                        alice_got_sync_req = true;
+                    }
+                }
+                for ev in bob.poll_inbound() {
+                    if matches!(ev, SwfInboundEvent::Hex { data, from_snapshot: true, .. } if data.active) {
+                        bob_got_snap_hex = true;
+                    }
+                }
+                alice_got_sync_req && bob_got_snap_hex
+            }),
+            "Cloud SyncReq must emit SyncRequested on Alice ({alice_got_sync_req}) and targeted Snapshot Hex on Bob ({bob_got_snap_hex})"
+        );
+        assert!(alice.diag_summary().sync_req_rx >= 1);
+
+        // Bob leaves -> Alice receives PeerLeft!
+        let bob_id = bob
+            .snapshot()
+            .members
+            .into_iter()
+            .find(|m| m.is_local)
+            .unwrap()
+            .peer_id;
+        bob.leave();
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                alice.poll_inbound().iter().any(|e| {
+                    matches!(e, SwfInboundEvent::PeerLeft { peer_id } if peer_id == &bob_id)
+                })
+            }),
+            "Cloud Leave must emit SwfInboundEvent::PeerLeft to remaining teammates"
+        );
+        alice.leave();
+    });
+
+    // 2. DirectHost: guest ClearSnapshot MUST NOT wipe host snapshot; SyncReq returns targeted
+    //    Snapshot to requester and forwards SyncRequested to host & other guests; DirectClient
+    //    reconnect increments connection_gen() and diag_summary.reconnect_count.
+    let mut host = SwfManager::new();
+    let invite = host
+        .start_direct_host("127.0.0.1", "127.0.0.1", 0, "Host".into(), None)
+        .expect("start direct host");
+    assert!(wait_until(Duration::from_secs(3), || host.is_connected()));
+    let port = host.snapshot().host_port;
+    assert!(host.publish_hex(SwfHexWire {
+        active: true,
+        names: vec!["Пожирание надежды (Devour Hope)".into()],
+        sent_ms: 2000,
+    }));
+
+    let mut guest1 = SwfManager::new();
+    guest1.join_auto(&invite, "", "Guest1".into()).unwrap();
+    assert!(wait_until(Duration::from_secs(3), || {
+        guest1.is_connected() && host.snapshot().members.len() == 2
+    }));
+    let _ = guest1.poll_inbound();
+    let _ = host.poll_inbound();
+
+    // Guest 1 returns to Lobby and calls clear_local_snapshot() -> must NOT wipe Host's snapshot!
+    guest1.clear_local_snapshot();
+    thread::sleep(Duration::from_millis(120));
+
+    let mut guest2 = SwfManager::new();
+    guest2.join_auto(&invite, "", "Guest2".into()).unwrap();
+    assert!(wait_until(Duration::from_secs(3), || {
+        guest2.is_connected() && host.snapshot().members.len() == 3
+    }));
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            guest2.poll_inbound().iter().any(|e| {
+                matches!(e, SwfInboundEvent::Hex { data, from_snapshot: true, .. } if data.active)
+            })
+        }),
+        "DirectHost must ignore guest ClearSnapshot so Guest2 still gets Host's active Hex"
+    );
+    let _ = host.poll_inbound();
+    let _ = guest1.poll_inbound();
+    let _ = guest2.poll_inbound();
+
+    assert!(guest2.request_room_sync("test_direct"));
+    let (mut host_sync, mut g1_sync, mut g2_snap) = (false, false, false);
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            for ev in host.poll_inbound() {
+                if matches!(ev, SwfInboundEvent::SyncRequested { .. }) {
+                    host_sync = true;
+                }
+            }
+            for ev in guest1.poll_inbound() {
+                if matches!(ev, SwfInboundEvent::SyncRequested { .. }) {
+                    g1_sync = true;
+                }
+            }
+            for ev in guest2.poll_inbound() {
+                if matches!(ev, SwfInboundEvent::Hex { data, from_snapshot: true, .. } if data.active) {
+                    g2_snap = true;
+                }
+            }
+            host_sync && g1_sync && g2_snap
+        }),
+        "DirectHost SyncReq must deliver Snapshot to requester ({g2_snap}) and forward SyncRequested to Host ({host_sync}) & Guest1 ({g1_sync})"
+    );
+
+    // Restart DirectHost on the exact same port while Guest1 stays connected -> verify Guest1
+    // reconnects automatically, bumps connection_gen() > 1, and records reconnect_count >= 1!
+    let gen_before = guest1.connection_gen();
+    let code = host.snapshot().room_code;
+    guest2.leave();
+    host.leave();
+    thread::sleep(Duration::from_millis(150));
+    let mut host2 = SwfManager::new();
+    host2
+        .start_direct_host("127.0.0.1", "127.0.0.1", port, "Host".into(), Some(code))
+        .expect("rebind direct host on same port");
+    assert!(
+        wait_until(Duration::from_secs(6), || {
+            guest1.is_connected() && guest1.connection_gen() > gen_before
+        }),
+        "DirectClient must reconnect and bump connection_gen() (was {gen_before}, now {})",
+        guest1.connection_gen()
+    );
+    assert!(
+        guest1.diag_summary().reconnect_count >= 1,
+        "DirectClient reconnect must increment diag reconnect_count"
+    );
+    guest1.leave();
+    host2.leave();
+
+    // 3. WebSocket Relay loopback: SyncReq -> server replies with Snapshot AND forwards SyncReq.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ws_port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(4)));
+        let mut req = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = sock.read(&mut buf).unwrap();
+            req.extend_from_slice(&buf[..n]);
+            if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let req_str = std::str::from_utf8(&req).unwrap();
+        let key = req_str
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("sec-websocket-key").then(|| v.trim())
+            })
+            .unwrap();
+        let accept = ws_accept_key(key);
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        sock.write_all(resp.as_bytes()).unwrap();
+
+        let read_client_frame = |s: &mut std::net::TcpStream| -> (u8, Vec<u8>) {
+            let mut hdr = [0u8; 2];
+            s.read_exact(&mut hdr).unwrap();
+            let opcode = hdr[0] & 0x0F;
+            let mut len = (hdr[1] & 0x7F) as usize;
+            if len == 126 {
+                let mut ext = [0u8; 2];
+                s.read_exact(&mut ext).unwrap();
+                len = u16::from_be_bytes(ext) as usize;
+            }
+            let mut mask = [0u8; 4];
+            s.read_exact(&mut mask).unwrap();
+            let mut payload = vec![0u8; len];
+            s.read_exact(&mut payload).unwrap();
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i & 3];
+            }
+            (opcode, payload)
+        };
+        let send_server_text = |s: &mut std::net::TcpStream, msg: &SwfWireMsg| {
+            let payload = serde_json::to_vec(msg).unwrap();
+            let mut frame = Vec::with_capacity(payload.len() + 4);
+            frame.push(0x81);
+            if payload.len() < 126 {
+                frame.push(payload.len() as u8);
+            } else {
+                frame.push(126);
+                frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            }
+            frame.extend_from_slice(&payload);
+            s.write_all(&frame).unwrap();
+        };
+
+        let (_, join_bytes) = read_client_frame(&mut sock);
+        let client_pid = match serde_json::from_slice::<SwfWireMsg>(&join_bytes).unwrap() {
+            SwfWireMsg::Join { peer_id, .. } => peer_id,
+            other => panic!("expected Join, got {other:?}"),
+        };
+        send_server_text(
+            &mut sock,
+            &SwfWireMsg::Welcome {
+                room: "WSYNC1".into(),
+                members: vec![
+                    SwfMemberWire {
+                        peer_id: client_pid.clone(),
+                        nick: "Tester".into(),
+                        is_host: false,
+                        in_chase: false,
+                        chase_elapsed_ms: 0,
+                        last_chase_sec: None,
+                        can_scan_map: true,
+                        can_scan_hex: true,
+                        in_match: true,
+                    },
+                    SwfMemberWire {
+                        peer_id: "peer99".into(),
+                        nick: "Friend".into(),
+                        is_host: true,
+                        in_chase: false,
+                        chase_elapsed_ms: 0,
+                        last_chase_sec: None,
+                        can_scan_map: true,
+                        can_scan_hex: true,
+                        in_match: true,
+                    },
+                ],
+                snapshot: SwfRoomSnapshotWire::default(),
+            },
+        );
+        // Wait for SyncReq from client, then respond with Snapshot + incoming SyncReq from peer99.
+        loop {
+            let (op, bytes) = read_client_frame(&mut sock);
+            if op != 0x1 {
+                continue;
+            }
+            if let Ok(SwfWireMsg::SyncReq { .. }) = serde_json::from_slice::<SwfWireMsg>(&bytes) {
+                send_server_text(
+                    &mut sock,
+                    &SwfWireMsg::Snapshot {
+                        peer_id: "relay".into(),
+                        target_peer_id: Some(client_pid.clone()),
+                        snapshot: SwfRoomSnapshotWire {
+                            map: None,
+                            hex: Some(SwfHexWire {
+                                active: true,
+                                names: vec!["Игрушка (Plaything)".into()],
+                                sent_ms: 3000,
+                            }),
+                            hex_by_peer: vec![("peer99".into(), vec!["Игрушка (Plaything)".into()])],
+                            hex_ts_by_peer: Vec::new(),
+                            authoritative_hex: false,
+                            perks: None,
+                        },
+                    },
+                );
+                send_server_text(
+                    &mut sock,
+                    &SwfWireMsg::SyncReq {
+                        peer_id: "peer99".into(),
+                    },
+                );
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(150));
+    });
+
+    let mut ws = SwfManager::new();
+    ws.join_auto("WSYNC1", &format!("ws://127.0.0.1:{ws_port}"), "Tester".into())
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(3), || ws.is_connected()));
+    let _ = ws.poll_inbound();
+    assert!(ws.request_room_sync("test_ws"));
+    let (mut got_snap, mut got_req) = (false, false);
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            for ev in ws.poll_inbound() {
+                match ev {
+                    SwfInboundEvent::Hex { data, from_snapshot: true, .. } if data.active => {
+                        got_snap = true;
+                    }
+                    SwfInboundEvent::SyncRequested { from_peer_id } if from_peer_id == "peer99" => {
+                        got_req = true;
+                    }
+                    _ => {}
+                }
+            }
+            got_snap && got_req
+        }),
+        "WsClient must handle both Snapshot ({got_snap}) and incoming SyncReq ({got_req})"
+    );
+    assert!(ws.diag_summary().sync_req_sent >= 1);
+    assert!(ws.diag_summary().sync_req_rx >= 1);
+    ws.leave();
+    server.join().unwrap();
+}
+
+#[test]
+fn swf_review_cloud_failover_guard_snapshot_non_clobber_and_direct_peer_left() {
+    // 1a. Cloud failover BEFORE initial connect (`!ever_connected`): closed primary port fails over
+    //     to backup broker, sets `H-` prefix + `failover_used == true`, and connects cleanly!
+    with_loopback_broker(|backup_port| {
+        let dead_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+
+        let mut host = SwfManager::new();
+        host.create_cloud_endpoint_with_backup(
+            "127.0.0.1",
+            dead_port,
+            "127.0.0.1",
+            backup_port,
+            "F1A2B3".into(),
+            "Host".into(),
+        );
+        assert!(
+            wait_until(Duration::from_secs(6), || host.is_connected()),
+            "Cloud host must fail over to backup broker when primary is unreachable initially"
+        );
+        let snap = host.snapshot();
+        assert!(snap.failover_used, "failover_used must be true after initial failover");
+        assert_eq!(snap.room_code, "H-F1A2B3", "failover must prefix room code with H-");
+        host.leave();
+    });
+
+    // 1b. Cloud mid-session drop AFTER `ever_connected == true`: host MUST NOT fail over to backup
+    //     or rename room code to `H-...` (staying on original code so teammates stay on the same broker!).
+    with_loopback_broker(|backup_port| {
+        let primary_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let primary_port = primary_listener.local_addr().unwrap().port();
+        let accept_once = thread::spawn(move || {
+            let (mut sock, _) = primary_listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut buf = [0u8; 512];
+            // Read CONNECT -> reply CONNACK (0x20 0x02 0x00 0x00)
+            let _ = sock.read(&mut buf);
+            let _ = sock.write_all(&[0x20, 0x02, 0x00, 0x00]);
+            // Read SUBSCRIBE -> reply SUBACK (0x90 0x03 0x00 0x01 0x00)
+            let _ = sock.read(&mut buf);
+            let _ = sock.write_all(&[0x90, 0x03, 0x00, 0x01, 0x00]);
+            // Let host finish initial Hello + mark_connected (`ever_connected = true`), then drop!
+            thread::sleep(Duration::from_millis(250));
+            drop(sock);
+            drop(primary_listener);
+        });
+
+        let mut host = SwfManager::new();
+        host.create_cloud_endpoint_with_backup(
+            "127.0.0.1",
+            primary_port,
+            "127.0.0.1",
+            backup_port,
+            "K9M8N7".into(),
+            "Host".into(),
+        );
+        assert!(wait_until(Duration::from_secs(4), || host.is_connected()));
+        accept_once.join().unwrap();
+        // Wait for host to detect drop and attempt reconnects (which must NOT fail over to backup!).
+        assert!(wait_until(Duration::from_secs(4), || {
+            host.snapshot().state == SwfConnState::Reconnecting
+        }));
+        thread::sleep(Duration::from_millis(1400));
+        let snap = host.snapshot();
+        assert!(
+            !snap.failover_used,
+            "Mid-session drop after ever_connected must NEVER fail over onto backup broker!"
+        );
+        assert_eq!(
+            snap.room_code, "K9M8N7",
+            "Mid-session drop must preserve original room code instead of splitting host onto H-..."
+        );
+        host.leave();
+    });
+
+    // 2. Cloud Snapshot non-clobber & non-wipe:
+    //    - Older Snapshot Map (`sent_ms = 1000`) MUST NOT overwrite Bob's newer Map (`sent_ms = 5000`)
+    //      NOR leak into Bob's `poll_inbound()`.
+    //    - Map-only/empty-Hex Snapshot MUST NOT wipe Carol's live Hex from Bob's `peer_hexes`!
+    with_loopback_broker(|port| {
+        let mut bob = SwfManager::new();
+        let mut carol = SwfManager::new();
+        bob.join_cloud_endpoint("127.0.0.1", port, false, "SNAP99".into(), "Bob".into(), false);
+        carol.join_cloud_endpoint("127.0.0.1", port, false, "SNAP99".into(), "Carol".into(), false);
+        assert!(wait_until(Duration::from_secs(4), || {
+            bob.is_connected() && carol.is_connected() && bob.snapshot().members.len() == 2
+        }));
+
+        // Carol publishes newer Map (sent_ms = 5000) and active Hex: Plaything.
+        assert!(carol.publish_map(SwfMapWire {
+            name_en: "Coal Tower".into(),
+            name_ru: "Угольная башня".into(),
+            realm: "MacMillan Estate".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 5000,
+            from_intro: false,
+        }));
+        assert!(carol.publish_hex(SwfHexWire {
+            active: true,
+            names: vec!["Plaything".into()],
+            sent_ms: 5001,
+        }));
+        assert!(wait_until(Duration::from_secs(3), || {
+            bob.poll_inbound()
+                .iter()
+                .any(|e| matches!(e, SwfInboundEvent::Hex { data, .. } if data.names == ["Plaything"]))
+        }));
+        let _ = bob.poll_inbound();
+
+        // Inject a lagging leader's older Snapshot (map sent_ms = 1000, empty hex!) directly on broker.
+        let key = codec::room_cipher_key("SNAP99");
+        let topic = format!("dbd-swf/v1/{}", codec::room_topic_id("SNAP99"));
+        let mut raw = cloud::MqttClient::connect(
+            "127.0.0.1",
+            port,
+            false,
+            "lagging-leader",
+            &topic,
+            &[],
+        )
+        .unwrap();
+        let lagging_snap = SwfWireMsg::Snapshot {
+            peer_id: "00000001".into(),
+            target_peer_id: Some(bob.peer_id.clone()),
+            snapshot: SwfRoomSnapshotWire {
+                map: Some(SwfMapWire {
+                    name_en: "Badham Preschool".into(),
+                    name_ru: String::new(),
+                    realm: "Springwood".into(),
+                    file_path: String::new(),
+                    unavailable_name: None,
+                    sent_ms: 1000,
+                    from_intro: false,
+                }),
+                hex: None,
+                hex_by_peer: Vec::new(),
+                hex_ts_by_peer: Vec::new(),
+                authoritative_hex: false,
+                perks: None,
+            },
+        };
+        let sealed = codec::seal_room_payload(&key, &serde_json::to_vec(&lagging_snap).unwrap());
+        raw.publish(&topic, &sealed).unwrap();
+        thread::sleep(Duration::from_millis(180));
+
+        // Bob MUST NOT have received the older "Badham Preschool" Map in `poll_inbound()`!
+        let leaked_old_map = bob.poll_inbound().into_iter().any(|e| {
+            matches!(e, SwfInboundEvent::Map { data, .. } if data.name_en == "Badham Preschool")
+        });
+        assert!(
+            !leaked_old_map,
+            "Lagging Snapshot with older sent_ms must NOT leak into inbound events and clobber newer Map"
+        );
+
+        // Now Carol leaves -> Bob is the remaining leader -> Dave joins and MUST STILL receive
+        // Coal Tower (sent_ms = 5000), NOT Badham! Wait: keep Carol connected so Carol's Hex stays
+        // active and force Bob as leader by giving Dave a fresh SyncReq / checking Bob's snapshot.
+        // Instead, have Bob have the smallest peer_id or simply have Dave join with Carol still in room:
+        // Wait — if Bob's `peer_hexes` was wiped, and Bob had smaller `peer_id` than Carol, Dave would miss Plaything!
+        // Verify directly by making Bob the sole host-promoted peer after a fake peer "peer-keep" owns a Hex!
+        let peer_keep_hex = SwfWireMsg::Hex {
+            peer_id: "peer-keep".into(),
+            data: SwfHexWire {
+                active: true,
+                names: vec!["Devour Hope".into()],
+                sent_ms: 5002,
+            },
+        };
+        let sealed_keep =
+            codec::seal_room_payload(&key, &serde_json::to_vec(&peer_keep_hex).unwrap());
+        raw.publish(&topic, &sealed_keep).unwrap();
+        assert!(wait_until(Duration::from_secs(3), || {
+            bob.poll_inbound().iter().any(|e| {
+                matches!(e, SwfInboundEvent::Hex { from_peer_id, .. } if from_peer_id == "peer-keep")
+            })
+        }));
+        // Send another hex-empty Snapshot to Bob — MUST NOT wipe "peer-keep"'s Devour Hope from Bob's `peer_hexes`!
+        let sealed_snap2 =
+            codec::seal_room_payload(&key, &serde_json::to_vec(&lagging_snap).unwrap());
+        raw.publish(&topic, &sealed_snap2).unwrap();
+        thread::sleep(Duration::from_millis(150));
+
+        carol.leave();
+        assert!(wait_until(Duration::from_secs(3), || bob.snapshot().members.len() == 1));
+        let mut dave = SwfManager::new();
+        dave.join_cloud_endpoint("127.0.0.1", port, false, "SNAP99".into(), "Dave".into(), false);
+        assert!(wait_until(Duration::from_secs(4), || dave.is_connected()));
+        let (mut dave_got_coal, mut dave_got_devour) = (false, false);
+        assert!(
+            wait_until(Duration::from_secs(4), || {
+                for ev in dave.poll_inbound() {
+                    match ev {
+                        SwfInboundEvent::Map { data, from_snapshot: true, .. }
+                            if data.name_en == "Coal Tower" =>
+                        {
+                            dave_got_coal = true;
+                        }
+                        SwfInboundEvent::Hex { data, from_snapshot: true, .. }
+                            if data.names.iter().any(|n| n.contains("Devour Hope")) =>
+                        {
+                            dave_got_devour = true;
+                        }
+                        _ => {}
+                    }
+                }
+                dave_got_coal && dave_got_devour
+            }),
+            "Bob's snapshot must preserve newer Coal Tower ({dave_got_coal}) and live remote Devour Hope ({dave_got_devour}) after lagging hex-empty Snapshot"
+        );
+        dave.leave();
+        bob.leave();
+    });
+
+    // 3. DirectClient receives ordered `PeerLeft` when another guest disconnects (eliminates
+    //    Welcome -> fast-disconnect ghost-Hex race on Direct TCP & Relay clients).
+    let mut host = SwfManager::new();
+    let invite = host
+        .start_direct_host("127.0.0.1", "127.0.0.1", 0, "Host".into(), None)
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(3), || host.is_connected()));
+    let mut guest1 = SwfManager::new();
+    let mut guest2 = SwfManager::new();
+    guest1.join_auto(&invite, "", "Guest1".into()).unwrap();
+    guest2.join_auto(&invite, "", "Guest2".into()).unwrap();
+    assert!(wait_until(Duration::from_secs(3), || {
+        guest1.is_connected()
+            && guest2.is_connected()
+            && guest2.snapshot().members.len() == 3
+    }));
+    let guest1_id = guest1
+        .snapshot()
+        .members
+        .into_iter()
+        .find(|m| m.is_local)
+        .unwrap()
+        .peer_id;
+    let _ = guest2.poll_inbound();
+
+    guest1.leave();
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            guest2.poll_inbound().iter().any(|e| {
+                matches!(e, SwfInboundEvent::PeerLeft { peer_id } if peer_id == &guest1_id)
+            })
+        }),
+        "DirectClient must emit SwfInboundEvent::PeerLeft when another guest disconnects"
+    );
+    guest2.leave();
+    host.leave();
+}
+
+#[test]
+fn swf_r2_direct_roster_rev_snapshot_ordering_backpressure_cloud_failover_and_stale_chase() {
+    // 1. H10: Monotonic roster_rev prevents stale out-of-order roster from overwriting a newer one.
+    {
+        let mut st = SwfManagerState::disconnected();
+        st.peer_id = "host".into();
+        let mk = |id: &str| SwfMemberWire {
+            peer_id: id.into(),
+            nick: id.into(),
+            is_host: id == "host",
+            in_chase: false,
+            chase_elapsed_ms: 0,
+            last_chase_sec: None,
+            can_scan_map: true,
+            can_scan_hex: true,
+            in_match: true,
+        };
+        assert!(st
+            .set_members_from_wire_rev(5, vec![mk("host"), mk("bob"), mk("carol")])
+            .is_some());
+        assert_eq!(st.members.len(), 3);
+        assert!(
+            st.set_members_from_wire_rev(3, vec![mk("host")]).is_none(),
+            "H10: older roster_rev must be ignored so concurrent threads cannot regress roster"
+        );
+        assert_eq!(st.members.len(), 3);
+        assert!(st.set_members_from_wire_rev(6, vec![mk("host"), mk("bob")]).is_some());
+        assert_eq!(st.members.len(), 2);
+    }
+
+    // 2. Item 12: Remote chase expires automatically after >= 45s without heartbeat; local stays active.
+    {
+        let mut st = SwfManagerState::disconnected();
+        st.state = SwfConnState::Connected;
+        st.peer_id = "local".into();
+        st.set_members_from_wire(vec![
+            SwfMemberWire {
+                peer_id: "local".into(),
+                nick: "Me".into(),
+                is_host: true,
+                in_chase: true,
+                chase_elapsed_ms: 5000,
+                last_chase_sec: None,
+                can_scan_map: true,
+                can_scan_hex: true,
+                in_match: true,
+            },
+            SwfMemberWire {
+                peer_id: "remote1".into(),
+                nick: "Alice".into(),
+                is_host: false,
+                in_chase: true,
+                chase_elapsed_ms: 12000,
+                last_chase_sec: None,
+                can_scan_map: true,
+                can_scan_hex: true,
+                in_match: true,
+            },
+        ]);
+        let stale_at = Instant::now() - Duration::from_secs(46);
+        st.members[0].chase_updated_at = stale_at;
+        st.members[1].chase_updated_at = stale_at;
+
+        let now = Instant::now();
+        assert!(st.members[0].is_active_chase(now), "local chase must not auto-expire");
+        assert!(
+            !st.members[1].is_active_chase(now),
+            "remote chase >= 45s without heartbeat must expire"
+        );
+        let snap = st.to_snapshot();
+        assert!(snap.members[0].in_chase);
+        assert!(
+            !snap.members[1].in_chase,
+            "to_snapshot must expire stale remote in_chase"
+        );
+        let mut cfg = crate::config::Config::default();
+        cfg.swf_party_only_in_chase = true;
+        cfg.chase_timer.enabled = true; // suppresses solo local so only remote would show
+        assert!(
+            render_swf_party_overlay(&cfg, &snap, now, false).is_none(),
+            "stale remote chase must not render on party overlay"
+        );
+    }
+
+    // 3. Item 16: Diagnostic detail strings are capped at 160 chars (UTF-8 safe).
+    {
+        let mut st = SwfManagerState::disconnected();
+        let long_ru = "Порча ".repeat(50);
+        assert!(long_ru.chars().count() > 160);
+        st.push_diag(SwfDiagDir::Sys, "test", long_ru);
+        let ev = st.diag_events.back().unwrap();
+        assert!(ev.detail.chars().count() <= 160);
+        assert!(ev.detail.ends_with('…'));
+    }
+
+    // 4. Item 10a: Cloud MQTT initial subscribe_and_wait failure (SUBACK 0x80) fails over to backup broker!
+    with_loopback_broker(|backup_port| {
+        let subfail_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let subfail_port = subfail_listener.local_addr().unwrap().port();
+        let subfail_srv = thread::spawn(move || {
+            let (mut sock, _) = subfail_listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf);
+            let _ = sock.write_all(&[0x20, 0x02, 0x00, 0x00]); // CONNACK OK
+            let _ = sock.read(&mut buf);
+            let _ = sock.write_all(&[0x90, 0x03, 0x00, 0x01, 0x80]); // SUBACK 0x80 failure!
+            thread::sleep(Duration::from_millis(80));
+        });
+
+        let mut host = SwfManager::new();
+        host.create_cloud_endpoint_with_backup(
+            "127.0.0.1",
+            subfail_port,
+            "127.0.0.1",
+            backup_port,
+            "SUB901".into(),
+            "Host".into(),
+        );
+        assert!(
+            wait_until(Duration::from_secs(6), || host.is_connected()),
+            "Item 10: Cloud host must fail over to backup broker when primary SUBACK fails"
+        );
+        let snap = host.snapshot();
+        assert!(snap.failover_used);
+        assert_eq!(snap.room_code, "H-SUB901");
+        host.leave();
+        subfail_srv.join().unwrap();
+    });
+
+    // 5. Item 10b & Item 3 (Cloud): Undated Snapshot (sent_ms == 0) MUST NOT overwrite dated Map/Perks,
+    //    AND Host release_lobby_snapshot preserves live teammate Hex/Map while releasing Host's Hex!
+    with_loopback_broker(|port| {
+        let mut alice = SwfManager::new();
+        let mut bob = SwfManager::new();
+        alice.join_cloud_endpoint("127.0.0.1", port, false, "CLD010".into(), "Alice".into(), true);
+        bob.join_cloud_endpoint("127.0.0.1", port, false, "CLD010".into(), "Bob".into(), false);
+        assert!(wait_until(Duration::from_secs(4), || {
+            alice.is_connected() && bob.is_connected() && alice.snapshot().members.len() == 2
+        }));
+
+        // Alice publishes dated Map (sent_ms=5000) & dated Perks (sent_ms=5001) & Hex Ruin; Bob publishes Hex Plaything.
+        assert!(alice.publish_map(SwfMapWire {
+            name_en: "Coal Tower".into(),
+            name_ru: String::new(),
+            realm: "MacMillan Estate".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 5000,
+            from_intro: true,
+        }));
+        assert!(alice.publish_perks(SwfPerksWire {
+            rows: vec![SwfPerkRowWire {
+                portrait_q: None,
+                perk_ids: [Some("perk_survivor_lithe".into()), None, None, None],
+                perk_bgs: [[0; 3]; 4],
+                tab_names: vec!["Alice".into()],
+                is_obsession: false,
+            }],
+            sent_ms: 5001,
+        }));
+        assert!(alice.publish_hex(SwfHexWire {
+            active: true,
+            names: vec!["Ruin".into()],
+            sent_ms: 5002,
+        }));
+        assert!(bob.publish_hex(SwfHexWire {
+            active: true,
+            names: vec!["Plaything".into()],
+            sent_ms: 5003,
+        }));
+        assert!(wait_until(Duration::from_secs(3), || {
+            alice.poll_inbound().iter().any(|e| {
+                matches!(e, SwfInboundEvent::Hex { data, .. } if data.names == ["Plaything"])
+            })
+        }));
+        assert!(wait_until(Duration::from_secs(3), || {
+            bob.poll_inbound().iter().any(|e| matches!(e, SwfInboundEvent::Perks { .. }))
+        }));
+        let _ = bob.poll_inbound();
+
+        // Inject undated Snapshot (sent_ms == 0) for Bob -> MUST NOT overwrite Bob's dated Map/Perks!
+        let key = codec::room_cipher_key("CLD010");
+        let topic = format!("dbd-swf/v1/{}", codec::room_topic_id("CLD010"));
+        let mut raw = cloud::MqttClient::connect("127.0.0.1", port, false, "undated-ldr", &topic, &[]).unwrap();
+        let undated_snap = SwfWireMsg::Snapshot {
+            peer_id: "00000001".into(),
+            target_peer_id: Some(bob.peer_id.clone()),
+            snapshot: SwfRoomSnapshotWire {
+                map: Some(SwfMapWire {
+                    name_en: "Badham Preschool".into(),
+                    name_ru: String::new(),
+                    realm: "Springwood".into(),
+                    file_path: String::new(),
+                    unavailable_name: None,
+                    sent_ms: 0,
+                    from_intro: false,
+                }),
+                hex: None,
+                hex_by_peer: Vec::new(),
+                hex_ts_by_peer: Vec::new(),
+                authoritative_hex: false,
+                perks: Some(SwfPerksWire {
+                    rows: vec![SwfPerkRowWire {
+                        portrait_q: None,
+                        perk_ids: [Some("perk_survivor_kindred".into()), None, None, None],
+                        perk_bgs: [[0; 3]; 4],
+                        tab_names: vec!["Old".into()],
+                        is_obsession: false,
+                    }],
+                    sent_ms: 0,
+                }),
+            },
+        };
+        let sealed = codec::seal_room_payload(&key, &serde_json::to_vec(&undated_snap).unwrap());
+        raw.publish(&topic, &sealed).unwrap();
+        thread::sleep(Duration::from_millis(160));
+        let leaked_undated = bob.poll_inbound().into_iter().any(|e| {
+            matches!(e, SwfInboundEvent::Map { ref data, .. } if data.name_en == "Badham Preschool")
+                || matches!(e, SwfInboundEvent::Perks { ref data, .. } if data.sent_ms == 0)
+        });
+        assert!(
+            !leaked_undated,
+            "Item 10: undated Snapshot (sent_ms==0) must NOT overwrite dated Map/Perks"
+        );
+
+        // Host Alice dies early -> calls release_lobby_snapshot() while Bob still holds Plaything!
+        alice.release_lobby_snapshot();
+        thread::sleep(Duration::from_millis(120));
+        let mut carol = SwfManager::new();
+        carol.join_cloud_endpoint("127.0.0.1", port, false, "CLD010".into(), "Carol".into(), false);
+        assert!(wait_until(Duration::from_secs(4), || carol.is_connected()));
+        let (mut got_coal, mut got_plaything, mut got_ruin) = (false, false, false);
+        assert!(
+            wait_until(Duration::from_secs(4), || {
+                for ev in carol.poll_inbound() {
+                    match ev {
+                        SwfInboundEvent::Map { data, from_snapshot: true, .. }
+                            if data.name_en == "Coal Tower" => got_coal = true,
+                        SwfInboundEvent::Hex { data, from_snapshot: true, .. } => {
+                            if data.names.iter().any(|n| n.contains("Plaything")) {
+                                got_plaything = true;
+                            }
+                            if data.names.iter().any(|n| n.contains("Ruin")) {
+                                got_ruin = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                got_coal && got_plaything
+            }),
+            "Item 3 (Cloud): Host release_lobby_snapshot must keep Coal Tower ({got_coal}) and Bob's Plaything ({got_plaything})"
+        );
+        assert!(
+            !got_ruin,
+            "Item 3 (Cloud): Host release_lobby_snapshot must drop Host's own Ruin"
+        );
+        carol.leave();
+        bob.leave();
+        alice.leave();
+    });
+
+    // 6. H09 & H08 (Direct TCP): Snapshot ordered strictly before later cleanse inside hub lock,
+    //    AND wedged slow guest hitting >=4 consecutive critical drops is force-closed!
+    {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpStream;
+        let mut host = SwfManager::new();
+        let _ = host
+            .start_direct_host("127.0.0.1", "127.0.0.1", 0, "Host".into(), Some("ORD009".into()))
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(3), || host.is_connected()));
+        let port = host.snapshot().host_port;
+
+        // H09: Host sets active Hex -> Guest sends SyncReq, immediately Host cleanses -> Guest must
+        // never see Hex{active:false} BEFORE Snapshot{hex:active}!
+        assert!(host.publish_hex(SwfHexWire {
+            active: true,
+            names: vec!["Ruin".into()],
+            sent_ms: 100,
+        }));
+        thread::sleep(Duration::from_millis(60));
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        writeln!(
+            s,
+            r#"{{"type":"join","room":"ORD009","peer_id":"g_ord","nick":"Ord","protocol":1,"can_scan_map":true,"can_scan_hex":true}}"#
+        )
+        .unwrap();
+        s.flush().unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let mut welcome_line = String::new();
+        r.read_line(&mut welcome_line).unwrap();
+        assert!(welcome_line.contains("\"welcome\""));
+
+        writeln!(s, r#"{{"type":"sync_req","peer_id":"g_ord"}}"#).unwrap();
+        s.flush().unwrap();
+        thread::sleep(Duration::from_millis(30));
+        assert!(host.publish_hex(SwfHexWire {
+            active: false,
+            names: Vec::new(),
+            sent_ms: 200,
+        }));
+        let mut saw_snap_idx = None;
+        let mut saw_cleanse_idx = None;
+        let mut idx = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && (saw_snap_idx.is_none() || saw_cleanse_idx.is_none()) {
+            let mut line = String::new();
+            match r.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if line.contains("\"snapshot\"") && saw_snap_idx.is_none() {
+                        saw_snap_idx = Some(idx);
+                    }
+                    if line.contains("\"hex\"") && line.contains("\"active\":false") && saw_cleanse_idx.is_none() {
+                        saw_cleanse_idx = Some(idx);
+                    }
+                    idx += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        if let (Some(si), Some(ci)) = (saw_snap_idx, saw_cleanse_idx) {
+            assert!(
+                si < ci,
+                "H09: SyncReq Snapshot (idx={si}) must NEVER arrive after later Hex cleanse (idx={ci})"
+            );
+        }
+        drop(r);
+        drop(s);
+        host.leave();
+
+        // H08: Deterministic backpressure convergence test (transient recovery -> catch-up Snapshot+Members,
+        // quiet-room authoritative empty Hex recovery, and 4 consecutive critical drops -> force_close).
+        super::direct::verify_hub_backpressure_convergence();
+    }
+}
+
+#[test]
+fn swf_r3_p1_in_match_presence_cloud_tombstones_and_direct_replaced_conn() {
+    // 1. R01 (DirectHost & Cloud): Host enters Lobby while surviving teammate Bob is `in_match=true`
+    //    with NO active Hex and NO active Chase -> shared Map + Perks MUST be preserved!
+    //    Once Bob also transitions to Lobby (`in_match=false`), snapshot wipes cleanly.
+    {
+        let mut host = SwfManager::new();
+        let invite = host
+            .start_direct_host("127.0.0.1", "127.0.0.1", 0, "Host".into(), Some("R01DIR".into()))
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(3), || host.is_connected()));
+        let mut bob = SwfManager::new();
+        bob.set_local_presence(true, true, true);
+        bob.join_auto(&invite, "", "Bob".into()).unwrap();
+        assert!(wait_until(Duration::from_secs(3), || {
+            bob.is_connected() && host.snapshot().members.len() == 2
+        }));
+        assert!(host.publish_map(SwfMapWire {
+            name_en: "Coal Tower".into(),
+            name_ru: String::new(),
+            realm: "MacMillan Estate".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 5000,
+            from_intro: true,
+        }));
+        assert!(host.publish_perks(SwfPerksWire {
+            rows: vec![SwfPerkRowWire {
+                portrait_q: None,
+                perk_ids: [Some("perk_survivor_lithe".into()), None, None, None],
+                perk_bgs: [[0; 3]; 4],
+                tab_names: vec!["Bob".into()],
+                is_obsession: false,
+            }],
+            sent_ms: 5001,
+        }));
+        thread::sleep(Duration::from_millis(80));
+
+        // Host enters Lobby (no Hex, no Chase on Bob, ONLY `in_match == true` on Bob!).
+        host.set_local_presence(true, false, false);
+        host.release_lobby_snapshot();
+        thread::sleep(Duration::from_millis(80));
+
+        let mut carol = SwfManager::new();
+        carol.set_local_presence(false, false, false);
+        carol.join_auto(&invite, "", "Carol".into()).unwrap();
+        assert!(wait_until(Duration::from_secs(3), || carol.is_connected()));
+        let (mut got_map, mut got_perks) = (false, false);
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                for ev in carol.poll_inbound() {
+                    match ev {
+                        SwfInboundEvent::Map { data, from_snapshot: true, .. }
+                            if data.name_en == "Coal Tower" => got_map = true,
+                        SwfInboundEvent::Perks { from_snapshot: true, .. } => got_perks = true,
+                        _ => {}
+                    }
+                }
+                got_map && got_perks
+            }),
+            "R01 (Direct): Host Lobby exit must preserve Map ({got_map}) & Perks ({got_perks}) while Bob is in_match without Hex/Chase"
+        );
+        carol.leave();
+
+        // R01 (Direct): Host enters Lobby while Bob is in Lobby (`in_match=false`) EXCEPT Bob is
+        // still chasing (`in_chase=true`) -> snapshot preserved until Bob's chase stops, then wipes!
+        bob.publish_chase(true, 3000, None);
+        thread::sleep(Duration::from_millis(60));
+        bob.set_local_presence(true, false, false);
+        thread::sleep(Duration::from_millis(80));
+        bob.publish_chase(false, 0, None);
+        thread::sleep(Duration::from_millis(120));
+        let mut dave_chase = SwfManager::new();
+        dave_chase.join_auto(&invite, "", "DaveChase".into()).unwrap();
+        assert!(wait_until(Duration::from_secs(3), || dave_chase.is_connected()));
+        thread::sleep(Duration::from_millis(120));
+        assert!(
+            !dave_chase.poll_inbound().iter().any(|e| matches!(
+                e,
+                SwfInboundEvent::Map { from_snapshot: true, .. }
+                    | SwfInboundEvent::Perks { from_snapshot: true, .. }
+            )),
+            "R01 (Direct): stopping the last active Chase after Lobby transition must wipe shared snapshot"
+        );
+        dave_chase.leave();
+
+        // Also verify final-guest disconnect while Host is in Lobby wipes shared snapshot!
+        bob.set_local_presence(true, true, true);
+        thread::sleep(Duration::from_millis(60));
+        assert!(host.publish_map(SwfMapWire {
+            name_en: "Coal Tower".into(),
+            name_ru: String::new(),
+            realm: "MacMillan Estate".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 5100,
+            from_intro: true,
+        }));
+        thread::sleep(Duration::from_millis(60));
+        bob.leave();
+        thread::sleep(Duration::from_millis(120));
+        let mut dave = SwfManager::new();
+        dave.join_auto(&invite, "", "Dave".into()).unwrap();
+        assert!(wait_until(Duration::from_secs(3), || dave.is_connected()));
+        thread::sleep(Duration::from_millis(120));
+        assert!(
+            !dave.poll_inbound().iter().any(|e| matches!(
+                e,
+                SwfInboundEvent::Map { from_snapshot: true, .. }
+                    | SwfInboundEvent::Perks { from_snapshot: true, .. }
+            )),
+            "R01 (Direct): shared snapshot must clear when the last active guest disconnects while host is in Lobby"
+        );
+        dave.leave();
+        bob.leave();
+        host.leave();
+    }
+
+    // 2. R01 (Cloud) + R03 (Cloud delayed active Hex Snapshot after live cleanse + live Map/Perks freshness):
+    with_loopback_broker(|port| {
+        let mut alice = SwfManager::new();
+        let mut bob = SwfManager::new();
+        alice.set_local_presence(true, true, true);
+        bob.set_local_presence(true, true, true);
+        alice.join_cloud_endpoint("127.0.0.1", port, false, "R03CLD".into(), "Alice".into(), true);
+        bob.join_cloud_endpoint("127.0.0.1", port, false, "R03CLD".into(), "Bob".into(), false);
+        assert!(wait_until(Duration::from_secs(4), || {
+            alice.is_connected() && bob.is_connected() && alice.snapshot().members.len() == 2
+        }));
+
+        // R01 (Cloud): Alice publishes Map (no Hex, no Chase on Bob), then enters Lobby.
+        assert!(alice.publish_map(SwfMapWire {
+            name_en: "Coal Tower".into(),
+            name_ru: String::new(),
+            realm: "MacMillan Estate".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 5000,
+            from_intro: true,
+        }));
+        assert!(wait_until(Duration::from_secs(3), || {
+            bob.poll_inbound()
+                .iter()
+                .any(|e| matches!(e, SwfInboundEvent::Map { data, .. } if data.name_en == "Coal Tower"))
+        }));
+        alice.set_local_presence(true, false, false);
+        alice.release_lobby_snapshot();
+        thread::sleep(Duration::from_millis(120));
+
+        let mut carol = SwfManager::new();
+        carol.set_local_presence(false, false, false);
+        carol.join_cloud_endpoint("127.0.0.1", port, false, "R03CLD".into(), "Carol".into(), false);
+        assert!(wait_until(Duration::from_secs(4), || carol.is_connected()));
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                carol.poll_inbound().iter().any(|e| {
+                    matches!(e, SwfInboundEvent::Map { data, from_snapshot: true, .. } if data.name_en == "Coal Tower")
+                })
+            }),
+            "R01 (Cloud): Host Lobby exit must preserve Map while Bob is in_match without Hex/Chase"
+        );
+
+        // R03a: Live Hex activate (sent_ms=6000) -> live Hex cleanse (sent_ms=7000) -> delayed
+        // Snapshot from lagging leader carrying old active Hex (sent_ms=6000) MUST NOT resurrect it!
+        // Also test NEW-01a: mapless stale Match 1 Hex snapshot (`sent_ms=4000 < intro 5000`) from
+        // an unseen peer `"old-m1-peer"` MUST be rejected across the Match 2 intro boundary!
+        let alice_id = alice.peer_id.clone();
+        assert!(alice.publish_hex(SwfHexWire {
+            active: true,
+            names: vec!["Ruin".into()],
+            sent_ms: 6000,
+        }));
+        assert!(wait_until(Duration::from_secs(3), || {
+            bob.poll_inbound()
+                .iter()
+                .any(|e| matches!(e, SwfInboundEvent::Hex { data, .. } if data.active))
+        }));
+        assert!(alice.publish_hex(SwfHexWire {
+            active: false,
+            names: Vec::new(),
+            sent_ms: 7000,
+        }));
+        assert!(wait_until(Duration::from_secs(3), || {
+            bob.poll_inbound()
+                .iter()
+                .any(|e| matches!(e, SwfInboundEvent::Hex { data, .. } if !data.active))
+        }));
+        let _ = bob.poll_inbound();
+
+        let key = codec::room_cipher_key("R03CLD");
+        let topic = format!("dbd-swf/v1/{}", codec::room_topic_id("R03CLD"));
+        let mut raw = cloud::MqttClient::connect("127.0.0.1", port, false, "r03-lag", &topic, &[]).unwrap();
+
+        let delayed_hex_snap = SwfWireMsg::Snapshot {
+            peer_id: "00000001".into(),
+            target_peer_id: Some(bob.peer_id.clone()),
+            snapshot: SwfRoomSnapshotWire {
+                map: None,
+                hex: Some(SwfHexWire {
+                    active: true,
+                    names: vec!["Ruin".into()],
+                    sent_ms: 6000,
+                }),
+                hex_by_peer: vec![(alice_id.clone(), vec!["Ruin".into()])],
+                hex_ts_by_peer: vec![(alice_id.clone(), 6000)],
+                authoritative_hex: false,
+                perks: None,
+            },
+        };
+        let sealed_snap =
+            codec::seal_room_payload(&key, &serde_json::to_vec(&delayed_hex_snap).unwrap());
+        raw.publish(&topic, &sealed_snap).unwrap();
+
+        let mapless_m1_hex_snap = SwfWireMsg::Snapshot {
+            peer_id: "00000001".into(),
+            target_peer_id: Some(bob.peer_id.clone()),
+            snapshot: SwfRoomSnapshotWire {
+                map: None,
+                hex: Some(SwfHexWire {
+                    active: true,
+                    names: vec!["Devour Hope".into()],
+                    sent_ms: 4000,
+                }),
+                hex_by_peer: vec![("old-m1-peer".into(), vec!["Devour Hope".into()])],
+                hex_ts_by_peer: vec![("old-m1-peer".into(), 4000)],
+                authoritative_hex: false,
+                perks: None,
+            },
+        };
+        let sealed_m1_hex =
+            codec::seal_room_payload(&key, &serde_json::to_vec(&mapless_m1_hex_snap).unwrap());
+        raw.publish(&topic, &sealed_m1_hex).unwrap();
+
+        // Also inject a multi-owner LEGACY Hex snapshot (empty `hex_ts_by_peer`, aggregate
+        // `hex.sent_ms = 9000` from another owner `"other-active"`) -> Alice's cleansed Ruin MUST
+        // NOT be resurrected by another owner's newer aggregate timestamp!
+        let legacy_multi_snap = SwfWireMsg::Snapshot {
+            peer_id: "00000001".into(),
+            target_peer_id: Some(bob.peer_id.clone()),
+            snapshot: SwfRoomSnapshotWire {
+                map: None,
+                hex: Some(SwfHexWire {
+                    active: true,
+                    names: vec!["Ruin".into(), "Plaything".into()],
+                    sent_ms: 9000,
+                }),
+                hex_by_peer: vec![
+                    (alice_id.clone(), vec!["Ruin".into()]),
+                    ("other-active".into(), vec!["Plaything".into()]),
+                ],
+                hex_ts_by_peer: Vec::new(),
+                authoritative_hex: false,
+                perks: None,
+            },
+        };
+        let sealed_legacy =
+            codec::seal_room_payload(&key, &serde_json::to_vec(&legacy_multi_snap).unwrap());
+        raw.publish(&topic, &sealed_legacy).unwrap();
+
+        // Also inject an AGGREGATE-ONLY legacy Hex snapshot (empty `hex_by_peer`, aggregate
+        // `hex.sent_ms = 9500`) -> must NOT resurrect cleansed Ruin into the `""` bucket!
+        let legacy_agg_snap = SwfWireMsg::Snapshot {
+            peer_id: "00000001".into(),
+            target_peer_id: Some(bob.peer_id.clone()),
+            snapshot: SwfRoomSnapshotWire {
+                map: None,
+                hex: Some(SwfHexWire {
+                    active: true,
+                    names: vec!["Ruin".into()],
+                    sent_ms: 9500,
+                }),
+                hex_by_peer: Vec::new(),
+                hex_ts_by_peer: Vec::new(),
+                authoritative_hex: false,
+                perks: None,
+            },
+        };
+        let sealed_agg =
+            codec::seal_room_payload(&key, &serde_json::to_vec(&legacy_agg_snap).unwrap());
+        raw.publish(&topic, &sealed_agg).unwrap();
+
+        // NEW-01a: Delayed Match 1 Snapshot whose Map is older (`sent_ms=4000 < 5000`) MUST NOT
+        // inject its Match 1 Perks into Bob's empty Match 2 Perks cache!
+        let stale_m1_snap = SwfWireMsg::Snapshot {
+            peer_id: "00000001".into(),
+            target_peer_id: Some(bob.peer_id.clone()),
+            snapshot: SwfRoomSnapshotWire {
+                map: Some(SwfMapWire {
+                    name_en: "Badham Preschool".into(),
+                    name_ru: String::new(),
+                    realm: "Springwood".into(),
+                    file_path: String::new(),
+                    unavailable_name: None,
+                    sent_ms: 4000,
+                    from_intro: false,
+                }),
+                hex: None,
+                hex_by_peer: Vec::new(),
+                hex_ts_by_peer: Vec::new(),
+                authoritative_hex: false,
+                perks: Some(SwfPerksWire {
+                    rows: vec![SwfPerkRowWire {
+                        portrait_q: None,
+                        perk_ids: [Some("perk_survivor_lithe".into()), None, None, None],
+                        perk_bgs: [[0; 3]; 4],
+                        tab_names: vec!["StaleM1".into()],
+                        is_obsession: false,
+                    }],
+                    sent_ms: 4001,
+                }),
+            },
+        };
+        let sealed_m1 =
+            codec::seal_room_payload(&key, &serde_json::to_vec(&stale_m1_snap).unwrap());
+        raw.publish(&topic, &sealed_m1).unwrap();
+
+        // Also inject a forwarded anonymous `""` entry inside `hex_by_peer` -> MUST NOT bypass
+        // Alice's live cleanse tombstone!
+        let fwd_anon_snap = SwfWireMsg::Snapshot {
+            peer_id: "00000001".into(),
+            target_peer_id: Some(bob.peer_id.clone()),
+            snapshot: SwfRoomSnapshotWire {
+                map: None,
+                hex: Some(SwfHexWire {
+                    active: true,
+                    names: vec!["Ruin".into()],
+                    sent_ms: 9600,
+                }),
+                hex_by_peer: vec![(String::new(), vec!["Ruin".into()])],
+                hex_ts_by_peer: Vec::new(),
+                authoritative_hex: false,
+                perks: None,
+            },
+        };
+        let sealed_anon =
+            codec::seal_room_payload(&key, &serde_json::to_vec(&fwd_anon_snap).unwrap());
+        raw.publish(&topic, &sealed_anon).unwrap();
+
+        // Also inject an undated live Map (sent_ms=0), an older same-sender live Map (sent_ms=4000),
+        // AND an older CROSS-SENDER live Map (sent_ms=4000 from "other-peer") after Coal Tower (5000)
+        // -> ALL THREE must be rejected!
+        for (sender, name, ts) in [
+            (alice_id.as_str(), "Undated Old Map", 0u64),
+            (alice_id.as_str(), "Older Same Sender Map", 4000u64),
+            ("other-peer", "Older Cross Sender Map", 4000u64),
+        ] {
+            let stale_map = SwfWireMsg::Map {
+                peer_id: sender.into(),
+                data: SwfMapWire {
+                    name_en: name.into(),
+                    name_ru: String::new(),
+                    realm: "Springwood".into(),
+                    file_path: String::new(),
+                    unavailable_name: None,
+                    sent_ms: ts,
+                    from_intro: false,
+                },
+            };
+            let sealed_m =
+                codec::seal_room_payload(&key, &serde_json::to_vec(&stale_map).unwrap());
+            raw.publish(&topic, &sealed_m).unwrap();
+        }
+
+        thread::sleep(Duration::from_millis(220));
+        let bob_events = bob.poll_inbound();
+        assert!(
+            !bob_events.iter().any(|e| matches!(
+                e,
+                SwfInboundEvent::Hex { from_peer_id, data, .. }
+                    if (from_peer_id == &alice_id
+                        || from_peer_id == "old-m1-peer"
+                        || from_peer_id.is_empty())
+                        && data.active
+            )),
+            "R03/NEW-01a: delayed/legacy/aggregate/mapless-M1 active Hex Snapshot must NOT resurrect or leak! events={bob_events:?}"
+        );
+        assert!(
+            !bob_events.iter().any(|e| matches!(
+                e,
+                SwfInboundEvent::Map { data, .. }
+                    if data.name_en == "Undated Old Map"
+                        || data.name_en == "Older Same Sender Map"
+                        || data.name_en == "Older Cross Sender Map"
+            )),
+            "R03: undated/older live Map (same or cross sender) must NOT replace dated Map! events={bob_events:?}"
+        );
+        assert!(
+            !bob_events.iter().any(|e| matches!(e, SwfInboundEvent::Perks { .. })),
+            "NEW-01a: stale Match 1 Snapshot with rejected Map must NOT leak Match 1 Perks into empty Match 2 cache! events={bob_events:?}"
+        );
+
+        // NEW-11 (Cloud cross-PC clock skew): Alice publishes Match 2 intro at 10_000 and partial
+        // Perks at 10_100. Bob has a slower PC clock (9_500) and publishes richer Perks ->
+        // Cloud Lamport clamp bumps Bob's outbound `sent_ms` past `local_snapshot.perks.sent_ms`
+        // (10_101) so Alice accepts Bob's richer Perks instead of rejecting via `stale_vs_cur`!
+        let _ = bob.poll_inbound();
+        let _ = alice.poll_inbound();
+        assert!(alice.publish_map(SwfMapWire {
+            name_en: "Nostromo Wreckage".into(),
+            name_ru: String::new(),
+            realm: "Dvarka Deepwood".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 10_000,
+            from_intro: true,
+        }));
+        assert!(wait_until(Duration::from_secs(3), || {
+            bob.poll_inbound()
+                .iter()
+                .any(|e| matches!(e, SwfInboundEvent::Map { data, .. } if data.name_en == "Nostromo Wreckage"))
+        }));
+        assert!(alice.publish_perks(SwfPerksWire {
+            rows: vec![SwfPerkRowWire {
+                portrait_q: None,
+                perk_ids: [Some("perk_a".into()), None, None, None],
+                perk_bgs: [[0; 3]; 4],
+                tab_names: vec!["AlicePartial".into()],
+                is_obsession: false,
+            }],
+            sent_ms: 10_100,
+        }));
+        assert!(wait_until(Duration::from_secs(3), || {
+            bob.poll_inbound().iter().any(|e| {
+                matches!(e, SwfInboundEvent::Perks { data, .. }
+                    if data.rows.iter().any(|r| r.tab_names.iter().any(|n| n == "AlicePartial")))
+            })
+        }));
+        let _ = alice.poll_inbound();
+        assert!(bob.publish_perks(SwfPerksWire {
+            rows: vec![
+                SwfPerkRowWire {
+                    portrait_q: None,
+                    perk_ids: [Some("perk_a".into()), Some("perk_b".into()), None, None],
+                    perk_bgs: [[0; 3]; 4],
+                    tab_names: vec!["BobRicher".into()],
+                    is_obsession: false,
+                },
+            ],
+            sent_ms: 9_500,
+        }));
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                alice.poll_inbound().iter().any(|e| {
+                    matches!(e, SwfInboundEvent::Perks { data, .. }
+                        if data.sent_ms >= 10_101
+                            && data.rows.iter().any(|r| r.tab_names.iter().any(|n| n == "BobRicher")))
+                })
+            }),
+            "NEW-11: Bob's slower-clock richer Perks must clamp >= 10_101 and be accepted by Alice"
+        );
+        let mut erin = SwfManager::new();
+        erin.set_local_presence(false, false, false);
+        erin.join_cloud_endpoint("127.0.0.1", port, false, "R03CLD".into(), "Erin".into(), false);
+        assert!(wait_until(Duration::from_secs(4), || erin.is_connected()));
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                erin.poll_inbound().iter().any(|e| {
+                    matches!(e, SwfInboundEvent::Perks { data, from_snapshot: true, .. }
+                        if data.rows.iter().any(|r| r.tab_names.iter().any(|n| n == "BobRicher")))
+                })
+            }),
+            "NEW-11: late-joining Erin must receive Bob's richer Perks in Cloud Welcome snapshot"
+        );
+        erin.leave();
+        assert!(wait_until(Duration::from_secs(3), || {
+            alice.snapshot().members.len() == 3
+        }));
+
+        // NEW-11a (Cloud concurrent slower-clock richer Perks): Alice already holds concurrent
+        // partial Perks at 10_200 (`AliceConcPartial`). Another peer (`bob-conc`) concurrently
+        // published richer 2-row Perks BEFORE receiving Alice's 10_200, so its timestamp clamped
+        // to `last_intro_ms = 10_000` (< 10_200!). Alice MUST accept the richer 2-row Perks AND
+        // upgrade her cached snapshot so late-joining Fiona receives `BobConcRicher`!
+        let _ = alice.poll_inbound();
+        assert!(alice.publish_perks(SwfPerksWire {
+            rows: vec![SwfPerkRowWire {
+                portrait_q: None,
+                perk_ids: [Some("perk_c1".into()), None, None, None],
+                perk_bgs: [[0; 3]; 4],
+                tab_names: vec!["AliceConcPartial".into()],
+                is_obsession: false,
+            }],
+            sent_ms: 10_200,
+        }));
+        assert!(wait_until(Duration::from_secs(3), || {
+            bob.poll_inbound().iter().any(|e| {
+                matches!(e, SwfInboundEvent::Perks { data, .. }
+                    if data.rows.iter().any(|r| r.tab_names.iter().any(|n| n == "AliceConcPartial")))
+            })
+        }));
+        let conc_richer = SwfWireMsg::Perks {
+            peer_id: "bob-conc".into(),
+            data: SwfPerksWire {
+                rows: vec![
+                    SwfPerkRowWire {
+                        portrait_q: None,
+                        perk_ids: [Some("perk_c1".into()), Some("perk_c2".into()), None, None],
+                        perk_bgs: [[0; 3]; 4],
+                        tab_names: vec!["BobConcRicher".into()],
+                        is_obsession: false,
+                    },
+                    SwfPerkRowWire {
+                        portrait_q: None,
+                        perk_ids: [Some("perk_c3".into()), None, None, None],
+                        perk_bgs: [[0; 3]; 4],
+                        tab_names: vec!["MateConcRow2".into()],
+                        is_obsession: false,
+                    },
+                ],
+                sent_ms: 10_000,
+            },
+        };
+        let sealed_conc =
+            codec::seal_room_payload(&key, &serde_json::to_vec(&conc_richer).unwrap());
+        raw.publish(&topic, &sealed_conc).unwrap();
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                alice.poll_inbound().iter().any(|e| {
+                    matches!(e, SwfInboundEvent::Perks { data, .. }
+                        if data.rows.iter().any(|r| r.tab_names.iter().any(|n| n == "BobConcRicher")))
+                })
+            }),
+            "NEW-11a: Alice must accept concurrent richer Match 2 Perks at sent_ms=10_000 (< 10_200)"
+        );
+        let mut fiona = SwfManager::new();
+        fiona.set_local_presence(false, false, false);
+        fiona.join_cloud_endpoint("127.0.0.1", port, false, "R03CLD".into(), "Fiona".into(), false);
+        assert!(wait_until(Duration::from_secs(4), || fiona.is_connected()));
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                fiona.poll_inbound().iter().any(|e| {
+                    matches!(e, SwfInboundEvent::Perks { data, from_snapshot: true, .. }
+                        if data.rows.iter().any(|r| r.tab_names.iter().any(|n| n == "BobConcRicher")))
+                })
+            }),
+            "NEW-11a: late-joining Fiona must receive upgraded BobConcRicher in Welcome snapshot"
+        );
+        fiona.leave();
+        assert!(wait_until(Duration::from_secs(3), || {
+            alice.snapshot().members.len() == 3
+        }));
+
+        // R01 (Cloud): Once Bob transitions to Lobby via Hello (`in_match = false`) while Alice
+        // & Carol are already in Lobby, Alice's Cloud snapshot must wipe cleanly!
+        bob.set_local_presence(true, false, false);
+        thread::sleep(Duration::from_millis(160));
+        let mut dave_c = SwfManager::new();
+        dave_c.set_local_presence(false, false, false);
+        dave_c.join_cloud_endpoint("127.0.0.1", port, false, "R03CLD".into(), "Dave".into(), false);
+        assert!(wait_until(Duration::from_secs(4), || dave_c.is_connected()));
+        thread::sleep(Duration::from_millis(180));
+        assert!(
+            !dave_c.poll_inbound().iter().any(|e| matches!(
+                e,
+                SwfInboundEvent::Map { from_snapshot: true, .. }
+            )),
+            "R01 (Cloud): once all Cloud peers report in_match=false, shared Map snapshot must wipe"
+        );
+        dave_c.leave();
+
+        carol.leave();
+        bob.leave();
+        alice.leave();
+    });
+
+    // 3. R05 (DirectHost): Duplicate reconnect replaces old connection ID; old connection sending
+    //    stale Hex AFTER replacement cannot mutate hub state, and closing old socket emits NO PeerLeft!
+    {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpStream;
+        let mut host = SwfManager::new();
+        host.start_direct_host("127.0.0.1", "127.0.0.1", 0, "Host".into(), Some("R05DUP".into()))
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(3), || host.is_connected()));
+        let port = host.snapshot().host_port;
+
+        // Socket 1 joins as "dup1"
+        let mut s1 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        writeln!(
+            s1,
+            r#"{{"type":"join","room":"R05DUP","peer_id":"dup1","nick":"Dup","protocol":1,"can_scan_map":true,"can_scan_hex":true,"in_match":true}}"#
+        )
+        .unwrap();
+        s1.flush().unwrap();
+        let mut r1 = BufReader::new(s1.try_clone().unwrap());
+        let mut line = String::new();
+        r1.read_line(&mut line).unwrap();
+        assert!(line.contains("\"welcome\""));
+
+        // Socket 2 replaces "dup1"
+        let mut s2 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        writeln!(
+            s2,
+            r#"{{"type":"join","room":"R05DUP","peer_id":"dup1","nick":"Dup","protocol":1,"can_scan_map":true,"can_scan_hex":true,"in_match":true}}"#
+        )
+        .unwrap();
+        s2.flush().unwrap();
+        let mut r2 = BufReader::new(s2.try_clone().unwrap());
+        let mut line2 = String::new();
+        r2.read_line(&mut line2).unwrap();
+        assert!(line2.contains("\"welcome\""));
+        let _ = host.poll_inbound();
+
+        // Old socket 1 attempts to write a stale Hex packet and then closes!
+        let _ = writeln!(
+            s1,
+            r#"{{"type":"hex","peer_id":"dup1","data":{{"active":true,"names":["Ruin"],"sent_ms":50}}}}"#
+        );
+        let _ = s1.flush();
+        drop(r1);
+        drop(s1);
+        thread::sleep(Duration::from_millis(160));
+
+        let host_events = host.poll_inbound();
+        assert!(
+            !host_events
+                .iter()
+                .any(|e| matches!(e, SwfInboundEvent::Hex { data, .. } if data.active)),
+            "R05: replaced connection must NEVER mutate hub or emit active Hex! events={host_events:?}"
+        );
+        assert!(
+            !host_events
+                .iter()
+                .any(|e| matches!(e, SwfInboundEvent::PeerLeft { peer_id } if peer_id == "dup1")),
+            "R05: closing replaced socket must NEVER emit PeerLeft for active replacement peer! events={host_events:?}"
+        );
+        assert_eq!(host.snapshot().members.len(), 2);
+        // NEW-05: Duplicate reconnect replacing the final active guest with an idle Lobby peer
+        // while Host is already in Lobby must wipe shared Map BEFORE constructing Welcome!
+        host.set_local_presence(true, false, false);
+        host.release_lobby_snapshot();
+        assert!(host.publish_map(SwfMapWire {
+            name_en: "Coal Tower".into(),
+            name_ru: String::new(),
+            realm: "MacMillan Estate".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 7000,
+            from_intro: false,
+        }));
+        thread::sleep(Duration::from_millis(60));
+        // Socket 3 replaces "dup1" with `in_match: false` while Host is in Lobby -> Welcome has NO Coal Tower!
+        let mut s3 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        writeln!(
+            s3,
+            r#"{{"type":"join","room":"R05DUP","peer_id":"dup1","nick":"Dup","protocol":1,"can_scan_map":true,"can_scan_hex":false,"in_match":false}}"#
+        )
+        .unwrap();
+        s3.flush().unwrap();
+        let mut r3 = BufReader::new(s3.try_clone().unwrap());
+        let mut line3 = String::new();
+        r3.read_line(&mut line3).unwrap();
+        assert!(
+            line3.contains("\"welcome\"") && !line3.contains("Coal Tower"),
+            "NEW-05: duplicate reconnect replacing final active guest with idle Lobby peer must wipe snapshot before Welcome! got={line3}"
+        );
+        drop(r3);
+        drop(s3);
+        drop(r2);
+        drop(s2);
+        host.leave();
+    }
 }

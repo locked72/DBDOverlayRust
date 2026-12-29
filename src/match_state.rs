@@ -428,6 +428,11 @@ impl MatchState {
         }
     }
 
+    pub fn unfocused_for(&self, dur: Duration, now: Instant) -> bool {
+        self.unfocused_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= dur)
+    }
+
     pub fn invalidate_lobby_ocr_clear(&mut self) {
         self.lobby_ocr_clear_at = None;
     }

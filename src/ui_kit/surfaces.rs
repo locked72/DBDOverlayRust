@@ -360,54 +360,62 @@ pub fn styled_text_input(
     let pad_x = 10.0;
     let inner_w = (total_w - pad_x * 2.0).max(40.0);
 
-    let alloc = ui.allocate_ui_with_layout(
-        Vec2::new(total_w, h),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.set_min_size(Vec2::new(total_w, h));
-            ui.set_max_size(Vec2::new(total_w, h));
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_space(pad_x);
-            let font = if monospace_value && !text.is_empty() {
-                egui::FontId::monospace(13.5)
-            } else {
-                egui::FontId::proportional(13.0)
-            };
-            let mut te = egui::TextEdit::singleline(text)
-                .frame(false)
-                .margin(Margin::ZERO)
-                .desired_width(inner_w)
-                .clip_text(true)
-                .font(font)
-                .hint_text(
-                    RichText::new(hint)
-                        .font(egui::FontId::proportional(12.2))
-                        .color(palette.muted),
-                )
-                .vertical_align(Align::Center);
-            if let Some(limit) = char_limit {
-                te = te.char_limit(limit);
-            }
-            let r = ui.add_sized([inner_w, (h - 4.0).max(16.0)], te);
-            ui.add_space(pad_x);
-            r
-        },
-    );
+    let alloc = ui.scope_builder(egui::UiBuilder::new().sense(Sense::CLICK), |ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(total_w, h),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_min_size(Vec2::new(total_w, h));
+                ui.set_max_size(Vec2::new(total_w, h));
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_space(pad_x);
+                let font = if monospace_value && !text.is_empty() {
+                    egui::FontId::monospace(13.5)
+                } else {
+                    egui::FontId::proportional(13.0)
+                };
+                let mut te = egui::TextEdit::singleline(text)
+                    .frame(false)
+                    .margin(Margin::ZERO)
+                    .desired_width(inner_w)
+                    .clip_text(true)
+                    .font(font)
+                    .hint_text(
+                        RichText::new(hint)
+                            .font(egui::FontId::proportional(12.2))
+                            .color(palette.muted),
+                    )
+                    .vertical_align(Align::Center);
+                if !palette.glass {
+                    te = te.text_color(palette.text);
+                }
+                if let Some(limit) = char_limit {
+                    te = te.char_limit(limit);
+                }
+                let r = ui.add_sized([inner_w, (h - 4.0).max(16.0)], te);
+                ui.add_space(pad_x);
+                r
+            },
+        )
+        .inner
+    });
 
-    let frame_rect = alloc.response.rect;
+    let bg_resp = alloc.response;
+    let frame_rect = bg_resp.rect;
     let resp = alloc.inner;
-    let frame_hovered = ui.rect_contains_pointer(frame_rect);
-    if frame_hovered && ui.is_enabled() {
+    let enabled = ui.is_enabled();
+    let frame_hovered = enabled && (bg_resp.hovered() || resp.hovered());
+    if enabled && bg_resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
-        if !resp.has_focus() && ui.input(|i| i.pointer.primary_clicked()) {
-            resp.request_focus();
-        }
+    }
+    if enabled && bg_resp.clicked() && !resp.has_focus() {
+        resp.request_focus();
     }
 
     if ui.is_rect_visible(frame_rect) {
         let stroke = if resp.has_focus() {
             Stroke::new(1.5_f32, palette.accent)
-        } else if frame_hovered || resp.hovered() {
+        } else if frame_hovered {
             Stroke::new(1.0_f32, palette.strong_border)
         } else {
             Stroke::new(1.0_f32, palette.border)
@@ -445,62 +453,115 @@ pub fn styled_text_input(
 pub fn search_input(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {
     let palette = ui_palette(ui);
     let mut resp = None;
+    let mut clr_hovered = false;
     let total_w = width.max(88.0);
+    let bg_slot = (!palette.glass).then(|| ui.painter().add(egui::Shape::Noop));
     let pill = egui::Frame::new()
-        .fill(palette.track)
-        .stroke(Stroke::new(1.0_f32, palette.border))
+        .fill(if palette.glass { palette.track } else { Color32::TRANSPARENT })
+        // Keep 1pt stroke width on Frame even when manually painted so total_margin() preserves exact 2pt layout geometry.
+        .stroke(Stroke::new(
+            1.0_f32,
+            if palette.glass { palette.border } else { Color32::TRANSPARENT },
+        ))
         .corner_radius(CornerRadius::same(R_CONTROL))
         .inner_margin(Margin::symmetric(9, 2));
-    let frame_resp = pill.show(ui, |ui| {
-        let inner_w = (total_w - 20.0).max(56.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(inner_w, 24.0),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.set_min_width(inner_w);
-                ui.set_max_height(24.0);
-                ui.spacing_mut().item_spacing.x = 6.0;
-                // Inline vector magnifying glass icon
-                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                if ui.is_rect_visible(icon_rect) {
-                    let c = icon_rect.center() + egui::vec2(-1.2, -1.2);
-                    let st = Stroke::new(1.35_f32, palette.muted);
-                    ui.painter().circle_stroke(c, 4.1, st);
-                    ui.painter().line_segment(
-                        [c + egui::vec2(2.9, 2.9), c + egui::vec2(5.6, 5.6)],
-                        st,
-                    );
-                }
-                let clear_w = if text.is_empty() { 0.0 } else { 22.0 };
-                let field_w = (ui.available_width() - clear_w).max(36.0);
-                let mut r = ui.add_sized(
-                    [field_w, 22.0],
-                    egui::TextEdit::singleline(text)
-                        .hint_text(hint)
-                        .frame(false)
-                        .vertical_align(Align::Center),
-                );
-                if !text.is_empty() {
-                    let clr = ui.add(
-                        egui::Button::new(RichText::new("×").size(13.5).color(palette.secondary))
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(R_MICRO))
-                            .min_size(Vec2::new(18.0, 18.0)),
-                    ).on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if clr.clicked() {
-                        text.clear();
-                        r.mark_changed();
+    let bg_sense = if palette.glass { Sense::hover() } else { Sense::CLICK };
+    let scope_resp = ui.scope_builder(egui::UiBuilder::new().sense(bg_sense), |ui| {
+        pill.show(ui, |ui| {
+            let inner_w = (total_w - 20.0).max(56.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, 24.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_min_width(inner_w);
+                    ui.set_max_height(24.0);
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    // Inline vector magnifying glass icon
+                    let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                    if ui.is_rect_visible(icon_rect) {
+                        let c = icon_rect.center() + egui::vec2(-1.2, -1.2);
+                        let st = Stroke::new(1.35_f32, palette.muted);
+                        ui.painter().circle_stroke(c, 4.1, st);
+                        ui.painter().line_segment(
+                            [c + egui::vec2(2.9, 2.9), c + egui::vec2(5.6, 5.6)],
+                            st,
+                        );
                     }
-                }
-                resp = Some(r);
-            },
-        );
+                    let clear_w = if text.is_empty() { 0.0 } else { 22.0 };
+                    let field_w = (ui.available_width() - clear_w).max(36.0);
+                    let mut te = egui::TextEdit::singleline(text)
+                        .frame(false)
+                        .vertical_align(Align::Center);
+                    if palette.glass {
+                        te = te.hint_text(hint);
+                    } else {
+                        te = te
+                            .text_color(palette.text)
+                            .hint_text(RichText::new(hint).color(palette.muted));
+                    }
+                    let mut r = ui.add_sized([field_w, 22.0], te);
+                    if !text.is_empty() {
+                        let clr = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("×").size(13.5).color(palette.secondary),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(R_MICRO))
+                                .min_size(Vec2::new(18.0, 18.0)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        clr_hovered = clr.hovered();
+                        if clr.clicked() {
+                            text.clear();
+                            if !palette.glass {
+                                r.request_focus();
+                            }
+                            r.mark_changed();
+                        }
+                    }
+                    resp = Some(r);
+                },
+            );
+        })
     });
-    if palette.glass {
-        crate::glass_scene::control(ui, frame_resp.response.rect, f32::from(R_CONTROL));
+    let bg_resp = scope_resp.response;
+    let frame_rect = scope_resp.inner.response.rect;
+    let r = resp.unwrap();
+    if let Some(slot) = bg_slot {
+        let enabled = ui.is_enabled();
+        if enabled && bg_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        }
+        if enabled && bg_resp.clicked() && !r.has_focus() {
+            r.request_focus();
+        }
+        if ui.is_rect_visible(frame_rect) {
+            let hovered = enabled && (bg_resp.hovered() || r.hovered() || clr_hovered);
+            let stroke = if r.has_focus() {
+                Stroke::new(1.3_f32, palette.accent)
+            } else if hovered {
+                Stroke::new(1.0_f32, palette.strong_border)
+            } else {
+                Stroke::new(1.0_f32, palette.border)
+            };
+            ui.painter().set(
+                slot,
+                egui::Shape::Rect(egui::epaint::RectShape::new(
+                    frame_rect,
+                    CornerRadius::same(R_CONTROL),
+                    palette.track,
+                    stroke,
+                    egui::StrokeKind::Inside,
+                )),
+            );
+        }
     }
-    resp.unwrap()
+    if palette.glass {
+        crate::glass_scene::control(ui, frame_rect, f32::from(R_CONTROL));
+    }
+    r
 }
 
 /// Clean borderless recessed scrollable list container with concentric 8px radius inside 10px cards.

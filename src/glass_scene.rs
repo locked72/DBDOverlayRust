@@ -790,6 +790,10 @@ unsafe fn sync_menu_snap_blur(hwnd: HWND) {
     }
 }
 
+#[cfg(test)]
+static TEST_DARK_CHROME_REAPPLY_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 unsafe extern "system" fn menu_snap_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -801,6 +805,7 @@ unsafe extern "system" fn menu_snap_wnd_proc(
     // shrinks the dragged window thumbnail, which otherwise detaches the legacy WCA Acrylic quad
     // as a giant empty blurred ghost sheet behind the window.
     let mut reapply_affinity = false;
+    let mut reapply_dark_chrome = false;
     match msg {
         WM_ENTERSIZEMOVE => {
             MENU_IN_MOVESIZE.store(true, Ordering::Relaxed);
@@ -929,6 +934,12 @@ unsafe extern "system" fn menu_snap_wnd_proc(
             }
             crate::ui::notify_ui_repaint_if_visible();
         }
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            // winit 0.30 handles every WM_SETTINGCHANGE by calling try_theme(hwnd, None) whenever
+            // preferred_theme is None (and Windows set_theme() does not persist preferred_theme),
+            // which flips WCA_USEDARKMODECOLORS=0 under Windows Light Theme.
+            reapply_dark_chrome = true;
+        }
         _ => {}
     }
     let prev = PREV_MENU_WNDPROC.load(Ordering::Acquire);
@@ -938,6 +949,13 @@ unsafe extern "system" fn menu_snap_wnd_proc(
     } else {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     };
+    if reapply_dark_chrome {
+        #[cfg(test)]
+        TEST_DARK_CHROME_REAPPLY_COUNT.fetch_add(1, Ordering::Relaxed);
+        if !hwnd.0.is_null() {
+            apply_dark_nonclient_chrome(hwnd, menu_theme());
+        }
+    }
     if reapply_affinity && !hwnd.0.is_null() {
         let desired = MENU_DESIRED_EXCLUDED.load(Ordering::Relaxed);
         if desired >= 0 {
@@ -1486,6 +1504,80 @@ unsafe fn sync_menu_wca_state(hwnd: HWND, invalidate_on_enable: bool) {
     }
 }
 
+#[repr(C)]
+struct WindowCompositionAttribData {
+    attrib: u32,
+    pv_data: *mut core::ffi::c_void,
+    cb_data: usize,
+}
+type SetWcaFn = unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+
+unsafe fn set_wca_fn() -> Option<SetWcaFn> {
+    static SET_WCA: OnceLock<Option<SetWcaFn>> = OnceLock::new();
+    *SET_WCA.get_or_init(|| {
+        let user32: [u16; 11] = [
+            b'u' as u16, b's' as u16, b'e' as u16, b'r' as u16, b'3' as u16, b'2' as u16,
+            b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+        ];
+        let module = GetModuleHandleW(windows::core::PCWSTR(user32.as_ptr())).ok()?;
+        let proc = GetProcAddress(module, windows::core::s!("SetWindowCompositionAttribute"))?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, SetWcaFn>(proc))
+    })
+}
+
+/// Keeps Win32 non-client dark mode (`WCA_USEDARKMODECOLORS = 26`) pinned on even under Windows Light Theme.
+unsafe fn apply_wca_dark_mode(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let Some(set_wca) = set_wca_fn() else { return };
+    let mut dark: i32 = 1;
+    let mut data = WindowCompositionAttribData {
+        attrib: 26, // WCA_USEDARKMODECOLORS
+        pv_data: (&mut dark as *mut i32).cast(),
+        cb_data: std::mem::size_of_val(&dark),
+    };
+    let _ = set_wca(hwnd, &mut data);
+}
+
+#[inline]
+fn caption_color_bgr(theme: crate::config::UiTheme) -> u32 {
+    // Exact BGR match for top bar / sidebar: `#121212` (OverlayTools), `#111214` (Quiet Graphite), `#12151B` (Google UI / Glass)
+    if theme.is_overlay_tools() {
+        0x0012_1212
+    } else if theme.is_quiet() {
+        0x0014_1211
+    } else {
+        0x001b_1512
+    }
+}
+
+/// Reapplies only the dark-mode Win32 non-client attributes (`DWMWA_USE_IMMERSIVE_DARK_MODE`,
+/// `WCA_USEDARKMODECOLORS`, and dark `DWMWA_CAPTION_COLOR` for non-glass themes) without touching
+/// DWM blur/frame state or Liquid Glass Acrylic.
+unsafe fn apply_dark_nonclient_chrome(hwnd: HWND, theme: crate::config::UiTheme) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let dark: i32 = 1;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        (&dark as *const i32).cast(),
+        std::mem::size_of::<i32>() as u32,
+    );
+    apply_wca_dark_mode(hwnd);
+    if !theme.is_glass() {
+        let caption_bgr = caption_color_bgr(theme);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            std::ptr::from_ref(&caption_bgr).cast(),
+            std::mem::size_of_val(&caption_bgr) as u32,
+        );
+    }
+}
+
 /// Applies persistent native hardware DWM blur behind a transparent WGL (`eframe/glow`) window
 /// via `SetWindowCompositionAttribute(WCA_ACCENT_POLICY)`.
 /// Uses `ACCENT_ENABLE_ACRYLICBLURBEHIND` (4) with an ultra-light 8% dark tint so blur stays active
@@ -1502,24 +1594,7 @@ unsafe fn apply_wca_blur(hwnd: HWND, enable: bool) -> bool {
         gradient_color: u32,
         animation_id: u32,
     }
-    #[repr(C)]
-    struct WindowCompositionAttribData {
-        attrib: u32,
-        pv_data: *mut core::ffi::c_void,
-        cb_data: usize,
-    }
-    type SetWcaFn = unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
-
-    static SET_WCA: OnceLock<Option<SetWcaFn>> = OnceLock::new();
-    let Some(set_wca) = *SET_WCA.get_or_init(|| {
-        let user32: [u16; 11] = [
-            b'u' as u16, b's' as u16, b'e' as u16, b'r' as u16, b'3' as u16, b'2' as u16,
-            b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
-        ];
-        let module = GetModuleHandleW(windows::core::PCWSTR(user32.as_ptr())).ok()?;
-        let proc = GetProcAddress(module, windows::core::s!("SetWindowCompositionAttribute"))?;
-        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, SetWcaFn>(proc))
-    }) else {
+    let Some(set_wca) = set_wca_fn() else {
         return false;
     };
     let Ok(mut state_guard) = WCA_STATE_LOCK.lock() else {
@@ -1598,14 +1673,7 @@ pub fn caption(theme: crate::config::UiTheme) {
     let dark: i32 = 1;
     let backdrop = DWMSBT_NONE;
     let corners = DWMWCP_ROUND;
-    // Exact BGR match for top bar / sidebar: `#121212` (OverlayTools), `#111214` (Quiet Graphite), `#12151B` (Google UI / Glass)
-    let caption_bgr: u32 = if theme.is_overlay_tools() {
-        0x0012_1212
-    } else if theme.is_quiet() {
-        0x0014_1211
-    } else {
-        0x001b_1512
-    };
+    let caption_bgr: u32 = caption_color_bgr(theme);
     unsafe {
         ensure_menu_subclass(hwnd);
         let desired_glass_state = i8::from(glass);
@@ -1660,6 +1728,7 @@ pub fn caption(theme: crate::config::UiTheme) {
             (&dark as *const i32).cast(),
             std::mem::size_of::<i32>() as u32,
         );
+        apply_wca_dark_mode(hwnd);
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -2315,6 +2384,67 @@ mod tests {
         }
         assert_eq!(MENU_AFFINITY.load(Ordering::Relaxed), -1);
         assert_eq!(*WCA_STATE_LOCK.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn wm_settingchange_and_themechanged_always_reapply_dark_chrome_without_touching_glass_state() {
+        let exact: Vec<u16> = "ImmersiveColorSet\0".encode_utf16().collect();
+        let unrelated: Vec<u16> = "Environment\0".encode_utf16().collect();
+        let intl: Vec<u16> = "intl\0".encode_utf16().collect();
+        let glass_before = MENU_DWM_GLASS_APPLIED.load(Ordering::Relaxed);
+        let start = TEST_DARK_CHROME_REAPPLY_COUNT.load(Ordering::Relaxed);
+
+        unsafe {
+            // Every WM_SETTINGCHANGE broadcast (including unrelated parameters like "Environment" / "intl")
+            // and WM_THEMECHANGED must trigger post-prev_wndproc dark-chrome reapplication because
+            // winit 0.30 unconditionally runs try_theme(hwnd, None) on every WM_SETTINGCHANGE.
+            let _ = menu_snap_wnd_proc(HWND::default(), WM_SETTINGCHANGE, WPARAM(0), LPARAM(0));
+            let _ = menu_snap_wnd_proc(
+                HWND::default(),
+                WM_SETTINGCHANGE,
+                WPARAM(0),
+                LPARAM(exact.as_ptr() as isize),
+            );
+            let _ = menu_snap_wnd_proc(
+                HWND::default(),
+                WM_SETTINGCHANGE,
+                WPARAM(0),
+                LPARAM(unrelated.as_ptr() as isize),
+            );
+            let _ = menu_snap_wnd_proc(
+                HWND::default(),
+                WM_SETTINGCHANGE,
+                WPARAM(0),
+                LPARAM(intl.as_ptr() as isize),
+            );
+            let _ = menu_snap_wnd_proc(HWND::default(), WM_THEMECHANGED, WPARAM(0), LPARAM(0));
+            // Non-theme messages must NOT trigger dark-chrome reapplication.
+            let _ = menu_snap_wnd_proc(HWND::default(), WM_DPICHANGED, WPARAM(0), LPARAM(0));
+            // Helper must safely handle null HWND across all themes without panicking.
+            for theme in [
+                crate::config::UiTheme::Graphite,
+                crate::config::UiTheme::LiquidGlass,
+                crate::config::UiTheme::QuietGraphite,
+                crate::config::UiTheme::OverlayTools,
+            ] {
+                apply_dark_nonclient_chrome(HWND::default(), theme);
+            }
+        }
+
+        assert_eq!(
+            TEST_DARK_CHROME_REAPPLY_COUNT.load(Ordering::Relaxed) - start,
+            5,
+            "all 4 WM_SETTINGCHANGE variants + WM_THEMECHANGED (and not WM_DPICHANGED) must trigger dark-chrome reapplication"
+        );
+        assert_eq!(
+            MENU_DWM_GLASS_APPLIED.load(Ordering::Relaxed),
+            glass_before,
+            "WM_SETTINGCHANGE/WM_THEMECHANGED must not touch DWM glass frame state"
+        );
+        assert_eq!(caption_color_bgr(crate::config::UiTheme::OverlayTools), 0x0012_1212);
+        assert_eq!(caption_color_bgr(crate::config::UiTheme::QuietGraphite), 0x0014_1211);
+        assert_eq!(caption_color_bgr(crate::config::UiTheme::Graphite), 0x001b_1512);
+        assert_eq!(caption_color_bgr(crate::config::UiTheme::LiquidGlass), 0x001b_1512);
     }
 
     #[test]

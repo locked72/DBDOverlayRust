@@ -1378,3 +1378,26 @@ fn review_regressions_warm_reshade_ormond_icon_storm_eyrie_adjacent_and_cleanse(
     assert!(!is_hex_status_header("НЕЗАМЕТНОСТЬ"));
     assert_eq!(known_title("RUINS"), None);
 }
+
+#[test]
+fn all_twenty_three_hex_perks_roundtrip_canonical_hex_name() {
+    assert_eq!(HEX_PERKS_MULTI.len(), 23);
+    for &(en, ru, _) in HEX_PERKS_MULTI {
+        let stored = canonical_stored(en);
+        assert_eq!(
+            super::canonical_hex_name(stored),
+            Some(stored),
+            "SWF canonical_hex_name failed round-trip for stored '{stored}'"
+        );
+        assert_eq!(
+            super::canonical_hex_name(en),
+            Some(stored),
+            "SWF canonical_hex_name failed EN lookup for '{en}'"
+        );
+        assert_eq!(
+            super::canonical_hex_name(ru),
+            Some(stored),
+            "SWF canonical_hex_name failed RU lookup for '{ru}'"
+        );
+    }
+}
