@@ -61,6 +61,8 @@ function sanitizeMapData(raw) {
   const str = (v, max) => (typeof v === "string" ? sliceUtf8Safe(v, max) : "");
   const sent_ms =
     Number.isSafeInteger(raw.sent_ms) && raw.sent_ms >= 0 ? raw.sent_ms : 0;
+  const match_gen =
+    Number.isSafeInteger(raw.match_gen) && raw.match_gen >= 0 ? raw.match_gen : 0;
   return {
     name_en: sliceUtf8Safe(raw.name_en, 120),
     name_ru: str(raw.name_ru, 120),
@@ -70,6 +72,7 @@ function sanitizeMapData(raw) {
       typeof raw.unavailable_name === "string" ? sliceUtf8Safe(raw.unavailable_name, 120) : null,
     sent_ms,
     from_intro: raw.from_intro === true,
+    match_gen,
   };
 }
 
@@ -132,13 +135,17 @@ export class SwfRoom {
     this.ctx = ctx;
     this.env = env;
     this.snapshot = { map: null, hex: null, perks: null };
+    this._lastIntroAt = 0;
     const hasStorage = !!ctx?.storage;
     this._loadedMap = !hasStorage;
     this._loadedPerks = !hasStorage;
+    this._loadedIntroAt = !hasStorage;
     this._mapPersistSeq = 0;
     this._mapPersistDirty = false;
     this._perksPersistSeq = 0;
     this._perksPersistDirty = false;
+    this._introPersistSeq = 0;
+    this._introPersistDirty = false;
     this._storageChain = Promise.resolve();
   }
 
@@ -162,18 +169,46 @@ export class SwfRoom {
         }
       } catch (_) {}
     }
+    if (!this._loadedIntroAt) {
+      try {
+        const savedIntro = await this.ctx.storage.get("snapshot_intro_at");
+        this._loadedIntroAt = true;
+        if (!this._introPersistDirty) {
+          this._lastIntroAt =
+            Number.isSafeInteger(savedIntro) && savedIntro > 0 ? savedIntro : 0;
+        }
+      } catch (_) {}
+    }
     if (this._mapPersistDirty) this._persistField("map");
     if (this._perksPersistDirty) this._persistField("perks");
+    if (this._introPersistDirty) this._persistField("intro");
   }
 
   _persistField(field) {
     if (!this.ctx?.storage) return;
     const isMap = field === "map";
-    const key = isMap ? "snapshot_map" : "snapshot_perks";
-    const value = isMap ? this.snapshot.map : this.snapshot.perks;
-    const seq = isMap ? ++this._mapPersistSeq : ++this._perksPersistSeq;
+    const isIntro = field === "intro";
+    const key = isMap
+      ? "snapshot_map"
+      : isIntro
+        ? "snapshot_intro_at"
+        : "snapshot_perks";
+    const value = isMap
+      ? this.snapshot.map
+      : isIntro
+        ? this._lastIntroAt > 0
+          ? this._lastIntroAt
+          : null
+        : this.snapshot.perks;
+    const seq = isMap
+      ? ++this._mapPersistSeq
+      : isIntro
+        ? ++this._introPersistSeq
+        : ++this._perksPersistSeq;
     if (isMap) {
       this._mapPersistDirty = true;
+    } else if (isIntro) {
+      this._introPersistDirty = true;
     } else {
       this._perksPersistDirty = true;
     }
@@ -183,17 +218,21 @@ export class SwfRoom {
       .then(() => (value ? this.ctx.storage.put(key, value) : this.ctx.storage.delete(key)))
       .then(() => {
         if (isMap && this._mapPersistSeq === seq) this._mapPersistDirty = false;
-        if (!isMap && this._perksPersistSeq === seq) this._perksPersistDirty = false;
+        if (isIntro && this._introPersistSeq === seq) this._introPersistDirty = false;
+        if (!isMap && !isIntro && this._perksPersistSeq === seq) this._perksPersistDirty = false;
       })
       .catch(() => {});
   }
 
   _clearSnapshotAll() {
     this.snapshot = { map: null, hex: null, perks: null };
+    this._lastIntroAt = 0;
     this._loadedMap = true;
     this._loadedPerks = true;
+    this._loadedIntroAt = true;
     this._persistField("map");
     this._persistField("perks");
+    this._persistField("intro");
   }
 
   _clearSnapshotIfAllIdle() {
@@ -250,18 +289,22 @@ export class SwfRoom {
   // a leave automatically removes exactly one contribution.
   _welcomeSnapshot() {
     const hex_by_peer = [];
+    const hex_gen_by_peer = [];
     const merged = new Set();
     let sent_ms = 0;
     for (const { att } of this._joinedSockets()) {
       if (!att.hex?.active) continue;
       hex_by_peer.push([att.peer_id, att.hex.names]);
+      if (att.hex.match_gen > 0) {
+        hex_gen_by_peer.push([att.peer_id, att.hex.match_gen]);
+      }
       for (const name of att.hex.names) {
         if (merged.size < 8) merged.add(name);
       }
       sent_ms = Math.max(sent_ms, att.hex.sent_ms);
     }
     const hex = hex_by_peer.length ? { active: true, names: [...merged], sent_ms } : null;
-    return { ...this.snapshot, hex, hex_by_peer };
+    return { ...this.snapshot, hex, hex_by_peer, hex_gen_by_peer };
   }
 
   _membersList() {
@@ -449,17 +492,37 @@ export class SwfRoom {
       const cleanMap = sanitizeMapData(msg.data);
       if (!cleanMap) return;
       if (cleanMap.from_intro) {
-        // Atomically clear stale previous-match Perks & Hexes BEFORE installing the Match 2 Map!
-        for (const entry of this._joinedSockets()) {
-          if (entry.att.hex) {
-            entry.att.hex = null;
-            entry.ws.serializeAttachment(entry.att);
+        const prevMap = this.snapshot.map;
+        const sameRecentIntro =
+          !!prevMap &&
+          prevMap.from_intro === true &&
+          prevMap.name_en.toLowerCase() === cleanMap.name_en.toLowerCase() &&
+          (prevMap.realm || "").toLowerCase() === (cleanMap.realm || "").toLowerCase() &&
+          Date.now() - (this._lastIntroAt || 0) < 25_000;
+        if (!sameRecentIntro) {
+          // Atomically clear stale previous-match Perks BEFORE installing the new Map.
+          // Preserve pre-map Hexes that belong to this match (`prevMap == null`, OR
+          // `entry.match_gen >= cleanMap.match_gen` when a previous match's map stayed cached).
+          if (prevMap) {
+            const minGen = cleanMap.match_gen || 0;
+            for (const entry of this._joinedSockets()) {
+              if (entry.att.hex) {
+                const keep = minGen > 0 && (entry.att.hex.match_gen || 0) >= minGen;
+                if (!keep) {
+                  entry.att.hex = null;
+                  entry.ws.serializeAttachment(entry.att);
+                }
+              }
+            }
+            this.snapshot.hex = null;
           }
+          this.snapshot.perks = null;
+          this._loadedPerks = true;
+          this._persistField("perks");
+          this._lastIntroAt = Date.now();
+          this._loadedIntroAt = true;
+          this._persistField("intro");
         }
-        this.snapshot.perks = null;
-        this.snapshot.hex = null;
-        this._loadedPerks = true;
-        this._persistField("perks");
       }
       this.snapshot.map = cleanMap;
       this._loadedMap = true;
@@ -476,6 +539,10 @@ export class SwfRoom {
         active: !!msg.data.active,
         names,
         sent_ms: Number.isSafeInteger(msg.data.sent_ms) && msg.data.sent_ms >= 0 ? msg.data.sent_ms : 0,
+        match_gen:
+          Number.isSafeInteger(msg.data.match_gen) && msg.data.match_gen >= 0
+            ? msg.data.match_gen
+            : 0,
       };
       att.hex = data.active ? data : null;
       ws.serializeAttachment(att);
@@ -506,10 +573,20 @@ export class SwfRoom {
         ws.serializeAttachment(att);
         this._clearSnapshotIfAllIdle();
       } else if (att.is_host) {
+        const keepHexFromGen =
+          !msg.keep_map &&
+          Number.isSafeInteger(msg.keep_hex_from_gen) &&
+          msg.keep_hex_from_gen > 0
+            ? msg.keep_hex_from_gen
+            : 0;
         for (const entry of this._joinedSockets()) {
           if (entry.att.hex) {
-            entry.att.hex = null;
-            entry.ws.serializeAttachment(entry.att);
+            const keep =
+              keepHexFromGen > 0 && (entry.att.hex.match_gen || 0) >= keepHexFromGen;
+            if (!keep) {
+              entry.att.hex = null;
+              entry.ws.serializeAttachment(entry.att);
+            }
           }
         }
         if (msg.keep_map) {

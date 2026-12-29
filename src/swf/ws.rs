@@ -563,12 +563,16 @@ pub(super) fn spawn_relay_client(
                                 }
                                 state.lock_or_recover().tx_count += 1;
                             }
-                            SwfOutboundCmd::ClearSnapshot { keep_map } => {
+                            SwfOutboundCmd::ClearSnapshot {
+                                keep_map,
+                                keep_hex_from_gen,
+                            } => {
                                 if ws
                                     .send_json(&SwfWireMsg::ClearSnapshot {
                                         peer_id: peer_id.clone(),
                                         lobby_only: false,
                                         keep_map,
+                                        keep_hex_from_gen,
                                     })
                                     .is_err()
                                 {
@@ -582,6 +586,7 @@ pub(super) fn spawn_relay_client(
                                         peer_id: peer_id.clone(),
                                         lobby_only: true,
                                         keep_map: false,
+                                        keep_hex_from_gen: 0,
                                     })
                                     .is_err()
                                 {

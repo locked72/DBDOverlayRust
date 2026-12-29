@@ -505,7 +505,6 @@ impl DbdSuiteApp {
             mut swf_sync_chase,
             mut swf_economy_mode,
             mut swf_party_enabled,
-            mut swf_party_only_in_chase,
             mut swf_party_scale,
             mut swf_party_opacity,
         ) = {
@@ -543,7 +542,6 @@ impl DbdSuiteApp {
                 s.cfg.swf_sync_chase,
                 s.cfg.swf_economy_mode,
                 s.cfg.swf_party.enabled,
-                s.cfg.swf_party_only_in_chase,
                 s.cfg.swf_party.scale,
                 s.cfg.swf_party.opacity,
             )
@@ -1442,12 +1440,12 @@ impl DbdSuiteApp {
             if setting_toggle_row_reset(
                 ui,
                 lang.t(
-                    "Эконом-режим гостя (0% OCR Карты и Порч)",
-                    "Guest Economy Mode (0% Map & Hex OCR)",
+                    "Эконом-режим гостя (меньше OCR Карты и Порч)",
+                    "Guest Economy Mode (Reduced Map & Hex OCR)",
                 ),
                 Some(lang.t(
-                    "Пропускает локальный OCR карты и порч, пока сканирует тиммейт — экономит CPU/GPU",
-                    "Skips local Map & Hex OCR while another teammate scans — saves CPU/GPU",
+                    "Пропускает OCR карты и фоновый OCR порч, пока сканирует тиммейт; персональные порчи на вашем экране всё равно определяются и синхронизируются",
+                    "Skips Map OCR and idle Hex OCR while a teammate scans; personal Hexes shown only on your screen are still detected and synced",
                 )),
                 None,
                 &mut swf_economy_mode,
@@ -1462,8 +1460,8 @@ impl DbdSuiteApp {
                 if active_econ {
                     ui.label(
                         RichText::new(lang.t(
-                            "✓ Эконом-режим активен: локальный OCR пропускается (сканирует тиммейт).",
-                            "✓ Economy Mode active: local OCR skipped (covered by teammate).",
+                            "✓ Эконом-режим активен: OCR карты и фоновый OCR порч пропущены (персональные порчи отслеживаются).",
+                            "✓ Economy Mode active: Map & idle Hex OCR skipped (personal Hexes still tracked).",
                         ))
                         .size(11.0)
                         .color(palette.status_ok),
@@ -1536,27 +1534,11 @@ impl DbdSuiteApp {
                     "Show Party mini-overlay over game",
                 ),
                 Some(lang.t(
-                    "Компактная плашка с активными погонями тиммейтов (перетаскивается в «Позиции» и «Редактор HUD»)",
-                    "Compact live teammate chase pill (draggable in Move HUD / HUD Editor)",
+                    "Компактная плашка пати и погонь тиммейтов (перетаскивается в «Позиции» и «Редактор HUD»)",
+                    "Compact party status & live chase pill (draggable in Move HUD / HUD Editor)",
                 )),
                 None,
                 &mut swf_party_enabled,
-            ) {
-                overlays_dirty = true;
-                changed_cfg = true;
-            }
-            row_divider(ui);
-            if setting_toggle_row_recommended_reset(
-                ui,
-                lang.t("Показывать только во время погони", "Show only during active chase"),
-                lang.t("Рекомендуется", "Recommended"),
-                Some(lang.t(
-                    "Скрывает плашку, когда никто из пати не в погоне — ноль лишнего на экране",
-                    "Hides the pill when nobody is in chase — zero screen clutter",
-                )),
-                None,
-                &mut swf_party_only_in_chase,
-                true,
             ) {
                 overlays_dirty = true;
                 changed_cfg = true;
@@ -1807,7 +1789,6 @@ impl DbdSuiteApp {
                 s.cfg.swf_sync_chase = swf_sync_chase;
                 s.cfg.swf_economy_mode = swf_economy_mode;
                 s.cfg.swf_party.enabled = swf_party_enabled;
-                s.cfg.swf_party_only_in_chase = swf_party_only_in_chase;
                 s.cfg.swf_party.scale = swf_party_scale;
                 s.cfg.swf_party.opacity = swf_party_opacity;
             }

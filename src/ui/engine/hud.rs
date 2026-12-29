@@ -171,16 +171,13 @@ impl EngineState {
             let new_match_win = s.match_state.hud_absent_since().is_some()
                 || s.has_recent_new_match_gap(now_ocr)
                 || s.match_state.in_match_early_intro_burst(now_ocr);
-            // SWF Economy Mode: only skip local Map Intro OCR / Hex strip capture when at least one
-            // remote teammate is actively scanning that subsystem (prevents 0-detector deadlock!).
-            // If this client already detected a local Hex before the remote scanner loaded in, keep
-            // local Hex scanning active until that Hex naturally cleanses (zero lost/frozen Hexes!).
+            // SWF Economy Mode: skip local Map Intro OCR when a remote teammate is actively
+            // scanning maps (the Map is identical for all 4 players). Local Hex strip scanning
+            // stays active in lightweight personal-Hex mode (0% idle white-toast OCR) so personal
+            // Hexes shown only on one teammate's screen (Plaything, Third Seal, Face the Darkness,
+            // Two Can Play, etc.) are still detected and synced to the whole party!
             let swf_skip_map =
                 s.cfg.swf_economy_mode && s.cfg.swf_sync_map && s.swf.has_remote_map_scanner();
-            let swf_skip_hex = s.cfg.swf_economy_mode
-                && s.cfg.swf_sync_hex
-                && s.swf.has_remote_hex_scanner()
-                && !s.hex.is_locally_active();
             // Even in SWF Economy Mode with all local detectors delegated, keep lightweight Lobby
             // HUD watching active while in confirmed Lobby so we detect `Lobby -> InMatch` cleanly
             // and replay buffered teammate Hexes / Perks / Map immediately on spawn!
@@ -250,7 +247,7 @@ impl EngineState {
                 end_ocr_now,
                 want_1v1_lobby_check,
                 s.is_lobby_ocr_clear_for_1v1(),
-                tick.dbd_fg && s.cfg.pablo_hex_tracker && !swf_skip_hex,
+                tick.dbd_fg && s.cfg.pablo_hex_tracker,
             )
         };
 
@@ -802,6 +799,7 @@ impl EngineState {
                     // A short key press can leave the game menu open. Wait for the HUD itself.
                     if match_hud && frame.captured_at.elapsed() <= Duration::from_millis(300) {
                         self.tab_hides_perks = false;
+                        s.tab_hides_perks = false;
                     }
                     if !self.tab_hides_perks {
                         let obs = match_hud.then_some(HudObservation {

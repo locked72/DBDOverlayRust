@@ -120,6 +120,9 @@ pub struct IntroTransition {
     pub preserve_tp: bool,
     /// Whether live Match B HUD was already on screen (preserves Match B HUD phase).
     pub preserved_live_hud: bool,
+    /// Earliest timestamp that already belongs to the new match (used to preserve early-spawn
+    /// Match B Perks and pre-map Hexes while still clearing stale Match A state).
+    pub match_b_floor: Instant,
 }
 
 pub struct MatchState {
@@ -226,6 +229,19 @@ impl MatchState {
     pub fn hud_absent_for(&self, dur: Duration, now: Instant) -> bool {
         self.hud_absent_since()
             .is_some_and(|since| now.saturating_duration_since(since) >= dur)
+    }
+
+    /// In-focus HUD absence duration: pauses while DBD is unfocused (`unfocused_since`) so
+    /// Alt-Tabbing to Settings never inflates a brief HUD dip into a prolonged HUD-loss warning.
+    pub fn effective_hud_absent_duration(&self, now: Instant) -> Option<Duration> {
+        let since = self.hud_absent_since()?;
+        let effective_now = self.unfocused_since.map_or(now, |left| left.min(now));
+        Some(effective_now.saturating_duration_since(since))
+    }
+
+    pub fn effective_hud_absent_for(&self, dur: Duration, now: Instant) -> bool {
+        self.effective_hud_absent_duration(now)
+            .is_some_and(|elapsed| elapsed >= dur)
     }
 
     /// Returns `true` only when gameplay HUD is currently visible or disappeared < 4s ago
@@ -494,6 +510,28 @@ impl MatchState {
         }
     }
 
+    /// Start instant of an active new-match gap (post-Alt-Tab or >= 3s HUD absence -> InMatch),
+    /// independent of `map_observed_at` so SWF sync can compare against room-level map arrivals
+    /// even when local Map overlay or SWF map sync is disabled.
+    pub fn recent_gap_start(&self, now: Instant) -> Option<Instant> {
+        if let Some((left_at, until)) = self.post_unfocus_probe {
+            if now <= until {
+                return Some(left_at);
+            }
+        }
+        match self.phase {
+            MatchPhase::InMatch {
+                recent_gap: Some((since, restored)),
+                ..
+            } if restored.saturating_duration_since(since) >= Self::MIN_HUD_GAP
+                && now.saturating_duration_since(restored) <= Self::POST_GAP_INTRO_WINDOW =>
+            {
+                Some(since)
+            }
+            _ => None,
+        }
+    }
+
     pub fn needs_intro_cleanup_probe(&self, map_enabled: bool, has_stale_state: bool, now: Instant) -> bool {
         if map_enabled || !has_stale_state {
             return false;
@@ -585,6 +623,7 @@ impl MatchState {
         IntroTransition {
             preserve_tp,
             preserved_live_hud,
+            match_b_floor: match_b_tab_floor,
         }
     }
 

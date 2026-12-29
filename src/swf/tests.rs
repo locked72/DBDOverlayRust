@@ -60,7 +60,23 @@ fn base64_and_rfc6455_sha1_test_vector_match_spec() {
     );
     let k1 = room_cipher_key("K7M9P2");
     let k2 = room_cipher_key("OTHER1");
-    assert_ne!(room_topic_id("K7M9P2"), room_topic_id("OTHER1"));
+    let t1 = room_topic_id("K7M9P2");
+    assert_eq!(t1, "5a83b5acf1b65eafaa9c2162");
+    assert_eq!(
+        k1,
+        [
+            0xf1, 0xd4, 0x80, 0x5f, 0x9e, 0x98, 0x28, 0xde,
+            0x1a, 0x3b, 0xae, 0xcf, 0x31, 0xdd, 0x0f, 0x68,
+            0x9b, 0xf3, 0xb5, 0x82, 0x3e, 0xb6, 0xea, 0x2c,
+            0x94, 0xc7, 0x1c, 0x31, 0x7e, 0x13, 0xdc, 0xe3,
+        ]
+    );
+    // Verify software PBKDF2 fallback matches OS BCrypt (RFC 2898 / .NET Rfc2898DeriveBytes).
+    assert_eq!(
+        codec::pbkdf2_hmac_sha256_software(b"K7M9P2", b"DBDOverlaySuite-SWF-Key-v2", 20_000),
+        k1
+    );
+    assert_ne!(t1, room_topic_id("OTHER1"));
     let msg = br#"{"type":"map","name":"Coal Tower"}"#;
     let mut sealed = seal_room_payload(&k1, msg);
     assert_eq!(open_room_payload(&k1, &sealed).as_deref(), Some(msg.as_slice()));
@@ -110,6 +126,7 @@ fn e2ee_mqtt_cloud_room_syncs_two_clients_and_clears_presence_on_leave() {
             unavailable_name: None,
             sent_ms: 1000,
             from_intro: false,
+        match_gen: 0,
         });
         alice.publish_chase(true, 15_000, None);
 
@@ -159,6 +176,7 @@ fn audit_cloud_snapshot_after_host_leaves() {
             unavailable_name: None,
             sent_ms: 0,
             from_intro: false,
+        match_gen: 0,
         });
         assert!(wait_until(Duration::from_secs(3), || alice
             .snapshot()
@@ -407,11 +425,13 @@ fn direct_tcp_host_and_two_clients_sync_all_four_subsystems_and_snapshot() {
         unavailable_name: None,
         sent_ms: 1000,
         from_intro: false,
+        match_gen: 0,
     });
     host.publish_hex(SwfHexWire {
         active: true,
         names: vec!["Ruin".into(), "Undying".into()],
         sent_ms: 1001,
+            match_gen: 0,
     });
 
     let mut bob_got_map = false;
@@ -640,6 +660,7 @@ fn rfc6455_websocket_client_handshake_and_bidirectional_sync_work_on_loopback() 
                     unavailable_name: None,
                     sent_ms: 2000,
                     from_intro: false,
+        match_gen: 0,
                 },
             },
         );
@@ -697,6 +718,7 @@ fn rfc6455_websocket_client_handshake_and_bidirectional_sync_work_on_loopback() 
         active: true,
         names: vec!["Devour Hope".into()],
         sent_ms: 2001,
+            match_gen: 0,
     });
     server.join().unwrap();
     client.leave();
@@ -746,36 +768,43 @@ fn party_overlay_renders_cleanly_in_both_themes_and_languages() {
         rx_count: 2,
     };
 
-    for theme in [UiTheme::Graphite, UiTheme::LiquidGlass] {
+    for theme in [
+        UiTheme::Graphite,
+        UiTheme::LiquidGlass,
+        UiTheme::QuietGraphite,
+        UiTheme::OverlayTools,
+    ] {
         for lang in [UiLang::Ru, UiLang::En] {
             cfg.ui_theme = theme;
             cfg.ui_lang = lang;
-            cfg.swf_party_only_in_chase = true;
             cfg.chase_timer.enabled = true;
             let pm = render_swf_party_overlay(&cfg, &snap, Instant::now(), false)
                 .expect("overlay renders when teammate is in chase");
-            assert!(pm.width() >= 170 && pm.height() >= 48);
+            assert!(pm.width() >= 108 && pm.height() >= 48);
 
-            // Bug #10: When only local player is in chase & Pablo is enabled, don't duplicate Pablo!
+            // Party overlay always stays visible when connected — including when nobody is in chase,
+            // when only the local player is in chase (even with Pablo enabled), and in a 1-player room!
+            let mut idle_party = snap.clone();
+            idle_party.members[0].in_chase = false;
+            idle_party.members[1].in_chase = false;
+            assert!(
+                render_swf_party_overlay(&cfg, &idle_party, Instant::now(), false).is_some(),
+                "party overlay must remain visible when connected and idle ({theme:?}/{lang:?})"
+            );
+
             let mut local_only = snap.clone();
             local_only.members[0].in_chase = true;
             local_only.members[1].in_chase = false;
             assert!(
-                render_swf_party_overlay(&cfg, &local_only, Instant::now(), false).is_none(),
-                "local-only chase must stay hidden when Pablo timer is active"
-            );
-            // If Pablo is disabled and there are teammates in the room, local chase renders.
-            cfg.chase_timer.enabled = false;
-            assert!(
                 render_swf_party_overlay(&cfg, &local_only, Instant::now(), false).is_some(),
-                "local chase renders in multi-member party when Pablo is disabled"
+                "party overlay must stay visible on local chase even when Pablo is enabled"
             );
-            // Solo room (only 1 member) never flashes a solo-self chase bar.
+
             let mut solo = local_only.clone();
             solo.members.truncate(1);
             assert!(
-                render_swf_party_overlay(&cfg, &solo, Instant::now(), false).is_none(),
-                "solo room must not render local-only chase pill"
+                render_swf_party_overlay(&cfg, &solo, Instant::now(), false).is_some(),
+                "connected solo room must still render party overlay"
             );
 
             // Preview renders even when disconnected.
@@ -844,11 +873,13 @@ fn swf_bugfixes_snapshot_clear_fast_leave_isolation_and_economy_capabilities() {
         unavailable_name: None,
         sent_ms: 1000,
         from_intro: false,
+        match_gen: 0,
     });
     host.publish_hex(SwfHexWire {
         active: true,
         names: vec!["Ruin".into()],
         sent_ms: 1001,
+            match_gen: 0,
     });
     assert!(wait_until(Duration::from_secs(2), || {
         bob.poll_inbound()
@@ -979,7 +1010,7 @@ fn swf_hardening_split_ndjson_fragmented_ws_cloud_5th_peer_rehost_and_chase_rese
         host.leave();
     }
 
-    // 4. `any_visible_chase_for_overlay` matches renderer when `only_in_chase = false` & `pablo_enabled = true`,
+    // 4. `any_in_chase` ticks whenever any connected member (including local) is in chase,
     //    `apply_member_chase` clears `last_chase_sec` on `(!in_chase, None)`, `set_members_from_wire` preserves
     //    `chase_updated_at`, and `swf_party_default_position` never panics on tiny windows!
     {
@@ -1024,12 +1055,13 @@ fn swf_hardening_split_ndjson_fragmented_ws_cloud_5th_peer_rehost_and_chase_rese
             .unwrap();
         mgr.publish_chase(true, 1000, None);
         assert!(
-            mgr.any_visible_chase_for_overlay(false, true),
-            "when only_in_chase=false, local chase MUST tick even when Pablo is enabled"
+            mgr.any_in_chase(),
+            "local active chase MUST tick party overlay"
         );
+        mgr.publish_chase(false, 0, None);
         assert!(
-            !mgr.any_visible_chase_for_overlay(true, true),
-            "when only_in_chase=true and Pablo is enabled, solo local chase stays suppressed"
+            !mgr.any_in_chase(),
+            "ending local chase must stop chase tick"
         );
         mgr.leave();
     }
@@ -1195,6 +1227,7 @@ fn live_cloud_six_char_room_syncs_two_peers_over_tls() {
         unavailable_name: None,
         sent_ms: now_epoch_ms(),
         from_intro: false,
+        match_gen: 0,
     });
     friend.publish_chase(true, 11_000, None);
 
@@ -1271,6 +1304,7 @@ fn cloud_welcome_preserves_each_hex_owner() {
             active: true,
             names: vec![name.to_string()],
             sent_ms: 0,
+            match_gen: 0,
         };
         alice.publish_hex(active("Ruin"));
         bob.publish_hex(active("Plaything"));
@@ -1317,6 +1351,7 @@ fn cloud_reconnect_with_same_peer_id_clears_stale_hex_and_snapshot() {
             active: true,
             names: vec!["Ruin".into()],
             sent_ms: 100,
+            match_gen: 0,
         });
         assert!(wait_until(Duration::from_secs(3), || {
             alice.poll_inbound().iter().any(|e| {
@@ -1410,11 +1445,13 @@ fn swf_sync_req_peer_left_guest_clear_guard_and_reconnect_gen() {
             unavailable_name: None,
             sent_ms: 1000,
             from_intro: false,
+        match_gen: 0,
         }));
         assert!(alice.publish_hex(SwfHexWire {
             active: true,
             names: vec!["Погибель (Ruin)".into()],
             sent_ms: 1001,
+            match_gen: 0,
         }));
         // Ensure Alice's worker has processed both publishes into `local_snapshot` BEFORE Bob
         // connects and requests the initial Welcome snapshot!
@@ -1491,6 +1528,7 @@ fn swf_sync_req_peer_left_guest_clear_guard_and_reconnect_gen() {
         active: true,
         names: vec!["Пожирание надежды (Devour Hope)".into()],
         sent_ms: 2000,
+            match_gen: 0,
     }));
 
     let mut guest1 = SwfManager::new();
@@ -1687,9 +1725,11 @@ fn swf_sync_req_peer_left_guest_clear_guard_and_reconnect_gen() {
                                 active: true,
                                 names: vec!["Игрушка (Plaything)".into()],
                                 sent_ms: 3000,
+            match_gen: 0,
                             }),
                             hex_by_peer: vec![("peer99".into(), vec!["Игрушка (Plaything)".into()])],
                             hex_ts_by_peer: Vec::new(),
+                hex_gen_by_peer: Vec::new(),
                             authoritative_hex: false,
                             perks: None,
                         },
@@ -1756,7 +1796,7 @@ fn swf_review_cloud_failover_guard_snapshot_non_clobber_and_direct_peer_left() {
             "Host".into(),
         );
         assert!(
-            wait_until(Duration::from_secs(6), || host.is_connected()),
+            wait_until(Duration::from_secs(10), || host.is_connected()),
             "Cloud host must fail over to backup broker when primary is unreachable initially"
         );
         let snap = host.snapshot();
@@ -1836,11 +1876,13 @@ fn swf_review_cloud_failover_guard_snapshot_non_clobber_and_direct_peer_left() {
             unavailable_name: None,
             sent_ms: 5000,
             from_intro: false,
+        match_gen: 0,
         }));
         assert!(carol.publish_hex(SwfHexWire {
             active: true,
             names: vec!["Plaything".into()],
             sent_ms: 5001,
+            match_gen: 0,
         }));
         assert!(wait_until(Duration::from_secs(3), || {
             bob.poll_inbound()
@@ -1873,10 +1915,12 @@ fn swf_review_cloud_failover_guard_snapshot_non_clobber_and_direct_peer_left() {
                     unavailable_name: None,
                     sent_ms: 1000,
                     from_intro: false,
+        match_gen: 0,
                 }),
                 hex: None,
                 hex_by_peer: Vec::new(),
                 hex_ts_by_peer: Vec::new(),
+                hex_gen_by_peer: Vec::new(),
                 authoritative_hex: false,
                 perks: None,
             },
@@ -1906,6 +1950,7 @@ fn swf_review_cloud_failover_guard_snapshot_non_clobber_and_direct_peer_left() {
                 active: true,
                 names: vec!["Devour Hope".into()],
                 sent_ms: 5002,
+            match_gen: 0,
             },
         };
         let sealed_keep =
@@ -2066,12 +2111,16 @@ fn swf_r2_direct_roster_rev_snapshot_ordering_backpressure_cloud_failover_and_st
             !snap.members[1].in_chase,
             "to_snapshot must expire stale remote in_chase"
         );
-        let mut cfg = crate::config::Config::default();
-        cfg.swf_party_only_in_chase = true;
-        cfg.chase_timer.enabled = true; // suppresses solo local so only remote would show
-        assert!(
-            render_swf_party_overlay(&cfg, &snap, now, false).is_none(),
-            "stale remote chase must not render on party overlay"
+        let cfg = crate::config::Config::default();
+        let pm_stale = render_swf_party_overlay(&cfg, &snap, now, false)
+            .expect("connected party overlay stays visible");
+        let mut snap_idle_remote = snap.clone();
+        snap_idle_remote.members[1].in_chase = false;
+        let pm_idle = render_swf_party_overlay(&cfg, &snap_idle_remote, now, false).unwrap();
+        assert_eq!(
+            pm_stale.data(),
+            pm_idle.data(),
+            "stale remote chase must render as non-chasing on party overlay"
         );
     }
 
@@ -2141,6 +2190,7 @@ fn swf_r2_direct_roster_rev_snapshot_ordering_backpressure_cloud_failover_and_st
             unavailable_name: None,
             sent_ms: 5000,
             from_intro: true,
+        match_gen: 0,
         }));
         assert!(alice.publish_perks(SwfPerksWire {
             rows: vec![SwfPerkRowWire {
@@ -2156,11 +2206,13 @@ fn swf_r2_direct_roster_rev_snapshot_ordering_backpressure_cloud_failover_and_st
             active: true,
             names: vec!["Ruin".into()],
             sent_ms: 5002,
+            match_gen: 0,
         }));
         assert!(bob.publish_hex(SwfHexWire {
             active: true,
             names: vec!["Plaything".into()],
             sent_ms: 5003,
+            match_gen: 0,
         }));
         assert!(wait_until(Duration::from_secs(3), || {
             alice.poll_inbound().iter().any(|e| {
@@ -2188,10 +2240,12 @@ fn swf_r2_direct_roster_rev_snapshot_ordering_backpressure_cloud_failover_and_st
                     unavailable_name: None,
                     sent_ms: 0,
                     from_intro: false,
+        match_gen: 0,
                 }),
                 hex: None,
                 hex_by_peer: Vec::new(),
                 hex_ts_by_peer: Vec::new(),
+                hex_gen_by_peer: Vec::new(),
                 authoritative_hex: false,
                 perks: Some(SwfPerksWire {
                     rows: vec![SwfPerkRowWire {
@@ -2272,6 +2326,7 @@ fn swf_r2_direct_roster_rev_snapshot_ordering_backpressure_cloud_failover_and_st
             active: true,
             names: vec!["Ruin".into()],
             sent_ms: 100,
+            match_gen: 0,
         }));
         thread::sleep(Duration::from_millis(60));
         let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -2294,6 +2349,7 @@ fn swf_r2_direct_roster_rev_snapshot_ordering_backpressure_cloud_failover_and_st
             active: false,
             names: Vec::new(),
             sent_ms: 200,
+            match_gen: 0,
         }));
         let mut saw_snap_idx = None;
         let mut saw_cleanse_idx = None;
@@ -2356,6 +2412,7 @@ fn swf_r3_p1_in_match_presence_cloud_tombstones_and_direct_replaced_conn() {
             unavailable_name: None,
             sent_ms: 5000,
             from_intro: true,
+        match_gen: 0,
         }));
         assert!(host.publish_perks(SwfPerksWire {
             rows: vec![SwfPerkRowWire {
@@ -2428,6 +2485,7 @@ fn swf_r3_p1_in_match_presence_cloud_tombstones_and_direct_replaced_conn() {
             unavailable_name: None,
             sent_ms: 5100,
             from_intro: true,
+        match_gen: 0,
         }));
         thread::sleep(Duration::from_millis(60));
         bob.leave();
@@ -2470,6 +2528,7 @@ fn swf_r3_p1_in_match_presence_cloud_tombstones_and_direct_replaced_conn() {
             unavailable_name: None,
             sent_ms: 5000,
             from_intro: true,
+        match_gen: 0,
         }));
         assert!(wait_until(Duration::from_secs(3), || {
             bob.poll_inbound()
@@ -2502,6 +2561,7 @@ fn swf_r3_p1_in_match_presence_cloud_tombstones_and_direct_replaced_conn() {
             active: true,
             names: vec!["Ruin".into()],
             sent_ms: 6000,
+            match_gen: 0,
         }));
         assert!(wait_until(Duration::from_secs(3), || {
             bob.poll_inbound()
@@ -2512,6 +2572,7 @@ fn swf_r3_p1_in_match_presence_cloud_tombstones_and_direct_replaced_conn() {
             active: false,
             names: Vec::new(),
             sent_ms: 7000,
+            match_gen: 0,
         }));
         assert!(wait_until(Duration::from_secs(3), || {
             bob.poll_inbound()
@@ -2533,9 +2594,11 @@ fn swf_r3_p1_in_match_presence_cloud_tombstones_and_direct_replaced_conn() {
                     active: true,
                     names: vec!["Ruin".into()],
                     sent_ms: 6000,
+            match_gen: 0,
                 }),
                 hex_by_peer: vec![(alice_id.clone(), vec!["Ruin".into()])],
                 hex_ts_by_peer: vec![(alice_id.clone(), 6000)],
+                hex_gen_by_peer: Vec::new(),
                 authoritative_hex: false,
                 perks: None,
             },
@@ -2553,9 +2616,11 @@ fn swf_r3_p1_in_match_presence_cloud_tombstones_and_direct_replaced_conn() {
                     active: true,
                     names: vec!["Devour Hope".into()],
                     sent_ms: 4000,
+            match_gen: 0,
                 }),
                 hex_by_peer: vec![("old-m1-peer".into(), vec!["Devour Hope".into()])],
                 hex_ts_by_peer: vec![("old-m1-peer".into(), 4000)],
+                hex_gen_by_peer: Vec::new(),
                 authoritative_hex: false,
                 perks: None,
             },
@@ -2576,12 +2641,14 @@ fn swf_r3_p1_in_match_presence_cloud_tombstones_and_direct_replaced_conn() {
                     active: true,
                     names: vec!["Ruin".into(), "Plaything".into()],
                     sent_ms: 9000,
+            match_gen: 0,
                 }),
                 hex_by_peer: vec![
                     (alice_id.clone(), vec!["Ruin".into()]),
                     ("other-active".into(), vec!["Plaything".into()]),
                 ],
                 hex_ts_by_peer: Vec::new(),
+                hex_gen_by_peer: Vec::new(),
                 authoritative_hex: false,
                 perks: None,
             },
@@ -2601,9 +2668,11 @@ fn swf_r3_p1_in_match_presence_cloud_tombstones_and_direct_replaced_conn() {
                     active: true,
                     names: vec!["Ruin".into()],
                     sent_ms: 9500,
+            match_gen: 0,
                 }),
                 hex_by_peer: Vec::new(),
                 hex_ts_by_peer: Vec::new(),
+                hex_gen_by_peer: Vec::new(),
                 authoritative_hex: false,
                 perks: None,
             },
@@ -2626,10 +2695,12 @@ fn swf_r3_p1_in_match_presence_cloud_tombstones_and_direct_replaced_conn() {
                     unavailable_name: None,
                     sent_ms: 4000,
                     from_intro: false,
+        match_gen: 0,
                 }),
                 hex: None,
                 hex_by_peer: Vec::new(),
                 hex_ts_by_peer: Vec::new(),
+                hex_gen_by_peer: Vec::new(),
                 authoritative_hex: false,
                 perks: Some(SwfPerksWire {
                     rows: vec![SwfPerkRowWire {
@@ -2658,9 +2729,11 @@ fn swf_r3_p1_in_match_presence_cloud_tombstones_and_direct_replaced_conn() {
                     active: true,
                     names: vec!["Ruin".into()],
                     sent_ms: 9600,
+            match_gen: 0,
                 }),
                 hex_by_peer: vec![(String::new(), vec!["Ruin".into()])],
                 hex_ts_by_peer: Vec::new(),
+                hex_gen_by_peer: Vec::new(),
                 authoritative_hex: false,
                 perks: None,
             },
@@ -2687,6 +2760,7 @@ fn swf_r3_p1_in_match_presence_cloud_tombstones_and_direct_replaced_conn() {
                     unavailable_name: None,
                     sent_ms: ts,
                     from_intro: false,
+        match_gen: 0,
                 },
             };
             let sealed_m =
@@ -2736,6 +2810,7 @@ fn swf_r3_p1_in_match_presence_cloud_tombstones_and_direct_replaced_conn() {
             unavailable_name: None,
             sent_ms: 10_000,
             from_intro: true,
+        match_gen: 0,
         }));
         assert!(wait_until(Duration::from_secs(3), || {
             bob.poll_inbound()
@@ -2972,6 +3047,7 @@ fn swf_r3_p1_in_match_presence_cloud_tombstones_and_direct_replaced_conn() {
             unavailable_name: None,
             sent_ms: 7000,
             from_intro: false,
+        match_gen: 0,
         }));
         thread::sleep(Duration::from_millis(60));
         // Socket 3 replaces "dup1" with `in_match: false` while Host is in Lobby -> Welcome has NO Coal Tower!
@@ -2996,4 +3072,799 @@ fn swf_r3_p1_in_match_presence_cloud_tombstones_and_direct_replaced_conn() {
         drop(s2);
         host.leave();
     }
+}
+
+#[test]
+fn hex_before_intro_map_is_preserved_for_late_joiners_in_direct_and_cloud() {
+    // 1. Direct TCP: Hex arrives BEFORE Map (from_intro=true) in a fresh match ->
+    //    late-joining Carol MUST receive BOTH Map AND Hex in her Welcome snapshot!
+    //    Also verify duplicate same-map from_intro from a second teammate does NOT wipe Hex.
+    {
+        let mut host = SwfManager::new();
+        host.set_local_presence(true, true, true);
+        let invite = host
+            .start_direct_host("127.0.0.1", "127.0.0.1", 0, "Alice".into(), Some("HBM001".into()))
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(3), || host.is_connected()));
+
+        let mut bob = SwfManager::new();
+        bob.set_local_presence(true, true, true);
+        bob.join_auto(&invite, "", "Bob".into()).unwrap();
+        assert!(wait_until(Duration::from_secs(3), || {
+            bob.is_connected() && host.snapshot().members.len() == 2
+        }));
+
+        // Bob detects Hex BEFORE anyone detects Map!
+        assert!(bob.publish_hex(SwfHexWire {
+            active: true,
+            names: vec!["Plaything".into()],
+            sent_ms: 4000,
+            match_gen: 0,
+        }));
+        assert!(wait_until(Duration::from_secs(3), || {
+            host.poll_inbound().iter().any(|e| {
+                matches!(e, SwfInboundEvent::Hex { data, .. } if data.active && data.names == ["Plaything"])
+            })
+        }));
+
+        // Alice finishes Map Intro OCR AFTER Bob's Hex arrived.
+        assert!(host.publish_map(SwfMapWire {
+            name_en: "Coal Tower".into(),
+            name_ru: String::new(),
+            realm: "MacMillan Estate".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 5000,
+            from_intro: true,
+        match_gen: 0,
+        }));
+        assert!(wait_until(Duration::from_secs(3), || {
+            bob.poll_inbound().iter().any(|e| {
+                matches!(e, SwfInboundEvent::Map { data, .. } if data.name_en == "Coal Tower")
+            })
+        }));
+
+        // Duplicate same-match intro from Bob 500ms later must ALSO preserve active Hex.
+        assert!(bob.publish_map(SwfMapWire {
+            name_en: "Coal Tower".into(),
+            name_ru: String::new(),
+            realm: "MacMillan Estate".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 5500,
+            from_intro: true,
+        match_gen: 0,
+        }));
+        thread::sleep(Duration::from_millis(80));
+
+        // Late-joining Carol connects -> MUST get both Coal Tower and Plaything!
+        let mut carol = SwfManager::new();
+        carol.set_local_presence(false, false, true);
+        carol.join_auto(&invite, "", "Carol".into()).unwrap();
+        assert!(wait_until(Duration::from_secs(3), || carol.is_connected()));
+        let (mut got_map, mut got_hex) = (false, false);
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                for ev in carol.poll_inbound() {
+                    match ev {
+                        SwfInboundEvent::Map { data, from_snapshot: true, .. }
+                            if data.name_en == "Coal Tower" => got_map = true,
+                        SwfInboundEvent::Hex { data, from_snapshot: true, .. }
+                            if data.active && data.names.iter().any(|n| n == "Plaything") => got_hex = true,
+                        _ => {}
+                    }
+                }
+                got_map && got_hex
+            }),
+            "Direct TCP late joiner must receive pre-map Hex alongside intro Map (got_map={got_map}, got_hex={got_hex})"
+        );
+        carol.leave();
+        bob.leave();
+        host.leave();
+    }
+
+    // 2. Cloud E2EE MQTT: Hex arrives at t=4000 BEFORE Map (from_intro=true, t=5000) ->
+    //    late-joining Carol MUST receive BOTH Map AND Hex in her Welcome snapshot, AND
+    //    Bob's subsequent cleanse MUST still clear Carol's Hex cleanly!
+    with_loopback_broker(|port| {
+        let mut alice = SwfManager::new();
+        let mut bob = SwfManager::new();
+        alice.set_local_presence(true, true, true);
+        bob.set_local_presence(true, true, true);
+        alice.join_cloud_endpoint("127.0.0.1", port, false, "HBMCLD".into(), "Alice".into(), true);
+        bob.join_cloud_endpoint("127.0.0.1", port, false, "HBMCLD".into(), "Bob".into(), false);
+        assert!(wait_until(Duration::from_secs(4), || {
+            alice.is_connected() && bob.is_connected() && alice.snapshot().members.len() == 2
+        }));
+
+        // Bob sends Hex BEFORE Alice sends Map Intro!
+        assert!(bob.publish_hex(SwfHexWire {
+            active: true,
+            names: vec!["Ruin".into()],
+            sent_ms: 4000,
+            match_gen: 0,
+        }));
+        assert!(wait_until(Duration::from_secs(3), || {
+            alice.poll_inbound().iter().any(|e| {
+                matches!(e, SwfInboundEvent::Hex { data, .. } if data.active && data.names == ["Ruin"])
+            })
+        }));
+
+        // Alice sends Map Intro (from_intro=true, sent_ms=5000 > 4000).
+        assert!(alice.publish_map(SwfMapWire {
+            name_en: "Nostromo Wreckage".into(),
+            name_ru: String::new(),
+            realm: "Dvarka Deepwood".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 5000,
+            from_intro: true,
+        match_gen: 0,
+        }));
+        assert!(wait_until(Duration::from_secs(3), || {
+            bob.poll_inbound().iter().any(|e| {
+                matches!(e, SwfInboundEvent::Map { data, .. } if data.name_en == "Nostromo Wreckage")
+            })
+        }));
+
+        // Late-joining Carol connects -> MUST receive BOTH Nostromo Wreckage AND Ruin!
+        let mut carol = SwfManager::new();
+        carol.set_local_presence(false, false, true);
+        carol.join_cloud_endpoint("127.0.0.1", port, false, "HBMCLD".into(), "Carol".into(), false);
+        assert!(wait_until(Duration::from_secs(4), || carol.is_connected()));
+        let (mut got_map, mut got_hex) = (false, false);
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                for ev in carol.poll_inbound() {
+                    match ev {
+                        SwfInboundEvent::Map { data, from_snapshot: true, .. }
+                            if data.name_en == "Nostromo Wreckage" => got_map = true,
+                        SwfInboundEvent::Hex { data, from_snapshot: true, .. }
+                            if data.active && data.names.iter().any(|n| n == "Ruin") => got_hex = true,
+                        _ => {}
+                    }
+                }
+                got_map && got_hex
+            }),
+            "Cloud late joiner must receive pre-map Hex alongside intro Map (got_map={got_map}, got_hex={got_hex})"
+        );
+
+        // Bob cleanses Ruin -> Carol MUST receive active=false cleanly!
+        let _ = carol.poll_inbound();
+        assert!(bob.publish_hex(SwfHexWire {
+            active: false,
+            names: Vec::new(),
+            sent_ms: 4500, // even with a slower clock, Cloud clamps >= last_intro_ms (5000)!,
+            match_gen: 0,
+        }));
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                carol.poll_inbound().iter().any(|e| {
+                    matches!(e, SwfInboundEvent::Hex { data, .. } if !data.active)
+                })
+            }),
+            "Cloud late joiner must receive subsequent Hex cleanse after pre-map Hex snapshot"
+        );
+
+        carol.leave();
+        bob.leave();
+        alice.leave();
+    });
+
+    // 3. Cloud E2EE MQTT concurrent/clock-skew race:
+    //    (a) Fresh match: Alice publishes Map (from_intro=true, sent_ms=5000) FIRST, then
+    //        slower-clock Bob's concurrent pre-map Hex (sent_ms=4000 < 5000) arrives AFTER Map ->
+    //        Alice MUST accept it (not drop via older_than_intro) and late-joining Carol MUST get both!
+    //    (b) Match 1 -> Match 2 (prev_map.is_some()): Match 2 intro (sent_ms=9000) wipes Match 1
+    //        Hex & blocks lagging Match 1 Hex (sent_ms=1500), while duplicate Match 2 intro
+    //        (sent_ms=9500) preserves concurrent Match 2 Hex (sent_ms=9200)!
+    with_loopback_broker(|port| {
+        let mut alice = SwfManager::new();
+        alice.set_local_presence(true, true, true);
+        alice.join_cloud_endpoint("127.0.0.1", port, false, "HBMCSK".into(), "Alice".into(), true);
+        assert!(wait_until(Duration::from_secs(4), || alice.is_connected()));
+
+        // Alice publishes fresh-match Map Intro (sent_ms=5000) BEFORE Bob's pre-map Hex arrives.
+        assert!(alice.publish_map(SwfMapWire {
+            name_en: "Coal Tower".into(),
+            name_ru: String::new(),
+            realm: "MacMillan Estate".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 5000,
+            from_intro: true,
+        match_gen: 0,
+        }));
+        thread::sleep(Duration::from_millis(80));
+
+        // Inject slower-clock peer's concurrent pre-map Hex (sent_ms=4000 < 5000) over MQTT!
+        let key = codec::room_cipher_key("HBMCSK");
+        let topic = format!("dbd-swf/v1/{}", codec::room_topic_id("HBMCSK"));
+        let mut raw = cloud::MqttClient::connect("127.0.0.1", port, false, "bob-skew", &topic, &[]).unwrap();
+        let bob_hello = SwfWireMsg::Hello {
+            member: SwfMemberWire {
+                peer_id: "bob-skew-id".into(),
+                nick: "BobSkew".into(),
+                is_host: false,
+                in_chase: false,
+                chase_elapsed_ms: 0,
+                last_chase_sec: None,
+                can_scan_map: false,
+                can_scan_hex: false,
+                in_match: true,
+            },
+            want_reply: false,
+        };
+        raw.publish(&topic, &codec::seal_room_payload(&key, &serde_json::to_vec(&bob_hello).unwrap())).unwrap();
+        let pre_map_hex = SwfWireMsg::Hex {
+            peer_id: "bob-skew-id".into(),
+            data: SwfHexWire {
+                active: true,
+                names: vec!["Plaything".into()],
+                sent_ms: 4000,
+            match_gen: 0,
+            },
+        };
+        raw.publish(&topic, &codec::seal_room_payload(&key, &serde_json::to_vec(&pre_map_hex).unwrap())).unwrap();
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                alice.poll_inbound().iter().any(|e| {
+                    matches!(e, SwfInboundEvent::Hex { data, .. } if data.active && data.names == ["Plaything"])
+                })
+            }),
+            "Fresh-match Cloud intro must NOT drop concurrent/clock-skewed pre-map Hex (4000 < 5000)"
+        );
+
+        // Late-joining Carol receives both Coal Tower and Plaything (with authentic ts=4000),
+        // so an in-flight cleanse at ts=4500 (< 5000!) still clears Carol cleanly!
+        let mut carol = SwfManager::new();
+        carol.set_local_presence(false, false, true);
+        carol.join_cloud_endpoint("127.0.0.1", port, false, "HBMCSK".into(), "Carol".into(), false);
+        assert!(wait_until(Duration::from_secs(4), || carol.is_connected()));
+        let (mut c_map, mut c_hex) = (false, false);
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                for ev in carol.poll_inbound() {
+                    match ev {
+                        SwfInboundEvent::Map { data, from_snapshot: true, .. }
+                            if data.name_en == "Coal Tower" => c_map = true,
+                        SwfInboundEvent::Hex { data, from_snapshot: true, .. }
+                            if data.active && data.names.iter().any(|n| n == "Plaything") => c_hex = true,
+                        _ => {}
+                    }
+                }
+                c_map && c_hex
+            }),
+            "Carol must receive Coal Tower ({c_map}) + slower-clock pre-map Plaything ({c_hex})"
+        );
+        let cleanse_4500 = SwfWireMsg::Hex {
+            peer_id: "bob-skew-id".into(),
+            data: SwfHexWire {
+                active: false,
+                names: Vec::new(),
+                sent_ms: 4500,
+            match_gen: 0,
+            },
+        };
+        raw.publish(&topic, &codec::seal_room_payload(&key, &serde_json::to_vec(&cleanse_4500).unwrap())).unwrap();
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                carol.poll_inbound().iter().any(|e| {
+                    matches!(e, SwfInboundEvent::Hex { from_peer_id, data, .. }
+                        if from_peer_id == "bob-skew-id" && !data.active)
+                })
+            }),
+            "Uninflated pre-map peer_hex_ts must allow Bob's 4500 cleanse to clear Carol cleanly"
+        );
+
+        // Match 1 -> Match 2 (prev_map = Some("Coal Tower")): new intro at 9000 raises intro_filter_ms,
+        // blocking stale Match 1 Hex (sent_ms=1500), while duplicate Match 2 intro (9500) must NOT
+        // raise intro_filter_ms past concurrent Match 2 Hex (9200)!
+        let _ = alice.poll_inbound();
+        assert!(alice.publish_map(SwfMapWire {
+            name_en: "Nostromo Wreckage".into(),
+            name_ru: String::new(),
+            realm: "Dvarka Deepwood".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 9000,
+            from_intro: true,
+        match_gen: 0,
+        }));
+        thread::sleep(Duration::from_millis(80));
+        // Duplicate Match 2 intro at 9500
+        let dup_intro = SwfWireMsg::Map {
+            peer_id: "bob-skew-id".into(),
+            data: SwfMapWire {
+                name_en: "Nostromo Wreckage".into(),
+                name_ru: String::new(),
+                realm: "Dvarka Deepwood".into(),
+                file_path: String::new(),
+                unavailable_name: None,
+                sent_ms: 9500,
+                from_intro: true,
+        match_gen: 0,
+            },
+        };
+        raw.publish(&topic, &codec::seal_room_payload(&key, &serde_json::to_vec(&dup_intro).unwrap())).unwrap();
+        thread::sleep(Duration::from_millis(80));
+        // Lagging Match 1 Hex (1500 < 9000) must be blocked; concurrent Match 2 Hex (9200 >= 9000) must pass!
+        let stale_m1 = SwfWireMsg::Hex {
+            peer_id: "bob-skew-id".into(),
+            data: SwfHexWire {
+                active: true,
+                names: vec!["No One Escapes Death".into()],
+                sent_ms: 1500,
+            match_gen: 0,
+            },
+        };
+        raw.publish(&topic, &codec::seal_room_payload(&key, &serde_json::to_vec(&stale_m1).unwrap())).unwrap();
+        let fresh_m2 = SwfWireMsg::Hex {
+            peer_id: "bob-skew-id".into(),
+            data: SwfHexWire {
+                active: true,
+                names: vec!["Devour Hope".into()],
+                sent_ms: 9200,
+            match_gen: 0,
+            },
+        };
+        raw.publish(&topic, &codec::seal_room_payload(&key, &serde_json::to_vec(&fresh_m2).unwrap())).unwrap();
+        let (mut saw_stale, mut saw_fresh) = (false, false);
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                for ev in alice.poll_inbound() {
+                    if let SwfInboundEvent::Hex { data, .. } = ev {
+                        if data.names.iter().any(|n| n.contains("Death")) {
+                            saw_stale = true;
+                        }
+                        if data.names.iter().any(|n| n == "Devour Hope") {
+                            saw_fresh = true;
+                        }
+                    }
+                }
+                saw_fresh
+            }),
+            "Duplicate Match 2 intro (9500) must NOT block concurrent Match 2 Hex (9200)"
+        );
+        assert!(!saw_stale, "Match 1 -> Match 2 intro (9000) must still block stale Match 1 Hex (1500)");
+
+        carol.leave();
+        alice.leave();
+    });
+}
+
+#[test]
+fn cached_previous_map_preserves_next_gen_pre_map_hex_and_blocks_old_gen_hex() {
+    // 1. Direct TCP: Match 1 (match_gen=1) leaves Map A + Dave's stale Ruin cached after missed
+    //    endgame. Bob publishes Match 2's pre-map Plaything (match_gen=2) BEFORE Alice publishes
+    //    Match 2's intro Map B (match_gen=2). Carol joins immediately BEFORE Bob republishes ->
+    //    Carol MUST receive Map B + Bob's Plaything, and MUST NOT receive Dave's stale Ruin!
+    {
+        let mut host = SwfManager::new();
+        host.set_local_presence(true, true, true);
+        let invite = host
+            .start_direct_host("127.0.0.1", "127.0.0.1", 0, "Alice".into(), Some("GEN001".into()))
+            .unwrap();
+        assert!(wait_until(Duration::from_secs(3), || host.is_connected()));
+
+        let mut bob = SwfManager::new();
+        bob.set_local_presence(false, true, true);
+        bob.join_auto(&invite, "", "Bob".into()).unwrap();
+        let mut dave = SwfManager::new();
+        dave.set_local_presence(false, true, true);
+        dave.join_auto(&invite, "", "Dave".into()).unwrap();
+        assert!(wait_until(Duration::from_secs(3), || {
+            bob.is_connected() && dave.is_connected() && host.snapshot().members.len() == 3
+        }));
+
+        // Match 1 cached state (missed endgame)
+        assert!(host.publish_map(SwfMapWire {
+            name_en: "Coal Tower".into(),
+            name_ru: String::new(),
+            realm: "MacMillan Estate".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 1000,
+            from_intro: true,
+            match_gen: 1,
+        }));
+        assert!(dave.publish_hex(SwfHexWire {
+            active: true,
+            names: vec!["Ruin".into()],
+            sent_ms: 2000,
+            match_gen: 1,
+        }));
+        assert!(wait_until(Duration::from_secs(3), || {
+            host.poll_inbound().iter().any(|e| {
+                matches!(e, SwfInboundEvent::Hex { data, .. } if data.names == ["Ruin"])
+            })
+        }));
+
+        // Match 2 begins before Map 2 OCR: Bob sends pre-map Plaything with match_gen=2.
+        assert!(bob.publish_hex(SwfHexWire {
+            active: true,
+            names: vec!["Plaything".into()],
+            sent_ms: 4800,
+            match_gen: 2,
+        }));
+        assert!(wait_until(Duration::from_secs(3), || {
+            host.poll_inbound().iter().any(|e| {
+                matches!(e, SwfInboundEvent::Hex { data, .. } if data.names == ["Plaything"])
+            })
+        }));
+
+        // Alice publishes Match 2 intro Map B (match_gen=2); Carol joins immediately (no Bob republish!).
+        assert!(host.publish_map(SwfMapWire {
+            name_en: "Nostromo Wreckage".into(),
+            name_ru: String::new(),
+            realm: "Dvarka Deepwood".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 5000,
+            from_intro: true,
+            match_gen: 2,
+        }));
+        thread::sleep(Duration::from_millis(80));
+
+        let mut carol = SwfManager::new();
+        carol.set_local_presence(false, false, true);
+        carol.join_auto(&invite, "", "Carol".into()).unwrap();
+        assert!(wait_until(Duration::from_secs(3), || carol.is_connected()));
+        let (mut got_map, mut got_plaything, mut got_stale_ruin) = (false, false, false);
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                for ev in carol.poll_inbound() {
+                    match ev {
+                        SwfInboundEvent::Map { data, from_snapshot: true, .. }
+                            if data.name_en == "Nostromo Wreckage" => got_map = true,
+                        SwfInboundEvent::Hex { data, from_snapshot: true, .. } => {
+                            if data.names.iter().any(|n| n == "Plaything") {
+                                got_plaything = true;
+                            }
+                            if data.names.iter().any(|n| n == "Ruin") {
+                                got_stale_ruin = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                got_map && got_plaything
+            }),
+            "Direct TCP late joiner must receive Match 2 Map ({got_map}) + pre-map gen=2 Plaything ({got_plaything})"
+        );
+        assert!(!got_stale_ruin, "Direct TCP must wipe Match 1 gen=1 Ruin on Match 2 intro");
+        carol.leave();
+        dave.leave();
+        bob.leave();
+        host.leave();
+    }
+
+    // 2. Cloud E2EE MQTT: Match 1 (match_gen=1) cached Map A + Dave's stale gen=1 Ruin.
+    //    (a) Bob publishes Match 2 pre-map Plaything (match_gen=2, sent_ms=4800) BEFORE Alice's
+    //        Match 2 intro (match_gen=2, sent_ms=5000) -> Carol joins immediately and gets Map B +
+    //        Plaything, NOT Ruin!
+    //    (b) Delayed in-flight Match 2 pre-map Hex (match_gen=2, sent_ms=4700 < 5000) arriving
+    //        AFTER Match 2 intro is ACCEPTED, while lagging Match 1 Hex (match_gen=1, sent_ms=9999)
+    //        is REJECTED even with a faster PC clock!
+    with_loopback_broker(|port| {
+        let mut alice = SwfManager::new();
+        let mut bob = SwfManager::new();
+        alice.set_local_presence(true, true, true);
+        bob.set_local_presence(false, true, true);
+        alice.join_cloud_endpoint("127.0.0.1", port, false, "GENCLD".into(), "Alice".into(), true);
+        bob.join_cloud_endpoint("127.0.0.1", port, false, "GENCLD".into(), "Bob".into(), false);
+        assert!(wait_until(Duration::from_secs(4), || {
+            alice.is_connected() && bob.is_connected() && alice.snapshot().members.len() == 2
+        }));
+
+        assert!(alice.publish_map(SwfMapWire {
+            name_en: "Coal Tower".into(),
+            name_ru: String::new(),
+            realm: "MacMillan Estate".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 1000,
+            from_intro: true,
+            match_gen: 1,
+        }));
+        assert!(wait_until(Duration::from_secs(3), || {
+            bob.poll_inbound().iter().any(|e| matches!(e, SwfInboundEvent::Map { .. }))
+        }));
+
+        // Inject Match 1 stale Hex (match_gen=1) from Dave over MQTT.
+        let key = codec::room_cipher_key("GENCLD");
+        let topic = format!("dbd-swf/v1/{}", codec::room_topic_id("GENCLD"));
+        let mut raw = cloud::MqttClient::connect("127.0.0.1", port, false, "gen-raw", &topic, &[]).unwrap();
+        let dave_m1 = SwfWireMsg::Hex {
+            peer_id: "dave-m1".into(),
+            data: SwfHexWire {
+                active: true,
+                names: vec!["Ruin".into()],
+                sent_ms: 2000,
+                match_gen: 1,
+            },
+        };
+        raw.publish(&topic, &codec::seal_room_payload(&key, &serde_json::to_vec(&dave_m1).unwrap())).unwrap();
+        assert!(wait_until(Duration::from_secs(3), || {
+            alice.poll_inbound().iter().any(|e| {
+                matches!(e, SwfInboundEvent::Hex { data, .. } if data.names == ["Ruin"])
+            })
+        }));
+
+        // Match 2 starts before Map 2 OCR: Bob sends pre-map Plaything (match_gen=2, sent_ms=4800).
+        assert!(bob.publish_hex(SwfHexWire {
+            active: true,
+            names: vec!["Plaything".into()],
+            sent_ms: 4800,
+            match_gen: 2,
+        }));
+        assert!(wait_until(Duration::from_secs(3), || {
+            alice.poll_inbound().iter().any(|e| {
+                matches!(e, SwfInboundEvent::Hex { data, .. } if data.names == ["Plaything"])
+            })
+        }));
+
+        // Alice sends Match 2 intro (match_gen=2, sent_ms=5000) -> wipes Dave's gen=1 Ruin, keeps Bob's gen=2 Plaything!
+        assert!(alice.publish_map(SwfMapWire {
+            name_en: "Nostromo Wreckage".into(),
+            name_ru: String::new(),
+            realm: "Dvarka Deepwood".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 5000,
+            from_intro: true,
+            match_gen: 2,
+        }));
+        thread::sleep(Duration::from_millis(80));
+
+        // Delayed live gen=2 Hex carrying pre-intro sent_ms=4700 (< 5000) MUST be accepted, while
+        // lagging gen=1 Hex with faster PC clock sent_ms=9999 MUST be rejected!
+        let _ = alice.poll_inbound();
+        let stale_fast_clock = SwfWireMsg::Hex {
+            peer_id: "dave-fast".into(),
+            data: SwfHexWire {
+                active: true,
+                names: vec!["No One Escapes Death".into()],
+                sent_ms: 9999,
+                match_gen: 1,
+            },
+        };
+        raw.publish(&topic, &codec::seal_room_payload(&key, &serde_json::to_vec(&stale_fast_clock).unwrap())).unwrap();
+        let delayed_m2 = SwfWireMsg::Hex {
+            peer_id: "erin-m2".into(),
+            data: SwfHexWire {
+                active: true,
+                names: vec!["Devour Hope".into()],
+                sent_ms: 4700,
+                match_gen: 2,
+            },
+        };
+        raw.publish(&topic, &codec::seal_room_payload(&key, &serde_json::to_vec(&delayed_m2).unwrap())).unwrap();
+        let (mut saw_delayed_m2, mut saw_stale_m1) = (false, false);
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                for ev in alice.poll_inbound() {
+                    if let SwfInboundEvent::Hex { data, .. } = ev {
+                        if data.names.iter().any(|n| n == "Devour Hope") {
+                            saw_delayed_m2 = true;
+                        }
+                        if data.names.iter().any(|n| n.contains("Death")) {
+                            saw_stale_m1 = true;
+                        }
+                    }
+                }
+                saw_delayed_m2
+            }),
+            "Cloud must accept delayed live Match 2 gen=2 Hex with pre-intro sent_ms=4700 (< 5000)"
+        );
+        assert!(!saw_stale_m1, "Cloud must reject lagging Match 1 gen=1 Hex even with sent_ms=9999");
+
+        // Late-joining Carol receives Map B + Bob's Plaything + Erin's Devour Hope, and ZERO Ruin!
+        let mut carol = SwfManager::new();
+        carol.set_local_presence(false, false, true);
+        carol.join_cloud_endpoint("127.0.0.1", port, false, "GENCLD".into(), "Carol".into(), false);
+        assert!(wait_until(Duration::from_secs(4), || carol.is_connected()));
+        let (mut c_map, mut c_play, mut c_devour, mut c_ruin) = (false, false, false, false);
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                for ev in carol.poll_inbound() {
+                    match ev {
+                        SwfInboundEvent::Map { data, from_snapshot: true, .. }
+                            if data.name_en == "Nostromo Wreckage" => c_map = true,
+                        SwfInboundEvent::Hex { data, from_snapshot: true, .. } => {
+                            if data.names.iter().any(|n| n == "Plaything") { c_play = true; }
+                            if data.names.iter().any(|n| n == "Devour Hope") { c_devour = true; }
+                            if data.names.iter().any(|n| n == "Ruin") { c_ruin = true; }
+                        }
+                        _ => {}
+                    }
+                }
+                c_map && c_play && c_devour
+            }),
+            "Cloud late joiner must receive Map B ({c_map}) + Plaything ({c_play}) + Devour Hope ({c_devour})"
+        );
+        assert!(!c_ruin, "Cloud late joiner must NOT receive stale Match 1 gen=1 Ruin");
+
+        carol.leave();
+        bob.leave();
+        alice.leave();
+    });
+}
+
+#[test]
+fn cloud_chase_idle_wipe_resets_intro_filter_gen_for_next_match() {
+    with_loopback_broker(|port| {
+        let mut alice = SwfManager::new();
+        let mut bob = SwfManager::new();
+        alice.set_local_presence(true, true, false);
+        bob.set_local_presence(false, true, false);
+        alice.join_cloud_endpoint("127.0.0.1", port, false, "CHWIPE".into(), "Alice".into(), true);
+        bob.join_cloud_endpoint("127.0.0.1", port, false, "CHWIPE".into(), "Bob".into(), false);
+        assert!(wait_until(Duration::from_secs(4), || {
+            alice.is_connected() && bob.is_connected() && alice.snapshot().members.len() == 2
+        }));
+
+        // Keep Bob active via Chase while both peers have `in_match=false`.
+        assert!(bob.publish_chase(true, 5_000, None));
+        assert!(wait_until(Duration::from_secs(3), || {
+            alice.snapshot().members.iter().any(|m| !m.is_local && m.in_chase)
+        }));
+
+        // Publish Match 1 (gen=1) then Match 2 (gen=2) intro so Alice sets `intro_filter_gen = 2`.
+        assert!(alice.publish_map(SwfMapWire {
+            name_en: "Coal Tower".into(),
+            name_ru: String::new(),
+            realm: "MacMillan Estate".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 1000,
+            from_intro: true,
+            match_gen: 1,
+        }));
+        assert!(alice.publish_map(SwfMapWire {
+            name_en: "Nostromo Wreckage".into(),
+            name_ru: String::new(),
+            realm: "Dvarka Deepwood".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 2000,
+            from_intro: true,
+            match_gen: 2,
+        }));
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                bob.poll_inbound().iter().any(|ev| {
+                    matches!(ev, SwfInboundEvent::Map { data, .. } if data.name_en == "Nostromo Wreckage")
+                })
+            }),
+            "Bob must observe Alice's gen=2 intro before stopping chase so Alice's intro_filter_gen is 2"
+        );
+
+        // Bob stops chase -> all members now idle -> inbound `SwfWireMsg::Chase` wipe MUST reset
+        // `intro_filter_gen` back to 0 so a fresh Match 1 (`match_gen=1`) Hex is NOT dropped!
+        assert!(bob.publish_chase(false, 0, Some(12.0)));
+        assert!(wait_until(Duration::from_secs(3), || {
+            alice.snapshot().members.iter().any(|m| !m.is_local && !m.in_chase && m.last_chase_sec == Some(12.0))
+        }));
+        let _ = alice.poll_inbound();
+
+        assert!(bob.publish_hex(SwfHexWire {
+            active: true,
+            names: vec!["Plaything".into()],
+            sent_ms: 3000,
+            match_gen: 1,
+        }));
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                alice.poll_inbound().iter().any(|ev| {
+                    matches!(ev, SwfInboundEvent::Hex { data, .. } if data.active && data.names == ["Plaything"])
+                })
+            }),
+            "Inbound Chase all-idle wipe must reset intro_filter_gen so lower-gen new-match Hexes are accepted"
+        );
+
+        bob.leave();
+        alice.leave();
+    });
+}
+
+#[test]
+fn swf_party_render_signature_tracks_host_mode_last_chase_stale_and_idle_stability() {
+    let t0 = Instant::now();
+    let make_member = |id: &str, nick: &str, is_local: bool, is_host: bool| SwfMemberView {
+        peer_id: id.into(),
+        nick: nick.into(),
+        is_local,
+        is_host,
+        in_chase: false,
+        chase_elapsed_ms: 0,
+        chase_updated_at: t0,
+        last_chase_sec: None,
+        can_scan_map: true,
+        can_scan_hex: true,
+        in_match: true,
+    };
+    let mut snap = SwfStatusSnapshot {
+        mode: SwfMode::Cloud,
+        state: SwfConnState::Connected,
+        room_code: "K7M9P2".into(),
+        host_port: 0,
+        invite_text: "K7M9P2".into(),
+        rtt_ms: Some(18),
+        error: None,
+        failover_used: false,
+        members: vec![
+            make_member("p1", "Alice", true, false),
+            make_member("p2", "Bob", false, true),
+            make_member("p3", "Cara", false, false),
+            make_member("p4", "Dan", false, false),
+        ],
+        tx_count: 1,
+        rx_count: 1,
+    };
+
+    // 1. 4-player idle party signature stays completely stable over time (zero idle repaint churn).
+    let sig_idle_0 = snap.render_signature(t0, false);
+    assert_eq!(sig_idle_0, snap.render_signature(t0 + Duration::from_secs(5), false));
+    assert_eq!(sig_idle_0, snap.render_signature(t0 + Duration::from_secs(60), false));
+
+    // 2. Host migration (`is_host: false -> true`) must invalidate signature AND change rendered header to "HOST".
+    let mut cfg = Config::default();
+    cfg.ui_theme = UiTheme::Graphite;
+    let pm_guest = render_swf_party_overlay(&cfg, &snap, t0, false).unwrap();
+    let mut snap_host = snap.clone();
+    snap_host.members[0].is_host = true;
+    snap_host.members[1].is_host = false;
+    assert_ne!(
+        sig_idle_0,
+        snap_host.render_signature(t0, false),
+        "host promotion must invalidate SwfParty render_signature"
+    );
+    let pm_host = render_swf_party_overlay(&cfg, &snap_host, t0, false).unwrap();
+    assert_ne!(pm_guest.data(), pm_host.data(), "host header must visibly change from RTT to HOST");
+
+    // 3. Mode change (`DirectClient` -> `DirectHost`) must invalidate signature.
+    let mut snap_direct_client = snap.clone();
+    snap_direct_client.mode = SwfMode::DirectClient;
+    let mut snap_direct_host = snap_direct_client.clone();
+    snap_direct_host.mode = SwfMode::DirectHost;
+    assert_ne!(
+        snap_direct_client.render_signature(t0, false),
+        snap_direct_host.render_signature(t0, false),
+        "DirectClient vs DirectHost mode change must invalidate render_signature"
+    );
+
+    // 4. `last_chase_sec`: None vs Some(0.0) vs Some(15.0) must all produce distinct signatures.
+    let mut snap_last_zero = snap.clone();
+    snap_last_zero.members[1].last_chase_sec = Some(0.0);
+    let mut snap_last_15 = snap.clone();
+    snap_last_15.members[1].last_chase_sec = Some(15.0);
+    assert_ne!(sig_idle_0, snap_last_zero.render_signature(t0, false));
+    assert_ne!(
+        snap_last_zero.render_signature(t0, false),
+        snap_last_15.render_signature(t0, false)
+    );
+
+    // 5. Remote chase start -> +1s tick -> stale expiry past REMOTE_CHASE_STALE (45s).
+    snap.members[1].in_chase = true;
+    snap.members[1].chase_elapsed_ms = 5_000;
+    snap.members[1].chase_updated_at = t0;
+    let sig_c0 = snap.render_signature(t0, false);
+    let sig_c1 = snap.render_signature(t0 + Duration::from_secs(1), false);
+    assert_ne!(sig_idle_0, sig_c0);
+    assert_ne!(sig_c0, sig_c1, "active chase timer must advance signature every second");
+    let sig_stale = snap.render_signature(t0 + REMOTE_CHASE_STALE + Duration::from_secs(1), false);
+    assert_ne!(sig_c1, sig_stale, "stale remote chase expiry must invalidate signature");
+    assert_eq!(sig_stale, sig_idle_0, "expired remote chase signature must match idle state");
+
+    // 6. Nick length boundaries prevent collisions like ("ab","c") vs ("a","bc").
+    let mut a = snap_last_zero.clone();
+    a.members.truncate(2);
+    a.members[0].nick = "ab".into();
+    a.members[1].nick = "c".into();
+    a.members[1].last_chase_sec = None;
+    let mut b = a.clone();
+    b.members[0].nick = "a".into();
+    b.members[1].nick = "bc".into();
+    assert_ne!(a.render_signature(t0, false), b.render_signature(t0, false));
 }

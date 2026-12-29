@@ -393,10 +393,15 @@ pub(super) fn spawn_cloud_room(
             let mut local_snapshot = SwfRoomSnapshotWire::default();
             let mut peer_hexes: Vec<(String, Vec<String>)> = Vec::new();
             let mut peer_hex_ts: HashMap<String, u64> = HashMap::new();
+            let mut peer_hex_gen: HashMap<String, u64> = HashMap::new();
             let mut peer_hex_freshness: HashMap<String, (u64, bool)> = HashMap::new();
             let mut live_map_freshness: HashMap<String, u64> = HashMap::new();
             let mut live_perks_freshness: HashMap<String, u64> = HashMap::new();
             let mut last_intro_ms = 0u64;
+            let mut intro_filter_ms = 0u64;
+            let mut last_intro_gen = 0u64;
+            let mut intro_filter_gen = 0u64;
+            let mut last_intro_at: Option<Instant> = None;
             let mut local_in_chase = false;
             let mut local_chase_ms = 0u64;
             let mut local_chase_updated_at = Instant::now();
@@ -773,23 +778,69 @@ pub(super) fn spawn_cloud_room(
                     }
                 };
 
+            let retain_peer_hexes_from_gen =
+                |peer_hexes: &mut Vec<(String, Vec<String>)>,
+                 peer_hex_ts: &mut HashMap<String, u64>,
+                 peer_hex_gen: &mut HashMap<String, u64>,
+                 peer_hex_freshness: &mut HashMap<String, (u64, bool)>,
+                 min_gen: u64|
+                 -> Option<SwfHexWire> {
+                    if min_gen > 0 {
+                        peer_hexes.retain(|(id, _)| {
+                            peer_hex_gen.get(id).copied().unwrap_or(0) >= min_gen
+                        });
+                        peer_hex_gen.retain(|id, g| {
+                            *g >= min_gen && peer_hexes.iter().any(|(k, _)| k == id)
+                        });
+                        peer_hex_ts.retain(|id, _| peer_hexes.iter().any(|(k, _)| k == id));
+                        peer_hex_freshness.retain(|id, _| peer_hexes.iter().any(|(k, _)| k == id));
+                        super::recompute_peer_hex_snapshot(peer_hexes, now_epoch_ms())
+                    } else {
+                        peer_hexes.clear();
+                        peer_hex_ts.clear();
+                        peer_hex_gen.clear();
+                        peer_hex_freshness.clear();
+                        None
+                    }
+                };
+
             while !stop.load(Ordering::Acquire) {
                 // 1. Drain outbound publishes & control commands from Engine/UI.
                 let mut send_failed = false;
                 while let Ok(cmd) = out_rx.try_recv() {
                     match cmd {
-                        SwfOutboundCmd::ClearSnapshot { keep_map } => {
+                        SwfOutboundCmd::ClearSnapshot {
+                            keep_map,
+                            keep_hex_from_gen,
+                        } => {
                             let kept_map = keep_map.then(|| local_snapshot.map.take()).flatten();
+                            let kept_hex = if !keep_map && keep_hex_from_gen > 0 {
+                                retain_peer_hexes_from_gen(
+                                    &mut peer_hexes,
+                                    &mut peer_hex_ts,
+                                    &mut peer_hex_gen,
+                                    &mut peer_hex_freshness,
+                                    keep_hex_from_gen,
+                                )
+                            } else {
+                                peer_hexes.clear();
+                                peer_hex_ts.clear();
+                                peer_hex_gen.clear();
+                                peer_hex_freshness.clear();
+                                None
+                            };
                             local_snapshot = SwfRoomSnapshotWire {
                                 map: kept_map,
+                                hex: kept_hex,
                                 ..SwfRoomSnapshotWire::default()
                             };
-                            peer_hexes.clear();
-                            peer_hex_ts.clear();
-                            peer_hex_freshness.clear();
                             if !keep_map {
                                 live_map_freshness.clear();
                                 last_intro_ms = 0;
+                                intro_filter_ms = 0;
+                                last_intro_gen = keep_hex_from_gen;
+                                intro_filter_gen = keep_hex_from_gen;
+                                last_intro_at = None;
                             }
                             live_perks_freshness.clear();
                         }
@@ -804,6 +855,7 @@ pub(super) fn spawn_cloud_room(
                                 now_epoch_ms(),
                             );
                             peer_hex_ts.remove(&peer_id);
+                            peer_hex_gen.remove(&peer_id);
                             peer_hex_freshness
                                 .entry(peer_id.clone())
                                 .and_modify(|e| e.1 = false)
@@ -813,10 +865,15 @@ pub(super) fn spawn_cloud_room(
                                 local_snapshot = SwfRoomSnapshotWire::default();
                                 peer_hexes.clear();
                                 peer_hex_ts.clear();
+                                peer_hex_gen.clear();
                                 peer_hex_freshness.clear();
                                 live_map_freshness.clear();
                                 live_perks_freshness.clear();
                                 last_intro_ms = 0;
+                                intro_filter_ms = 0;
+                                last_intro_gen = 0;
+                                intro_filter_gen = 0;
+                                last_intro_at = None;
                             }
                         }
                         SwfOutboundCmd::RequestSync => {
@@ -890,13 +947,34 @@ pub(super) fn spawn_cloud_room(
                                     });
                                     if replace {
                                         if data.from_intro {
-                                            local_snapshot.perks = None;
-                                            local_snapshot.hex = None;
-                                            peer_hexes.clear();
-                                            peer_hex_ts.clear();
-                                            peer_hex_freshness.clear();
-                                            live_perks_freshness.clear();
-                                            last_intro_ms = last_intro_ms.max(data.sent_ms);
+                                            let prev_map = local_snapshot.map.as_ref();
+                                            let same_recent_intro = prev_map.is_some_and(|cur| {
+                                                cur.from_intro
+                                                    && super::same_map_wire(cur, data)
+                                                    && last_intro_at.is_some_and(|at| {
+                                                        at.elapsed() < super::SAME_INTRO_WINDOW
+                                                    })
+                                            });
+                                            if !same_recent_intro {
+                                                local_snapshot.perks = None;
+                                                live_perks_freshness.clear();
+                                                if prev_map.is_some() {
+                                                    local_snapshot.hex = retain_peer_hexes_from_gen(
+                                                        &mut peer_hexes,
+                                                        &mut peer_hex_ts,
+                                                        &mut peer_hex_gen,
+                                                        &mut peer_hex_freshness,
+                                                        data.match_gen,
+                                                    );
+                                                    intro_filter_ms =
+                                                        intro_filter_ms.max(data.sent_ms);
+                                                    intro_filter_gen =
+                                                        intro_filter_gen.max(data.match_gen);
+                                                }
+                                                last_intro_at = Some(Instant::now());
+                                                last_intro_ms = last_intro_ms.max(data.sent_ms);
+                                                last_intro_gen = last_intro_gen.max(data.match_gen);
+                                            }
                                         }
                                         local_snapshot.map = Some(data.clone());
                                     }
@@ -928,8 +1006,11 @@ pub(super) fn spawn_cloud_room(
                                     if data.active {
                                         bound_u64_map(&roster, &mut peer_hex_ts, &peer_id);
                                         peer_hex_ts.insert(peer_id.clone(), data.sent_ms);
+                                        bound_u64_map(&roster, &mut peer_hex_gen, &peer_id);
+                                        peer_hex_gen.insert(peer_id.clone(), data.match_gen);
                                     } else {
                                         peer_hex_ts.remove(&peer_id);
+                                        peer_hex_gen.remove(&peer_id);
                                     }
                                 }
                                 SwfWireMsg::Perks { data, .. } => {
@@ -992,10 +1073,15 @@ pub(super) fn spawn_cloud_room(
                                         local_snapshot = SwfRoomSnapshotWire::default();
                                         peer_hexes.clear();
                                         peer_hex_ts.clear();
+                                        peer_hex_gen.clear();
                                         peer_hex_freshness.clear();
                                         live_map_freshness.clear();
                                         live_perks_freshness.clear();
                                         last_intro_ms = 0;
+                                        intro_filter_ms = 0;
+                                        last_intro_gen = 0;
+                                        intro_filter_gen = 0;
+                                        last_intro_at = None;
                                     }
                                 }
                                 _ => {}
@@ -1071,6 +1157,7 @@ pub(super) fn spawn_cloud_room(
                     if roster.len() != before {
                         peer_hexes.retain(|(id, _)| id.is_empty() || roster.contains_key(id));
                         peer_hex_ts.retain(|id, _| id.is_empty() || roster.contains_key(id));
+                        peer_hex_gen.retain(|id, _| id.is_empty() || roster.contains_key(id));
                         prune_freshness_maps(
                             &roster,
                             &mut peer_hex_freshness,
@@ -1083,10 +1170,15 @@ pub(super) fn spawn_cloud_room(
                             local_snapshot = SwfRoomSnapshotWire::default();
                             peer_hexes.clear();
                             peer_hex_ts.clear();
+                            peer_hex_gen.clear();
                             peer_hex_freshness.clear();
                             live_map_freshness.clear();
                             live_perks_freshness.clear();
                             last_intro_ms = 0;
+                            intro_filter_ms = 0;
+                            last_intro_gen = 0;
+                            intro_filter_gen = 0;
+                            last_intro_at = None;
                         }
                         push_roster(&roster);
                         crate::ui::notify_ui_repaint_if_visible();
@@ -1135,6 +1227,10 @@ pub(super) fn spawn_cloud_room(
                                 if roster.len() != before_stale {
                                     peer_hexes
                                         .retain(|(id, _)| id.is_empty() || roster.contains_key(id));
+                                    peer_hex_ts
+                                        .retain(|id, _| id.is_empty() || roster.contains_key(id));
+                                    peer_hex_gen
+                                        .retain(|id, _| id.is_empty() || roster.contains_key(id));
                                     local_snapshot.hex = super::recompute_peer_hex_snapshot(
                                         &peer_hexes,
                                         now_epoch_ms(),
@@ -1194,6 +1290,7 @@ pub(super) fn spawn_cloud_room(
                                         sent_ms,
                                     );
                                     peer_hex_ts.remove(&peer_for_snap);
+                                    peer_hex_gen.remove(&peer_for_snap);
                                     peer_hex_freshness
                                         .entry(peer_for_snap.clone())
                                         .and_modify(|e| e.1 = false)
@@ -1206,6 +1303,7 @@ pub(super) fn spawn_cloud_room(
                                             active: false,
                                             names: Vec::new(),
                                             sent_ms,
+                                            match_gen: 0,
                                         },
                                         from_snapshot: false,
                                     });
@@ -1230,6 +1328,7 @@ pub(super) fn spawn_cloud_room(
                                         now_epoch_ms(),
                                     );
                                     peer_hex_ts.remove(&peer_for_snap);
+                                    peer_hex_gen.remove(&peer_for_snap);
                                     peer_hex_freshness
                                         .entry(peer_for_snap.clone())
                                         .and_modify(|e| e.1 = false)
@@ -1243,10 +1342,15 @@ pub(super) fn spawn_cloud_room(
                                         local_snapshot = SwfRoomSnapshotWire::default();
                                         peer_hexes.clear();
                                         peer_hex_ts.clear();
+                                        peer_hex_gen.clear();
                                         peer_hex_freshness.clear();
                                         live_map_freshness.clear();
                                         live_perks_freshness.clear();
                                         last_intro_ms = 0;
+                                        intro_filter_ms = 0;
+                                        last_intro_gen = 0;
+                                        intro_filter_gen = 0;
+                                        last_intro_at = None;
                                     }
                                 }
                                 push_roster(&roster);
@@ -1292,6 +1396,16 @@ pub(super) fn spawn_cloud_room(
                                                 peer_hex_ts.get(id).copied().map(|ts| (id.clone(), ts))
                                             })
                                             .collect();
+                                        let hex_gen_by_peer = peer_hexes
+                                            .iter()
+                                            .filter_map(|(id, _)| {
+                                                peer_hex_gen
+                                                    .get(id)
+                                                    .copied()
+                                                    .filter(|&g| g > 0)
+                                                    .map(|g| (id.clone(), g))
+                                            })
+                                            .collect();
                                         let snap_msg = SwfWireMsg::Snapshot {
                                             peer_id: peer_id.clone(),
                                             target_peer_id: Some(peer_for_snap),
@@ -1299,6 +1413,7 @@ pub(super) fn spawn_cloud_room(
                                                 map: local_snapshot.map.clone(),
                                                 hex_by_peer: peer_hexes.clone(),
                                                 hex_ts_by_peer,
+                                                hex_gen_by_peer,
                                                 authoritative_hex: false,
                                                 hex: local_snapshot
                                                     .hex
@@ -1326,6 +1441,28 @@ pub(super) fn spawn_cloud_room(
                                 // older Map/Perks or already-cleansed Hex owners BEFORE forwarding
                                 // so a lagging leader can never resurrect cleansed Hexes or clobber
                                 // newer live updates!
+                                // Check Hex in THIS snapshot against `prev_intro_filter_ms` and
+                                // Perks against `prev_last_intro_ms` so pre-map Hexes bundled
+                                // alongside a fresh `from_intro: true` Map are never dropped or
+                                // timestamp-inflated (preserving sender clock monotonicity).
+                                let prev_last_intro_ms = last_intro_ms;
+                                let prev_intro_filter_ms = intro_filter_ms;
+                                let prev_last_intro_gen = last_intro_gen;
+                                let prev_intro_filter_gen = intro_filter_gen;
+                                // A snapshot carrying the accepted current-match `map` attests
+                                // that its bundled pre-map Hexes belong to this match (use
+                                // `prev_intro_filter_*`), whereas a mapless snapshot has no
+                                // match context and must clear `prev_last_intro_*` (R03/NEW-01a).
+                                let snap_hex_floor = if snapshot.map.is_some() {
+                                    prev_intro_filter_ms
+                                } else {
+                                    prev_last_intro_ms
+                                };
+                                let snap_hex_gen_floor = if snapshot.map.is_some() {
+                                    prev_intro_filter_gen
+                                } else {
+                                    prev_last_intro_gen
+                                };
                                 let mut deliver_snap = SwfRoomSnapshotWire::default();
                                 if let Some(ref map) = snapshot.map {
                                     let replace = local_snapshot.map.as_ref().is_none_or(|cur| {
@@ -1338,18 +1475,36 @@ pub(super) fn spawn_cloud_room(
                                         // into an empty Match 2 cache!
                                         continue;
                                     }
+                                    let prev_map = local_snapshot.map.as_ref();
+                                    let same_recent_intro = prev_map.is_some_and(|cur| {
+                                        cur.from_intro
+                                            && super::same_map_wire(cur, map)
+                                            && last_intro_at.is_some_and(|at| {
+                                                at.elapsed() < super::SAME_INTRO_WINDOW
+                                            })
+                                    });
                                     let is_newer_intro = map.from_intro
-                                        && (local_snapshot.map.as_ref().is_none_or(|cur| {
+                                        && !same_recent_intro
+                                        && prev_map.is_none_or(|cur| {
                                             cur.sent_ms == 0 || map.sent_ms > cur.sent_ms
-                                        }));
+                                        });
                                     if is_newer_intro {
                                         local_snapshot.perks = None;
-                                        local_snapshot.hex = None;
-                                        peer_hexes.clear();
-                                        peer_hex_ts.clear();
-                                        peer_hex_freshness.clear();
                                         live_perks_freshness.clear();
+                                        if prev_map.is_some() {
+                                            local_snapshot.hex = retain_peer_hexes_from_gen(
+                                                &mut peer_hexes,
+                                                &mut peer_hex_ts,
+                                                &mut peer_hex_gen,
+                                                &mut peer_hex_freshness,
+                                                map.match_gen,
+                                            );
+                                            intro_filter_ms = intro_filter_ms.max(map.sent_ms);
+                                            intro_filter_gen = intro_filter_gen.max(map.match_gen);
+                                        }
+                                        last_intro_at = Some(Instant::now());
                                         last_intro_ms = last_intro_ms.max(map.sent_ms);
+                                        last_intro_gen = last_intro_gen.max(map.match_gen);
                                     }
                                     local_snapshot.map = Some(map.clone());
                                     deliver_snap.map = Some(map.clone());
@@ -1383,9 +1538,19 @@ pub(super) fn spawn_cloud_room(
                                                 0
                                             },
                                         );
-                                        if last_intro_ms > 0
-                                            && (entry_ts == 0 || entry_ts < last_intro_ms)
-                                        {
+                                        let entry_gen = snapshot
+                                            .hex_gen_by_peer
+                                            .iter()
+                                            .find(|(k, _)| k == id)
+                                            .map_or(0, |(_, g)| *g);
+                                        let blocked_by_intro =
+                                            if entry_gen > 0 && snap_hex_gen_floor > 0 {
+                                                entry_gen < snap_hex_gen_floor
+                                            } else {
+                                                snap_hex_floor > 0
+                                                    && (entry_ts == 0 || entry_ts < snap_hex_floor)
+                                            };
+                                        if blocked_by_intro {
                                             continue;
                                         }
                                         let stale_owner = peer_hex_freshness.get(id).is_some_and(
@@ -1414,15 +1579,24 @@ pub(super) fn spawn_cloud_room(
                                         );
                                         bound_u64_map(&roster, &mut peer_hex_ts, id);
                                         peer_hex_ts.insert(id.clone(), entry_ts);
+                                        bound_u64_map(&roster, &mut peer_hex_gen, id);
+                                        peer_hex_gen.insert(id.clone(), entry_gen);
                                         bound_hex_map(&roster, &mut peer_hex_freshness, id);
                                         peer_hex_freshness.insert(id.clone(), (entry_ts, true));
                                         deliver_snap.hex_by_peer.push((id.clone(), names.clone()));
+                                        if entry_gen > 0 {
+                                            deliver_snap
+                                                .hex_gen_by_peer
+                                                .push((id.clone(), entry_gen));
+                                        }
                                     }
                                     if !deliver_snap.hex_by_peer.is_empty() {
                                         deliver_snap.hex = snapshot.hex.clone().filter(|h| h.active);
                                     }
-                                    local_snapshot.hex =
-                                        super::recompute_peer_hex_snapshot(&peer_hexes, snap_sent_ms);
+                                    local_snapshot.hex = super::recompute_peer_hex_snapshot(
+                                        &peer_hexes,
+                                        snap_sent_ms,
+                                    );
                                 } else if let Some(hex) = snapshot.hex.as_ref().filter(|h| h.active) {
                                     // An aggregate-only legacy snapshot lacks per-owner attribution
                                     // and per-owner timestamps; never let it resurrect into `""`
@@ -1430,9 +1604,9 @@ pub(super) fn spawn_cloud_room(
                                     // or across a Match 2 intro boundary!
                                     let blocked_by_cleanse =
                                         peer_hex_freshness.values().any(|&(_, active)| !active)
-                                            || (last_intro_ms > 0
+                                            || (snap_hex_floor > 0
                                                 && (snap_sent_ms == 0
-                                                    || snap_sent_ms < last_intro_ms));
+                                                    || snap_sent_ms < snap_hex_floor));
                                     if !blocked_by_cleanse {
                                         super::update_peer_hex_snapshot(
                                             &mut peer_hexes, "", true, &hex.names, snap_sent_ms,
@@ -1445,8 +1619,8 @@ pub(super) fn spawn_cloud_room(
                                     }
                                 }
                                 if let Some(ref perks) = snapshot.perks {
-                                    let older_than_intro = last_intro_ms > 0
-                                        && (perks.sent_ms == 0 || perks.sent_ms < last_intro_ms);
+                                    let older_than_intro = prev_last_intro_ms > 0
+                                        && (perks.sent_ms == 0 || perks.sent_ms < prev_last_intro_ms);
                                     let cur_ts = local_snapshot.perks.as_ref().map_or(0, |c| c.sent_ms);
                                     let replace = !older_than_intro
                                         && local_snapshot
@@ -1493,6 +1667,16 @@ pub(super) fn spawn_cloud_room(
                                                 peer_hex_ts.get(id).copied().map(|ts| (id.clone(), ts))
                                             })
                                             .collect();
+                                        let hex_gen_by_peer = peer_hexes
+                                            .iter()
+                                            .filter_map(|(id, _)| {
+                                                peer_hex_gen
+                                                    .get(id)
+                                                    .copied()
+                                                    .filter(|&g| g > 0)
+                                                    .map(|g| (id.clone(), g))
+                                            })
+                                            .collect();
                                         let snap_msg = SwfWireMsg::Snapshot {
                                             peer_id: peer_id.clone(),
                                             target_peer_id: Some(from.clone()),
@@ -1500,6 +1684,7 @@ pub(super) fn spawn_cloud_room(
                                                 map: local_snapshot.map.clone(),
                                                 hex_by_peer: peer_hexes.clone(),
                                                 hex_ts_by_peer,
+                                                hex_gen_by_peer,
                                                 authoritative_hex: false,
                                                 hex: local_snapshot
                                                     .hex
@@ -1526,6 +1711,7 @@ pub(super) fn spawn_cloud_room(
                                     now_epoch_ms(),
                                 );
                                 peer_hex_ts.remove(&from);
+                                peer_hex_gen.remove(&from);
                                 live_map_freshness.remove(&from);
                                 live_perks_freshness.remove(&from);
                                 peer_hex_freshness
@@ -1550,10 +1736,15 @@ pub(super) fn spawn_cloud_room(
                                     local_snapshot = SwfRoomSnapshotWire::default();
                                     peer_hexes.clear();
                                     peer_hex_ts.clear();
+                                    peer_hex_gen.clear();
                                     peer_hex_freshness.clear();
                                     live_map_freshness.clear();
                                     live_perks_freshness.clear();
                                     last_intro_ms = 0;
+                                    intro_filter_ms = 0;
+                                    last_intro_gen = 0;
+                                    intro_filter_gen = 0;
+                                    last_intro_at = None;
                                 }
                                 if removed {
                                     push_roster(&roster);
@@ -1581,13 +1772,32 @@ pub(super) fn spawn_cloud_room(
                                     continue;
                                 }
                                 if data.from_intro {
-                                    local_snapshot.perks = None;
-                                    local_snapshot.hex = None;
-                                    peer_hexes.clear();
-                                    peer_hex_ts.clear();
-                                    peer_hex_freshness.clear();
-                                    live_perks_freshness.clear();
-                                    last_intro_ms = last_intro_ms.max(data.sent_ms);
+                                    let prev_map = local_snapshot.map.as_ref();
+                                    let same_recent_intro = prev_map.is_some_and(|cur| {
+                                        cur.from_intro
+                                            && super::same_map_wire(cur, &data)
+                                            && last_intro_at.is_some_and(|at| {
+                                                at.elapsed() < super::SAME_INTRO_WINDOW
+                                            })
+                                    });
+                                    if !same_recent_intro {
+                                        local_snapshot.perks = None;
+                                        live_perks_freshness.clear();
+                                        if prev_map.is_some() {
+                                            local_snapshot.hex = retain_peer_hexes_from_gen(
+                                                &mut peer_hexes,
+                                                &mut peer_hex_ts,
+                                                &mut peer_hex_gen,
+                                                &mut peer_hex_freshness,
+                                                data.match_gen,
+                                            );
+                                            intro_filter_ms = intro_filter_ms.max(data.sent_ms);
+                                            intro_filter_gen = intro_filter_gen.max(data.match_gen);
+                                        }
+                                        last_intro_at = Some(Instant::now());
+                                        last_intro_ms = last_intro_ms.max(data.sent_ms);
+                                        last_intro_gen = last_intro_gen.max(data.match_gen);
+                                    }
                                 }
                                 bound_u64_map(&roster, &mut live_map_freshness, &from);
                                 live_map_freshness.insert(from.clone(), data.sent_ms);
@@ -1615,8 +1825,12 @@ pub(super) fn spawn_cloud_room(
                                     },
                                 );
                                 let older_than_intro = data.active
-                                    && last_intro_ms > 0
-                                    && (data.sent_ms == 0 || data.sent_ms < last_intro_ms);
+                                    && if data.match_gen > 0 && intro_filter_gen > 0 {
+                                        data.match_gen < intro_filter_gen
+                                    } else {
+                                        intro_filter_ms > 0
+                                            && (data.sent_ms == 0 || data.sent_ms < intro_filter_ms)
+                                    };
                                 if stale_hex || older_than_intro {
                                     continue;
                                 }
@@ -1626,8 +1840,11 @@ pub(super) fn spawn_cloud_room(
                                 if data.active {
                                     bound_u64_map(&roster, &mut peer_hex_ts, &from);
                                     peer_hex_ts.insert(from.clone(), data.sent_ms);
+                                    bound_u64_map(&roster, &mut peer_hex_gen, &from);
+                                    peer_hex_gen.insert(from.clone(), data.match_gen);
                                 } else {
                                     peer_hex_ts.remove(&from);
+                                    peer_hex_gen.remove(&from);
                                 }
                                 local_snapshot.hex = super::update_peer_hex_snapshot(
                                     &mut peer_hexes,
@@ -1721,10 +1938,15 @@ pub(super) fn spawn_cloud_room(
                                     local_snapshot = SwfRoomSnapshotWire::default();
                                     peer_hexes.clear();
                                     peer_hex_ts.clear();
+                                    peer_hex_gen.clear();
                                     peer_hex_freshness.clear();
                                     live_map_freshness.clear();
                                     live_perks_freshness.clear();
                                     last_intro_ms = 0;
+                                    intro_filter_ms = 0;
+                                    last_intro_gen = 0;
+                                    intro_filter_gen = 0;
+                                    last_intro_at = None;
                                 }
                                 let mut st = state.lock_or_recover();
                                 st.rx_count = st.rx_count.saturating_add(1);

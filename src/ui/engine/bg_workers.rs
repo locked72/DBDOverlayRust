@@ -215,14 +215,24 @@ impl HexWorkerState {
                 if !visible && !s.hex.is_locally_active() {
                     self.last_icon_rect = None;
                 }
-                Some((s.hex.local_needs_name(), s.hex.local_names_slice().to_vec()))
+                let economy_personal_only = s.cfg.swf_economy_mode
+                    && s.cfg.swf_sync_hex
+                    && s.swf.has_remote_hex_scanner();
+                Some((
+                    s.hex.local_needs_name(),
+                    s.hex.has_pending_local_icon(),
+                    s.hex.local_names_slice().to_vec(),
+                    economy_personal_only,
+                ))
             } else {
                 None
             }
         };
         // If focus dropped, match epoch bumped, or Hex Tracker was turned off in flight, stop
         // here without mutating `needs_name_since` / `prev_visible` or running wasted OCR!
-        let Some((needs_name, mut known_local_names)) = job_state else {
+        let Some((needs_name, local_pending_icon, mut known_local_names, economy_personal_only)) =
+            job_state
+        else {
             return;
         };
         if let Some(icon_rect) = located {
@@ -256,7 +266,7 @@ impl HexWorkerState {
         // Fast 240-250ms OCR during initial 8s unnamed burst or rising crimson status accents;
         // steady crimson accents re-check at 1500ms; pure-white score/Tome popups (even while a
         // named Hex like Ruin is active!) back off cleanly (1600 -> 2600 -> 3500ms) with mask_only!
-        let throttle_ms = if needs_name_burst {
+        let throttle_ms = if needs_name_burst || local_pending_icon {
             240
         } else if self.crimson_pending {
             250
@@ -290,9 +300,19 @@ impl HexWorkerState {
             });
         // Gate steady-state OCR on `has_toast_text` AND frame-diff signature (preventing
         // continuous OCR storms on unchanged map geometry or static `(M1)` prompts!).
+        // In SWF Economy Mode with an active remote scanner, skip pure-white non-Hex toasts
+        // completely (0% idle OCR) while still running OCR immediately on local Cursed icon
+        // rising edges, unnamed local Hex bursts, and crimson Hex status headers so personal
+        // Hexes shown only on this player's screen are always detected and synced!
+        let eco_hex_trigger = rising_edge
+            || needs_name_burst
+            || local_pending_icon
+            || has_crimson_accent
+            || self.crimson_pending;
         let should_ocr = rising_edge
             || (has_toast_text
                 && (visible || match_hud_recent)
+                && (!economy_personal_only || eco_hex_trigger)
                 && throttle_ok
                 && (needs_name_burst || self.crimson_pending || toast_changed))
             || slow_name_fallback_ok;
@@ -314,7 +334,8 @@ impl HexWorkerState {
         }
         // Keep Pass 2 (raw BGRA) active on crimson status accents, icon rising edge, and the 8s
         // initial unnamed burst; skip Pass 2 on pure-white score/Tome popups once named or past 8s.
-        let mask_only = !needs_name_burst && !rising_edge && !has_crimson_accent;
+        let mask_only =
+            !needs_name_burst && !local_pending_icon && !rising_edge && !has_crimson_accent;
         let lines = backend.recognize_stage1(roi, mask_only, &mut |page| {
             crate::hex_tracker::HexTracker::page_resolves_new_hex_name(
                 signal,

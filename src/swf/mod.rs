@@ -16,6 +16,11 @@ use std::time::{Duration, Instant};
 const MAX_SWF_DIAG_EVENTS: usize = 32;
 const MAX_SWF_DIAG_DETAIL_CHARS: usize = 160;
 pub(super) const REMOTE_CHASE_STALE: Duration = Duration::from_secs(45);
+pub(super) const SAME_INTRO_WINDOW: Duration = Duration::from_secs(25);
+
+pub(super) fn same_map_wire(a: &SwfMapWire, b: &SwfMapWire) -> bool {
+    a.name_en.eq_ignore_ascii_case(&b.name_en) && a.realm.eq_ignore_ascii_case(&b.realm)
+}
 
 use crate::sync_util::MutexExt;
 
@@ -49,6 +54,7 @@ pub(super) enum SwfOutboundCmd {
     Send(Box<SwfWireMsg>),
     ClearSnapshot {
         keep_map: bool,
+        keep_hex_from_gen: u64,
     },
     ReleaseLobbySnapshot,
     RequestSync,
@@ -159,42 +165,37 @@ impl SwfStatusSnapshot {
         self.state == SwfConnState::Connected
     }
 
-    pub fn render_signature(
-        &self,
-        now: Instant,
-        only_in_chase: bool,
-        pablo_enabled: bool,
-        preview: bool,
-    ) -> u64 {
+    pub fn render_signature(&self, now: Instant, preview: bool) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64
             ^ ((self.state as u64) << 8)
-            ^ u64::from(only_in_chase)
-            ^ (u64::from(preview) << 1)
-            ^ (u64::from(pablo_enabled) << 2);
+            ^ ((self.mode as u64) << 16)
+            ^ (u64::from(preview) << 1);
         let mut mix = |v: u64| {
             h ^= v;
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
         };
+        mix(self.room_code.len() as u64);
         for &b in self.room_code.as_bytes() {
             mix(u64::from(b));
         }
         mix(self.rtt_ms.map_or(u64::MAX, u64::from));
-        let suppress_solo_local = only_in_chase && !preview && (pablo_enabled || self.members.len() <= 1);
+        mix(self.members.len() as u64);
         for m in &self.members {
             let active_chase = m.is_active_chase(now);
-            if only_in_chase && !preview && (!active_chase || (suppress_solo_local && m.is_local)) {
-                continue;
-            }
+            mix(m.nick.len() as u64);
             for &b in m.nick.as_bytes() {
                 mix(u64::from(b));
             }
-            mix(u64::from(active_chase));
             if active_chase {
+                mix(2);
                 mix(m.live_chase_sec(now).max(0.0).floor() as u64);
             } else if let Some(last) = m.last_chase_sec {
+                mix(1);
                 mix(last.max(0.0).floor() as u64);
+            } else {
+                mix(0);
             }
-            mix(u64::from(m.is_local));
+            mix((u64::from(m.is_local) << 1) | u64::from(m.is_host));
         }
         h
     }
@@ -432,10 +433,15 @@ impl SwfManagerState {
                 if id == self.peer_id {
                     continue;
                 }
+                let match_gen = snap
+                    .hex_gen_by_peer
+                    .iter()
+                    .find(|(k, _)| k == &id)
+                    .map_or(0, |(_, g)| *g);
                 self.inbound.push(SwfInboundEvent::Hex {
                     from_nick: self.nick_for(&id),
                     from_peer_id: id,
-                    data: SwfHexWire { active: true, names, sent_ms },
+                    data: SwfHexWire { active: true, names, sent_ms, match_gen },
                     from_snapshot: true,
                 });
             }
@@ -520,6 +526,7 @@ pub(super) fn recompute_peer_hex_snapshot(
         active: true,
         names: merged,
         sent_ms,
+        match_gen: 0,
     })
 }
 
@@ -793,21 +800,6 @@ impl SwfManager {
         st.state == SwfConnState::Connected && st.members.iter().any(|m| m.is_active_chase(now))
     }
 
-    pub fn any_visible_chase_for_overlay(&self, only_in_chase: bool, pablo_enabled: bool) -> bool {
-        if self.out_tx.is_none() {
-            return false;
-        }
-        let now = Instant::now();
-        let st = self.state.lock_or_recover();
-        if st.state != SwfConnState::Connected {
-            return false;
-        }
-        let suppress_local = only_in_chase && (pablo_enabled || st.members.len() <= 1);
-        st.members
-            .iter()
-            .any(|m| m.is_active_chase(now) && (!suppress_local || !m.is_local))
-    }
-
     pub fn local_capabilities(&self) -> (bool, bool) {
         (self.local_caps.0, self.local_caps.1)
     }
@@ -848,7 +840,21 @@ impl SwfManager {
 
     pub fn clear_local_snapshot(&self) {
         if let Some(tx) = &self.out_tx {
-            let _ = tx.try_send(SwfOutboundCmd::ClearSnapshot { keep_map: false });
+            let _ = tx.try_send(SwfOutboundCmd::ClearSnapshot {
+                keep_map: false,
+                keep_hex_from_gen: 0,
+            });
+        }
+    }
+
+    /// Clears stale previous-match Map/Perks and older-generation Hexes while preserving
+    /// current-match pre-map Hex contributions (`match_gen >= keep_hex_from_gen`).
+    pub fn clear_local_snapshot_for_new_match(&self, keep_hex_from_gen: u64) {
+        if let Some(tx) = &self.out_tx {
+            let _ = tx.try_send(SwfOutboundCmd::ClearSnapshot {
+                keep_map: false,
+                keep_hex_from_gen,
+            });
         }
     }
 

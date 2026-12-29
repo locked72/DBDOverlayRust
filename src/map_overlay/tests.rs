@@ -655,3 +655,51 @@ fn map_audit_regressions_4k_short_intro_gideon_realm_apostrophe_german_and_wrapp
     let wrapped = catalog.match_ocr(&["GARDEN OF".into(), "J0Y".into()], "Hens333");
     assert_eq!(wrapped.map(|e| e.name_en.as_str()), Some("Garden of Joy"));
 }
+
+#[test]
+fn map_overlay_renders_without_title_bar_in_all_themes_and_styles() {
+    let loaded = LoadedMapImage {
+        file_path: "hens-midwich.webp".into(),
+        md5: None,
+        creator: "Hens333".into(),
+        title: "Midwich Elementary School".into(),
+        picture: decode_map(include_bytes!(
+            "../../tests/fixtures/map-ocr/hens-midwich.webp"
+        ))
+        .unwrap(),
+    };
+    let src = loaded.picture.frame(0);
+    let game = Some(crate::capture::WindowRect {
+        hwnd: 0,
+        pid: 0,
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    });
+    for theme in [
+        crate::config::UiTheme::Graphite,
+        crate::config::UiTheme::LiquidGlass,
+        crate::config::UiTheme::QuietGraphite,
+        crate::config::UiTheme::OverlayTools,
+    ] {
+        for transparent in [false, true] {
+            let mut cfg = Config::default();
+            cfg.ui_theme = theme;
+            cfg.map.scale = 100;
+            cfg.map_transparent_style = transparent;
+            let (pm, _, _) = render_map_overlay(&cfg, Some(&loaded), game, 0);
+            let k = (390.0_f32 / src.width().max(1) as f32).min(390.0_f32 / src.height().max(1) as f32);
+            let expected_h = (src.height() as f32 * k).round() as u32;
+            assert_eq!(
+                pm.height(),
+                expected_h,
+                "map overlay must render pure callout image without title bar ({theme:?}, transparent={transparent})"
+            );
+        }
+    }
+    // Empty placeholder also omits any title strip (strictly square 320x320 at 100% scale).
+    let cfg = Config::default();
+    let (empty_pm, _, _) = render_map_overlay(&cfg, None, game, 0);
+    assert_eq!((empty_pm.width(), empty_pm.height()), (320, 320));
+}

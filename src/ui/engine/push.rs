@@ -157,6 +157,10 @@ impl EngineState {
                 || (ot_wheel_spinning && self.last_ot_suite_push.elapsed() >= Duration::from_millis(33))
                 || (ot_et_active && self.last_ot_suite_push.elapsed() >= Duration::from_millis(100))
                 || (ot_countdown_live && self.last_ot_suite_push.elapsed() >= Duration::from_secs(1));
+            let swf_in_chase_now =
+                (s.cfg.swf_party.enabled || s.layout_studio_mode) && s.swf.any_in_chase();
+            let swf_chase_edge = swf_in_chase_now != self.prev_swf_in_chase;
+            self.prev_swf_in_chase = swf_in_chase_now;
             (
                 s.overlays_dirty,
                 s.tp_dirty,
@@ -173,12 +177,8 @@ impl EngineState {
                         .is_some_and(|(map, (_, last_frame, _))| {
                             *last_frame != map.picture.playback(now_tick).0
                         }),
-                (s.cfg.swf_party.enabled || s.layout_studio_mode)
-                    && s.swf.any_visible_chase_for_overlay(
-                        s.cfg.swf_party_only_in_chase,
-                        s.cfg.chase_timer.enabled,
-                    )
-                    && self.last_swf_party_push.elapsed() >= Duration::from_secs(1),
+                swf_chase_edge
+                    || (swf_in_chase_now && self.last_swf_party_push.elapsed() >= Duration::from_secs(1)),
                 need_ot_tick,
                 diag_test_changed,
             )
@@ -200,6 +200,12 @@ impl EngineState {
                 tick.dbd_win,
                 self.tab_hides_perks,
             );
+            // Poll host telemetry ~50ms after overlay changes so preview indicators reflect live layers promptly.
+            if let Some(soon) = Instant::now().checked_sub(Duration::from_millis(450)) {
+                if self.last_diag_telemetry_sync > soon {
+                    self.last_diag_telemetry_sync = soon;
+                }
+            }
             request_ui_repaint_if_visible(&self.egui_ctx);
         } else {
             if cur_1v1_sec.is_none() {
@@ -312,6 +318,16 @@ impl EngineState {
                 };
                 if !batch.is_empty() {
                     self.host.push_batch(batch);
+                    if hud_overlays_dirty || tp_dirty || perks_visibility_changed {
+                        if let Some(soon) = Instant::now().checked_sub(Duration::from_millis(450)) {
+                            if self.last_diag_telemetry_sync > soon {
+                                self.last_diag_telemetry_sync = soon;
+                            }
+                        }
+                    }
+                }
+                if perks_visibility_changed {
+                    request_ui_repaint_if_visible(&self.egui_ctx);
                 }
                 if ds_rects_upd.is_some() || ds_expired_mask != 0 || tp_rects_upd.is_some() {
                     let mut s = self.shared.write_or_recover();

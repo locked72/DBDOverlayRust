@@ -664,6 +664,7 @@ impl TabWorker {
                             );
                         } else {
                             let summary = s.tp.apply_tab_analysis(analysis);
+                            s.last_tab_capture_failed = summary.outcome == TabOutcome::CaptureInvalid;
                             let exited_hidden = if summary.read_perks >= 4 {
                                 s.match_state.note_tab_match_confirmed(job.frame.captured_at)
                             } else {
@@ -899,6 +900,7 @@ impl TabWorker {
                             );
                         } else {
                             let summary = s.tp.apply_tab_analysis(analysis);
+                            s.last_tab_capture_failed = summary.outcome == TabOutcome::CaptureInvalid;
                             let exited_hidden = if summary.read_perks >= 4 {
                                 s.match_state.note_tab_match_confirmed(analysis_captured_at)
                             } else {
@@ -983,6 +985,7 @@ impl TabWorker {
             if !s.cfg.tp_enabled || s.tab_revision() != job.revision {
                 return;
             }
+            s.last_tab_capture_failed = true;
             s.tp.status = "Не удалось захватить окно DBD для чтения таблицы".into();
             let log_on = s.cfg.diag_log_enabled;
             let (assigned_perks, assigned_teammates, hud_known_slots) = s.tp.hud_summary();

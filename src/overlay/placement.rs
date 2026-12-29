@@ -47,7 +47,6 @@ pub fn overlay_size_signature(cfg: &crate::config::Config, id: OverlayId) -> u32
     match id {
         OverlayId::Map => {
             ((cfg.map.scale.clamp(1, 1000) as u32)
-                | ((cfg.map_show_title as u32) << 12)
                 | ((((cfg.map_rotation.rem_euclid(360) / 90) & 3) as u32) << 13))
                 .max(1)
         }

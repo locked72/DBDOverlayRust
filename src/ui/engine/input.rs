@@ -184,13 +184,41 @@ impl EngineState {
         if want_dxgi_seq != self.seen_diag_dxgi_reset_seq {
             self.seen_diag_dxgi_reset_seq = want_dxgi_seq;
             self.capturer.reset_dxgi_and_output();
+            self.capturer.clear_watchdog_counter();
             self.capturer.defer_dxgi_init(Duration::from_millis(120));
             sync_tel_now = true;
         }
         if sync_tel_now {
             self.last_diag_telemetry_sync = now_tick;
             let tel = self.host.telemetry();
-            self.shared.write_or_recover().diag_host_telemetry = tel;
+            let cap_diag = self.capturer.diag_snapshot();
+            let diag_ui_changed = {
+                let mut s = self.shared.write_or_recover();
+                let prev_t = &s.diag_host_telemetry;
+                let prev_c = &s.diag_capture;
+                let changed = prev_t.dcomp_healthy != tel.dcomp_healthy
+                    || prev_t.dcomp_occluded != tel.dcomp_occluded
+                    || (prev_t.occluded_for_ms >= 2000) != (tel.occluded_for_ms >= 2000)
+                    || prev_t.unhealthy_hwnd_count != tel.unhealthy_hwnd_count
+                    || prev_t.os_hwnd_cloaked != tel.os_hwnd_cloaked
+                    || (prev_t.visible_gameplay_count == 0) != (tel.visible_gameplay_count == 0)
+                    || prev_t.tp_layer_visible != tel.tp_layer_visible
+                    || prev_c.using_dxgi != cap_diag.using_dxgi
+                    || prev_c.client_needs_gdi != cap_diag.client_needs_gdi
+                    || (prev_c.dxgi_init_failures >= 2) != (cap_diag.dxgi_init_failures >= 2)
+                    || (prev_c.dxgi_access_lost_streak >= 2) != (cap_diag.dxgi_access_lost_streak >= 2)
+                    || (prev_c.watchdog_resets >= 2) != (cap_diag.watchdog_resets >= 2)
+                    || (prev_c.consecutive_timeouts > 0) != (cap_diag.consecutive_timeouts > 0)
+                    || (prev_c.consecutive_timeouts >= 8) != (cap_diag.consecutive_timeouts >= 8)
+                    || prev_c.last_live_frame_age_ms.is_none_or(|ms| ms >= 4000)
+                        != cap_diag.last_live_frame_age_ms.is_none_or(|ms| ms >= 4000);
+                s.diag_host_telemetry = tel;
+                s.diag_capture = cap_diag;
+                changed
+            };
+            if diag_ui_changed {
+                request_ui_repaint_if_visible(&self.egui_ctx);
+            }
         }
         if dbd_win != self.last_capturer_client {
             self.last_capturer_client = dbd_win;
@@ -824,6 +852,7 @@ impl EngineState {
                 let mut hide_batch = Vec::with_capacity(2);
                 {
                     let mut s = self.shared.write_or_recover();
+                    s.tab_hides_perks = true;
                     s.hex.interrupt_observation();
                     // Hide Teammate Perks & DS IMMEDIATELY on Tab press in a SINGLE batched DComp
                     // Present1 (BEFORE TabCapture runs!) so right-of-avatar horizontal perks never
@@ -849,6 +878,7 @@ impl EngineState {
                 if !hide_batch.is_empty() {
                     self.host.push_batch(hide_batch);
                 }
+                request_ui_repaint_if_visible(&self.egui_ctx);
             }
             self.last_tab_held = Some(Instant::now());
             self.tab_hides_perks = true;
@@ -861,6 +891,10 @@ impl EngineState {
             // Tab closes, WITHOUT re-showing perks on top of the open Toggle-Tab scoreboard while
             // post-release `TabCapture` probing is still actively running!
             self.tab_hides_perks = false;
+        }
+        if !self.tab_hides_perks && perks_were_hidden {
+            self.shared.write_or_recover().tab_hides_perks = false;
+            request_ui_repaint_if_visible(&self.egui_ctx);
         }
         // Keep a 200ms post-release grace so closing-Tab frames / Tab `gpu_shadow` snapshots
         // never leak into HUD absence tracking, Pablo Chase detection, or Endgame/Map Intro OCR.

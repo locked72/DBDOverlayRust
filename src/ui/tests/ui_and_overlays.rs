@@ -1114,6 +1114,7 @@ fn swf_sync_tracker_protects_mid_match_clears_stuck_chase_and_respects_manual_hi
         unavailable_name: None,
         sent_ms: 100,
         from_intro: false,
+        match_gen: 0,
     });
     std::thread::sleep(Duration::from_millis(120));
     tracker.tick(&shared, &egui_ctx);
@@ -1164,6 +1165,7 @@ fn swf_sync_tracker_protects_mid_match_clears_stuck_chase_and_respects_manual_hi
         unavailable_name: None,
         sent_ms: 101,
         from_intro: false,
+        match_gen: 0,
     });
     std::thread::sleep(Duration::from_millis(120));
     tracker.tick(&shared, &egui_ctx);
@@ -1185,6 +1187,7 @@ fn swf_sync_tracker_protects_mid_match_clears_stuck_chase_and_respects_manual_hi
         unavailable_name: None,
         sent_ms: 102,
         from_intro: false,
+        match_gen: 0,
     });
     std::thread::sleep(Duration::from_millis(120));
     tracker.tick(&shared, &egui_ctx);
@@ -1422,6 +1425,7 @@ fn swf_early_lobby_exit_releases_hex_and_inbound_intro_map_does_not_echo() {
         unavailable_name: None,
         sent_ms: 0,
         from_intro: true,
+        match_gen: 0,
     });
     let t_map = Instant::now();
     while t_map.elapsed() < Duration::from_secs(2) {
@@ -3902,7 +3906,7 @@ fn recommended_setting_badges_render_cleanly_across_all_tabs_at_860w_in_ru_and_e
                 (Tab::Map, 2),
                 (Tab::Ds, 1),
                 (Tab::TeammatePerks, 0),
-                (Tab::Swf, 1),
+                (Tab::Swf, 0),
                 (Tab::Timer1v1, 2),
                 (Tab::StreakCrosshair, 0),
                 (Tab::Settings, 0),
@@ -4254,24 +4258,20 @@ fn recommended_and_setting_rows_never_overlap_or_bloat_at_min_860w() {
                 14.0,
             );
 
-            // 4. TeammatePerks: Layout, Icon Size, Placement hints vs segmented controls (+16px frame pad)
+            // 4. TeammatePerks: Icon Size & Placement hints vs segmented controls (+16px frame pad)
             app.tab = Tab::TeammatePerks;
             let _ = run(&ctx, &mut app, &mut frame, tall_min_w);
             let out = run(&ctx, &mut app, &mut frame, tall_min_w);
             let labels = collect_labels(&out.shapes);
-            check_hint_vs_right(
-                &mut failures,
-                Tab::TeammatePerks,
-                &labels,
-                lang.t("В ряд — крупнее", "Horizontal row is larger"),
-                lang.t("В ряд (4 перка)", "Row (4 Perks)"),
-                16.0,
+            assert!(
+                !labels.iter().any(|(t, _)| t == lang.t("В ряд (4 перка)", "Row (4 Perks)") || t == lang.t("Раскладка", "Layout")),
+                "Removed Teammate Perks Row layout must not render"
             );
             check_hint_vs_right(
                 &mut failures,
                 Tab::TeammatePerks,
                 &labels,
-                lang.t("В ряд помещаются", "Horizontal row fits"),
+                lang.t("Размер иконок в ромбе", "Icon size in 2×2"),
                 lang.t("Средний", "Medium"),
                 16.0,
             );
@@ -4279,7 +4279,7 @@ fn recommended_and_setting_rows_never_overlap_or_bloat_at_min_860w() {
                 &mut failures,
                 Tab::TeammatePerks,
                 &labels,
-                lang.t("Справа — для 4", "Right fits 4-in-a-row"),
+                lang.t("Ромб 2×2 помещается", "2×2 diamond fits"),
                 lang.t("Слева от портретов", "Left of Portraits"),
                 16.0,
             );
@@ -5280,7 +5280,7 @@ fn disabling_recommendations_hides_sidebar_and_page_badges_in_both_themes_and_la
         (Tab::Ds, 1usize, egui::vec2(860.0, 660.0)),
         (Tab::Pablo, 2usize, egui::vec2(860.0, 720.0)),
         (Tab::Timer1v1, 2usize, egui::vec2(860.0, 940.0)),
-        (Tab::Swf, 1usize, egui::vec2(860.0, 1280.0)),
+        (Tab::Swf, 0usize, egui::vec2(860.0, 1280.0)),
     ];
     for theme in [UiTheme::Graphite, UiTheme::LiquidGlass] {
         for lang in [UiLang::Ru, UiLang::En] {
@@ -9126,17 +9126,21 @@ fn teammate_perks_settings_preview_shows_three_slots_without_game_running() {
         }
     }
 
-    // Verify rendered preview pixmap covers all 3 teammate rows and visibly reflects layout,
-    // icon size, and left/right placement without disturbing recorded live overlay placements.
+    // Verify rendered preview pixmap covers all 3 teammate rows and visibly reflects
+    // 2x2 diamond icon size and left/right placement without disturbing recorded live overlay placements.
     let empty_tp = TeammatePerksState::new();
-    let mut row_med = Config::default();
-    row_med.tp_layout_mode = 0;
-    row_med.tp_size_mode = 0;
-    row_med.tp_position_mode = 1;
-    let pm_row_med = pages::build_teammate_perks_preview_pixmap(
-        &row_med,
+    let mut d2x2_med = Config::default();
+    d2x2_med.tp_size_mode = 0;
+    d2x2_med.tp_position_mode = 1;
+    let pm_med = pages::build_teammate_perks_preview_pixmap(
+        &d2x2_med,
         &empty_tp,
         UiLang::Ru,
+    );
+    assert_eq!(
+        (pm_med.width(), pm_med.height()),
+        (436, 292),
+        "2x2 preview canvas must be tightly framed without dead 4-in-a-row padding"
     );
 
     let opaque_in_box = |pm: &tiny_skia::Pixmap, x0: u32, x1: u32, y0: u32, y1: u32| -> usize {
@@ -9152,33 +9156,32 @@ fn teammate_perks_settings_preview_shows_three_slots_without_game_running() {
         }
         count
     };
-    // All 3 teammate rows on the right (`x >= 330`) must contain crisp perk pixels!
+    // All 3 teammate rows on the right (`x >= 330`) must contain crisp 2x2 diamond perk pixels!
     for (slot_i, (y0, y1)) in [(20, 96), (108, 184), (196, 272)].into_iter().enumerate() {
         assert!(
-            opaque_in_box(&pm_row_med, 330, 650, y0, y1) > 400,
-            "row {slot_i} must render visible perk icons in settings preview"
+            opaque_in_box(&pm_med, 330, 450, y0, y1) > 400,
+            "row {slot_i} must render visible 2x2 perk icons in settings preview"
         );
     }
 
-    let mut row_xl = row_med.clone();
-    row_xl.tp_size_mode = 2;
-    let pm_row_xl = pages::build_teammate_perks_preview_pixmap(
-        &row_xl,
+    let mut d2x2_xl = d2x2_med.clone();
+    d2x2_xl.tp_size_mode = 2;
+    let pm_xl = pages::build_teammate_perks_preview_pixmap(
+        &d2x2_xl,
         &empty_tp,
         UiLang::Ru,
     );
     assert_ne!(
-        pm_row_med.data(),
-        pm_row_xl.data(),
-        "changing icon size must visibly update the preview"
+        pm_med.data(),
+        pm_xl.data(),
+        "changing icon size must visibly update the 2x2 preview"
     );
     assert!(
-        opaque_in_box(&pm_row_xl, 550, 650, 10, 280) > opaque_in_box(&pm_row_med, 550, 650, 10, 280),
-        "Extra Large row must extend further right than Medium row"
+        opaque_in_box(&pm_xl, 330, 450, 10, 280) > opaque_in_box(&pm_med, 330, 450, 10, 280),
+        "Extra Large 2x2 diamond must cover more pixels than Medium 2x2"
     );
 
-    let mut d2x2_left = row_med.clone();
-    d2x2_left.tp_layout_mode = 1;
+    let mut d2x2_left = d2x2_med.clone();
     d2x2_left.tp_position_mode = 0;
     let pm_left = pages::build_teammate_perks_preview_pixmap(
         &d2x2_left,
@@ -9193,13 +9196,30 @@ fn teammate_perks_settings_preview_shows_three_slots_without_game_running() {
         UiLang::Ru,
     );
     assert!(
-        opaque_in_box(&pm_left, 0, 92, 10, 280) > 1000 && opaque_in_box(&pm_left, 325, 650, 10, 280) == 0,
+        opaque_in_box(&pm_left, 0, 92, 10, 280) > 1000 && opaque_in_box(&pm_left, 325, 436, 10, 280) == 0,
         "2x2 Left placement must draw perks to the left of portraits"
     );
     assert!(
-        opaque_in_box(&pm_right, 0, 92, 10, 280) == 0 && opaque_in_box(&pm_right, 325, 650, 10, 280) > 1000,
+        opaque_in_box(&pm_right, 0, 92, 10, 280) == 0 && opaque_in_box(&pm_right, 325, 436, 10, 280) > 1000,
         "2x2 Right placement must draw perks to the right of nicknames"
     );
+    // XL 2x2 perks on the right must stay clear of the right canvas boundary (no clipping in any theme).
+    for theme in [
+        UiTheme::Graphite,
+        UiTheme::LiquidGlass,
+        UiTheme::QuietGraphite,
+        UiTheme::OverlayTools,
+    ] {
+        let mut cfg_xl_r = d2x2_xl.clone();
+        cfg_xl_r.ui_theme = theme;
+        cfg_xl_r.tp_position_mode = 1;
+        let pm_t = pages::build_teammate_perks_preview_pixmap(&cfg_xl_r, &empty_tp, UiLang::En);
+        assert_eq!(
+            opaque_in_box(&pm_t, 432, 436, 0, 292),
+            0,
+            "XL 2x2 right perks must not clip against right preview boundary ({theme:?})"
+        );
+    }
 }
 
 #[test]
@@ -9712,4 +9732,270 @@ fn reset_positions_adversarial_layout_bounds_sequential_undo_and_profile_isolati
         drop(s);
         app.dirty_cfg = false;
     }
+}
+
+#[test]
+fn removed_controls_absent_across_all_four_themes_and_both_languages() {
+    let ctx = egui::Context::default();
+    let mut frame = eframe::Frame::_new_kittest();
+    let run_tall = |ctx: &egui::Context, app: &mut DbdSuiteApp, frame: &mut eframe::Frame| {
+        let sz = egui::vec2(1020.0, 1650.0);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+            time: Some(1.0),
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+    };
+    let collect_all_text = |out: &egui::FullOutput| -> Vec<String> {
+        let mut texts = Vec::new();
+        fn walk(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<String>) {
+            for cs in shapes {
+                match &cs.shape {
+                    egui::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            if let egui::Shape::Text(t) = s {
+                                out.push(t.galley.job.text.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        walk(&out.shapes, &mut texts);
+        texts
+    };
+
+    for theme in [
+        UiTheme::Graphite,
+        UiTheme::LiquidGlass,
+        UiTheme::QuietGraphite,
+        UiTheme::OverlayTools,
+    ] {
+        for lang in [UiLang::Ru, UiLang::En] {
+            configure_theme(&ctx, theme);
+            let mut cfg = Config::default();
+            cfg.tutorial_prompt_seen = true;
+            cfg.ui_theme = theme;
+            cfg.ui_lang = lang;
+            let mut app = new_test_ui_app(cfg, Tab::Map);
+
+            // 1. Map tab: no "Подпись названия на оверлее" / "Show Map Title Bar"
+            app.tab = Tab::Map;
+            let _ = run_tall(&ctx, &mut app, &mut frame);
+            let map_txt = collect_all_text(&run_tall(&ctx, &mut app, &mut frame));
+            assert!(
+                !map_txt.iter().any(|t| t.contains("Подпись названия") || t.contains("Show Map Title")),
+                "Map title toggle must be removed ({theme:?}/{lang:?})"
+            );
+
+            // 2. Teammate Perks tab: no "В ряд (4 перка)" / "Row (4 Perks)" or Layout row
+            app.tab = Tab::TeammatePerks;
+            let _ = run_tall(&ctx, &mut app, &mut frame);
+            let tp_txt = collect_all_text(&run_tall(&ctx, &mut app, &mut frame));
+            assert!(
+                !tp_txt.iter().any(|t| t.contains("В ряд (4 перка)") || t.contains("Row (4 Perks)") || t == "Раскладка" || t == "Layout"),
+                "Teammate Perks Row layout must be removed ({theme:?}/{lang:?})"
+            );
+
+            // 3. SWF tab: no "Показывать только во время погони" / "Show only during active chase"
+            app.tab = Tab::Swf;
+            let _ = run_tall(&ctx, &mut app, &mut frame);
+            let swf_txt = collect_all_text(&run_tall(&ctx, &mut app, &mut frame));
+            assert!(
+                !swf_txt.iter().any(|t| t.contains("только во время погони") || t.contains("during active chase")),
+                "SWF only-during-chase toggle must be removed ({theme:?}/{lang:?})"
+            );
+
+            // 4. StreakCrosshair tab: no "Flat Dark" or "Neon Border"; Classic & Solo Q remain in Google UI / Liquid Glass
+            app.tab = Tab::StreakCrosshair;
+            let _ = run_tall(&ctx, &mut app, &mut frame);
+            let st_txt = collect_all_text(&run_tall(&ctx, &mut app, &mut frame));
+            assert!(
+                !st_txt.iter().any(|t| t == "Flat Dark" || t == "Neon Border"),
+                "Flat Dark and Neon Border card styles must be removed ({theme:?}/{lang:?})"
+            );
+            if matches!(theme, UiTheme::Graphite | UiTheme::LiquidGlass) {
+                assert!(
+                    st_txt.iter().any(|t| t == "Classic") && st_txt.iter().any(|t| t == "Solo Q"),
+                    "Classic and Solo Q card styles must remain in {theme:?}/{lang:?}"
+                );
+            }
+
+            // 5. At minimum width (860w), verify all 4 edited tabs render without horizontal text overflow!
+            let run_min_w = |ctx: &egui::Context, app: &mut DbdSuiteApp, frame: &mut eframe::Frame| {
+                let sz = egui::vec2(860.0, 1650.0);
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
+                    time: Some(2.0),
+                    ..Default::default()
+                };
+                ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+            };
+            for tab in [Tab::Map, Tab::TeammatePerks, Tab::Swf, Tab::StreakCrosshair] {
+                app.tab = tab;
+                let _ = run_min_w(&ctx, &mut app, &mut frame);
+                let out_860 = run_min_w(&ctx, &mut app, &mut frame);
+                let mut overflow: Vec<String> = Vec::new();
+                fn check_bounds(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<String>) {
+                    for cs in shapes {
+                        match &cs.shape {
+                            egui::Shape::Text(t) if !t.galley.job.text.trim().is_empty() => {
+                                let r = t.visual_bounding_rect();
+                                if r.right() > 860.0 - 8.0 {
+                                    out.push(format!("{:?} right={:.1}", t.galley.job.text, r.right()));
+                                }
+                            }
+                            egui::Shape::Vec(v) => {
+                                for s in v {
+                                    if let egui::Shape::Text(t) = s {
+                                        if !t.galley.job.text.trim().is_empty() {
+                                            let r = t.visual_bounding_rect();
+                                            if r.right() > 860.0 - 8.0 {
+                                                out.push(format!("{:?} right={:.1}", t.galley.job.text, r.right()));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                check_bounds(&out_860.shapes, &mut overflow);
+                assert!(
+                    overflow.is_empty(),
+                    "Text overflow at 860w on {tab:?} ({theme:?}/{lang:?}): {overflow:?}"
+                );
+            }
+            app.dirty_cfg = false;
+        }
+    }
+
+    // 6. OverlayTools must NOT leak Solo Q's `Top Caption` or hide `WR` when `cfg.streak_theme == 3`.
+    for lang in [UiLang::Ru, UiLang::En] {
+        configure_theme(&ctx, UiTheme::OverlayTools);
+        let mut cfg = Config::default();
+        cfg.tutorial_prompt_seen = true;
+        cfg.ui_theme = UiTheme::OverlayTools;
+        cfg.ui_lang = lang;
+        cfg.streak_theme = 3;
+        cfg.streak_world_record = 73;
+        let mut app = new_test_ui_app(cfg, Tab::StreakCrosshair);
+        let _ = run_tall(&ctx, &mut app, &mut frame);
+        let st_txt = collect_all_text(&run_tall(&ctx, &mut app, &mut frame));
+        assert!(
+            !st_txt.iter().any(|t| t == "Верхняя надпись" || t == "Top Caption"),
+            "OverlayTools must not show Google UI Solo Q Top Caption ({lang:?})"
+        );
+        assert!(
+            st_txt.iter().any(|t| t.contains("WR 73")),
+            "OverlayTools must keep WR editor visible even when cfg.streak_theme == 3 ({lang:?})"
+        );
+        app.dirty_cfg = false;
+    }
+}
+
+#[test]
+fn swf_party_overlay_cache_tracks_live_connect_idle_chase_and_reconnect_transitions() {
+    use crate::ui::overlays::build_swf_party_overlay;
+    let mut cfg = Config::default();
+    cfg.swf_party.enabled = true;
+    cfg.chase_timer.enabled = true;
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut shared = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+    let mut caches = OverlayRenderCaches::default();
+    let game = Some(WindowRect {
+        hwnd: 0,
+        pid: 0,
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    });
+
+    // 1. Disconnected -> hidden.
+    let (upd0, _) = build_swf_party_overlay(&shared, &mut caches, true, game);
+    assert!(!upd0.visible && upd0.pixmap.is_none());
+
+    // 2. Solo host connects (idle) -> immediately visible!
+    let _ = shared
+        .swf
+        .start_direct_host("127.0.0.1", "127.0.0.1", 0, "HostPlayer".into(), Some("LIVE42".into()))
+        .unwrap();
+    let t_conn = Instant::now();
+    while t_conn.elapsed() < Duration::from_secs(2) && !shared.swf.is_connected() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(shared.swf.is_connected());
+    let (upd_solo, _) = build_swf_party_overlay(&shared, &mut caches, true, game);
+    assert!(upd_solo.visible, "solo connected host must show SWF party overlay");
+    let pm_solo = upd_solo.pixmap.as_ref().expect("solo pixmap").clone();
+
+    // 3. Repeated idle build reuses cached Arc<Pixmap> (zero idle re-rasterization!).
+    let (upd_solo_cached, _) = build_swf_party_overlay(&shared, &mut caches, true, game);
+    assert!(
+        std::sync::Arc::ptr_eq(&pm_solo, upd_solo_cached.pixmap.as_ref().unwrap()),
+        "idle SWF party overlay must hit render cache"
+    );
+
+    // 4. Remote peer joins (idle) -> invalidates cache and renders both members.
+    let port = shared.swf.snapshot().host_port;
+    let mut peer = crate::swf::SwfManager::new();
+    peer.join_direct("127.0.0.1".into(), port, "LIVE42".into(), "GuestMate".into());
+    let t_join = Instant::now();
+    while t_join.elapsed() < Duration::from_secs(3) && shared.swf.snapshot().members.len() < 2 {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(shared.swf.snapshot().members.len(), 2);
+    let (upd_two, _) = build_swf_party_overlay(&shared, &mut caches, true, game);
+    assert!(upd_two.visible);
+    let pm_two = upd_two.pixmap.as_ref().unwrap().clone();
+    assert!(!std::sync::Arc::ptr_eq(&pm_solo, &pm_two));
+    assert!(pm_two.height() > pm_solo.height(), "2-member party must be taller than 1-member");
+
+    // 5. Remote peer starts chase -> any_in_chase() flips true & cache invalidates.
+    assert!(peer.publish_chase(true, 12_000, None));
+    let t_ch = Instant::now();
+    while t_ch.elapsed() < Duration::from_secs(3) && !shared.swf.any_in_chase() {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(shared.swf.any_in_chase());
+    let (upd_chase, _) = build_swf_party_overlay(&shared, &mut caches, true, game);
+    assert!(upd_chase.visible);
+    let pm_chase = upd_chase.pixmap.as_ref().unwrap().clone();
+    assert!(!std::sync::Arc::ptr_eq(&pm_two, &pm_chase));
+
+    // 6. Remote peer ends chase -> any_in_chase() flips false, cache invalidates, overlay STAYS visible!
+    assert!(peer.publish_chase(false, 0, Some(18.0)));
+    let t_end = Instant::now();
+    while t_end.elapsed() < Duration::from_secs(3) && shared.swf.any_in_chase() {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(!shared.swf.any_in_chase());
+    let (upd_after, _) = build_swf_party_overlay(&shared, &mut caches, true, game);
+    assert!(upd_after.visible, "SWF party overlay must stay visible after chase ends");
+    let pm_after = upd_after.pixmap.as_ref().unwrap().clone();
+    assert!(!std::sync::Arc::ptr_eq(&pm_chase, &pm_after));
+
+    // 7. Disconnect -> hides; Reconnect -> shows again!
+    peer.leave();
+    shared.swf.leave();
+    let (upd_disc, _) = build_swf_party_overlay(&shared, &mut caches, true, game);
+    assert!(!upd_disc.visible && upd_disc.pixmap.is_none());
+
+    let _ = shared
+        .swf
+        .start_direct_host("127.0.0.1", "127.0.0.1", 0, "HostPlayer".into(), Some("LIVE43".into()))
+        .unwrap();
+    let t_re = Instant::now();
+    while t_re.elapsed() < Duration::from_secs(2) && !shared.swf.is_connected() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(shared.swf.is_connected());
+    let (upd_re, _) = build_swf_party_overlay(&shared, &mut caches, true, game);
+    assert!(upd_re.visible && upd_re.pixmap.is_some());
+    shared.swf.leave();
 }

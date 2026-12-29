@@ -43,8 +43,8 @@ pub fn swf_party_default_position(
 }
 
 /// Renders the compact SWF Party status overlay (teammate chases & online status).
-/// Returns `None` when disconnected (unless `preview == true`) or when `swf_party_only_in_chase`
-/// is enabled and nobody in the party is currently in chase.
+/// Always displays connected party members (active chases first); returns `None` only when
+/// disconnected (unless `preview == true`).
 pub fn render_swf_party_overlay(
     cfg: &Config,
     snap: &SwfStatusSnapshot,
@@ -64,15 +64,8 @@ pub fn render_swf_party_overlay(
 
     if snap.state == SwfConnState::Connected && !snap.members.is_empty() {
         header_code = snap.room_code.clone();
-        // When "Only during chase" is enabled, don't duplicate your own chase pill when Pablo is
-        // already on screen or when you're alone in the room!
-        let suppress_local =
-            cfg.swf_party_only_in_chase && !preview && (cfg.chase_timer.enabled || snap.members.len() <= 1);
         for m in &snap.members {
             let active_chase = m.is_active_chase(now);
-            if cfg.swf_party_only_in_chase && !preview && (!active_chase || (suppress_local && m.is_local)) {
-                continue;
-            }
             let right_text = if active_chase {
                 format!(
                     "{} {}",

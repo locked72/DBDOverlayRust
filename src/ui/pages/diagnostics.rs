@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 use crate::capture::DbdProcessKind;
 use crate::diagnostics::report::format_support_report;
 use crate::diagnostics::{
-    bring_outside_overlays_into_game, collect_live_diagnostics, DiagFixAction, DiagReport,
-    DiagSeverity,
+    bring_outside_overlays_into_game, collect_live_diagnostics, DiagFixAction, DiagMatchPhase,
+    DiagReport, DiagSeverity, RuntimeDiagSnapshot,
 };
 use crate::overlay::placement::{cached_monitor_rects, recorded_placements_snapshot};
 use crate::ui::*;
@@ -53,11 +53,39 @@ impl DbdSuiteApp {
                 .refreshed_at
                 .is_none_or(|t| t.elapsed() >= max_age);
         if stale {
-            let (cfg, host_tel, using_dxgi, overlay_err, save_err) = {
+            let (cfg, host_tel, runtime_diag, using_dxgi, overlay_err, save_err) = {
                 let s = self.shared.read_or_recover();
+                let now = Instant::now();
+                let (match_phase, hud_absent_ms) = match s.match_state.phase {
+                    crate::match_state::MatchPhase::Unknown => (DiagMatchPhase::Unknown, 0),
+                    crate::match_state::MatchPhase::Lobby { .. } => (DiagMatchPhase::Lobby, 0),
+                    crate::match_state::MatchPhase::InMatch { .. } => (DiagMatchPhase::InMatch, 0),
+                    crate::match_state::MatchPhase::HudAbsent { .. } => (
+                        DiagMatchPhase::HudAbsent,
+                        s.match_state
+                            .effective_hud_absent_duration(now)
+                            .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64),
+                    ),
+                };
+                let (_, _, tp_hud_known_slots) = s.tp.hud_summary();
+                let runtime_diag = RuntimeDiagSnapshot {
+                    match_phase,
+                    hud_absent_ms,
+                    hud_absent_over_grace: s
+                        .match_state
+                        .hud_absent_for(MatchState::ESC_HUD_GRACE, now),
+                    tab_hides_perks: s.tab_hides_perks,
+                    tp_has_match_perks: s.tp.has_match_perks(),
+                    tp_any_assigned: s.tp.any_assigned(),
+                    tp_is_demo: s.tp.is_demo(),
+                    tp_hud_known_slots,
+                    last_tab_capture_failed: s.last_tab_capture_failed,
+                    capture: s.diag_capture,
+                };
                 (
                     s.cfg.clone(),
                     s.diag_host_telemetry.clone(),
+                    runtime_diag,
                     s.using_dxgi,
                     s.overlay_error.clone(),
                     s.config_save_error.clone(),
@@ -67,6 +95,7 @@ impl DbdSuiteApp {
             let report = collect_live_diagnostics(
                 &cfg,
                 host_tel,
+                runtime_diag,
                 using_dxgi,
                 overlay_err.as_deref(),
                 save_err.as_deref(),

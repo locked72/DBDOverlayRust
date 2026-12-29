@@ -18,7 +18,10 @@ pub(in crate::ui) use bloodweb::catalog_thumbnail;
 #[cfg(test)]
 pub(in crate::ui) use bloodweb::{draw_bloodweb_elevation_strip, reorder_priority_item};
 #[cfg(test)]
-pub(in crate::ui) use overlay_preview::build_teammate_perks_preview_pixmap;
+pub(in crate::ui) use overlay_preview::{
+    build_teammate_perks_preview_pixmap, evaluate_tp_overlay_live_state, TpOverlayLiveState,
+    TpOverlayLiveTone,
+};
 #[cfg(test)]
 pub(in crate::ui) use settings::capture_hotkey_input;
 #[cfg(test)]

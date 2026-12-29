@@ -188,6 +188,7 @@ pub struct OverlayHostTelemetry {
     pub occluded_for_ms: u64,
     pub last_present_hr: i32,
     pub visible_gameplay_count: usize,
+    pub tp_layer_visible: bool,
     pub overflow_count: usize,
     pub canvas_rect: Option<(i32, i32, i32, i32)>,
     pub os_hwnd_visible: bool,
@@ -210,6 +211,7 @@ impl Default for OverlayHostTelemetry {
             occluded_for_ms: 0,
             last_present_hr: 0,
             visible_gameplay_count: 0,
+            tp_layer_visible: false,
             overflow_count: 0,
             canvas_rect: None,
             os_hwnd_visible: false,
@@ -2611,6 +2613,9 @@ fn run_overlay_thread(
                 .iter()
                 .filter(|id| layers.get(id).is_some_and(|l| l.screen_rect().is_some()))
                 .count();
+            let tp_layer_visible = layers
+                .get(&OverlayId::TeammatePerks)
+                .is_some_and(|l| l.screen_rect().is_some());
             let backend = if any_gameplay_edit {
                 OverlayBackendKind::LegacyLayeredEdit
             } else if cur_compat_legacy {
@@ -2732,6 +2737,7 @@ fn run_overlay_thread(
                     occluded_for_ms,
                     last_present_hr,
                     visible_gameplay_count,
+                    tp_layer_visible,
                     overflow_count: prev_overflow_ids.len(),
                     canvas_rect: cached_plan.as_ref().map(|p| (p.rect.x, p.rect.y, p.rect.w, p.rect.h)),
                     os_hwnd_visible: os_vis,

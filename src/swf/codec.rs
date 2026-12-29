@@ -366,7 +366,11 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwfMapWire {
     pub name_en: String,
     #[serde(default)]
@@ -381,15 +385,19 @@ pub struct SwfMapWire {
     pub sent_ms: u64,
     #[serde(default, skip_serializing_if = "is_false")]
     pub from_intro: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub match_gen: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwfHexWire {
     pub active: bool,
     #[serde(default)]
     pub names: Vec<String>,
     #[serde(default)]
     pub sent_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub match_gen: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -425,6 +433,9 @@ pub struct SwfRoomSnapshotWire {
     /// Per-owner sender timestamps for `hex_by_peer` (same-clock freshness checks across Cloud snapshots).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hex_ts_by_peer: Vec<(String, u64)>,
+    /// Per-owner match generations for `hex_by_peer` so pre-map Hexes survive cached previous-map intros.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hex_gen_by_peer: Vec<(String, u64)>,
     /// When `true` (DirectHost backpressure recovery snapshot), `hex_by_peer` is the complete
     /// authoritative set of active Hex owners — receivers must clear any remote owner absent here.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -511,6 +522,8 @@ pub enum SwfWireMsg {
         lobby_only: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         keep_map: bool,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        keep_hex_from_gen: u64,
     },
     Caps {
         peer_id: String,
@@ -668,11 +681,45 @@ const SHA256_K: [u32; 64] = [
     0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
 ];
 
+const SHA256_IV: [u32; 8] = [
+    0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
+    0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
+];
+
+fn sha256_compress(h: &mut [u32; 8], chunk: &[u8]) {
+    let mut w = [0u32; 64];
+    for (i, word) in chunk.chunks_exact(4).take(16).enumerate() {
+        w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+        hh = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+        *slot = slot.wrapping_add(delta);
+    }
+}
+
 pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut h: [u32; 8] = [
-        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
-        0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
-    ];
+    let mut h = SHA256_IV;
     let bit_len = (data.len() as u64).wrapping_mul(8);
     let mut msg = Vec::with_capacity(data.len() + 72);
     msg.extend_from_slice(data);
@@ -682,36 +729,8 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    let mut w = [0u32; 64];
     for chunk in msg.chunks_exact(64) {
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *slot = slot.wrapping_add(delta);
-        }
+        sha256_compress(&mut h, chunk);
     }
     let mut out = [0u8; 32];
     for (i, word) in h.into_iter().enumerate() {
@@ -744,13 +763,75 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 }
 
 fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Security::Cryptography::{
+            BCryptDeriveKeyPBKDF2, BCRYPT_HMAC_SHA256_ALG_HANDLE,
+        };
+        let mut out = [0u8; 32];
+        // SAFETY: `BCRYPT_HMAC_SHA256_ALG_HANDLE` is a Win10+ pseudo-handle requiring no
+        // open/close, and `out` is a valid 32-byte writable buffer.
+        let status = unsafe {
+            BCryptDeriveKeyPBKDF2(
+                BCRYPT_HMAC_SHA256_ALG_HANDLE,
+                Some(password),
+                Some(salt),
+                u64::from(iterations),
+                &mut out,
+                0,
+            )
+        };
+        if status.is_ok() {
+            return out;
+        }
+    }
+    pbkdf2_hmac_sha256_software(password, salt, iterations)
+}
+
+pub(super) fn pbkdf2_hmac_sha256_software(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut key_block = [0u8; 64];
+    if password.len() > 64 {
+        let digest = sha256(password);
+        key_block[..32].copy_from_slice(&digest);
+    } else {
+        key_block[..password.len()].copy_from_slice(password);
+    }
+    // Precompute SHA-256 midstates for the constant ipad/opad key blocks so each PBKDF2
+    // iteration performs 2 stack-only compressions with zero heap allocations.
+    let mut ipad = [0u8; 64];
+    let mut opad = [0u8; 64];
+    for i in 0..64 {
+        ipad[i] = key_block[i] ^ 0x36;
+        opad[i] = key_block[i] ^ 0x5c;
+    }
+    let mut ipad_state = SHA256_IV;
+    sha256_compress(&mut ipad_state, &ipad);
+    let mut opad_state = SHA256_IV;
+    sha256_compress(&mut opad_state, &opad);
+
     let mut first = Vec::with_capacity(salt.len() + 4);
     first.extend_from_slice(salt);
     first.extend_from_slice(&1u32.to_be_bytes());
     let mut u = hmac_sha256(password, &first);
     let mut out = u;
+
+    // 64B key pad + 32B digest = 96B = 768 bits, fitting in one padded SHA-256 block.
+    let mut block = [0u8; 64];
+    block[32] = 0x80;
+    block[56..64].copy_from_slice(&(96u64 * 8).to_be_bytes());
     for _ in 1..iterations {
-        u = hmac_sha256(password, &u);
+        block[..32].copy_from_slice(&u);
+        let mut h = ipad_state;
+        sha256_compress(&mut h, &block);
+        for (i, word) in h.into_iter().enumerate() {
+            block[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        let mut h = opad_state;
+        sha256_compress(&mut h, &block);
+        for (i, word) in h.into_iter().enumerate() {
+            let bytes = word.to_be_bytes();
+            u[i * 4..i * 4 + 4].copy_from_slice(&bytes);
+        }
         for (o, &b) in out.iter_mut().zip(u.iter()) {
             *o ^= b;
         }

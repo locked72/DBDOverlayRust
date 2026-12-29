@@ -1021,13 +1021,13 @@ fn astra_max_qol8_regressions_all_8_fixes() {
         app.dirty_cfg = false;
     }
 
-    // #6: Resetting Teammate Perks Layout ↺ preserves custom HUD coordinates!
+    // #6: Teammate Perks Row layout is removed and resetting Icon Size ↺ preserves custom HUD coordinates!
     {
         let ctx = egui::Context::default();
         configure_theme(&ctx, UiTheme::Graphite);
         let mut cfg = Config::default();
         cfg.tutorial_prompt_seen = true;
-        cfg.tp_layout_mode = 1;
+        cfg.tp_size_mode = 2;
         cfg.teammate_perks.x = 310;
         cfg.teammate_perks.y = 260;
         let mut app = make_test_app(cfg, Tab::TeammatePerks);
@@ -1035,16 +1035,17 @@ fn astra_max_qol8_regressions_all_8_fixes() {
         let size = egui::vec2(1060.0, 900.0);
         let mut t = 0.0;
         let out = run_app(&ctx, &mut app, &mut frame, size, &mut t, vec![]);
-        let row_seg = find_text(&out, "В ряд (4 перка)").expect("Row segment");
+        assert!(find_text(&out, "В ряд (4 перка)").is_none(), "Row layout segment must be removed");
+        let med_seg = find_text(&out, "Средний").expect("Medium icon size segment");
         // setting_row uses right_to_left: segmented control is rightmost, ↺ sits immediately to its left.
-        let reset_pt = egui::pos2(row_seg.left() - 26.0, row_seg.center().y);
+        let reset_pt = egui::pos2(med_seg.left() - 26.0, med_seg.center().y);
         let _ = click_app(&ctx, &mut app, &mut frame, size, &mut t, reset_pt);
         let s = app.shared.read_or_recover();
-        assert_eq!(s.cfg.tp_layout_mode, 0, "Layout ↺ must reset layout mode to Row");
+        assert_eq!(s.cfg.tp_size_mode, 1, "Icon Size ↺ must reset to Large (1)");
         assert_eq!(
             (s.cfg.teammate_perks.x, s.cfg.teammate_perks.y),
             (310, 260),
-            "Resetting Teammate Perks layout must preserve custom HUD coordinates"
+            "Resetting Teammate Perks Icon Size must preserve custom HUD coordinates"
         );
         drop(s);
         app.dirty_cfg = false;

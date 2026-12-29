@@ -125,6 +125,17 @@ struct PendingTabAsync {
     token: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CaptureDiagSnapshot {
+    pub using_dxgi: bool,
+    pub client_needs_gdi: bool,
+    pub dxgi_init_failures: u32,
+    pub dxgi_access_lost_streak: u32,
+    pub watchdog_resets: u32,
+    pub consecutive_timeouts: u32,
+    pub last_live_frame_age_ms: Option<u64>,
+}
+
 pub enum AsyncTabReadback {
     Ready { frame: Frame, token: u64 },
     Pending,
@@ -335,6 +346,24 @@ impl ScreenCapturer {
     pub fn reset_dxgi_and_output(&mut self) {
         self.reset_dxgi();
         self.output = None;
+    }
+
+    pub fn clear_watchdog_counter(&mut self) {
+        self.watchdog_resets = 0;
+    }
+
+    pub fn diag_snapshot(&self) -> CaptureDiagSnapshot {
+        CaptureDiagSnapshot {
+            using_dxgi: self.using_dxgi,
+            client_needs_gdi: self.client_needs_gdi,
+            dxgi_init_failures: self.dxgi_init_failures,
+            dxgi_access_lost_streak: self.dxgi_access_lost_streak,
+            watchdog_resets: self.watchdog_resets,
+            consecutive_timeouts: self.consecutive_timeouts,
+            last_live_frame_age_ms: self
+                .last_live_present_at
+                .map(|t| t.elapsed().as_millis().min(u64::MAX as u128) as u64),
+        }
     }
 
     /// Returns `true` if a real live DXGI desktop present has been acquired since `since`.

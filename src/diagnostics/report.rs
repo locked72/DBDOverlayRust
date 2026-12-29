@@ -66,6 +66,42 @@ fn allowlisted_check_summary(code: &str, lang: UiLang) -> &'static str {
             "Only-when-DBD-active option is enabled while game is unfocused",
         ),
         "MAP_HIDDEN" => lang.t("Оверлей карты скрыт", "Map overlay is hidden"),
+        "CAPTURE_DXGI_FAILED" => lang.t(
+            "DXGI-захват экрана недоступен (активен резервный GDI)",
+            "DXGI screen capture unavailable (fell back to GDI)",
+        ),
+        "CAPTURE_STALLED" => lang.t(
+            "Захват кадров DXGI завис или перестал обновляться",
+            "DXGI frame capture stalled or stopped receiving frames",
+        ),
+        "CAPTURE_TAB_FAILED" => lang.t(
+            "Последний захват таблицы Tab вернул пустой или повреждённый кадр",
+            "Last Tab scoreboard capture returned an invalid or blank frame",
+        ),
+        "OVERLAY_HIDDEN_BY_TAB" => lang.t(
+            "Оверлеи временно скрыты из-за открытой таблицы Tab",
+            "Overlays temporarily hidden while Tab scoreboard is open",
+        ),
+        "PERKS_WAITING_FOR_HUD_BIND" => lang.t(
+            "Перки из Tab считаны, но не привязаны к портретам HUD",
+            "Tab perks read, waiting to bind to HUD portraits",
+        ),
+        "PERKS_WAITING_FOR_TAB" => lang.t(
+            "Перки тиммейтов ждут открытия таблицы Tab в матче",
+            "Teammate Perks waiting for a Tab scoreboard read in match",
+        ),
+        "HUD_NOT_DETECTED" => lang.t(
+            "Игровой HUD не обнаружен или скрыт (лобби/меню/масштаб/захват)",
+            "Gameplay HUD not detected or hidden (lobby/menu/scale/capture)",
+        ),
+        "ZERO_RENDERED_LAYERS" => lang.t(
+            "Активные оверлеи включены, но отрисовано 0 игровых слоёв",
+            "Active overlays enabled, but 0 gameplay layers are rendered",
+        ),
+        "NO_ACTIVE_OVERLAY_LAYERS" => lang.t(
+            "Нет активных игровых слоёв (ожидание события в матче)",
+            "No active gameplay layers right now (waiting for match event)",
+        ),
         "DBD_INI_SCALE_MISMATCH" => lang.t(
             "Несовпадение масштаба HUD/UI с GameUserSettings.ini",
             "HUD/UI scale mismatch vs GameUserSettings.ini",
@@ -239,6 +275,23 @@ pub fn format_support_report(report: &DiagReport, lang: UiLang) -> String {
         report.config_health.has_backup,
         report.config_health.corrupt_preserved,
     ));
+    let rt = &report.runtime;
+    out.push_str(&format!(
+        "Runtime: phase={:?} | hud_absent_ms={} | tab_hides_perks={} | tp_read={} | tp_bound={} | tp_demo={} | tp_hud_slots={} | tab_cap_fail={} | cap_gdi={} | dxgi_init_fail={} | dxgi_lost={} | wd_resets={} | cap_timeouts={}\n",
+        rt.match_phase,
+        rt.hud_absent_ms,
+        rt.tab_hides_perks,
+        rt.tp_has_match_perks,
+        rt.tp_any_assigned,
+        rt.tp_is_demo,
+        rt.tp_hud_known_slots,
+        rt.last_tab_capture_failed,
+        rt.capture.client_needs_gdi,
+        rt.capture.dxgi_init_failures,
+        rt.capture.dxgi_access_lost_streak,
+        rt.capture.watchdog_resets,
+        rt.capture.consecutive_timeouts,
+    ));
     out.push_str("PhysicalVisibility: unverified_by_api (confirm visually via Test Overlay 6s)\n");
 
     if !report.placements.is_empty() {
@@ -362,6 +415,7 @@ mod tests {
                 os_hwnd_topmost: true,
                 ..OverlayHostTelemetry::default()
             },
+            runtime: crate::diagnostics::RuntimeDiagSnapshot::default(),
             placements: Vec::new(),
             using_dxgi_capture: true,
             overlay_error: Some(adversarial_overlay_err),
@@ -375,6 +429,7 @@ mod tests {
             assert!(txt.contains("hkcu_dbd_disabled=true"));
             assert!(txt.contains("OVERLAY_RUNTIME_ERROR"));
             assert!(txt.contains("CONFIG_SAVE_ERROR"));
+            assert!(txt.contains("Runtime: phase=Unknown"));
             for forbidden in [
                 "SecretPlayerAlpha",
                 "SecretOpponentBeta",

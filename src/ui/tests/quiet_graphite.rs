@@ -640,8 +640,6 @@ fn quiet_graphite_all_eight_hud_overlays_behavior_edge_cases_and_midwich_ormond_
         player2: "P2".into(),
         timer_show_ms: true,
         use_square_font: false,
-        map_show_title: true,
-        swf_party_only_in_chase: true,
         ..Config::default()
     };
     cfg.chase_timer.enabled = true;
@@ -767,7 +765,7 @@ fn quiet_graphite_all_eight_hud_overlays_behavior_edge_cases_and_midwich_ormond_
     // Top-left corner of Quiet Hex must be transparent (no rectangular box!)
     assert_eq!(pm_hex_ru.data()[3], 0, "Quiet Graphite Hex must not draw an opaque outer box");
 
-    // ── 5. SWF Party (frameless `● Nick 0:24`, preserves swf_party_only_in_chase) ──
+    // ── 5. SWF Party (frameless `● Nick 0:24`, always visible when connected) ──
     let now = Instant::now();
     let snap_idle = SwfStatusSnapshot {
         mode: SwfMode::Cloud,
@@ -794,10 +792,9 @@ fn quiet_graphite_all_eight_hud_overlays_behavior_edge_cases_and_midwich_ormond_
         rx_count: 1,
         failover_used: false,
     };
-    assert!(
-        crate::swf::render_swf_party_overlay(&cfg, &snap_idle, now, false).is_none(),
-        "SWF must remain hidden when swf_party_only_in_chase=true and nobody is in chase"
-    );
+    let pm_swf_idle = crate::swf::render_swf_party_overlay(&cfg, &snap_idle, now, false)
+        .expect("SWF party overlay must always remain visible when connected even when idle");
+    assert_eq!(pm_swf_idle.data()[3], 0, "Quiet SWF idle pill must have no opaque rectangular border");
     let snap_chase = SwfStatusSnapshot {
         mode: SwfMode::Cloud,
         state: SwfConnState::Connected,
@@ -864,9 +861,12 @@ fn quiet_graphite_all_eight_hud_overlays_behavior_edge_cases_and_midwich_ormond_
     let mut cfg_map = cfg.clone();
     cfg_map.map.scale = 55;
     let (pm_map, map_x, map_y) = render_map_overlay(&cfg_map, Some(&loaded_map), game_1280, 0);
-    // Bottom-left pixel of title strip in Quiet Graphite must NOT be an opaque solid box border!
-    let bot_left_alpha = pm_map.data()[((pm_map.height() - 2) * pm_map.width() + 1) as usize * 4 + 3];
-    assert!(bot_left_alpha < 40, "Quiet Map title must not draw a full-width detached bordered box (alpha={bot_left_alpha})");
+    // Callouts overlay must never append a bottom title strip.
+    let src_map = loaded_map.picture.frame(0);
+    let max_side = (390.0 * 0.55_f32).round();
+    let k_map = (max_side / src_map.width() as f32).min(max_side / src_map.height() as f32);
+    let expected_map_h = (src_map.height() as f32 * k_map).round() as u32;
+    assert_eq!(pm_map.height(), expected_map_h, "Map overlay must render pure callouts without a title bar");
 
     let mut tp = TeammatePerksState::new();
     tp.toggle_demo();

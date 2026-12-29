@@ -176,9 +176,16 @@ fn scene_backdrop_tex(ctx: &egui::Context, scene: PreviewScene) -> TextureHandle
     h
 }
 
-fn paint_scene_backdrop(ctx: &egui::Context, painter: &egui::Painter, rect: egui::Rect, scene: PreviewScene) {
+fn paint_scene_backdrop(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    scene: PreviewScene,
+    round_bottom: bool,
+) {
     let tex = scene_backdrop_tex(ctx, scene);
-    let r = CornerRadius { nw: 0, ne: 0, sw: R_CONTAINER, se: R_CONTAINER };
+    let br = if round_bottom { R_CONTAINER } else { 0 };
+    let r = CornerRadius { nw: 0, ne: 0, sw: br, se: br };
     painter.rect_filled(
         rect,
         r,
@@ -205,6 +212,27 @@ fn render_preview_stage(
     hint: Option<&str>,
     draw_overlays: impl FnOnce(&egui::Painter, egui::Rect),
 ) {
+    render_preview_stage_with_footer(
+        ui,
+        palette,
+        lang,
+        stage_h,
+        hint,
+        draw_overlays,
+        None::<fn(&mut egui::Ui)>,
+    );
+}
+
+fn render_preview_stage_with_footer(
+    ui: &mut egui::Ui,
+    palette: UiPalette,
+    lang: UiLang,
+    stage_h: f32,
+    hint: Option<&str>,
+    draw_overlays: impl FnOnce(&egui::Painter, egui::Rect),
+    draw_footer: Option<impl FnOnce(&mut egui::Ui)>,
+) {
+    let has_footer = draw_footer.is_some();
     let mut scene = current_scene(ui.ctx(), palette.overlay_tools);
     if !palette.overlay_tools && scene == PreviewScene::Amethyst {
         scene = PreviewScene::Midwich;
@@ -267,8 +295,24 @@ fn render_preview_stage(
                     [egui::pos2(rect.left(), rect.top()), egui::pos2(rect.right(), rect.top())],
                     Stroke::new(1.0_f32, palette.divider),
                 );
-                paint_scene_backdrop(ui.ctx(), p, rect, scene);
+                paint_scene_backdrop(ui.ctx(), p, rect, scene, !has_footer);
                 draw_overlays(p, rect);
+            }
+            if let Some(footer) = draw_footer {
+                let sep_w = ui.available_width().max(120.0);
+                let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(sep_w, 1.0), egui::Sense::hover());
+                if ui.is_rect_visible(sep_rect) {
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(sep_rect.left(), sep_rect.top()),
+                            egui::pos2(sep_rect.right(), sep_rect.top()),
+                        ],
+                        Stroke::new(1.0_f32, palette.divider),
+                    );
+                }
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(12, 5))
+                    .show(ui, footer);
             }
         });
 }
@@ -749,7 +793,6 @@ pub(super) fn draw_custom_pixmap_preview<K: PartialEq + Clone + Send + Sync + 's
 struct TeammatePerksPreviewKey {
     theme: UiTheme,
     lang: UiLang,
-    layout_mode: i32,
     size_mode: i32,
     position_mode: i32,
     live_sig: Option<u64>,
@@ -760,9 +803,9 @@ fn cached_sample_teammate_perks() -> &'static TeammatePerksState {
     SAMPLE.get_or_init(TeammatePerksState::sample_preview_state)
 }
 
-/// Renders a fixed-coordinate 1080p HUD slice (`656×292`) showing the 3 teammate portrait/name rows
-/// together with the real `render_teammate_perks_preview_vp` overlay so layout, icon size, and left/right
-/// placement can be previewed accurately even when Dead by Daylight is not running.
+/// Renders a fixed-coordinate 1080p HUD slice (`436×292`) showing the 3 teammate portrait/name rows
+/// together with the real `render_teammate_perks_preview_vp` overlay so 2×2 diamond icon size and
+/// left/right placement can be previewed accurately even when Dead by Daylight is not running.
 pub(in crate::ui) fn build_teammate_perks_preview_pixmap(
     cfg: &Config,
     tp: &TeammatePerksState,
@@ -770,7 +813,7 @@ pub(in crate::ui) fn build_teammate_perks_preview_pixmap(
 ) -> Pixmap {
     const SLICE_X: i32 = 0;
     const SLICE_Y: i32 = 486;
-    const SLICE_W: u32 = 656;
+    const SLICE_W: u32 = 436;
     const SLICE_H: u32 = 292;
 
     let mut pm = Pixmap::new(SLICE_W, SLICE_H).expect("teammate perks preview canvas");
@@ -877,6 +920,356 @@ pub(in crate::ui) fn build_teammate_perks_preview_pixmap(
     pm
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui) enum TpOverlayLiveTone {
+    Ok,
+    Warn,
+    Idle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui) enum TpOverlayLiveState {
+    Disabled,
+    CompositorOccluded,
+    CompositorUnhealthy,
+    OverlayWindowHidden { cloaked: bool },
+    ZeroRenderedLayers,
+    HiddenTabOpen,
+    EditMode,
+    DemoVisible,
+    VisibleOverGame { assigned_teammates: usize },
+    HiddenDbdNotRunning,
+    HiddenDbdUnfocused { ready_teammates: usize, demo: bool },
+    HiddenLobby,
+    HiddenCaptureIssue,
+    HiddenWaitingHudBind,
+    HiddenHudAbsent { prolonged: bool },
+    HiddenWaitingTab,
+    HiddenNoHudYet,
+}
+
+impl TpOverlayLiveState {
+    pub(in crate::ui) fn tone(self) -> TpOverlayLiveTone {
+        match self {
+            Self::EditMode | Self::DemoVisible | Self::VisibleOverGame { .. } => {
+                TpOverlayLiveTone::Ok
+            }
+            Self::CompositorOccluded
+            | Self::CompositorUnhealthy
+            | Self::OverlayWindowHidden { .. }
+            | Self::ZeroRenderedLayers
+            | Self::HiddenCaptureIssue
+            | Self::HiddenWaitingHudBind
+            | Self::HiddenHudAbsent { prolonged: true } => TpOverlayLiveTone::Warn,
+            Self::Disabled
+            | Self::HiddenTabOpen
+            | Self::HiddenDbdNotRunning
+            | Self::HiddenDbdUnfocused { .. }
+            | Self::HiddenLobby
+            | Self::HiddenHudAbsent { prolonged: false }
+            | Self::HiddenWaitingTab
+            | Self::HiddenNoHudYet => TpOverlayLiveTone::Idle,
+        }
+    }
+
+    pub(in crate::ui) fn label(self, lang: UiLang) -> String {
+        match self {
+            Self::Disabled => lang
+                .t("Скрыто · оверлей выключен", "Hidden · overlay disabled")
+                .to_owned(),
+            Self::CompositorOccluded => lang
+                .t(
+                    "Скрыто · полноэкранная игра перекрыла оверлей",
+                    "Hidden · fullscreen game occluded overlay",
+                )
+                .to_owned(),
+            Self::CompositorUnhealthy => lang
+                .t(
+                    "Скрыто · сбой композитора (перезапустите оверлеи)",
+                    "Hidden · compositor error (restart overlays)",
+                )
+                .to_owned(),
+            Self::OverlayWindowHidden { cloaked: true } => lang
+                .t(
+                    "Скрыто · окно оверлея на другом рабочем столе",
+                    "Hidden · overlay window DWM-cloaked",
+                )
+                .to_owned(),
+            Self::OverlayWindowHidden { cloaked: false } => lang
+                .t(
+                    "Скрыто · окно оверлея потеряло статус поверх окон",
+                    "Hidden · overlay window lost Topmost state",
+                )
+                .to_owned(),
+            Self::ZeroRenderedLayers => lang
+                .t(
+                    "Не отрисовано · слой перков не выведен",
+                    "Not rendered · perks layer not drawn",
+                )
+                .to_owned(),
+            Self::HiddenTabOpen => lang
+                .t("Скрыто · открыта таблица Tab", "Hidden · Tab scoreboard open")
+                .to_owned(),
+            Self::EditMode => lang
+                .t(
+                    "Поверх игры · режим настройки позиции",
+                    "Shown over game · layout edit mode",
+                )
+                .to_owned(),
+            Self::DemoVisible => lang
+                .t("Поверх игры · демо-режим", "Shown over game · demo active")
+                .to_owned(),
+            Self::VisibleOverGame { assigned_teammates } => {
+                if lang.is_en() {
+                    format!("Shown over game · {assigned_teammates} active")
+                } else {
+                    format!("Поверх игры · активных слотов: {assigned_teammates}")
+                }
+            }
+            Self::HiddenDbdNotRunning => lang
+                .t("Скрыто · DBD не запущена", "Hidden · DBD not running")
+                .to_owned(),
+            Self::HiddenDbdUnfocused { ready_teammates, demo } => {
+                if demo {
+                    lang.t(
+                        "Скрыто · окно DBD не в фокусе (демо готово)",
+                        "Hidden · DBD unfocused (demo ready)",
+                    )
+                    .to_owned()
+                } else if lang.is_en() {
+                    format!("Hidden · DBD unfocused ({ready_teammates} ready)")
+                } else {
+                    format!("Скрыто · окно DBD не в фокусе (готово: {ready_teammates})")
+                }
+            }
+            Self::HiddenLobby => lang
+                .t("Скрыто · лобби или меню DBD", "Hidden · DBD lobby or menu")
+                .to_owned(),
+            Self::HiddenCaptureIssue => lang
+                .t("Скрыто · проблема захвата экрана", "Hidden · screen capture issue")
+                .to_owned(),
+            Self::HiddenWaitingHudBind => lang
+                .t(
+                    "Скрыто · нет привязки к портретам HUD",
+                    "Hidden · waiting for HUD portraits",
+                )
+                .to_owned(),
+            Self::HiddenHudAbsent { .. } => lang
+                .t("Скрыто · игровой HUD не виден", "Hidden · gameplay HUD not visible")
+                .to_owned(),
+            Self::HiddenWaitingTab => lang
+                .t("Скрыто · нажмите Tab в матче", "Hidden · press Tab in match")
+                .to_owned(),
+            Self::HiddenNoHudYet => lang
+                .t("Скрыто · ожидание игрового HUD", "Hidden · waiting for match HUD")
+                .to_owned(),
+        }
+    }
+
+    pub(in crate::ui) fn tooltip(self, lang: UiLang) -> &'static str {
+        match self {
+            Self::Disabled => lang.t(
+                "Включите переключатель «Включить оверлей перков тиммейтов» ниже.",
+                "Turn on 'Enable Teammate Perks Overlay' below.",
+            ),
+            Self::CompositorOccluded => lang.t(
+                "Игра заняла экран в Fullscreen Exclusive без DWM. Проверьте Windows FSO или откройте Диагностику в Настройках.",
+                "The game took exclusive fullscreen without DWM. Verify Windows FSO or open Diagnostics in Settings.",
+            ),
+            Self::CompositorUnhealthy => lang.t(
+                "Поверхность DirectComposition была сброшена драйвером. Нажмите «Перезапустить оверлеи» в Диагностике.",
+                "DirectComposition surface was reset by the GPU driver. Click 'Restart Overlays' in Diagnostics.",
+            ),
+            Self::OverlayWindowHidden { cloaked: true } => lang.t(
+                "Windows скрыла окно оверлея (DWM-cloak, например на другом виртуальном рабочем столе). Нажмите «Перезапустить оверлеи» в Диагностике.",
+                "Windows DWM-cloaked the overlay window (e.g. another virtual desktop). Click 'Restart Overlays' in Diagnostics.",
+            ),
+            Self::OverlayWindowHidden { cloaked: false } => lang.t(
+                "Окно оверлея потеряло статус «Поверх всех окон» или видимость ОС. Нажмите «Перезапустить оверлеи» в Диагностике.",
+                "The overlay window lost Topmost status or OS visibility. Click 'Restart Overlays' in Diagnostics.",
+            ),
+            Self::ZeroRenderedLayers => lang.t(
+                "Перки готовы к показу, но хост оверлеев сейчас не рисует слой перков. Откройте Диагностику и нажмите «Перезапустить оверлеи».",
+                "Perks should be visible, but the overlay host is not currently drawing the perks layer. Open Diagnostics and click 'Restart Overlays'.",
+            ),
+            Self::HiddenTabOpen => lang.t(
+                "Перки автоматически скрываются при открытом Tab, чтобы не перекрывать таблицу. Закройте Tab — они сразу появятся.",
+                "Perks hide automatically while Tab is open so they don't cover the scoreboard. Close Tab to restore them.",
+            ),
+            Self::EditMode => lang.t(
+                "Оверлей отображается для настройки позиции поверх экрана.",
+                "Overlay is currently displayed on-screen for position adjustment.",
+            ),
+            Self::DemoVisible => lang.t(
+                "Включён демо-режим 3 тиммейтов — перки отображаются поверх экрана для проверки стиля и позиции.",
+                "Demo 3 Teammates mode is active — perks are drawn over screen to test layout and style.",
+            ),
+            Self::VisibleOverGame { .. } => lang.t(
+                "Перки тиммейтов сейчас активно отображаются поверх игрового HUD.",
+                "Teammate perks are actively rendered over the gameplay HUD right now.",
+            ),
+            Self::HiddenDbdNotRunning => lang.t(
+                "Запустите Dead by Daylight — перки появятся в матче после нажатия Tab.",
+                "Launch Dead by Daylight — perks will appear in-match after tapping Tab.",
+            ),
+            Self::HiddenDbdUnfocused { .. } => lang.t(
+                "Включена опция «Показывать только в окне DBD». Перки готовы и появятся сразу после переключения в игру.",
+                "'Only show when DBD is active' is enabled. Perks are ready and will appear as soon as you switch back to DBD.",
+            ),
+            Self::HiddenLobby => lang.t(
+                "В лобби, меню и на экране итогов перки автоматически скрываются до старта нового матча.",
+                "Perks stay hidden in lobby, menus, and tally screens until the next match begins.",
+            ),
+            Self::HiddenCaptureIssue => lang.t(
+                "Захват экрана DXGI или последний снимок Tab завершился ошибкой. Откройте Диагностику в Настройках и нажмите «Перезапустить оверлеи».",
+                "DXGI screen capture or the last Tab frame capture failed. Open Diagnostics in Settings and click 'Restart Overlays'.",
+            ),
+            Self::HiddenWaitingHudBind => lang.t(
+                "Перки из таблицы Tab уже считаны, но портреты на левом HUD ещё не распознаны. Проверьте масштаб HUD в Настройках.",
+                "Tab perks were read, but left-side HUD portraits haven't matched yet. Verify HUD scale in Settings.",
+            ),
+            Self::HiddenHudAbsent { .. } => lang.t(
+                "Игровой HUD исчез (меню Esc, анимация, загрузка или неверный масштаб HUD) — перки скрываются через 1.5с без HUD.",
+                "Gameplay HUD disappeared (Esc menu, cutscene, loading, or HUD scale mismatch) — perks hide after 1.5s without HUD.",
+            ),
+            Self::HiddenWaitingTab => lang.t(
+                "Игровой HUD обнаружен. Нажмите Tab в матче на мгновение, чтобы считать перки тиммейтов.",
+                "Gameplay HUD is active. Tap Tab briefly during the match to read teammate perks.",
+            ),
+            Self::HiddenNoHudYet => lang.t(
+                "Игровой HUD пока не найден (меню/загрузка, либо проверьте масштаб HUD и захват в Диагностике).",
+                "Gameplay HUD hasn't been detected yet (menu/loading, or verify HUD scale & capture in Diagnostics).",
+            ),
+        }
+    }
+}
+
+pub(in crate::ui) fn evaluate_tp_overlay_live_state(
+    s: &SharedRuntime,
+    now: Instant,
+) -> TpOverlayLiveState {
+    let studio = s.layout_studio_mode;
+    let edit = s.any_edit_mode();
+    if !s.cfg.tp_enabled && !studio {
+        return TpOverlayLiveState::Disabled;
+    }
+    if s.diag_host_telemetry.dcomp_occluded && s.diag_host_telemetry.occluded_for_ms >= 2000 {
+        return TpOverlayLiveState::CompositorOccluded;
+    }
+    if !s.diag_host_telemetry.dcomp_healthy
+        && s.diag_host_telemetry.backend == crate::overlay::OverlayBackendKind::UnifiedDComp
+    {
+        return TpOverlayLiveState::CompositorUnhealthy;
+    }
+    if s.diag_host_telemetry.visible_gameplay_count > 0
+        && s.diag_host_telemetry.unhealthy_hwnd_count > 0
+    {
+        return TpOverlayLiveState::OverlayWindowHidden {
+            cloaked: s.diag_host_telemetry.os_hwnd_cloaked,
+        };
+    }
+    if s.tab_hides_perks && !studio {
+        return TpOverlayLiveState::HiddenTabOpen;
+    }
+    if edit {
+        return TpOverlayLiveState::EditMode;
+    }
+
+    let (_, assigned_teammates, _) = s.tp.hud_summary();
+    let allow_vis = !s.cfg.only_when_dbd_active || s.dbd_foreground;
+    let tp_rendered_by_host = s.diag_host_telemetry.visible_gameplay_count > 0
+        && s.diag_host_telemetry.tp_layer_visible;
+    if s.tp.is_demo() {
+        if allow_vis {
+            return if tp_rendered_by_host {
+                TpOverlayLiveState::DemoVisible
+            } else {
+                TpOverlayLiveState::ZeroRenderedLayers
+            };
+        }
+        return if !s.dbd_running {
+            TpOverlayLiveState::HiddenDbdNotRunning
+        } else {
+            TpOverlayLiveState::HiddenDbdUnfocused {
+                ready_teammates: assigned_teammates,
+                demo: true,
+            }
+        };
+    }
+
+    let hud_absent_hidden = s.match_state.hud_absent_for(MatchState::ESC_HUD_GRACE, now);
+    let hud_absent_over_grace = s
+        .match_state
+        .effective_hud_absent_for(MatchState::ESC_HUD_GRACE, now);
+    let hud_absent_prolonged = s
+        .match_state
+        .effective_hud_absent_for(Duration::from_secs(4), now);
+
+    if s.tp.any_assigned() {
+        if s.match_state.is_confirmed_lobby() {
+            return TpOverlayLiveState::HiddenLobby;
+        }
+        if !allow_vis {
+            if hud_absent_over_grace {
+                return TpOverlayLiveState::HiddenHudAbsent {
+                    prolonged: hud_absent_prolonged,
+                };
+            }
+            return if !s.dbd_running {
+                TpOverlayLiveState::HiddenDbdNotRunning
+            } else {
+                TpOverlayLiveState::HiddenDbdUnfocused {
+                    ready_teammates: assigned_teammates,
+                    demo: false,
+                }
+            };
+        }
+        if hud_absent_hidden {
+            return TpOverlayLiveState::HiddenHudAbsent {
+                prolonged: hud_absent_prolonged,
+            };
+        }
+        return if tp_rendered_by_host {
+            TpOverlayLiveState::VisibleOverGame { assigned_teammates }
+        } else {
+            TpOverlayLiveState::ZeroRenderedLayers
+        };
+    }
+
+    if !s.dbd_running {
+        return TpOverlayLiveState::HiddenDbdNotRunning;
+    }
+    if s.match_state.is_confirmed_lobby() {
+        return TpOverlayLiveState::HiddenLobby;
+    }
+    let cap = &s.diag_capture;
+    let dxgi_currently_stalled = cap.consecutive_timeouts > 0
+        || cap.last_live_frame_age_ms.is_none_or(|ms| ms >= 4000);
+    let capture_issue = s.last_tab_capture_failed
+        || (!s.using_dxgi
+            && (cap.dxgi_init_failures >= 2 || cap.dxgi_access_lost_streak >= 2))
+        || (s.using_dxgi
+            && ((cap.watchdog_resets >= 2 && dxgi_currently_stalled)
+                || (s.dbd_foreground
+                    && cap.consecutive_timeouts >= 8
+                    && cap.last_live_frame_age_ms.is_some_and(|ms| ms >= 4000))));
+    if capture_issue {
+        return TpOverlayLiveState::HiddenCaptureIssue;
+    }
+    if s.tp.has_match_perks() {
+        return TpOverlayLiveState::HiddenWaitingHudBind;
+    }
+    if hud_absent_over_grace {
+        return TpOverlayLiveState::HiddenHudAbsent {
+            prolonged: hud_absent_prolonged,
+        };
+    }
+    if matches!(s.match_state.phase, crate::match_state::MatchPhase::InMatch { .. }) {
+        return TpOverlayLiveState::HiddenWaitingTab;
+    }
+    TpOverlayLiveState::HiddenNoHudYet
+}
+
 /// Live `tiny-skia` 3-slot preview for the Teammate Perks settings tab (works in all themes without DBD running).
 pub(super) fn draw_teammate_perks_live_preview(
     ui: &mut egui::Ui,
@@ -889,7 +1282,6 @@ pub(super) fn draw_teammate_perks_live_preview(
     let key = TeammatePerksPreviewKey {
         theme: s.cfg.ui_theme,
         lang,
-        layout_mode: s.cfg.tp_layout_mode,
         size_mode: s.cfg.tp_size_mode,
         position_mode: s.cfg.tp_position_mode,
         live_sig: any_live.then(|| s.tp.render_signature()),
@@ -903,12 +1295,41 @@ pub(super) fn draw_teammate_perks_live_preview(
         Some(lang.t("демо · 3 слота", "demo · 3 slots"))
     } else if any_live {
         Some(lang.t("матч + образец · 3 слота", "live + sample · 3 slots"))
-    } else if s.cfg.tp_layout_mode == 0 && s.cfg.tp_position_mode == 0 {
-        Some(lang.t("образец · в ряд справа", "sample · row places right"))
     } else {
         Some(lang.t("образец · 3 слота", "sample · 3 slots"))
     };
-    render_preview_stage(ui, palette, lang, 184.0, hint, |p, rect| {
-        draw_tex_fitted(p, &tex, rect.shrink2(Vec2::new(14.0, 8.0)));
-    });
+    let live_state = evaluate_tp_overlay_live_state(s, Instant::now());
+    let dot_col = match live_state.tone() {
+        TpOverlayLiveTone::Ok => palette.status_ok,
+        TpOverlayLiveTone::Warn => palette.status_warn,
+        TpOverlayLiveTone::Idle => palette.status_idle,
+    };
+    let status_lbl = live_state.label(lang);
+    let status_tip = live_state.tooltip(lang);
+    let prefix = lang.t("Оверлей:", "Overlay:");
+    render_preview_stage_with_footer(
+        ui,
+        palette,
+        lang,
+        184.0,
+        hint,
+        |p, rect| {
+            draw_tex_fitted(p, &tex, rect.shrink2(Vec2::new(14.0, 8.0)));
+        },
+        Some(|ui: &mut egui::Ui| {
+            let text_col = match live_state.tone() {
+                TpOverlayLiveTone::Ok => palette.text,
+                TpOverlayLiveTone::Warn => palette.status_warn,
+                TpOverlayLiveTone::Idle => palette.secondary,
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                status_dot(ui, dot_col);
+                ui.label(RichText::new(prefix).size(11.0).color(palette.muted))
+                    .on_hover_text(status_tip);
+                ui.label(text_medium(status_lbl, 11.2, text_col))
+                    .on_hover_text(status_tip);
+            });
+        }),
+    );
 }

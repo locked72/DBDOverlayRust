@@ -191,11 +191,21 @@ fn qa_maps_ocr_creators_rotation_and_small_overlays() {
         let (pm, _, _) = map_overlay::render_map_overlay(&cfg, None, None, 0);
         assert!(pm.width() > 50 && pm.height() > 50);
     }
-    for th in [0, 1, 2] {
-        cfg.streak_theme = th;
-        let (pm, _, _) = small_overlays::render_streak_overlay(&cfg, None, None);
-        assert!(pm.width() > 100 && pm.height() > 50);
+    cfg.streak_theme = 2;
+    let (pm_classic, _, _) = small_overlays::render_streak_overlay(&cfg, None, None);
+    assert!(pm_classic.width() > 100 && pm_classic.height() > 50);
+    for legacy_th in [0, 1] {
+        cfg.streak_theme = legacy_th;
+        let (pm_legacy, _, _) = small_overlays::render_streak_overlay(&cfg, None, None);
+        assert_eq!(
+            pm_legacy.data(),
+            pm_classic.data(),
+            "legacy removed streak_theme={legacy_th} must render identically to Classic (2)"
+        );
     }
+    cfg.streak_theme = 3;
+    let (pm_solo, _, _) = small_overlays::render_streak_overlay(&cfg, None, None);
+    assert!(pm_solo.width() > 100 && pm_solo.height() > 50);
     for st in [0, 1, 2, 3] {
         cfg.cross_style = st;
         let (pm, _, _) = small_overlays::render_crosshair_overlay(&cfg, None);
@@ -966,14 +976,13 @@ fn qa_teammate_perks_rejects_solid_yellow_and_accepts_real_perk() {
         "Real purple+white perk diamond on dark slate MUST be accepted!"
     );
 
-    // 3. Render readable horizontal 4-in-a-row demo overlay
+    // 3. Render 2x2 diamond demo overlay
     let mut cfg = config::Config::default();
     cfg.tp_enabled = true;
     cfg.teammate_perks.enabled = true;
-    cfg.tp_layout_mode = 0;
     cfg.tp_size_mode = 1;
     let mut tp = teammate_perks::TeammatePerksState::new();
     tp.toggle_demo();
     let (pm, _, _) = teammate_perks::render_teammate_perks_overlay(&cfg, &tp, None).expect("TP demo should render");
-    assert!(pm.width() >= 180 && pm.height() >= 200);
+    assert!(pm.width() >= 70 && pm.height() >= 200);
 }

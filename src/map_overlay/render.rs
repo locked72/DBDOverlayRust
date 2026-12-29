@@ -4,10 +4,7 @@ use std::time::{Duration, Instant};
 use tiny_skia::Pixmap;
 
 use crate::config::Config;
-use crate::overlay::{
-    draw_text, draw_text_outlined, fill_round_rect, fill_soft_scrim_pill, fonts, measure_text,
-    stroke_round_rect, TextAlign,
-};
+use crate::overlay::{draw_text, fill_round_rect, fonts, stroke_round_rect, TextAlign};
 
 fn map_decode_limits() -> image::Limits {
     let mut limits = image::Limits::default();
@@ -268,10 +265,7 @@ pub fn render_map_overlay_ex(
     let (fit_w, fit_h) = (sw.max(16) as u32, sh.max(16) as u32);
     let scale = (cfg.map.scale as f32 / 100.0).clamp(0.4, 2.0).min(fit_w as f32 / 220.0);
     let max_side = (390.0 * scale).round() as u32;
-    let title_h = if cfg.map_show_title && fit_h >= 45 {
-        ((28.0 * scale).round().max(22.0) as u32).min(fit_h - 16)
-    } else { 0 };
-    let image_h = fit_h - title_h;
+    let image_h = fit_h;
 
     let (rot_img_opt, rw, rh) = if let Some(img) = loaded {
         let rgba = img.picture.frame(frame);
@@ -304,7 +298,7 @@ pub fn render_map_overlay_ex(
     };
 
     let w = rw.max((220.0 * scale).round() as u32);
-    let h = rh + title_h;
+    let h = rh;
     let mut pm = Pixmap::new(w.max(16), h.max(16)).unwrap();
     let fb = fonts();
 
@@ -353,74 +347,6 @@ pub fn render_map_overlay_ex(
             TextAlign::Center,
             false,
         );
-    }
-
-    if title_h > 0 {
-        let bar_y = rh as f32 + 2.0;
-        let bar_h = (title_h as f32 - 3.0).max(18.0);
-        let title = if let Some(img) = loaded {
-            if cfg.map_rotation != 0 {
-                format!("{}  •  {}  •  {}°", img.title, img.creator, cfg.map_rotation)
-            } else {
-                format!("{}  •  {}", img.title, img.creator)
-            }
-        } else {
-            cfg.ui_lang.t("ОВЕРЛЕЙ КАРТЫ", "MAP OVERLAY").into()
-        };
-        if cfg.map_transparent_style {
-            // Transparent cutout style: crisp floating white outlined title without solid bar chrome
-            let font_px = (12.5 * scale).max(10.0);
-            draw_text_outlined(
-                &mut pm,
-                &fb.ui_bold,
-                &title.to_uppercase(),
-                6.0,
-                bar_y + 3.0 * scale,
-                w as f32 - 12.0,
-                font_px,
-                [252, 252, 255, 255],
-                [8, 8, 12, 240],
-                TextAlign::Center,
-            );
-        } else if cfg.ui_theme.is_quiet() {
-            // Subtle frameless title directly below the map with local soft scrim (no detached bordered box)
-            let font_px = (12.0 * scale).max(9.5);
-            let tw = measure_text(&fb.ui_bold, &title, font_px).min(w as f32 - 12.0);
-            let scrim_w = (tw + 28.0 * scale).clamp(96.0 * scale, w as f32);
-            let scrim_x = (w as f32 - scrim_w) * 0.5;
-            fill_soft_scrim_pill(&mut pm, scrim_x, bar_y, scrim_w, bar_h, (9.0 * scale).max(4.0), 146);
-            draw_text_outlined(
-                &mut pm,
-                &fb.ui_bold,
-                &title,
-                6.0,
-                bar_y + 3.5 * scale,
-                w as f32 - 12.0,
-                font_px,
-                [237, 239, 242, 255],
-                [8, 8, 10, 236],
-                TextAlign::Center,
-            );
-        } else {
-            if cfg.ui_theme.is_glass() {
-                crate::overlay::glass_plate(&mut pm, 0.0, bar_y, w as f32, bar_h, 8.0);
-            } else {
-                fill_round_rect(&mut pm, 0.0, bar_y, w as f32, bar_h, 6.0, [14, 16, 22, 238]);
-                stroke_round_rect(&mut pm, 0.5, bar_y, w as f32 - 1.0, bar_h, 6.0, 1.0, [44, 50, 66, 255]);
-            }
-            draw_text(
-                &mut pm,
-                &fb.ui_bold,
-                &title,
-                6.0,
-                bar_y + 4.0 * scale,
-                w as f32 - 12.0,
-                12.5 * scale,
-                [236, 240, 248, 255],
-                TextAlign::Center,
-                false,
-            );
-        }
     }
 
     if cfg.edit_mode {

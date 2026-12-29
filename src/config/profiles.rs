@@ -361,7 +361,6 @@ pub struct ModeProfileSnapshot {
     pub map_auto_show_on_detect: bool,
     pub map_hidden: bool,
     pub map_auto_hidden: bool,
-    pub map_show_title: bool,
     pub timer: OverlayPos,
     pub timer_auto_mode: bool,
     pub timer_style: i32,
@@ -379,7 +378,6 @@ pub struct ModeProfileSnapshot {
     pub tp_enabled: bool,
     pub teammate_perks: OverlayPos,
     pub tp_position_mode: i32,
-    pub tp_layout_mode: i32,
     pub tp_size_mode: i32,
     pub streak: OverlayPos,
     pub streak_anchor_right: bool,
@@ -407,7 +405,6 @@ impl ModeProfileSnapshot {
             map_auto_show_on_detect: true,
             map_hidden: false,
             map_auto_hidden: false,
-            map_show_title: true,
             timer: OverlayPos { x: -1, y: -1, scale: 100, opacity: 96, enabled: false },
             timer_auto_mode: true,
             timer_style: 0,
@@ -425,7 +422,6 @@ impl ModeProfileSnapshot {
             tp_enabled: false,
             teammate_perks: OverlayPos { x: -1, y: -1, scale: 100, opacity: 96, enabled: false },
             tp_position_mode: 1,
-            tp_layout_mode: 0,
             tp_size_mode: 1,
             streak: OverlayPos { x: -1, y: -1, scale: 100, opacity: 96, enabled: false },
             streak_anchor_right: true,
@@ -474,7 +470,6 @@ impl ModeProfileSnapshot {
             map_auto_show_on_detect: cfg.map_auto_show_on_detect,
             map_hidden: cfg.map_hidden,
             map_auto_hidden: cfg.map_auto_hidden,
-            map_show_title: cfg.map_show_title,
             timer: cfg.timer.clone(),
             timer_auto_mode: cfg.timer_auto_mode,
             timer_style: cfg.timer_style,
@@ -492,7 +487,6 @@ impl ModeProfileSnapshot {
             tp_enabled: cfg.tp_enabled,
             teammate_perks: tp,
             tp_position_mode: cfg.tp_position_mode,
-            tp_layout_mode: cfg.tp_layout_mode,
             tp_size_mode: cfg.tp_size_mode,
             streak: cfg.streak.clone(),
             streak_anchor_right: cfg.streak_anchor_right,
@@ -513,7 +507,6 @@ impl ModeProfileSnapshot {
         cfg.map_auto_show_on_detect = self.map_auto_show_on_detect;
         cfg.map_hidden = self.map_hidden;
         cfg.map_auto_hidden = self.map_auto_hidden;
-        cfg.map_show_title = self.map_show_title;
         cfg.timer = self.timer.clone();
         cfg.timer_auto_mode = self.timer_auto_mode;
         cfg.timer_style = self.timer_style;
@@ -532,7 +525,6 @@ impl ModeProfileSnapshot {
         cfg.teammate_perks = self.teammate_perks.clone();
         cfg.teammate_perks.enabled = self.tp_enabled;
         cfg.tp_position_mode = self.tp_position_mode;
-        cfg.tp_layout_mode = self.tp_layout_mode;
         cfg.tp_size_mode = self.tp_size_mode;
         cfg.streak = self.streak.clone();
         cfg.streak_anchor_right = self.streak_anchor_right;

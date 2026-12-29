@@ -45,7 +45,6 @@ pub(in crate::ui) struct MapRenderKey {
     pub(in crate::ui) position: (i32, i32, i32),
     pub(in crate::ui) scale: i32,
     pub(in crate::ui) rotation: i32,
-    pub(in crate::ui) title: bool,
     pub(in crate::ui) transparent_style: bool,
     pub(in crate::ui) editing: bool,
 }
@@ -195,7 +194,6 @@ pub(in crate::ui) struct SwfPartyRenderKey {
     pub(in crate::ui) edit_mode: bool,
     pub(in crate::ui) preview: bool,
     pub(in crate::ui) enabled: bool,
-    pub(in crate::ui) only_in_chase: bool,
     pub(in crate::ui) pos: (i32, i32, i32),
     pub(in crate::ui) game: Option<WindowRect>,
     pub(in crate::ui) desktop: (i32, i32, i32, i32),
@@ -210,7 +208,6 @@ pub(in crate::ui) struct TpRenderKey {
     pub(in crate::ui) studio: bool,
     pub(in crate::ui) enabled: bool,
     pub(in crate::ui) edit_override: bool,
-    pub(in crate::ui) layout_mode: i32,
     pub(in crate::ui) size_mode: i32,
     pub(in crate::ui) position_mode: i32,
     pub(in crate::ui) pos: (i32, i32, i32),
@@ -492,6 +489,9 @@ pub struct SharedRuntime {
     pub(in crate::ui) diag_compat_legacy_mode: bool,
     pub(in crate::ui) diag_test_overlay_until: Option<Instant>,
     pub(in crate::ui) diag_host_telemetry: crate::overlay::OverlayHostTelemetry,
+    pub(in crate::ui) diag_capture: crate::capture::CaptureDiagSnapshot,
+    pub(in crate::ui) tab_hides_perks: bool,
+    pub(in crate::ui) last_tab_capture_failed: bool,
     pub(in crate::ui) position_undo_stack: Vec<PositionUndoRecord>,
     pub overlays_dirty: bool,
     pub(in crate::ui) tp_dirty: bool,
@@ -582,6 +582,9 @@ impl SharedRuntime {
             diag_compat_legacy_mode: false,
             diag_test_overlay_until: None,
             diag_host_telemetry: crate::overlay::OverlayHostTelemetry::default(),
+            diag_capture: crate::capture::CaptureDiagSnapshot::default(),
+            tab_hides_perks: false,
+            last_tab_capture_failed: false,
             position_undo_stack: Vec::new(),
             overlays_dirty: true,
             tp_dirty: false,
@@ -591,6 +594,7 @@ impl SharedRuntime {
     pub(in crate::ui) fn request_overlay_recovery(&mut self) {
         self.diag_force_recover_seq = self.diag_force_recover_seq.wrapping_add(1);
         self.diag_force_dxgi_reset_seq = self.diag_force_dxgi_reset_seq.wrapping_add(1);
+        self.last_tab_capture_failed = false;
         self.overlays_dirty = true;
     }
 
@@ -953,13 +957,16 @@ impl SharedRuntime {
         }
     }
 
-    pub(in crate::ui) fn has_stale_match_state_for_intro(&self) -> bool {
+    pub(in crate::ui) fn has_non_hex_stale_match_state_for_intro(&self) -> bool {
         self.tp.has_any_match_state()
             || self.ds.has_any_match_state()
             || self.timer.auto_round_in_progress()
             || self.chase_detector.in_chase
             || (self.cfg.chase_timer.enabled && self.chase_timer.has_recorded_data())
-            || self.hex.is_active()
+    }
+
+    pub(in crate::ui) fn has_stale_match_state_for_intro(&self) -> bool {
+        self.has_non_hex_stale_match_state_for_intro() || self.hex.is_active()
     }
 
     pub(in crate::ui) fn needs_intro_cleanup_probe(&self) -> bool {
@@ -980,7 +987,13 @@ impl SharedRuntime {
 
     pub(in crate::ui) fn confirm_new_map_intro(&mut self, at: Instant) {
         let tr = self.match_state.confirm_new_map_intro(at);
-        self.overlays_dirty |= self.hex.clear();
+        // Only preserve post-floor pre-map Hexes when live Match B HUD is already visible;
+        // missed-endgame cleanup from `HudAbsent >= 6s` / `Lobby` clears stale Match 1 Hexes.
+        if tr.preserved_live_hud {
+            self.overlays_dirty |= self.hex.clear_for_new_match_intro(tr.match_b_floor);
+        } else {
+            self.overlays_dirty |= self.hex.clear();
+        }
         self.hex_revision = self.hex_revision.wrapping_add(1);
         // Never wipe perks that were read AFTER this new match's intro frame (e.g. player tapped Tab
         // immediately on spawn while map intro OCR was still running)!
@@ -995,6 +1008,7 @@ impl SharedRuntime {
         self.unavailable_map_name = None;
         self.latest_tp_hud = None;
         self.detected_hud_scale_pct = None;
+        self.last_tab_capture_failed = false;
     }
 
     pub(in crate::ui) fn cleanup_for_lobby_or_endgame(&mut self, at: Instant, status_msg: &str) -> bool {
@@ -1035,6 +1049,7 @@ impl SharedRuntime {
                 self.map_from_startup = true;
                 self.map_from_intro = false;
                 self.unavailable_map_name = None;
+                self.last_tab_capture_failed = false;
                 false
             }
             LobbyTransition::CleanedUp { persist_map_hide } => {
@@ -1042,6 +1057,7 @@ impl SharedRuntime {
                 self.map_from_startup = true;
                 self.map_from_intro = false;
                 self.unavailable_map_name = None;
+                self.last_tab_capture_failed = false;
                 if hide_map {
                     self.match_state.hidden_by_endgame_at = Some(at);
                     self.cfg.map_hidden = true;

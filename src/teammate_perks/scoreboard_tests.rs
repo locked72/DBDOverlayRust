@@ -159,7 +159,7 @@ fn scoreboard_rejects_red_notification_text_and_recovers_the_true_perk() {
 fn cluster_separates_diamonds_within_and_between_hud_rows() {
     for size in 0..3 {
         for scale in [0.65, 1.0, 1.15, 1.5] {
-            let (diameter, x, y) = perk_layout_metrics(false, size, scale);
+            let (diameter, x, y) = perk_layout_metrics(size, scale);
             assert!(2.0 * y - diameter >= 3.0 * scale);
             assert!((88.5 * scale) - 2.0 * y - diameter >= 3.0 * scale);
             assert!(x + y - diameter >= 3.0 * scale);
@@ -169,16 +169,21 @@ fn cluster_separates_diamonds_within_and_between_hud_rows() {
 }
 
 #[test]
-fn large_row_fits_four_sixty_pixel_icons_clear_of_the_hud() {
+fn diamond_cluster_fits_clear_of_the_hud_on_both_sides() {
     let mut tp = TeammatePerksState::new();
     tp.toggle_demo();
-    let cfg = Config { tp_enabled: true, tp_layout_mode: 0, tp_size_mode: 1,
-                       tp_position_mode: 1, ..Config::default() };
     let (vx, vy, _, _) = crate::capture::virtual_screen_bounds();
     let game = crate::capture::WindowRect { hwnd: 0, pid: 0, x: vx, y: vy, width: 1920, height: 1080 };
-    let (image, x, _) = render_teammate_perks_overlay(&cfg, &tp, Some(game)).unwrap();
-    assert_eq!(x - vx, 330);
-    assert_eq!(image.width(), 60 * 4 + 4 * 3 + 14);
+    for size in 0..3 {
+        let cfg_right = Config { tp_enabled: true, tp_size_mode: size, tp_position_mode: 1, ..Config::default() };
+        let (img_r, xr, _) = render_teammate_perks_overlay(&cfg_right, &tp, Some(game)).unwrap();
+        assert_eq!(xr - vx, 330);
+        assert!(img_r.width() >= 70 && img_r.width() <= 110, "size={size} right 2x2 width={}", img_r.width());
+
+        let cfg_left = Config { tp_enabled: true, tp_size_mode: size, tp_position_mode: 0, ..Config::default() };
+        let (img_l, xl, _) = render_teammate_perks_overlay(&cfg_left, &tp, Some(game)).unwrap();
+        assert!(xl - vx >= 0 && (xl - vx + img_l.width() as i32) <= 98, "size={size} left 2x2 must stay clear of portraits");
+    }
 }
 
 #[test]
@@ -336,8 +341,8 @@ fn game_window_controls_automatic_perk_position() {
     cfg.tp_enabled = true;
     let (vx, vy, _, _) = crate::capture::virtual_screen_bounds();
     let window = WindowRect { hwnd: 0, pid: 0, x: vx, y: vy, width: 800, height: 450 };
-    for mode in [0, 1] {
-        cfg.tp_layout_mode = mode;
+    for pos_mode in [0, 1] {
+        cfg.tp_position_mode = pos_mode;
         let (pix, x, y) = render_teammate_perks_overlay(&cfg, &tp, Some(window)).unwrap();
         let moved = WindowRect { x: vx + 51, y: vy + 64, ..window };
         let (same, mx, my) = render_teammate_perks_overlay(&cfg, &tp, Some(moved)).unwrap();
@@ -534,7 +539,6 @@ fn muted_hud_names_caged_slot_elodie_and_crisp_2x2_perks_regression() {
     let game = crate::capture::WindowRect { hwnd: 0, pid: 0, x: vx, y: vy, width: 1920, height: 1080 };
     let mut cfg = Config::default();
     cfg.tp_enabled = true;
-    cfg.tp_layout_mode = 1;
     cfg.tp_size_mode = 1;
     cfg.tp_position_mode = 0;
     let (pm, ox, _) = render_teammate_perks_overlay(&cfg, &tp_fix, Some(game)).expect("rendered 2x2 overlay");
@@ -1748,7 +1752,6 @@ fn xl_2x2_cluster_at_low_hud_scale_stays_clear_of_portrait_occlusion_box() {
     tp.toggle_demo();
     let cfg = Config {
         tp_enabled: true,
-        tp_layout_mode: 1,
         tp_size_mode: 2,
         tp_position_mode: 0,
         ..Config::default()
@@ -2214,7 +2217,6 @@ fn xl_2x2_cluster_on_16x10_vertical_stretch_stays_clear_of_portraits_and_aligned
     tp.toggle_demo();
     let cfg = Config {
         tp_enabled: true,
-        tp_layout_mode: 1,
         tp_size_mode: 2,
         tp_position_mode: 0,
         ..Config::default()
@@ -2984,7 +2986,6 @@ fn state_machine_guards_own_row_metadata_partial_slot_upgrades_and_swf_per_slot_
     //    pixmaps with non-overlapping per-slot glass plates and clear right boundary!
     let mut glass_cfg = Config {
         tp_enabled: true,
-        tp_layout_mode: 1,
         tp_size_mode: 2,
         tp_position_mode: 0,
         ui_theme: crate::config::UiTheme::LiquidGlass,

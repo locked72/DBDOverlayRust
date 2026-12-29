@@ -39,7 +39,13 @@ pub(in crate::ui) struct SwfSyncTracker {
     last_pub_unavail_map: Option<String>,
     last_pub_hex: Option<(bool, Vec<String>)>,
     last_pub_hex_was_local: bool,
+    last_pub_hex_gen: u64,
     pending_hex_clear: bool,
+    seen_room_map_gen: u64,
+    new_match_before_map: bool,
+    last_room_map_rx_at: Option<Instant>,
+    last_remote_intro_rx_at: Option<Instant>,
+    pending_intro_snapshot_cleanup: bool,
     last_pub_perks_sig: Option<u64>,
     last_checked_tp_rev: Option<(u64, u64)>,
     last_checked_map_path: Option<String>,
@@ -126,6 +132,7 @@ impl SwfSyncTracker {
         self.last_pub_unavail_map = None;
         self.last_pub_hex = None;
         self.last_pub_hex_was_local = false;
+        self.last_pub_hex_gen = 0;
         self.last_pub_perks_sig = None;
         self.last_checked_tp_rev = None;
         self.last_checked_map_path = None;
@@ -148,6 +155,7 @@ impl SwfSyncTracker {
         self.last_pub_unavail_map = None;
         self.last_pub_hex = None;
         self.last_pub_hex_was_local = false;
+        self.last_pub_hex_gen = 0;
         self.last_pub_perks_sig = None;
         self.last_checked_tp_rev = None;
         self.last_checked_map_path = None;
@@ -210,8 +218,33 @@ impl SwfSyncTracker {
         }
     }
 
+    fn current_hex_match_gen(&self, s: &SharedRuntime, now: Instant) -> u64 {
+        let gap_after_room_map = s
+            .match_state
+            .recent_gap_start(now)
+            .is_some_and(|gs| self.last_room_map_rx_at.is_none_or(|rx| rx < gs));
+        if self.seen_room_map_gen == 0 || self.new_match_before_map || gap_after_room_map {
+            self.seen_room_map_gen.saturating_add(1)
+        } else {
+            self.seen_room_map_gen
+        }
+    }
+
+    fn room_intro_active_for_current_match(&self, s: &SharedRuntime, now: Instant) -> bool {
+        let gap_after_intro = s
+            .match_state
+            .recent_gap_start(now)
+            .is_some_and(|gs| self.last_remote_intro_rx_at.is_none_or(|rx| rx < gs));
+        !self.new_match_before_map
+            && !gap_after_intro
+            && self.seen_room_map_gen > 0
+            && self
+                .last_remote_intro_rx_at
+                .is_some_and(|at| now.saturating_duration_since(at) < crate::swf::SAME_INTRO_WINDOW)
+    }
+
     fn is_active_in_current_match(&self, s: &SharedRuntime, now: Instant) -> bool {
-        s.match_state.has_strong_match_hud()
+        s.match_state.in_match_hud_visible()
             || ((self.saw_match_hud_this_match || s.match_state.hud_absent_since().is_some())
                 && !s.match_state.is_confirmed_lobby()
                 && !s.match_state.hud_absent_for(Duration::from_secs(6), now))
@@ -229,12 +262,19 @@ impl SwfSyncTracker {
         // Only allow missed-endgame cleanup for freshly detected match-intro maps
         // (`from_intro == true`) when the peer is NOT actively in-match AND either
         // `map_read_for_match` is false OR gameplay HUD has been absent >= 6s.
+        // In `MatchPhase::Unknown` (before any HUD has been seen), a freshly detected/received
+        // pre-map Hex is NOT stale Match 1 state — never wipe it or broadcast `active: false`!
+        let has_stale = if matches!(s.match_state.phase, crate::match_state::MatchPhase::Unknown) {
+            s.has_non_hex_stale_match_state_for_intro()
+        } else {
+            s.has_stale_match_state_for_intro()
+        };
         if !from_snapshot
             && from_intro
             && !self.is_active_in_current_match(s, now)
             && (!s.match_state.map_read_for_match
                 || s.match_state.hud_absent_for(Duration::from_secs(6), now))
-            && s.has_stale_match_state_for_intro()
+            && has_stale
         {
             let need_hex_release = self.last_pub_hex_was_local || self.pending_hex_clear;
             let hex_released = !need_hex_release
@@ -242,7 +282,11 @@ impl SwfSyncTracker {
                     active: false,
                     names: Vec::new(),
                     sent_ms: 0,
+                    match_gen: 0,
                 });
+            let was_lobby = s.match_state.is_confirmed_lobby();
+            let saved_hexes = was_lobby.then(|| std::mem::take(&mut self.deferred_remote_hexes));
+            let saved_perks = was_lobby.then(|| std::mem::take(&mut self.deferred_remote_perks));
             s.confirm_new_map_intro(now);
             // Stale previous-match Perks & Hexes were already cleared synchronously by the
             // transport when `Map { from_intro: true }` arrived — do NOT enqueue a delayed
@@ -250,6 +294,12 @@ impl SwfSyncTracker {
             // Consume the epoch bump before seeding the map deduplication key.
             self.last_epoch = s.match_state.epoch;
             self.reset_match_boundary();
+            if let Some(hexes) = saved_hexes {
+                self.deferred_remote_hexes = hexes;
+            }
+            if let Some(perks) = saved_perks {
+                self.deferred_remote_perks = perks;
+            }
             if !hex_released {
                 self.pending_hex_clear = true;
             }
@@ -316,6 +366,7 @@ impl SwfSyncTracker {
                     s.match_state.hidden_by_endgame_at = None;
                 }
                 s.match_state.map_read_for_match = true;
+                s.match_state.map_observed_at = Some(Instant::now());
                 s.map_from_startup = false;
                 s.map_from_intro = false;
                 s.unavailable_map_name = None;
@@ -341,6 +392,7 @@ impl SwfSyncTracker {
                 true
             } else {
                 s.match_state.map_read_for_match = true;
+                s.match_state.map_observed_at = Some(Instant::now());
                 s.map_from_startup = false;
                 s.map_from_intro = false;
                 self.last_pub_map_id = Some(incoming_id);
@@ -359,6 +411,7 @@ impl SwfSyncTracker {
         } else if let Some(unavail) = data.unavailable_name {
             self.maybe_confirm_missed_endgame_intro(s, from_snapshot, data.from_intro);
             s.match_state.map_read_for_match = true;
+            s.match_state.map_observed_at = Some(Instant::now());
             s.map_from_startup = false;
             s.map_from_intro = false;
             self.last_pub_map_id = None;
@@ -622,6 +675,11 @@ impl SwfSyncTracker {
             self.reconnected_this_match = false;
             self.pending_hex_clear = false;
             self.pending_chase_clear = false;
+            self.seen_room_map_gen = 0;
+            self.new_match_before_map = false;
+            self.last_room_map_rx_at = None;
+            self.last_remote_intro_rx_at = None;
+            self.pending_intro_snapshot_cleanup = false;
         }
         if self.was_connected && (session_id != self.last_session_id || conn_gen != self.last_conn_gen) {
             self.reset_connection();
@@ -693,6 +751,11 @@ impl SwfSyncTracker {
                     self.arm_sync_retry("reconnect_retry", &s);
                 }
             } else {
+                self.seen_room_map_gen = 0;
+                self.new_match_before_map = self.was_confirmed_lobby;
+                self.last_room_map_rx_at = None;
+                self.last_remote_intro_rx_at = None;
+                self.pending_intro_snapshot_cleanup = false;
                 if s.match_state.map_read_for_match {
                     self.published_intro_epoch = Some(s.match_state.epoch);
                 }
@@ -707,9 +770,13 @@ impl SwfSyncTracker {
         // 0.5. Handle match-boundary and Lobby transitions BEFORE applying inbound events so
         //      Match 1 deferred buffers never leak into Match 2 while fresh inbound Lobby events
         //      received on the same tick after entering Lobby are preserved cleanly!
-        let (pre_epoch, pre_confirmed_lobby) = {
+        let (pre_epoch, pre_confirmed_lobby, pre_map_from_intro) = {
             let s = shared.read_or_recover();
-            (s.match_state.epoch, s.match_state.is_confirmed_lobby())
+            (
+                s.match_state.epoch,
+                s.match_state.is_confirmed_lobby(),
+                s.map_from_intro,
+            )
         };
         let entered_lobby = pre_confirmed_lobby && !self.was_confirmed_lobby;
         self.was_confirmed_lobby = pre_confirmed_lobby;
@@ -735,12 +802,24 @@ impl SwfSyncTracker {
         }
 
         // Entering Lobby releases only our own Hex/Chase contribution so an early-dying Host never
-        // wipes live teammates' Hexes/Map/Perks; a new match epoch (`!confirmed_lobby`) wipes the
-        // full room snapshot cleanly BEFORE any `SyncReq("entered_match")`!
+        // wipes live teammates' Hexes/Map/Perks. On a local Map Intro epoch bump (`pre_map_from_intro`),
+        // arm `pending_intro_snapshot_cleanup` so snapshot cleanup is deferred ONLY when a synced
+        // `publish_map(from_intro: true)` is actually queued (otherwise Step 2/3 clears stale
+        // Match 1 Map/Perks immediately while preserving current-match Hexes!).
         if entered_lobby {
+            self.new_match_before_map = true;
+            self.last_remote_intro_rx_at = None;
+            self.pending_intro_snapshot_cleanup = false;
             shared.read_or_recover().swf.release_lobby_snapshot();
         } else if epoch_changed && !pre_confirmed_lobby {
-            shared.read_or_recover().swf.clear_local_snapshot();
+            if pre_map_from_intro {
+                self.pending_intro_snapshot_cleanup = true;
+            } else {
+                self.new_match_before_map = true;
+                self.last_remote_intro_rx_at = None;
+                self.pending_intro_snapshot_cleanup = false;
+                shared.read_or_recover().swf.clear_local_snapshot();
+            }
         }
 
         let mut sync_requesters: Vec<String> = Vec::new();
@@ -792,17 +871,39 @@ impl SwfSyncTracker {
                         let mut s = shared.write_or_recover();
                         let diag_on = s.cfg.diag_log_enabled;
                         let epoch = s.match_state.epoch;
-                        // NEW-08 / NEW-08a: A live `from_intro` Map clears ALL peers' Hex/Perks on
-                        // the transport (DirectHost / Cloud / Relay). If this peer is ALREADY
-                        // actively playing the current match (`is_active_in_current_match`, shared
-                        // with `maybe_confirm_missed_endgame_intro`), invalidate Hex/Perks publish
-                        // dedup immediately — even when Map overlay/sync is OFF locally — so Step 3
-                        // republishes our live Match 2 contributions while preserving gameplay state.
+                        let incoming_gen = data.match_gen.max(1);
+                        let advanced_gen = incoming_gen > self.seen_room_map_gen;
+                        let now_map_rx = Instant::now();
+                        self.seen_room_map_gen = self.seen_room_map_gen.max(incoming_gen);
+                        self.last_room_map_rx_at = Some(now_map_rx);
                         if !from_snapshot && data.from_intro {
-                            if self.is_active_in_current_match(&s, Instant::now()) {
-                                self.last_pub_hex = None;
-                                self.last_pub_perks_sig = None;
-                                self.last_checked_tp_rev = None;
+                            self.last_remote_intro_rx_at = Some(now_map_rx);
+                            self.new_match_before_map = false;
+                        } else if advanced_gen && !s.match_state.is_confirmed_lobby() {
+                            self.new_match_before_map = false;
+                        }
+                        // NEW-08 / NEW-08a: A live `from_intro` Map clears older-generation Hexes
+                        // and Perks on the transport. If this peer is ALREADY actively playing the
+                        // current match, invalidate Perks dedup and (if our published Hex did not
+                        // already carry `>= data.match_gen`) Hex dedup immediately — even when Map
+                        // overlay/sync is OFF locally — so Step 3 republishes live Match 2 data!
+                        if !from_snapshot && data.from_intro {
+                            let active_in_match =
+                                self.is_active_in_current_match(&s, Instant::now());
+                            if active_in_match
+                                || (matches!(
+                                    s.match_state.phase,
+                                    crate::match_state::MatchPhase::Unknown
+                                ) && s.hex.is_locally_active())
+                            {
+                                if data.match_gen == 0 || self.last_pub_hex_gen < data.match_gen {
+                                    self.last_pub_hex = None;
+                                    self.last_pub_hex_gen = 0;
+                                }
+                                if active_in_match {
+                                    self.last_pub_perks_sig = None;
+                                    self.last_checked_tp_rev = None;
+                                }
                             }
                         }
                         if !s.cfg.swf_sync_map {
@@ -1044,6 +1145,7 @@ impl SwfSyncTracker {
                         if self.is_active_in_current_match(&s, Instant::now()) {
                             if republish_local_hex {
                                 self.last_pub_hex = None;
+                                self.last_pub_hex_gen = 0;
                             }
                             if republish_local_perks {
                                 self.last_pub_perks_sig = None;
@@ -1388,6 +1490,12 @@ impl SwfSyncTracker {
         let mut published_fresh_intro_this_tick = false;
         let mut fresh_intro_unsent = false;
         if fresh_intro_pending && allow_map_publish {
+            let now_pub = Instant::now();
+            let intro_gen = if self.room_intro_active_for_current_match(&s, now_pub) {
+                self.seen_room_map_gen
+            } else {
+                self.seen_room_map_gen.saturating_add(1)
+            };
             if let Some(m) = s.loaded_map.as_ref() {
                 let entry = s.map_catalog.by_file_path(&m.file_path);
                 let name_en = entry.map_or_else(|| m.title.clone(), |e| e.name_en.clone());
@@ -1403,16 +1511,24 @@ impl SwfSyncTracker {
                     unavailable_name: None,
                     sent_ms: 0,
                     from_intro: true,
+                    match_gen: intro_gen,
                 }) {
                     self.published_intro_epoch = Some(pre_epoch);
+                    self.seen_room_map_gen = intro_gen;
+                    self.last_room_map_rx_at = Some(now_pub);
+                    self.last_remote_intro_rx_at = None;
+                    self.new_match_before_map = false;
+                    self.pending_intro_snapshot_cleanup = false;
                     self.last_pub_map_id = Some(map_id);
                     self.last_pub_unavail_map = None;
                     self.last_checked_map_path = Some(m.file_path.clone());
                     self.last_checked_unavail_map = None;
                     // Invalidate Hex/Perks dedup so any Match 2 Hex/Perks published earlier
-                    // (e.g. while `map_requests.pending` delayed this intro) are republished
-                    // right after transport-level intro cleanup!
-                    self.last_pub_hex = None;
+                    // at an older generation are republished right after intro cleanup!
+                    if self.last_pub_hex_gen < intro_gen {
+                        self.last_pub_hex = None;
+                        self.last_pub_hex_gen = 0;
+                    }
                     self.last_pub_perks_sig = None;
                     self.last_checked_tp_rev = None;
                     published_fresh_intro_this_tick = true;
@@ -1431,17 +1547,62 @@ impl SwfSyncTracker {
                     unavailable_name: Some(unavail.clone()),
                     sent_ms: 0,
                     from_intro: true,
+                    match_gen: intro_gen,
                 }) {
                     self.published_intro_epoch = Some(pre_epoch);
+                    self.seen_room_map_gen = intro_gen;
+                    self.last_room_map_rx_at = Some(now_pub);
+                    self.last_remote_intro_rx_at = None;
+                    self.new_match_before_map = false;
+                    self.pending_intro_snapshot_cleanup = false;
                     self.last_pub_unavail_map = Some(key);
                     self.last_pub_map_id = None;
                     self.last_checked_unavail_map = Some(unavail.clone());
-                    self.last_pub_hex = None;
+                    if self.last_pub_hex_gen < intro_gen {
+                        self.last_pub_hex = None;
+                        self.last_pub_hex_gen = 0;
+                    }
                     self.last_pub_perks_sig = None;
                     self.last_checked_tp_rev = None;
                     published_fresh_intro_this_tick = true;
                 } else {
                     fresh_intro_unsent = true;
+                }
+            }
+        }
+
+        // If a local Map Intro bumped `epoch` while SWF map sync (or Map overlay) is OFF or no
+        // intro publish is actually pending/in-flight, perform snapshot cleanup NOW while
+        // preserving current-match Hex contributions (`keep_hex_from_gen = next_gen`) so stale
+        // previous-match Perks can never leak to late joiners!
+        if self.pending_intro_snapshot_cleanup {
+            let intro_publish_in_flight = fresh_intro_pending
+                && sync_map
+                && s.cfg.map.enabled
+                && (!s.cfg.map_hidden || s.match_state.map_read_for_match)
+                && !s.map_from_startup
+                && (s.map_requests.pending || fresh_intro_unsent);
+            if !intro_publish_in_flight {
+                let now_clean = Instant::now();
+                if self.room_intro_active_for_current_match(&s, now_clean) {
+                    // A remote teammate already broadcast this match's `from_intro` map (which
+                    // cleared stale previous-match state on the transport). Never wipe the active
+                    // match's Map, Perks, or Hexes when our local intro OCR finishes afterward!
+                    self.pending_intro_snapshot_cleanup = false;
+                } else {
+                    let next_gen = self.seen_room_map_gen.saturating_add(1);
+                    s.swf.clear_local_snapshot_for_new_match(next_gen);
+                    self.seen_room_map_gen = next_gen;
+                    self.last_room_map_rx_at = Some(now_clean);
+                    self.last_remote_intro_rx_at = None;
+                    self.new_match_before_map = false;
+                    self.pending_intro_snapshot_cleanup = false;
+                    if self.last_pub_hex_gen < next_gen {
+                        self.last_pub_hex = None;
+                        self.last_pub_hex_gen = 0;
+                    }
+                    self.last_pub_perks_sig = None;
+                    self.last_checked_tp_rev = None;
                 }
             }
         }
@@ -1497,6 +1658,7 @@ impl SwfSyncTracker {
                         unavailable_name: None,
                         sent_ms: 0,
                         from_intro: false,
+                        match_gen: self.seen_room_map_gen,
                     }) {
                         // Deduplicate with Step 3 so a map is never published twice in the same tick!
                         self.last_pub_map_id = Some(map_id);
@@ -1515,6 +1677,7 @@ impl SwfSyncTracker {
                         unavailable_name: Some(unavail.clone()),
                         sent_ms: 0,
                         from_intro: false,
+                        match_gen: self.seen_room_map_gen,
                     }) {
                         self.last_pub_unavail_map = Some(key);
                         self.last_pub_map_id = None;
@@ -1530,13 +1693,16 @@ impl SwfSyncTracker {
                     .iter()
                     .map(|&n| n.to_string())
                     .collect();
+                let hex_gen = self.current_hex_match_gen(&s, now_reply);
                 if s.swf.publish_hex(SwfHexWire {
                     active: true,
                     names: local_names.clone(),
                     sent_ms: 0,
+                    match_gen: hex_gen,
                 }) {
                     self.last_pub_hex = Some((true, local_names));
                     self.last_pub_hex_was_local = true;
+                    self.last_pub_hex_gen = hex_gen;
                     replied_parts.push("hex");
                 }
             }
@@ -1584,6 +1750,16 @@ impl SwfSyncTracker {
                     let already_sent = !send_from_intro && self.last_pub_map_id.as_ref() == Some(&map_id);
                     // An incoming map already seeds last_pub_map_id. A later
                     // local selection supersedes it, including A -> B -> A.
+                    let now_pub = Instant::now();
+                    let map_gen = if send_from_intro {
+                        if self.room_intro_active_for_current_match(&s, now_pub) {
+                            self.seen_room_map_gen
+                        } else {
+                            self.seen_room_map_gen.saturating_add(1)
+                        }
+                    } else {
+                        self.seen_room_map_gen
+                    };
                     if already_sent {
                         self.last_checked_map_path = Some(m.file_path.clone());
                     } else if s.swf.publish_map(SwfMapWire {
@@ -1594,10 +1770,19 @@ impl SwfSyncTracker {
                         unavailable_name: None,
                         sent_ms: 0,
                         from_intro: send_from_intro,
+                        match_gen: map_gen,
                     }) {
                         if send_from_intro {
                             self.published_intro_epoch = Some(pre_epoch);
-                            self.last_pub_hex = None;
+                            self.seen_room_map_gen = map_gen;
+                            self.last_room_map_rx_at = Some(now_pub);
+                            self.last_remote_intro_rx_at = None;
+                            self.new_match_before_map = false;
+                            self.pending_intro_snapshot_cleanup = false;
+                            if self.last_pub_hex_gen < map_gen {
+                                self.last_pub_hex = None;
+                                self.last_pub_hex_gen = 0;
+                            }
                             self.last_pub_perks_sig = None;
                             self.last_checked_tp_rev = None;
                         }
@@ -1612,6 +1797,16 @@ impl SwfSyncTracker {
                 if let Some(unavail) = s.unavailable_map_name.as_ref() {
                     if send_from_intro || self.last_checked_unavail_map.as_deref() != Some(unavail.as_str()) {
                         let key = fold(unavail);
+                        let now_pub = Instant::now();
+                        let map_gen = if send_from_intro {
+                            if self.room_intro_active_for_current_match(&s, now_pub) {
+                                self.seen_room_map_gen
+                            } else {
+                                self.seen_room_map_gen.saturating_add(1)
+                            }
+                        } else {
+                            self.seen_room_map_gen
+                        };
                         if !send_from_intro && self.last_pub_unavail_map.as_deref() == Some(key.as_str()) {
                             self.last_checked_unavail_map = Some(unavail.clone());
                         } else if s.swf.publish_map(SwfMapWire {
@@ -1622,10 +1817,19 @@ impl SwfSyncTracker {
                             unavailable_name: Some(unavail.clone()),
                             sent_ms: 0,
                             from_intro: send_from_intro,
+                            match_gen: map_gen,
                         }) {
                             if send_from_intro {
                                 self.published_intro_epoch = Some(pre_epoch);
-                                self.last_pub_hex = None;
+                                self.seen_room_map_gen = map_gen;
+                                self.last_room_map_rx_at = Some(now_pub);
+                                self.last_remote_intro_rx_at = None;
+                                self.new_match_before_map = false;
+                                self.pending_intro_snapshot_cleanup = false;
+                                if self.last_pub_hex_gen < map_gen {
+                                    self.last_pub_hex = None;
+                                    self.last_pub_hex_gen = 0;
+                                }
                                 self.last_pub_perks_sig = None;
                                 self.last_checked_tp_rev = None;
                             }
@@ -1668,13 +1872,16 @@ impl SwfSyncTracker {
                 prev_pub_hex_was_local && !locally_active && (confirmed_lobby || epoch_changed);
             if locally_active && changed {
                 let local_names: Vec<String> = local_slice.iter().map(|&n| n.to_string()).collect();
+                let hex_gen = self.current_hex_match_gen(&s, Instant::now());
                 if s.swf.publish_hex(SwfHexWire {
                     active: true,
                     names: local_names.clone(),
                     sent_ms: 0,
+                    match_gen: hex_gen,
                 }) {
                     self.last_pub_hex = Some((true, local_names));
                     self.last_pub_hex_was_local = true;
+                    self.last_pub_hex_gen = hex_gen;
                     self.pending_hex_clear = false;
                 }
             } else if local_cleanse || boundary_release {
@@ -1682,6 +1889,7 @@ impl SwfSyncTracker {
             } else if !locally_active && confirmed_lobby {
                 self.last_pub_hex = None;
                 self.last_pub_hex_was_local = false;
+                self.last_pub_hex_gen = 0;
             }
         } else if prev_pub_hex_was_local || self.last_pub_hex_was_local {
             // Hex Tracker or SWF Hex sync was disabled (or profile switched) mid-match:
@@ -1695,10 +1903,12 @@ impl SwfSyncTracker {
                 active: false,
                 names: Vec::new(),
                 sent_ms: 0,
+                match_gen: 0,
             }) {
                 self.pending_hex_clear = false;
                 self.last_pub_hex = None;
                 self.last_pub_hex_was_local = false;
+                self.last_pub_hex_gen = 0;
             }
         }
 

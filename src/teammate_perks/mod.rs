@@ -26,8 +26,8 @@ pub(super) const HUD_PORTRAIT_R: f32 = 36.0;
 pub(super) const HUD_CLUSTER_X: f32 = 48.0;
 pub(super) const HUD_RIGHT_X: f32 = 330.0;
 
-pub(super) fn perk_layout_metrics(horizontal: bool, size: usize, k: f32) -> (f32, f32, f32) {
-    let diamond = if horizontal { [46.0, 60.0, 72.0][size] } else { [35.0, 39.0, 41.2][size] } * k;
+pub(super) fn perk_layout_metrics(size: usize, k: f32) -> (f32, f32, f32) {
+    let diamond = [35.0, 39.0, 41.2][size] * k;
     // In a cluster there are four vertical icon centers per two rows. A quarter
     // of the HUD pitch gives the top and bottom diamonds the same gap between rows.
     let stack_y = 88.5 * k * 0.25;

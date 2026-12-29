@@ -238,3 +238,96 @@ test('stale remote chase expires after 45s, UTF-8 byte cap rejects oversized mul
   assert.equal(b.closed, true);
   assert.equal(room._membersList().length, 1);
 });
+
+test('pre-map Hex arriving before from_intro Map is preserved for late joiners (including across DO hibernation)', async () => {
+  const { join, hex, welcome, send } = setup();
+  const a = await join('Alice');
+  const b = await join('Bob');
+  await hex(b, 'Plaything');
+  await send(a, { type: 'map', data: { name_en: 'Coal Tower', realm: 'MacMillan Estate', sent_ms: 5000, from_intro: true } });
+  // Duplicate same-match intro from second peer must also preserve active Hex.
+  await send(b, { type: 'map', data: { name_en: 'Coal Tower', realm: 'MacMillan Estate', sent_ms: 5500, from_intro: true } });
+  const snap = welcome(await join('Carol')).snapshot;
+  assert.equal(snap.map?.name_en, 'Coal Tower');
+  assert.deepEqual(snap.hex_by_peer, [['Bob', ['Plaything']]]);
+  assert.deepEqual(snap.hex?.names, ['Plaything']);
+
+  // Also verify duplicate same-match intro survives DO hibernation via durable snapshot_intro_at!
+  const store = new Map();
+  const sockets = [];
+  const ctx = {
+    getWebSockets: () => sockets,
+    storage: {
+      async get(k) { return store.has(k) ? structuredClone(store.get(k)) : undefined; },
+      async put(k, v) { store.set(k, structuredClone(v)); },
+      async delete(k) { store.delete(k); },
+    },
+  };
+  const mkWs = () => ({
+    att: { room: 'HIB001', joined: false },
+    received: [],
+    serializeAttachment(att) { this.att = structuredClone(att); },
+    deserializeAttachment() { return structuredClone(this.att); },
+    send(msg) { this.received.push(JSON.parse(msg)); },
+    close() { this.closed = true; },
+  });
+  const w1 = mkWs(), w2 = mkWs();
+  sockets.push(w1, w2);
+  const roomA = new SwfRoom(ctx, {});
+  await roomA.webSocketMessage(w1, JSON.stringify({ type: 'join', peer_id: 'A', nick: 'Alice', protocol: 1 }));
+  await roomA.webSocketMessage(w2, JSON.stringify({ type: 'join', peer_id: 'B', nick: 'Bob', protocol: 1 }));
+  await roomA.webSocketMessage(w2, JSON.stringify({ type: 'hex', data: { active: true, names: ['Plaything'], sent_ms: 4000 } }));
+  await roomA.webSocketMessage(w1, JSON.stringify({ type: 'map', data: { name_en: 'Coal Tower', realm: 'MacMillan Estate', sent_ms: 5000, from_intro: true } }));
+  await roomA._storageChain;
+  assert.ok(store.get('snapshot_intro_at') > 0);
+  // Cold-start DO wakes up from hibernation, receives Bob's duplicate Coal Tower intro -> MUST preserve Plaything!
+  const roomB = new SwfRoom(ctx, {});
+  await roomB.webSocketMessage(w2, JSON.stringify({ type: 'map', data: { name_en: 'Coal Tower', realm: 'MacMillan Estate', sent_ms: 5500, from_intro: true } }));
+  const w3 = mkWs();
+  sockets.push(w3);
+  await roomB.webSocketMessage(w3, JSON.stringify({ type: 'join', peer_id: 'C', nick: 'Carol', protocol: 1 }));
+  const hibSnap = w3.received.find(m => m.type === 'welcome')?.snapshot;
+  assert.equal(hibSnap?.map?.name_en, 'Coal Tower');
+  assert.deepEqual(hibSnap?.hex_by_peer, [['B', ['Plaything']]]);
+});
+
+test('cached previous-match map clears old-gen Hex while preserving next-gen pre-map Hex on intro and new-match clear_snapshot', async () => {
+  const { join, welcome, send } = setup();
+  const a = await join('Alice');
+  const b = await join('Bob');
+  const d = await join('Dave');
+
+  // Match 1 (match_gen=1): Map A + Dave's stale Match 1 Ruin stay cached after missed endgame.
+  await send(a, { type: 'map', data: { name_en: 'Coal Tower', realm: 'MacMillan Estate', sent_ms: 1000, from_intro: true, match_gen: 1 } });
+  await send(d, { type: 'hex', data: { active: true, names: ['Ruin'], sent_ms: 2000, match_gen: 1 } });
+  await send(d, { type: 'perks', data: { rows: [{ perk_ids: ['lithe', null, null, null] }], sent_ms: 2100 } });
+
+  // Match 2 starts before Map 2 OCR: Bob publishes Match 2 personal Plaything with match_gen=2.
+  await send(b, { type: 'hex', data: { active: true, names: ['Plaything'], sent_ms: 4800, match_gen: 2 } });
+
+  // Alice finishes Map 2 intro OCR (match_gen=2) -> must clear Dave's gen=1 Ruin & Match 1 Perks,
+  // while keeping Bob's gen=2 Plaything for immediate late joiner Carol!
+  await send(a, { type: 'map', data: { name_en: 'Nostromo Wreckage', realm: 'Dvarka Deepwood', sent_ms: 5000, from_intro: true, match_gen: 2 } });
+  const snap = welcome(await join('Carol')).snapshot;
+  assert.equal(snap.map?.name_en, 'Nostromo Wreckage');
+  assert.equal(snap.perks, null);
+  assert.deepEqual(snap.hex_by_peer, [['Bob', ['Plaything']]]);
+  assert.deepEqual(snap.hex?.names, ['Plaything']);
+
+  // Also verify host clear_snapshot with keep_hex_from_gen=3 (e.g. local intro with swf_sync_map=false)
+  // wipes Match 2 Map/Perks/gen=2 Hex while preserving a fresh Match 3 gen=3 Hex!
+  await send(d, { type: 'perks', data: { rows: [{ perk_ids: ['kindred', null, null, null] }], sent_ms: 6000 } });
+  await send(b, { type: 'hex', data: { active: true, names: ['Devour Hope'], sent_ms: 7000, match_gen: 3 } });
+  await send(a, { type: 'clear_snapshot', keep_hex_from_gen: 3 });
+  const snap3 = welcome(await join('Carol')).snapshot;
+  assert.equal(snap3.map, null);
+  assert.equal(snap3.perks, null);
+  assert.deepEqual(snap3.hex_by_peer, [['Bob', ['Devour Hope']]]);
+
+  // And keep_map=true always clears hexes consistently with Direct/Cloud transports even if keep_hex_from_gen > 0.
+  await send(a, { type: 'map', data: { name_en: 'Coal Tower', realm: 'MacMillan Estate', sent_ms: 8000, from_intro: false, match_gen: 3 } });
+  await send(a, { type: 'clear_snapshot', keep_map: true, keep_hex_from_gen: 3 });
+  const snap4 = welcome(await join('Carol')).snapshot;
+  assert.equal(snap4.map?.name_en, 'Coal Tower');
+  assert.deepEqual(snap4.hex_by_peer, []);
+});

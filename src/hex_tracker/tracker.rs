@@ -21,10 +21,11 @@ pub enum HexSignal {
 pub struct HexTracker {
     pub(super) names: Vec<&'static str>,
     local_names: Vec<&'static str>,
-    remote_hexes: Vec<(String, Vec<&'static str>)>,
+    remote_hexes: Vec<(String, Vec<&'static str>, Instant)>,
     last_notice: Vec<&'static str>,
     active: bool,
     local_active: bool,
+    local_activated_at: Option<Instant>,
     seen_icon: bool,
     present_streak: Option<(Instant, Instant, u8)>,
     missing: Option<(Instant, Instant, u8)>,
@@ -38,6 +39,11 @@ impl HexTracker {
 
     pub fn is_locally_active(&self) -> bool {
         self.local_active
+    }
+
+    /// True during the brief 1-2 frame Cursed-icon confirmation window before `local_active` commits.
+    pub fn has_pending_local_icon(&self) -> bool {
+        !self.local_active && self.present_streak.is_some()
     }
 
     #[cfg(test)]
@@ -93,7 +99,7 @@ impl HexTracker {
                 }
             }
         }
-        for (_, peer_names) in &self.remote_hexes {
+        for (_, peer_names, _) in &self.remote_hexes {
             for &n in peer_names {
                 if union.len() < 8 && !union.contains(&n) {
                     union.push(n);
@@ -119,6 +125,7 @@ impl HexTracker {
             return false;
         }
         self.local_active = false;
+        self.local_activated_at = None;
         self.local_names.clear();
         self.last_notice.clear();
         self.seen_icon = false;
@@ -149,7 +156,7 @@ impl HexTracker {
             return false;
         }
         let before = self.remote_hexes.len();
-        self.remote_hexes.retain(|(id, _)| id != peer_id);
+        self.remote_hexes.retain(|(id, _, _)| id != peer_id);
         if self.remote_hexes.len() == before {
             return false;
         }
@@ -167,7 +174,7 @@ impl HexTracker {
     pub fn retain_remote_peers(&mut self, keep_peers: &[String]) -> bool {
         let before = self.remote_hexes.len();
         self.remote_hexes
-            .retain(|(id, _)| !id.is_empty() && keep_peers.iter().any(|k| k == id));
+            .retain(|(id, _, _)| !id.is_empty() && keep_peers.iter().any(|k| k == id));
         if self.remote_hexes.len() == before {
             return false;
         }
@@ -190,6 +197,7 @@ impl HexTracker {
         names: &[String],
     ) -> bool {
         if active {
+            let now = Instant::now();
             let mut canon_names = Vec::new();
             for raw in names {
                 if let Some(canon) = canonical_hex_name(raw) {
@@ -203,17 +211,20 @@ impl HexTracker {
                 // snapshot bucket (`""`), preventing an orphaned `""` entry from staying stuck
                 // when that peer later cleanses!
                 let mut drop_anon = false;
-                if let Some((_, anon)) = self.remote_hexes.iter_mut().find(|(id, _)| id.is_empty()) {
+                if let Some((_, anon, _)) = self.remote_hexes.iter_mut().find(|(id, _, _)| id.is_empty()) {
                     anon.retain(|n| !canon_names.contains(n));
                     if anon.is_empty() {
                         drop_anon = true;
                     }
                 }
                 if drop_anon {
-                    self.remote_hexes.retain(|(id, _)| !id.is_empty());
+                    self.remote_hexes.retain(|(id, _, _)| !id.is_empty());
                 }
             }
-            if let Some((_, existing)) = self.remote_hexes.iter_mut().find(|(id, _)| id == peer_id) {
+            if let Some((_, existing, updated_at)) =
+                self.remote_hexes.iter_mut().find(|(id, _, _)| id == peer_id)
+            {
+                *updated_at = now;
                 if peer_id.is_empty() {
                     for c in canon_names {
                         if existing.len() < 8 && !existing.contains(&c) {
@@ -224,14 +235,14 @@ impl HexTracker {
                     *existing = canon_names;
                 }
             } else if self.remote_hexes.len() < 8 {
-                self.remote_hexes.push((peer_id.to_string(), canon_names));
+                self.remote_hexes.push((peer_id.to_string(), canon_names, now));
             }
             self.recompute_active_and_names()
         } else {
             let before = self.remote_hexes.len();
-            self.remote_hexes.retain(|(id, _)| id != peer_id);
+            self.remote_hexes.retain(|(id, _, _)| id != peer_id);
             if self.remote_hexes.len() == before && !peer_id.is_empty() {
-                self.remote_hexes.retain(|(id, _)| !id.is_empty());
+                self.remote_hexes.retain(|(id, _, _)| !id.is_empty());
             }
             let changed = self.recompute_active_and_names();
             if !self.active {
@@ -251,6 +262,26 @@ impl HexTracker {
         let changed = self.active;
         *self = Self::default();
         changed
+    }
+
+    /// Clears stale Match A Hexes on a missed-endgame Match B intro while preserving any local
+    /// or remote Hexes already observed at or after `floor` (pre-map Hex before Map Intro OCR!).
+    pub fn clear_for_new_match_intro(&mut self, floor: Instant) -> bool {
+        let keep_local = self.local_active && self.local_activated_at.is_some_and(|at| at >= floor);
+        if !keep_local {
+            self.local_active = false;
+            self.local_activated_at = None;
+            self.local_names.clear();
+            self.last_notice.clear();
+            self.seen_icon = false;
+            self.present_streak = None;
+        }
+        self.remote_hexes.retain(|(_, _, updated_at)| *updated_at >= floor);
+        self.missing = None;
+        if !keep_local {
+            self.last_sample = None;
+        }
+        self.recompute_active_and_names()
     }
 
     pub fn interrupt_observation(&mut self) {
@@ -417,7 +448,11 @@ impl HexTracker {
         };
 
         if fresh_named_notice || confirmed_icon {
+            let was_local = self.local_active;
             self.local_active = true;
+            if !was_local || fresh_named_notice {
+                self.local_activated_at = Some(now);
+            }
             self.missing = None;
             self.seen_icon |= signal == HexSignal::Present;
         } else if signal == HexSignal::AbsentWithHud
@@ -439,6 +474,7 @@ impl HexTracker {
             };
             if count >= min_frames && now.saturating_duration_since(start) >= min_dur {
                 self.local_active = false;
+                self.local_activated_at = None;
                 self.local_names.clear();
                 self.last_notice.clear();
                 self.seen_icon = false;
@@ -476,6 +512,7 @@ impl HexTracker {
         self.last_notice = notice;
         if fresh_named_notice {
             self.local_active = true;
+            self.local_activated_at = Some(self.last_sample.unwrap_or_else(Instant::now));
             self.missing = None;
             self.seen_icon |= signal == HexSignal::Present;
         }
@@ -509,6 +546,7 @@ impl HexTracker {
         }
         if fresh_named_notice {
             self.local_active = true;
+            self.local_activated_at = Some(self.last_sample.unwrap_or_else(Instant::now));
             self.missing = None;
             self.seen_icon |= signal == HexSignal::Present;
         }

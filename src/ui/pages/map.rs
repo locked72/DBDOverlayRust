@@ -214,15 +214,6 @@ impl DbdSuiteApp {
                     true,
                 );
                 row_divider(ui);
-                changed |= setting_toggle_row_reset(
-                    ui,
-                    lang.t("Подпись названия на оверлее", "Show Map Title Bar"),
-                    None,
-                    None,
-                    &mut s.cfg.map_show_title,
-                    true,
-                );
-                row_divider(ui);
                 setting_row(
                     ui,
                     lang.t("Стиль отображения карты", "Map Render Style"),

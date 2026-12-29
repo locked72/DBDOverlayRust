@@ -415,12 +415,7 @@ pub(in crate::ui) fn build_swf_party_overlay(
     let now = Instant::now();
     let active_game = s.hud_window(game);
     let desktop = virtual_screen_bounds();
-    let swf_sig = snap.render_signature(
-        now,
-        s.cfg.swf_party_only_in_chase,
-        s.cfg.chase_timer.enabled,
-        preview,
-    );
+    let swf_sig = snap.render_signature(now, preview);
     let key = SwfPartyRenderKey {
         theme: s.cfg.ui_theme,
         lang: s.cfg.ui_lang,
@@ -429,7 +424,6 @@ pub(in crate::ui) fn build_swf_party_overlay(
         edit_mode: s.cfg.edit_mode,
         preview,
         enabled,
-        only_in_chase: s.cfg.swf_party_only_in_chase,
         pos: (s.cfg.swf_party.x, s.cfg.swf_party.y, s.cfg.swf_party.scale),
         game: active_game,
         desktop,
@@ -1136,7 +1130,6 @@ pub(in crate::ui) fn build_teammate_perks_overlay(
         studio,
         enabled: s.cfg.tp_enabled,
         edit_override: tp_edit_eff,
-        layout_mode: s.cfg.tp_layout_mode,
         size_mode: s.cfg.tp_size_mode,
         position_mode: s.cfg.tp_position_mode,
         pos: (s.cfg.teammate_perks.x, s.cfg.teammate_perks.y, s.cfg.teammate_perks.scale),
@@ -1252,7 +1245,6 @@ pub(in crate::ui) fn build_map_overlay(
             position: (s.cfg.map.x, s.cfg.map.y, s.cfg.map_corner_preset),
             scale: s.cfg.map.scale,
             rotation: s.cfg.map_rotation,
-            title: s.cfg.map_show_title,
             transparent_style: s.cfg.map_transparent_style,
             editing: edit,
         };

@@ -314,7 +314,6 @@ pub struct Config {
     pub map_ocr_lang_mode: i32,        // 0 = All (RU+EN+...), 1 = RU+EN, 2 = EN only, 3 = RU only
     pub map_creator: String,
     pub map_last_key: String,
-    pub map_show_title: bool,
     pub map_transparent_style: bool,
     pub map_custom_dir: String,
     pub map_rotation: i32,      // 0, 90, 180, 270
@@ -343,7 +342,6 @@ pub struct Config {
     // Teammate Perks Overlay (from AutoBloodWeb v1.1.0)
     pub tp_enabled: bool,
     pub tp_size_mode: i32,     // 0 = Medium, 1 = Large, 2 = XL
-    pub tp_layout_mode: i32,   // 0 = Horizontal 4-in-a-row (readable), 1 = 2x2 DBD diamond cluster
     pub tp_position_mode: i32, // 0 = Left of portrait, 1 = Right of nickname
 
     // Auto Bloodweb (from AutoBloodWeb v1.1.0)
@@ -372,7 +370,7 @@ pub struct Config {
     pub streak_world_record: i32,
     pub session_wins: i32,
     pub session_losses: i32,
-    pub streak_theme: i32, // 0 = Flat Dark, 1 = Neon Border, 2 = Classic, 3 = Solo Q
+    pub streak_theme: i32, // 2 = Classic, 3 = Solo Q
     pub ot_streak_theme: i32, // 0=Steaxs Chevron, 1=Classic, 2=Badges, 3=Editorial Minimal, 4=Nano Glass, 5=Split Monolith, 6=Simple Text
     pub streak_mode: StreakMode,
     pub streak_cycle_mode: StreakCycleMode,
@@ -414,7 +412,6 @@ pub struct Config {
     pub swf_sync_perks: bool,
     pub swf_sync_chase: bool,
     pub swf_economy_mode: bool,
-    pub swf_party_only_in_chase: bool,
 
     // Startup update prompt suppression (skips prompt only for this exact version; newer releases reappear)
     pub dismissed_update_version: String,
@@ -490,7 +487,6 @@ impl Default for Config {
             map_ocr_lang_mode: 0,
             map_creator: "Hens333".to_string(),
             map_last_key: String::new(),
-            map_show_title: true,
             map_transparent_style: false,
             map_custom_dir: String::new(),
             map_rotation: 0,
@@ -516,7 +512,6 @@ impl Default for Config {
 
             tp_enabled: false,
             tp_size_mode: 1,
-            tp_layout_mode: 0,
             tp_position_mode: 1,
 
             bw_role: "killer".to_string(),
@@ -594,7 +589,6 @@ impl Default for Config {
             swf_sync_perks: true,
             swf_sync_chase: true,
             swf_economy_mode: false,
-            swf_party_only_in_chase: true,
 
             dismissed_update_version: String::new(),
             tutorial_prompt_seen: false,
@@ -794,11 +788,9 @@ impl Config {
             // existing users keep their settings seamlessly across upgrades!
             const PROMOTED_KEYS: &[&str] = &[
                 "map_auto_show_on_detect",
-                "map_show_title",
                 "ds_auto_detect",
                 "ds_always_show_slots",
                 "ds_style",
-                "tp_layout_mode",
                 "tp_size_mode",
                 "timer_style",
                 "streak_theme",
@@ -1162,7 +1154,6 @@ impl Config {
         self.ds_position_mode = self.ds_position_mode.clamp(0, 2);
         self.teammate_perks.enabled = self.tp_enabled;
         self.tp_size_mode = self.tp_size_mode.clamp(0, 2);
-        self.tp_layout_mode = self.tp_layout_mode.clamp(0, 1);
         self.tp_position_mode = self.tp_position_mode.clamp(0, 1);
         if self.timer.x == -1 && self.timer.y == 14 { self.timer.y = -1; }
         if self.streak.x == -1 && self.streak.y == 16 { self.streak.y = -1; }
@@ -1203,7 +1194,14 @@ impl Config {
         self.bw_stop_after_levels = self.bw_stop_after_levels.max(0);
         self.bw_hold_ms = self.bw_hold_ms.clamp(180, 900);
         self.normalize_streak();
-        self.streak_theme = self.streak_theme.clamp(0, 3);
+        if self.streak_theme != 3 {
+            self.streak_theme = 2;
+        }
+        for snap in self.mode_profiles.values_mut() {
+            if snap.streak_theme != 3 {
+                snap.streak_theme = 2;
+            }
+        }
         self.ot_streak_theme = self.ot_streak_theme.clamp(0, 6);
         self.streak_right_margin = self.streak_right_margin.clamp(0, 400);
         self.cross_style = self.cross_style.clamp(0, 5);

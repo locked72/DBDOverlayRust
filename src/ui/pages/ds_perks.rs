@@ -276,49 +276,7 @@ impl DbdSuiteApp {
                     changed = true;
                 }
                 row_divider(ui);
-                setting_row(
-                    ui,
-                    lang.t("Раскладка", "Layout"),
-                    Some(lang.t("В ряд — крупнее и без наложения между слотами", "Horizontal row is larger and avoids overlap between slots")),
-                    None,
-                    |ui| {
-                        let layout_changed = segmented(
-                            ui,
-                            &mut s.cfg.tp_layout_mode,
-                            &[(lang.t("В ряд (4 перка)", "Row (4 Perks)"), 0), (lang.t("Ромбом 2×2", "2×2 Diamond"), 1)],
-                        );
-                        let layout_reset = reset_value_button(
-                            ui,
-                            &mut s.cfg.tp_layout_mode,
-                            0,
-                            lang.t("В ряд (4 перка)", "Row (4 Perks)"),
-                        );
-                        if layout_changed {
-                            s.cfg.teammate_perks.x = -1;
-                            s.cfg.teammate_perks.y = -1;
-                            changed = true;
-                        } else if layout_reset {
-                            // Resetting Layout preserves custom HUD coordinates, clamping only if the
-                            // resized widget now exceeds physical screen bounds.
-                            if s.cfg.teammate_perks.x != -1 || s.cfg.teammate_perks.y != -1 {
-                                let monitors = crate::overlay::placement::cached_monitor_rects();
-                                if !monitors.is_empty() {
-                                    let bounds = game_bounds(s.last_dbd_window);
-                                    let _ = crate::overlay::placement::recover_offscreen_overlay_positions_for_slots(
-                                        &mut s.cfg,
-                                        &monitors,
-                                        bounds,
-                                        &[],
-                                        Some(&[OverlayPosSlot::TeammatePerks]),
-                                    );
-                                }
-                            }
-                            changed = true;
-                        }
-                    },
-                );
-                row_divider(ui);
-                setting_row(ui, lang.t("Размер иконок", "Icon Size"), Some(lang.t("В ряд помещаются самые крупные иконки", "Horizontal row fits the largest icons")), None, |ui| {
+                setting_row(ui, lang.t("Размер иконок", "Icon Size"), Some(lang.t("Размер иконок в ромбе 2×2", "Icon size in 2×2 diamond")), None, |ui| {
                     changed |= segmented(
                         ui,
                         &mut s.cfg.tp_size_mode,
@@ -335,7 +293,7 @@ impl DbdSuiteApp {
                 setting_row(
                     ui,
                     lang.t("Расположение", "Placement"),
-                    Some(lang.t("Справа — для 4 в ряд; слева — для 2×2", "Right fits 4-in-a-row; left fits 2×2")),
+                    Some(lang.t("Ромб 2×2 помещается с обеих сторон", "2×2 diamond fits on either side")),
                     None,
                     |ui| {
                         if segmented(
@@ -365,6 +323,7 @@ impl DbdSuiteApp {
                     }
                     if secondary_button(ui, lang.t("Очистить текущий матч", "Clear Current Match"), Vec2::new(0.0, 28.0)).clicked() {
                         s.tp.clear();
+                        s.last_tab_capture_failed = false;
                         s.overlays_dirty = true;
                     }
                 });

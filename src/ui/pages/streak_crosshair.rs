@@ -86,7 +86,7 @@ impl DbdSuiteApp {
                     &mut s.cfg.streak_anchor_right,
                 );
                 row_divider(ui);
-                let solo = s.cfg.streak_theme == 3 && !palette.quiet;
+                let solo = s.cfg.streak_theme == 3 && !palette.quiet && !palette.overlay_tools;
                 let is_survivor = initial_role == StreakRole::Survivor;
                 if solo {
                     setting_row(ui, lang.t("Верхняя надпись", "Top Caption"), None, None, |ui| {
@@ -197,6 +197,8 @@ impl DbdSuiteApp {
                     lang.t("Набор портретов", "Portrait Pack"),
                     Some(if palette.quiet {
                         lang.t("Портрет виден в режиме «Портрет и метрики»", "Portrait appears in Portrait & Metrics mode")
+                    } else if palette.overlay_tools {
+                        lang.t("Портрет виден в темах с портретом", "Portraits appear in portrait streak themes")
                     } else {
                         lang.t("Портрет виден в темах Classic и Solo Q", "Portraits appear in Classic and Solo Q")
                     }),
@@ -359,7 +361,7 @@ impl DbdSuiteApp {
                         changed |= segmented(
                             ui,
                             &mut s.cfg.streak_theme,
-                            &[("Flat Dark", 0), ("Neon Border", 1), ("Classic", 2), ("Solo Q", 3)],
+                            &[("Classic", 2), ("Solo Q", 3)],
                         );
                         changed |= reset_value_button(ui, &mut s.cfg.streak_theme, 2, "Classic");
                     });

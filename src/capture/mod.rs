@@ -8,7 +8,7 @@ mod tests;
 
 pub use dxgi::{
     capture_gdi_rect, query_qpc, AsyncEnqueueResult, AsyncHudBatch, AsyncHudReadback,
-    AsyncTabReadback, ScreenCapturer,
+    AsyncTabReadback, CaptureDiagSnapshot, ScreenCapturer,
 };
 #[cfg(test)]
 pub(self) use dxgi::recent_roi;

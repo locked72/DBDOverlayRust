@@ -311,14 +311,14 @@ impl EngineState {
         {
             let hex_job = {
                 let s = self.shared.read_or_recover();
-                // Economy Mode skips local Hex scanning once a remote scanner is active AND we do
-                // not currently own a locally detected Hex (if we detected one before the remote
-                // scanner finished loading, keep observing until it cleanses instead of wiping it!).
-                let swf_skip_hex = s.cfg.swf_economy_mode
+                // Economy Mode keeps lightweight local right-strip polling alive (relaxed cadence
+                // while idle, 0% white-toast OCR in `HexWorkerState`) so personal Hexes visible
+                // only on this player's screen (Plaything, Third Seal, etc.) are always caught and
+                // synced to teammates even when a remote full scanner is active!
+                let economy_personal_only = s.cfg.swf_economy_mode
                     && s.cfg.swf_sync_hex
-                    && s.swf.has_remote_hex_scanner()
-                    && !s.hex.is_locally_active();
-                (s.cfg.pablo_hex_tracker && !swf_skip_hex).then(|| {
+                    && s.swf.has_remote_hex_scanner();
+                s.cfg.pablo_hex_tracker.then(|| {
                     let recent = s.match_state.hex_match_hud_recent(now);
                     let width = hex_strip_width(vp.logical_w, vp.logical_h);
                     let sx0 = vp.phys.x + (vp.logical_w - width);
@@ -342,12 +342,25 @@ impl EngineState {
                         s.effective_hud_scale(),
                         recent,
                         s.hex.is_active(),
+                        s.hex.is_locally_active(),
                         s.hex.local_needs_name(),
+                        s.hex.has_pending_local_icon(),
+                        economy_personal_only,
                         masked_rects,
                     )
                 })
             };
-            if let Some((revision, scale, recent, active, local_needs_name, masked_rects)) = hex_job {
+            if let Some((
+                revision,
+                scale,
+                recent,
+                active,
+                locally_active,
+                local_needs_name,
+                local_pending_icon,
+                economy_personal_only,
+                masked_rects,
+            )) = hex_job {
                 // Prefer zero-stall paired async HUD+Hex capture whenever the HUD scan loop is
                 // active (<= 300ms since last HUD scan), falling back to standalone capture only
                 // if HUD polling is paused!
@@ -390,7 +403,15 @@ impl EngineState {
                     false
                 };
                 let delay = if queued {
-                    if local_needs_name { 200 } else if recent || active { 220 } else { 750 }
+                    if local_needs_name || local_pending_icon {
+                        200
+                    } else if economy_personal_only && !locally_active {
+                        600
+                    } else if recent || active {
+                        220
+                    } else {
+                        750
+                    }
                 } else if !usable {
                     250
                 } else {

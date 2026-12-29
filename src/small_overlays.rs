@@ -498,13 +498,11 @@ fn render_streak_layer_ex(
     let quiet = cfg.ui_theme.is_quiet();
     let digit_font = if quiet {
         if cfg.use_square_font { &fb.square } else { &fb.ui_bold }
-    } else if cfg.use_square_font || cfg.streak_theme == 2 {
-        &fb.square
     } else {
-        &fb.ui_bold
+        &fb.square
     };
     let solo = cfg.streak_theme == 3 && !quiet;
-    let classic_glass = glass && cfg.streak_theme == 2;
+    let classic_glass = glass && !solo;
     let portrait = portrait.filter(|portrait| portrait.silhouette.is_some());
     let (gx, gy, sw, sh) = crate::capture::game_bounds(game);
     let (_vx, _vy, vw, vh) = crate::capture::virtual_screen_bounds();
@@ -547,10 +545,8 @@ fn render_streak_layer_ex(
             + if portrait.is_some() { GLASS_PORTRAIT_SLOT + GLASS_PORTRAIT_GAP } else { 0.0 };
         scale = scale.min(fit_w as f32 / width).min(fit_h as f32 / GLASS_PORTRAIT_HEIGHT);
         (width, GLASS_PORTRAIT_HEIGHT)
-    } else if cfg.streak_theme == 2 {
-        (370.0, 138.0)
     } else {
-        (if glass { 304.0 } else { 348.0 }, 114.0)
+        (370.0, 138.0)
     };
     let w = (base_w * scale).ceil() as u32;
     let h = (base_h * scale).ceil() as u32;
@@ -570,35 +566,7 @@ fn render_streak_layer_ex(
         solo_q::draw(&mut pm, cfg, portrait, scale);
     } else if classic_glass {
         draw_classic_glass_contents(&mut pm, cfg, portrait, digit_font, scale, column, wr_pct);
-    } else if glass {
-        let x = 17.0;
-        let width = base_w - x - 16.0;
-        let char_display = crate::i18n::format_character_name(&cfg.streak_character, cfg.ui_lang);
-        draw_text(&mut pm, &fb.ui_bold, &cfg.streak_title, s(x), s(10.0), s(width), s(15.0),
-            [244, 246, 255, 255], TextAlign::Left, false);
-        draw_text(&mut pm, &fb.ui_regular, char_display, s(x), s(29.0), s(width), s(12.0),
-            [195, 203, 224, 255], TextAlign::Left, false);
-        let col = width / 3.0;
-        let metrics = glass_metrics(cfg.ui_lang);
-        for (i, (label, value)) in [
-            (metrics[0], cfg.streak_current), (metrics[1], cfg.streak_best), (metrics[2], cfg.streak_world_record),
-        ].into_iter().enumerate() {
-            let at = x + i as f32 * col;
-            draw_text(&mut pm, &fb.ui_regular, label, s(at), s(47.0), s(col - 5.0), s(12.0),
-                [195, 203, 224, 255], TextAlign::Left, false);
-            let value = value.to_string();
-            let size = fitted_metric_size(digit_font, &value, col - 5.0);
-            let color = if cfg.streak_theme == 1 && i == 0 {
-                [acc.c2[0], acc.c2[1], acc.c2[2], 255]
-            } else {
-                [247, 249, 255, 255]
-            };
-            draw_text(&mut pm, digit_font, &value, s(at), s(60.0 + (25.0 - size) / 2.0),
-                s(col - 5.0), s(size), color, TextAlign::Left, false);
-        }
-        draw_text(&mut pm, &fb.ui_regular, &format!("{}W · {}L · {}%", cfg.session_wins, cfg.session_losses, wr_pct),
-            s(x), s(base_h - 23.0), s(width), s(13.0), [172, 219, 207, 255], TextAlign::Left, false);
-    } else if cfg.streak_theme == 2 {
+    } else {
         // Classic Portrait + Crisp Badges Theme (clean flat obsidian card, zero blur)
         fill_round_rect(&mut pm, s(1.0), s(1.0), s(base_w - 2.0), s(base_h - 2.0), s(10.0), [14, 16, 22, 238]);
         stroke_round_rect(&mut pm, s(1.0), s(1.0), s(base_w - 2.0), s(base_h - 2.0), s(10.0), s(1.4), [44, 50, 66, 255]);
@@ -643,34 +611,6 @@ fn render_streak_layer_ex(
             TextAlign::Left,
             false,
         );
-    } else {
-        // Flat Dark (0) or Neon Border (1)
-        fill_round_rect(&mut pm, s(1.0), s(1.0), s(base_w - 2.0), s(base_h - 2.0), s(10.0), [14, 16, 22, 240]);
-        let border = if cfg.streak_theme == 1 {
-            [acc.c1[0], acc.c1[1], acc.c1[2], 255]
-        } else {
-            [44, 50, 66, 255]
-        };
-        stroke_round_rect(&mut pm, s(1.0), s(1.0), s(base_w - 2.0), s(base_h - 2.0), s(10.0), if cfg.streak_theme == 1 { s(2.0) } else { s(1.2) }, border);
-        fill_round_rect(&mut pm, s(14.0), s(1.5), s(base_w - 28.0), s(3.0), s(1.5), [acc.c1[0], acc.c1[1], acc.c1[2], 255]);
-
-        let char_display = crate::i18n::format_character_name(&cfg.streak_character, cfg.ui_lang);
-        fill_round_rect(&mut pm, s(12.0), s(10.0), s(210.0), s(20.0), s(5.0), [acc.c1[0], acc.c1[1], acc.c1[2], 50]);
-        draw_text(&mut pm, &fb.ui_bold, &char_display.to_uppercase(), s(14.0), s(13.0), s(206.0), s(10.5), [240, 244, 255, 255], TextAlign::Center, false);
-        draw_text(&mut pm, &fb.ui_bold, &cfg.streak_title.to_uppercase(), s(14.0), s(34.0), s(124.0), s(11.0), [175, 182, 200, 255], TextAlign::Left, false);
-        draw_text(&mut pm, digit_font, &cfg.streak_current.to_string(), s(14.0), s(50.0), s(124.0), s(40.0), [255, 255, 255, 255], TextAlign::Left, true);
-
-        // Mini stats
-        fill_round_rect(&mut pm, s(144.0), s(36.0), s(94.0), s(32.0), s(6.0), [22, 25, 36, 255]);
-        draw_text(&mut pm, &fb.ui_bold, cfg.ui_lang.t("РЕКОРД", "BEST"), s(150.0), s(38.0), s(82.0), s(9.0), [145, 154, 175, 255], TextAlign::Left, false);
-        draw_text(&mut pm, &fb.ui_bold, &cfg.streak_best.to_string(), s(150.0), s(49.0), s(82.0), s(14.0), [250, 204, 21, 255], TextAlign::Left, false);
-
-        fill_round_rect(&mut pm, s(244.0), s(36.0), s(92.0), s(32.0), s(6.0), [22, 25, 36, 255]);
-        draw_text(&mut pm, &fb.ui_bold, cfg.ui_lang.t("МИРОВОЙ", "WORLD REC"), s(250.0), s(38.0), s(80.0), s(9.0), [145, 154, 175, 255], TextAlign::Left, false);
-        draw_text(&mut pm, &fb.ui_bold, &cfg.streak_world_record.to_string(), s(250.0), s(49.0), s(80.0), s(14.0), [56, 189, 248, 255], TextAlign::Left, false);
-
-        fill_round_rect(&mut pm, s(144.0), s(74.0), s(192.0), s(28.0), s(6.0), [22, 25, 36, 255]);
-        draw_text(&mut pm, &fb.ui_bold, &format!("{}W - {}L ({}%)", cfg.session_wins, cfg.session_losses, wr_pct), s(150.0), s(80.0), s(180.0), s(12.5), [52, 211, 153, 255], TextAlign::Center, false);
     }
 
     if cfg.edit_mode {

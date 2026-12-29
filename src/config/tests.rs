@@ -844,3 +844,65 @@ fn switching_streak_role_from_all_killers_to_survivor_preserves_survivor_streak_
     assert_eq!(cfg.all_killers_completed.len(), 2);
     assert_eq!(cfg.streak_current, 2);
 }
+
+#[test]
+fn legacy_removed_options_deserialize_cleanly_and_normalize_streak_themes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+
+    // Existing user settings containing removed `map_show_title`, `tp_layout_mode`,
+    // `swf_party_only_in_chase`, and removed `streak_theme` values 0 (Flat Dark) / 1 (Neon Border)
+    // both at top-level and inside `mode_profiles` must deserialize cleanly (`ConfigLoadHealth::Ok`)
+    // and normalize legacy streak themes to 2 (Classic) while preserving 2 & 3 (Solo Q).
+    let legacy = r#"{
+        "hud_scale_pct": 88,
+        "map_show_title": true,
+        "tp_layout_mode": 0,
+        "swf_party_only_in_chase": true,
+        "streak_theme": 1,
+        "active_profile": "public_killer",
+        "mode_profiles": {
+            "public_killer": { "map_show_title": true, "tp_layout_mode": 0, "streak_theme": 0 },
+            "public_survivor": { "map_show_title": true, "tp_layout_mode": 0, "streak_theme": 3 }
+        }
+    }"#;
+    fs::write(&path, legacy).unwrap();
+    let (mut cfg, summary) = Config::load_from_with_dbd_local_tracked(&path, None);
+    assert_eq!(summary.health, ConfigLoadHealth::Ok);
+    assert_eq!(cfg.hud_scale_pct, 88);
+    assert_eq!(cfg.streak_theme, 2, "legacy Neon Border (1) must normalize to Classic (2)");
+    assert_eq!(
+        cfg.mode_profiles.get(&ModeProfileId::PublicKiller).map(|p| p.streak_theme),
+        Some(2),
+        "legacy Flat Dark (0) in mode profile must normalize to Classic (2)"
+    );
+    assert_eq!(
+        cfg.mode_profiles.get(&ModeProfileId::PublicSurvivor).map(|p| p.streak_theme),
+        Some(3),
+        "Solo Q (3) in mode profile must be preserved"
+    );
+
+    // Switching profiles keeps normalized values and preserves Solo Q.
+    cfg.switch_mode_profile(ModeProfileId::PublicSurvivor);
+    assert_eq!(cfg.streak_theme, 3);
+    cfg.switch_mode_profile(ModeProfileId::PublicKiller);
+    assert_eq!(cfg.streak_theme, 2);
+
+    // Out-of-range streak_theme values also normalize cleanly to Classic (2).
+    cfg.streak_theme = -7;
+    cfg.fix();
+    assert_eq!(cfg.streak_theme, 2);
+    cfg.streak_theme = 99;
+    cfg.fix();
+    assert_eq!(cfg.streak_theme, 2);
+
+    // Saving drops obsolete keys and reloads cleanly.
+    cfg.save_to(&path).unwrap();
+    let saved_text = fs::read_to_string(&path).unwrap();
+    assert!(!saved_text.contains("map_show_title"));
+    assert!(!saved_text.contains("tp_layout_mode"));
+    assert!(!saved_text.contains("swf_party_only_in_chase"));
+    let (reloaded, sum2) = Config::load_from_with_dbd_local_tracked(&path, None);
+    assert_eq!(sum2.health, ConfigLoadHealth::Ok);
+    assert_eq!(reloaded.streak_theme, 2);
+}

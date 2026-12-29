@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -102,6 +103,8 @@ struct DirectHostHub {
     clients: Vec<DirectClientSlot>,
     snapshot: SwfRoomSnapshotWire,
     peer_hexes: Vec<(String, Vec<String>)>,
+    peer_hex_gens: HashMap<String, u64>,
+    last_intro_at: Option<Instant>,
 }
 
 impl DirectHostHub {
@@ -148,10 +151,24 @@ impl DirectHostHub {
         (self.roster_rev, self.members_wire())
     }
 
+    fn hex_gen_by_peer(&self) -> Vec<(String, u64)> {
+        self.peer_hexes
+            .iter()
+            .filter_map(|(id, _)| {
+                self.peer_hex_gens
+                    .get(id)
+                    .copied()
+                    .filter(|&g| g > 0)
+                    .map(|g| (id.clone(), g))
+            })
+            .collect()
+    }
+
     fn recovery_snapshot(&self) -> SwfRoomSnapshotWire {
         SwfRoomSnapshotWire {
             hex_by_peer: self.peer_hexes.clone(),
             hex_ts_by_peer: Vec::new(),
+            hex_gen_by_peer: self.hex_gen_by_peer(),
             authoritative_hex: true,
             ..self.snapshot.clone()
         }
@@ -278,6 +295,8 @@ impl DirectHostHub {
     fn clear_snapshot(&mut self) {
         self.snapshot = SwfRoomSnapshotWire::default();
         self.peer_hexes.clear();
+        self.peer_hex_gens.clear();
+        self.last_intro_at = None;
     }
 
     fn clear_snapshot_keep_map(&mut self) {
@@ -287,6 +306,29 @@ impl DirectHostHub {
             ..SwfRoomSnapshotWire::default()
         };
         self.peer_hexes.clear();
+        self.peer_hex_gens.clear();
+    }
+
+    fn retain_peer_hexes_from_gen(&mut self, min_gen: u64) {
+        if min_gen > 0 {
+            self.peer_hexes.retain(|(id, _)| {
+                self.peer_hex_gens.get(id).copied().unwrap_or(0) >= min_gen
+            });
+            self.peer_hex_gens
+                .retain(|id, gen| *gen >= min_gen && self.peer_hexes.iter().any(|(k, _)| k == id));
+            self.snapshot.hex = super::recompute_peer_hex_snapshot(&self.peer_hexes, now_epoch_ms());
+        } else {
+            self.peer_hexes.clear();
+            self.peer_hex_gens.clear();
+            self.snapshot.hex = None;
+        }
+    }
+
+    fn clear_snapshot_preserving_hex_from(&mut self, min_gen: u64) {
+        self.snapshot.map = None;
+        self.snapshot.perks = None;
+        self.last_intro_at = None;
+        self.retain_peer_hexes_from_gen(min_gen);
     }
 
     /// Wipes the shared room snapshot once every connected peer (host + all guests) has left the
@@ -316,6 +358,7 @@ impl DirectHostHub {
         self.host_caps_bits
             .store(super::encode_caps_bits(cm, ch, false), Ordering::Release);
         let host_id = self.host_member.peer_id.clone();
+        self.peer_hex_gens.remove(&host_id);
         self.snapshot.hex =
             super::remove_peer_hex_snapshot(&mut self.peer_hexes, &host_id, now_epoch_ms());
         self.clear_snapshot_if_all_idle();
@@ -325,15 +368,33 @@ impl DirectHostHub {
         match msg {
             SwfWireMsg::Map { data, .. } => {
                 if data.from_intro {
-                    // Atomically clear stale previous-match Perks & Hexes BEFORE installing the
-                    // Match 2 Map so no concurrent Join/SyncReq can observe Match 1 Perks with Match 2!
-                    self.snapshot.perks = None;
-                    self.snapshot.hex = None;
-                    self.peer_hexes.clear();
+                    let prev_map = self.snapshot.map.as_ref();
+                    let same_recent_intro = prev_map.is_some_and(|cur| {
+                        cur.from_intro
+                            && super::same_map_wire(cur, data)
+                            && self
+                                .last_intro_at
+                                .is_some_and(|at| at.elapsed() < super::SAME_INTRO_WINDOW)
+                    });
+                    if !same_recent_intro {
+                        // Atomically clear stale previous-match Perks BEFORE installing the new Map.
+                        // Preserve pre-map Hexes that belong to this match (`prev_map.is_none()`, or
+                        // `entry_gen >= data.match_gen` when a previous match's map stayed cached).
+                        self.snapshot.perks = None;
+                        if prev_map.is_some() {
+                            self.retain_peer_hexes_from_gen(data.match_gen);
+                        }
+                        self.last_intro_at = Some(Instant::now());
+                    }
                 }
                 self.snapshot.map = Some(data.clone());
             }
             SwfWireMsg::Hex { peer_id, data } => {
+                if data.active {
+                    self.peer_hex_gens.insert(peer_id.clone(), data.match_gen);
+                } else {
+                    self.peer_hex_gens.remove(peer_id);
+                }
                 self.snapshot.hex = super::update_peer_hex_snapshot(
                     &mut self.peer_hexes,
                     peer_id,
@@ -418,6 +479,8 @@ impl DirectHostHub {
         clients: Vec::new(),
         snapshot: SwfRoomSnapshotWire::default(),
         peer_hexes: Vec::new(),
+        peer_hex_gens: HashMap::new(),
+        last_intro_at: None,
     }));
 
     {
@@ -444,10 +507,15 @@ impl DirectHostHub {
             crate::set_background_thread_priority(false);
             while !stop_out.load(Ordering::Acquire) {
                 match out_rx.recv_timeout(Duration::from_millis(120)) {
-                    Ok(SwfOutboundCmd::ClearSnapshot { keep_map }) => {
+                    Ok(SwfOutboundCmd::ClearSnapshot {
+                        keep_map,
+                        keep_hex_from_gen,
+                    }) => {
                         let mut h = hub_out.lock_or_recover();
                         if keep_map {
                             h.clear_snapshot_keep_map();
+                        } else if keep_hex_from_gen > 0 {
+                            h.clear_snapshot_preserving_hex_from(keep_hex_from_gen);
                         } else {
                             h.clear_snapshot();
                         }
@@ -657,6 +725,7 @@ fn handle_direct_host_client(
         let mut dropped = 0u64;
         let cleared_stale_hex = if had_stale && h.peer_hexes.iter().any(|(id, _)| id == &peer_id) {
             let sent_ms = now_epoch_ms();
+            h.peer_hex_gens.remove(&peer_id);
             h.snapshot.hex = super::remove_peer_hex_snapshot(&mut h.peer_hexes, &peer_id, sent_ms);
             dropped += h.broadcast_except(
                 Some(&peer_id),
@@ -666,6 +735,7 @@ fn handle_direct_host_client(
                         active: false,
                         names: Vec::new(),
                         sent_ms,
+                        match_gen: 0,
                     },
                 },
             );
@@ -717,6 +787,7 @@ fn handle_direct_host_client(
             members: members.clone(),
             snapshot: SwfRoomSnapshotWire {
                 hex_by_peer: h.peer_hexes.clone(),
+                hex_gen_by_peer: h.hex_gen_by_peer(),
                 ..h.snapshot.clone()
             },
         };
@@ -743,6 +814,7 @@ fn handle_direct_host_client(
                             active: false,
                             names: Vec::new(),
                             sent_ms: now_epoch_ms(),
+                            match_gen: 0,
                         },
                         from_snapshot: false,
                     });
@@ -955,6 +1027,7 @@ fn handle_direct_host_client(
                                 c.member.can_scan_hex = can_scan_hex;
                                 c.member.in_match = in_match;
                                 if was_in_match && !in_match {
+                                    h.peer_hex_gens.remove(&peer_id);
                                     h.snapshot.hex = super::remove_peer_hex_snapshot(
                                         &mut h.peer_hexes,
                                         &peer_id,
@@ -1084,6 +1157,7 @@ fn remove_direct_host_client(
             false
         } else {
             if let Some(ref pid) = departed_id {
+                h.peer_hex_gens.remove(pid);
                 h.snapshot.hex =
                     super::remove_peer_hex_snapshot(&mut h.peer_hexes, pid, now_epoch_ms());
             }
@@ -1523,6 +1597,8 @@ pub(super) fn verify_hub_backpressure_convergence() {
         }],
         snapshot: SwfRoomSnapshotWire::default(),
         peer_hexes: Vec::new(),
+        peer_hex_gens: HashMap::new(),
+        last_intro_at: None,
     };
 
     let ping = SwfWireMsg::Ping { ts_ms: 1 };
@@ -1536,6 +1612,7 @@ pub(super) fn verify_hub_backpressure_convergence() {
             active: true,
             names: vec!["Ruin".into()],
             sent_ms: 100,
+            match_gen: 0,
         },
     };
     hub.update_snapshot(&hex_msg);
@@ -1617,6 +1694,7 @@ pub(super) fn verify_hub_backpressure_convergence() {
             active: false,
             names: Vec::new(),
             sent_ms: 200,
+            match_gen: 0,
         },
     };
     hub.update_snapshot(&cleanse_msg);
