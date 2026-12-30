@@ -51,7 +51,7 @@ pub(in crate::ui) struct SwfSyncTracker {
     last_checked_tp_rev: Option<(u64, u64)>,
     last_checked_map_path: Option<String>,
     last_checked_unavail_map: Option<String>,
-    last_pub_chase: Option<(bool, Option<u64>)>,
+    last_pub_chase: Option<(bool, u64, Option<u64>)>,
     pending_chase_clear: bool,
     last_chase_heartbeat: Option<Instant>,
     prev_recv_enabled: (bool, bool, bool),
@@ -2008,7 +2008,7 @@ impl SwfSyncTracker {
                 let last_sec = s.chase_timer.history.first().map(|r| r.total_sec);
                 if s.swf.publish_chase(true, elapsed_ms, last_sec) {
                     let last_bits = last_sec.map(|v| (v * 10.0).round() as u64);
-                    self.last_pub_chase = Some((true, last_bits));
+                    self.last_pub_chase = Some((true, s.chase_timer.session_seq(), last_bits));
                     self.last_chase_heartbeat = Some(Instant::now());
                     replied_parts.push("chase");
                 }
@@ -2249,7 +2249,8 @@ impl SwfSyncTracker {
             };
             let last_sec = s.chase_timer.history.first().map(|r| r.total_sec);
             let last_bits = last_sec.map(|v| (v * 10.0).round() as u64);
-            let state_changed = self.last_pub_chase != Some((running, last_bits));
+            let run_seq = if running { s.chase_timer.session_seq() } else { 0 };
+            let state_changed = self.last_pub_chase != Some((running, run_seq, last_bits));
             let heartbeat_due = running
                 && self
                     .last_chase_heartbeat
@@ -2257,11 +2258,11 @@ impl SwfSyncTracker {
             if (state_changed || heartbeat_due)
                 && s.swf.publish_chase(running, elapsed_ms, last_sec)
             {
-                self.last_pub_chase = Some((running, last_bits));
+                self.last_pub_chase = Some((running, run_seq, last_bits));
                 self.last_chase_heartbeat = running.then(Instant::now);
                 self.pending_chase_clear = false;
             }
-        } else if self.last_pub_chase.is_some_and(|(was_running, _)| was_running) {
+        } else if self.last_pub_chase.is_some_and(|(was_running, _, _)| was_running) {
             // Pablo or Chase sync toggle was switched OFF mid-chase: schedule explicit release!
             self.pending_chase_clear = true;
         }
@@ -2272,7 +2273,7 @@ impl SwfSyncTracker {
             if s.swf.publish_chase(false, 0, last_sec) {
                 self.pending_chase_clear = false;
                 self.last_pub_chase = if sync_chase && s.cfg.chase_timer.enabled {
-                    Some((false, last_sec.map(|v| (v * 10.0).round() as u64)))
+                    Some((false, 0, last_sec.map(|v| (v * 10.0).round() as u64)))
                 } else {
                     None
                 };

@@ -308,6 +308,7 @@ pub(in crate::ui) fn pablo_overlay_update(
         scale: pos.scale,
         show_ms: s.cfg.timer_show_ms,
         running: s.chase_timer.running,
+        showing_latest: s.chase_timer.showing_latest_history(),
         breakdown,
         history_secs,
     };

@@ -204,6 +204,12 @@ pub struct ChaseDetector {
     unreadable_since: Option<Instant>,
     uncertain_mid_chase: bool,
     pub(super) first_hit_at: Option<Instant>,
+    last_health_geometry: Option<(usize, i32)>,
+    last_confirmed_healthy_at: Option<Instant>,
+    recent_hit: Option<(Instant, bool)>,
+    currently_healthy_in_chase: bool,
+    had_hit_or_down: bool,
+    last_ended_had_hit_or_down: bool,
 }
 
 impl ChaseDetector {
@@ -255,7 +261,18 @@ impl ChaseDetector {
             unreadable_since: None,
             uncertain_mid_chase: false,
             first_hit_at: None,
+            last_health_geometry: None,
+            last_confirmed_healthy_at: None,
+            recent_hit: None,
+            currently_healthy_in_chase: false,
+            had_hit_or_down: false,
+            last_ended_had_hit_or_down: false,
         }
+    }
+
+    /// Whether the most recently completed chase had a confirmed hit, down, or grab/hook/mori.
+    pub fn last_ended_had_hit_or_down(&self) -> bool {
+        self.last_ended_had_hit_or_down
     }
 
     pub fn wants_fast_poll(&self) -> bool {
@@ -332,6 +349,9 @@ impl ChaseDetector {
         self.hud_miss_streak = 0;
         self.static_hint_streak = 0;
         self.health = HealthConfirmation::default();
+        self.last_health_geometry = None;
+        self.last_confirmed_healthy_at = None;
+        self.recent_hit = None;
         if self.horn_left.is_some() && self.horn_right.is_some() {
             self.set_status_str("Детектор погони готов");
         }
@@ -340,6 +360,7 @@ impl ChaseDetector {
 
     fn stop_chase(&mut self, down_at: Option<Instant>) -> Option<ChaseResult> {
         let result = if self.in_chase {
+            self.last_ended_had_hit_or_down = self.had_hit_or_down || down_at.is_some();
             let end = down_at.or(self.last_chase_evidence);
             let total_sec =
                 match (self.chase_started_at, end) {
@@ -357,6 +378,7 @@ impl ChaseDetector {
             let breakdown = split.or_else(|| down_at.filter(|_| can_report_down).map(|_| ChaseBreakdown::Down));
             Some(ChaseResult { total_sec, breakdown })
         } else {
+            self.last_ended_had_hit_or_down = false;
             None
         };
         self.in_chase = false;
@@ -379,6 +401,9 @@ impl ChaseDetector {
         self.unreadable_since = None;
         self.uncertain_mid_chase = false;
         self.first_hit_at = None;
+        self.currently_healthy_in_chase = false;
+        self.had_hit_or_down = false;
+        self.recent_hit = None;
         result
     }
 
@@ -701,7 +726,43 @@ impl ChaseDetector {
             self.clear_pending_start();
             return (ChaseEvent::None, self.unsampled_diag(false, PabloOutcome::RejectedHudHidden));
         }
+        self.update_mid_chase_readability(None, false, false, now);
         self.handle_hud_hidden(now)
+    }
+
+    fn update_mid_chase_readability(
+        &mut self,
+        health: Option<LocalHealth>,
+        suppressed_healthy: bool,
+        glyph_suppressed: bool,
+        now: Instant,
+    ) {
+        if !self.in_chase
+            || !(self.currently_healthy_in_chase
+                || (self.start_health == Some(LocalHealth::Healthy) && self.first_hit_at.is_none()))
+        {
+            return;
+        }
+        if self.health.current(now) == Some(LocalHealth::Healthy) && !glyph_suppressed {
+            self.uncertain_mid_chase = false;
+        }
+        if health.is_none() && !suppressed_healthy {
+            let since = *self.unreadable_since.get_or_insert(now);
+            // Wall-clock >= 450ms gap (independent of 65ms vs 160ms poll rate so a brief
+            // ~250ms hit-splash animation over the portrait never permanently wipes breakdowns!).
+            if now.saturating_duration_since(since) >= Duration::from_millis(450) {
+                // A wound visible after this gap cannot tell us when the player was hit.
+                self.uncertain_mid_chase = true;
+            }
+        } else if let Some(since) = self.unreadable_since.take() {
+            // Check elapsed gap at the moment readability resumes so the 450ms boundary
+            // does not depend on polling phase, while still allowing confirmed Healthy to clear.
+            if now.saturating_duration_since(since) >= Duration::from_millis(450)
+                && !(self.health.current(now) == Some(LocalHealth::Healthy) && !glyph_suppressed)
+            {
+                self.uncertain_mid_chase = true;
+            }
+        }
     }
 
     fn handle_hud_hidden(&mut self, now: Instant) -> (ChaseEvent, PabloDiagSample) {
@@ -796,6 +857,21 @@ impl ChaseDetector {
             }
             return (ChaseEvent::None, self.unsampled_diag(hud_visible, PabloOutcome::RejectedInvalidFrame));
         }
+        // Changing HUD scale or local slot shifts the sampled portrait patch; reset health
+        // confirmation so readings from different regions cannot fabricate a Healthy->Injured hit.
+        if self
+            .last_health_geometry
+            .replace((slot, hud_scale_pct))
+            .is_some_and(|prev| prev != (slot, hud_scale_pct))
+        {
+            self.health = HealthConfirmation::default();
+            self.last_confirmed_healthy_at = None;
+            self.recent_hit = None;
+            self.currently_healthy_in_chase = false;
+            if self.in_chase && self.start_health == Some(LocalHealth::Healthy) && self.first_hit_at.is_none() {
+                self.uncertain_mid_chase = true;
+            }
+        }
         let res_k = frame.ui_ref_scale();
         let hud_s = (hud_scale_pct as f32 / 100.0).clamp(0.65, 1.15);
         let horns = self.sample_own_horns_internal(frame, slot, hud_scale_pct, res_k * hud_s, hud_visible);
@@ -811,9 +887,12 @@ impl ChaseDetector {
             aligned && left.min(right) >= 0.52
         });
         // A strong live chase marker can overlap the health glyph matcher (or linger 0.5-1.5s
-        // during a mid-chase grab/hook). Keep a previously confirmed out-of-chase state, but
-        // wait for a clean post-claw sample before latching Dying/Unavailable so `health.observe`
-        // does not swallow the one-shot Unavailable transition while `strong_geometry == true`!
+        // during a mid-chase grab/hook). Keep a previously confirmed out-of-chase state (even
+        // across a brief >450ms HUD blink right after a grab/down), and wait for a clean
+        // post-claw sample before latching a new Dying/Unavailable transition.
+        let recently_out_of_chase = self.health.stable.is_some_and(|(h, seen)| {
+            h.out_of_chase() && now.saturating_duration_since(seen) <= Duration::from_secs(5)
+        });
         let raw_own_glyph = own_glyph;
         let own_glyph = if strong_geometry
             && matches!(
@@ -823,7 +902,7 @@ impl ChaseDetector {
                     | SurvivorHudStatus::Hooked
                     | SurvivorHudStatus::Dead
             )
-            && self.health.current(now).is_none_or(|h| !h.out_of_chase())
+            && !recently_out_of_chase
         {
             SurvivorHudStatus::Other
         } else {
@@ -831,7 +910,7 @@ impl ChaseDetector {
         };
         let glyph_suppressed = raw_own_glyph != own_glyph;
         let norm_exact = horns.is_some_and(|(_, _, _, _, _, _, exact)| exact);
-        let health = if own_hud_visible {
+        let raw_health = if own_hud_visible {
             match own_glyph {
                 SurvivorHudStatus::Dying => Some(LocalHealth::Dying),
                 SurvivorHudStatus::Carried | SurvivorHudStatus::Hooked | SurvivorHudStatus::Dead => {
@@ -851,12 +930,60 @@ impl ChaseDetector {
         } else {
             None
         };
+        // A lingering-claw suppressed Dying/Carried/Hooked/Dead glyph renders white-on-dark and
+        // can masquerade as Healthy; never let it enter health confirmation or forge FirstHit,
+        // but keep it distinct from an occluded hit-splash so Healthy->Dying insta-downs do not
+        // trip `uncertain_mid_chase` while claws linger.
+        let suppressed_healthy = glyph_suppressed && raw_health == Some(LocalHealth::Healthy);
+        let health = if suppressed_healthy { None } else { raw_health };
         let changed = self.health.observe(health, now);
+        if health == Some(LocalHealth::Healthy)
+            && self.health.current(now) == Some(LocalHealth::Healthy)
+        {
+            self.last_confirmed_healthy_at = Some(now);
+            if self.in_chase {
+                self.currently_healthy_in_chase = true;
+            }
+        }
+        let mut transitioned_healthy_to_injured = false;
+        if let Some((confirmed, at)) = changed {
+            match confirmed {
+                LocalHealth::Healthy => {
+                    self.recent_hit = None;
+                }
+                LocalHealth::Injured => {
+                    let onset_anchor = (!self.in_chase)
+                        .then(|| self.first_horns_at.or(self.steady_horns.map(|(first, _)| first)))
+                        .flatten();
+                    if let Some(seen) = self.last_confirmed_healthy_at.take() {
+                        let direct = at.saturating_duration_since(seen) <= HealthConfirmation::FRESHNESS;
+                        let healthy_at_onset = onset_anchor.is_some_and(|anchor| {
+                            seen >= anchor
+                                || anchor.saturating_duration_since(seen)
+                                    <= HealthConfirmation::FRESHNESS
+                        });
+                        if direct || healthy_at_onset {
+                            self.recent_hit = Some((at, direct));
+                            transitioned_healthy_to_injured = direct;
+                        }
+                    }
+                }
+                LocalHealth::Dying | LocalHealth::Unavailable => {
+                    self.last_confirmed_healthy_at = None;
+                    self.recent_hit = None;
+                }
+            }
+        }
+
+        // Update mid-chase readability BEFORE processing `changed` so a >=450ms unreadable gap
+        // ending right on the first Injured sample is detected regardless of polling phase.
+        self.update_mid_chase_readability(health, suppressed_healthy, glyph_suppressed, now);
 
         if let Some((confirmed, at)) = changed.filter(|&(_, at)| {
             self.in_chase && self.chase_started_at.is_some_and(|started| at >= started)
         }) {
             if confirmed == LocalHealth::Dying {
+                self.had_hit_or_down = true;
                 let result = self.stop_chase(Some(at)).unwrap();
                 self.status.clear();
                 let _ = write!(&mut self.status, "Падение — погоня завершена ({:.1}с)", result.total_sec);
@@ -865,6 +992,7 @@ impl ChaseDetector {
             if confirmed == LocalHealth::Unavailable && !strong_geometry {
                 // Grabbed off pallet/window/locker/gen or Moried (`Carried`/`Hooked`/`Dead` without
                 // seeing `Dying` first): end the chase immediately instead of counting 10s on shoulder!
+                self.had_hit_or_down = true;
                 let result = self.stop_chase(None).unwrap();
                 self.status.clear();
                 let _ = write!(&mut self.status, "Захват/крюк — погоня завершена ({:.1}с)", result.total_sec);
@@ -876,30 +1004,27 @@ impl ChaseDetector {
                 // never masquerade as Healthy and clear `uncertain_mid_chase`!
                 self.uncertain_mid_chase = false;
             }
+            let had_prior_contact = self.had_hit_or_down;
+            let was_healthy = self.currently_healthy_in_chase
+                || (self.start_health == Some(LocalHealth::Healthy)
+                    && !had_prior_contact
+                    && self.first_hit_at.is_none());
+            if confirmed == LocalHealth::Injured && (was_healthy || transitioned_healthy_to_injured) {
+                self.currently_healthy_in_chase = false;
+                self.had_hit_or_down = true;
+                if !self.uncertain_mid_chase {
+                    self.last_chase_evidence =
+                        Some(self.last_chase_evidence.map_or(at, |prev| prev.max(at)));
+                }
+            }
             if confirmed == LocalHealth::Injured
                 && self.start_health == Some(LocalHealth::Healthy)
+                && !had_prior_contact
                 && self.first_hit_at.is_none()
                 && !self.uncertain_mid_chase
             {
                 self.first_hit_at = Some(at);
                 self.last_chase_evidence = Some(self.last_chase_evidence.map_or(at, |prev| prev.max(at)));
-            }
-        }
-
-        if self.in_chase && self.start_health == Some(LocalHealth::Healthy) && self.first_hit_at.is_none() {
-            if self.health.current(now) == Some(LocalHealth::Healthy) && !glyph_suppressed {
-                self.uncertain_mid_chase = false;
-            }
-            if health.is_none() {
-                let since = *self.unreadable_since.get_or_insert(now);
-                // Wall-clock >= 450ms gap (independent of 65ms vs 160ms poll rate so a brief
-                // ~250ms hit-splash animation over the portrait never permanently wipes breakdowns!).
-                if now.saturating_duration_since(since) >= Duration::from_millis(450) {
-                    // A wound visible after this gap cannot tell us when the player was hit.
-                    self.uncertain_mid_chase = true;
-                }
-            } else {
-                self.unreadable_since = None;
             }
         }
 
@@ -910,8 +1035,9 @@ impl ChaseDetector {
         self.hud_hidden_since = None;
         self.hud_miss_streak = 0;
         let confirmed_health = self.health.current(now);
-        let unavailable = confirmed_health.is_some_and(LocalHealth::out_of_chase)
-            && (health.is_some_and(LocalHealth::out_of_chase) || !strong_geometry);
+        let unavailable = (confirmed_health.is_some_and(LocalHealth::out_of_chase)
+            && (health.is_some_and(LocalHealth::out_of_chase) || !strong_geometry))
+            || (recently_out_of_chase && health.is_some_and(LocalHealth::out_of_chase));
 
         let mut event = ChaseEvent::None;
 
@@ -1128,41 +1254,57 @@ impl ChaseDetector {
             // At live 65ms polling (`dt < 110ms`), require >= 3 active horn frames alongside >= 2 moving hits!
             let min_active_frames = if prev_frame_dt.is_some_and(|dt| dt < Duration::from_millis(110)) { 3 } else { 2 };
             let outcome;
-            let mut start_at = steady_start;
-            if !self.in_chase && start_at.is_none() && horns_moving
+            let motion_start = (!self.in_chase
+                && horns_moving
                 && self.moving_hits.len() >= 2
-                && self.active_horn_frames >= min_active_frames
-            {
-                start_at = self.first_horns_at.or_else(|| self.moving_hits.first().copied());
-            }
+                && self.active_horn_frames >= min_active_frames)
+                .then(|| self.first_horns_at.or_else(|| self.moving_hits.first().copied()))
+                .flatten();
+            let start_at = match (steady_start, motion_start) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             if let Some(start_at) = start_at.filter(|_| !self.in_chase) {
                 self.in_chase = true;
                 self.chase_started_at = Some(start_at);
                 self.last_chase_evidence = Some(now);
                 self.last_strong_horns = Some(now);
                 self.chase_duration_sec = 0.0;
-                self.start_health = confirmed_health
-                    .filter(|&h| Some(h) == health && matches!(h, LocalHealth::Healthy | LocalHealth::Injured));
-                self.unreadable_since = None;
+                let onset_hit = self.recent_hit.take().filter(|&(hit_at, _)| {
+                    hit_at >= start_at
+                        || start_at.saturating_duration_since(hit_at)
+                            <= HealthConfirmation::FRESHNESS
+                });
+                if let Some((hit_at, true)) = onset_hit.filter(|&(hit_at, _)| hit_at > start_at) {
+                    self.start_health = Some(LocalHealth::Healthy);
+                    self.first_hit_at = Some(hit_at);
+                    self.currently_healthy_in_chase = false;
+                    self.had_hit_or_down = true;
+                } else {
+                    self.start_health = confirmed_health.filter(|&h| {
+                        (Some(h) == health || (h == LocalHealth::Healthy && suppressed_healthy))
+                            && matches!(h, LocalHealth::Healthy | LocalHealth::Injured)
+                    });
+                    self.first_hit_at = None;
+                    self.currently_healthy_in_chase = self.start_health == Some(LocalHealth::Healthy)
+                        || (self.start_health.is_none()
+                            && self.last_confirmed_healthy_at.is_some_and(|seen| {
+                                seen >= start_at
+                                    || start_at.saturating_duration_since(seen)
+                                        <= HealthConfirmation::FRESHNESS
+                            }));
+                    self.had_hit_or_down = onset_hit.is_some();
+                }
+                self.last_ended_had_hit_or_down = false;
+                self.unreadable_since = (health.is_none() && !suppressed_healthy).then_some(now);
                 self.uncertain_mid_chase = false;
-                self.first_hit_at = None;
                 event = ChaseEvent::Started;
                 outcome = PabloOutcome::Started;
                 self.status.clear();
                 let _ = write!(&mut self.status, "CHASE! Погоня обнаружена (L:{left_sc:.2} R:{right_sc:.2})");
             } else if self.in_chase {
-                if horns_visible {
-                    self.last_strong_horns = Some(now);
-                    self.last_chase_evidence = Some(now);
-                } else if continuing_pair
-                    || (horns_continuing && self.last_strong_horns
-                        .is_some_and(|at| now.saturating_duration_since(at) <= Self::WEAK_HORNS_GRACE))
-                {
-                    self.last_chase_evidence = Some(now);
-                }
-                if let Some(st) = self.chase_started_at {
-                    self.chase_duration_sec = now.saturating_duration_since(st).as_secs_f64();
-                }
+                // Check expiration BEFORE updating `last_chase_evidence` so a long Tab/Alt-Tab pause
+                // cannot merge an expired chase with fresh horns from a later chase!
                 let gone = self
                     .last_chase_evidence
                     .is_none_or(|t| now.saturating_duration_since(t) > Self::HORN_LOSS_TIMEOUT);
@@ -1173,6 +1315,18 @@ impl ChaseDetector {
                     event = ChaseEvent::Ended(result);
                     outcome = PabloOutcome::EndedHornsLost;
                 } else {
+                    if horns_visible {
+                        self.last_strong_horns = Some(now);
+                        self.last_chase_evidence = Some(now);
+                    } else if continuing_pair
+                        || (horns_continuing && self.last_strong_horns
+                            .is_some_and(|at| now.saturating_duration_since(at) <= Self::WEAK_HORNS_GRACE))
+                    {
+                        self.last_chase_evidence = Some(now);
+                    }
+                    if let Some(st) = self.chase_started_at {
+                        self.chase_duration_sec = now.saturating_duration_since(st).as_secs_f64();
+                    }
                     outcome = PabloOutcome::Continuing;
                 }
             } else if unavailable {

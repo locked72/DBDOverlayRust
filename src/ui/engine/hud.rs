@@ -445,7 +445,7 @@ impl EngineState {
                                     let epoch = s.match_state.epoch;
                                     s.diag_log.record_pablo_throttled(log_on, now, epoch, chase_diag);
                                     if let ChaseEvent::Ended(result) = chase_ev {
-                                        s.overlays_dirty |= s.chase_timer.on_chase_ended_after(result);
+                                        s.overlays_dirty |= s.finish_auto_chase(result);
                                     }
                                 }
                             }
@@ -572,7 +572,7 @@ impl EngineState {
                         let epoch = s.match_state.epoch;
                         s.diag_log.record_pablo_throttled(log_on, frame_at, epoch, chase_diag);
                         if let ChaseEvent::Ended(result) = chase_ev {
-                            s.overlays_dirty |= s.chase_timer.on_chase_ended_after(result);
+                            s.overlays_dirty |= s.finish_auto_chase(result);
                         }
                     } else {
                         if fresh_pablo_frame {
@@ -598,7 +598,7 @@ impl EngineState {
                                 s.overlays_dirty |= s.chase_timer.on_chase_started_at(started_at);
                             }
                             ChaseEvent::Ended(result) => {
-                                s.overlays_dirty |= s.chase_timer.on_chase_ended_after(result);
+                                s.overlays_dirty |= s.finish_auto_chase(result);
                             }
                             ChaseEvent::None => {}
                         }
@@ -1162,7 +1162,7 @@ impl EngineState {
                         let epoch = s.match_state.epoch;
                         s.diag_log.record_pablo_throttled(log_on, frame_at, epoch, chase_diag);
                         if let ChaseEvent::Ended(result) = chase_ev {
-                            s.overlays_dirty |= s.chase_timer.on_chase_ended_after(result);
+                            s.overlays_dirty |= s.finish_auto_chase(result);
                         }
                     } else {
                         if fresh_pablo_frame {
@@ -1188,7 +1188,7 @@ impl EngineState {
                                 s.overlays_dirty |= s.chase_timer.on_chase_started_at(started_at);
                             }
                             ChaseEvent::Ended(result) => {
-                                s.overlays_dirty |= s.chase_timer.on_chase_ended_after(result);
+                                s.overlays_dirty |= s.finish_auto_chase(result);
                             }
                             ChaseEvent::None => {}
                         }

@@ -46,7 +46,7 @@ fn quiet_pablo_subline(cfg: &Config, ct: &ChaseTimerState) -> Option<String> {
             }
         }
     }
-    let skip_n = usize::from(!ct.running);
+    let skip_n = usize::from(ct.showing_latest_history());
     let prior: Vec<String> = ct
         .history
         .iter()

@@ -82,7 +82,7 @@ use super::timer::{ChaseBreakdown, ChaseEvent, ChaseResult, ChaseTimerState};
             assert_eq!(detector.update(&idle, 100, true), ChaseEvent::None);
             assert!(timer.running);
             detector.last_chase_evidence = Some(Instant::now() - (ChaseDetector::HORN_LOSS_TIMEOUT + Duration::from_millis(100)));
-            timer.started_at = Some(Instant::now() - Duration::from_secs(3));
+            timer.started_at = Some(Instant::now() - Duration::from_secs(6));
             assert!(matches!(detector.update(&idle, 100, true), ChaseEvent::Ended(_)));
             assert!(timer.on_chase_ended());
             assert!(!timer.running);
@@ -157,17 +157,17 @@ use super::timer::{ChaseBreakdown, ChaseEvent, ChaseResult, ChaseTimerState};
     #[test]
     fn saves_only_the_three_latest_completed_chases() {
         let mut timer = ChaseTimerState::new();
-        for seconds in 2..6 {
+        for seconds in 5..9 {
             assert!(timer.on_chase_started());
             timer.started_at = Some(Instant::now() - Duration::from_secs(seconds));
             assert!(timer.on_chase_ended());
         }
         let seconds: Vec<_> = timer.history.iter().map(|t| t.total_sec.round() as u64).collect();
-        assert_eq!(seconds, [5, 4, 3]);
+        assert_eq!(seconds, [8, 7, 6]);
         assert!(timer.on_chase_started_at(Instant::now() - ChaseDetector::HORN_LOSS_TIMEOUT));
         assert!(timer.on_chase_ended_after(ChaseResult::elapsed(0.0)));
         assert_eq!(timer.current_sec(), 0.0);
-        assert_eq!(timer.history[0].total_sec.round(), 5.0);
+        assert_eq!(timer.history[0].total_sec.round(), 8.0);
     }
 
     #[test]
@@ -1520,4 +1520,1111 @@ use super::timer::{ChaseBreakdown, ChaseEvent, ChaseResult, ChaseTimerState};
             !obs_det.wants_fast_poll(),
             "6+ static non-moving frames must relax wants_fast_poll back to calm 80ms"
         );
+    }
+
+    #[test]
+    fn accidental_short_auto_chases_without_hit_or_down_are_filtered_from_history() {
+        let mut timer = ChaseTimerState::new();
+        // Establish an earlier legitimate chase in history.
+        assert!(timer.on_chase_started());
+        assert!(timer.on_chase_ended_after(ChaseResult::elapsed(24.5)));
+        assert_eq!(timer.history.len(), 1);
+
+        // Accidental 3–4s drive-by chases without hit/down must NOT enter history.
+        for bogus_sec in [2.0, 3.5, 4.0, 4.95] {
+            assert!(timer.on_chase_started());
+            assert!(timer.on_chase_ended_after(ChaseResult::elapsed(bogus_sec)));
+            assert_eq!(timer.current_sec(), 0.0, "rejected {bogus_sec}s chase must reset readout to 0.0");
+            assert_eq!(timer.history.len(), 1, "rejected {bogus_sec}s chase must not enter history");
+            assert_eq!(timer.history[0].total_sec, 24.5);
+        }
+
+        // Exact 5.0s+ automatic chase without hit/down IS preserved.
+        assert!(timer.on_chase_started());
+        assert!(timer.on_chase_ended_after(ChaseResult::elapsed(5.0)));
+        assert_eq!(timer.history.len(), 2);
+        assert_eq!(timer.history[0].total_sec, 5.0);
+
+        // Short real chases WITH a FirstHit or Down breakdown ARE preserved.
+        let short_hit = ChaseResult {
+            total_sec: 3.2,
+            breakdown: Some(ChaseBreakdown::FirstHit { before_sec: 2.1, after_sec: 1.1 }),
+        };
+        assert!(timer.on_chase_started());
+        assert!(timer.on_chase_ended_after(short_hit));
+        assert_eq!(timer.history[0], short_hit);
+
+        let short_down = ChaseResult {
+            total_sec: 2.8,
+            breakdown: Some(ChaseBreakdown::Down),
+        };
+        assert!(timer.on_chase_started());
+        assert!(timer.on_chase_ended_after(short_down));
+        assert_eq!(timer.history[0], short_down);
+
+        // Manual timing still allows short >= 1.5s runs (anti-double-click only).
+        timer.toggle_manual();
+        timer.started_at = Some(Instant::now() - Duration::from_secs(3));
+        timer.toggle_manual();
+        assert!(!timer.running);
+        assert!((2.9..=3.5).contains(&timer.history[0].total_sec));
+    }
+
+    #[test]
+    fn quiet_graphite_keeps_prior_history_visible_after_rejected_short_chase() {
+        let cfg = Config {
+            ui_theme: crate::config::UiTheme::QuietGraphite,
+            timer_show_ms: false,
+            pablo_dim_idle: true,
+            ..Config::default()
+        };
+
+        let mut ct = ChaseTimerState::new();
+        assert!(ct.on_chase_started());
+        assert!(ct.on_chase_ended_after(ChaseResult::elapsed(44.0)));
+        assert_eq!(ct.history.len(), 1);
+
+        // Reject a 3.5s false chase: readout returns to 0:00 while history keeps 0:44.
+        assert!(ct.on_chase_started());
+        assert!(ct.on_chase_ended_after(ChaseResult::elapsed(3.5)));
+        assert_eq!(ct.current_sec(), 0.0);
+        assert_eq!(ct.history.len(), 1);
+
+        // Quiet Graphite subline must still surface `пред. 0:44` (subline height = 66px, not compact 46px)!
+        let pm = render_chase_timer_overlay(&cfg, &ct);
+        assert!(
+            pm.height() >= 64,
+            "Quiet Graphite must keep subline visible (`пред. 0:44`) after rejected chase, got {}x{}",
+            pm.width(),
+            pm.height()
+        );
+    }
+
+    #[test]
+    fn end_to_end_pablo_filters_driveby_chases_while_preserving_short_hits_downs_and_grabs() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let healthy = hud_fixture(root, "live-hudslice-injured.png");
+        let mut injured = healthy.clone();
+        paste_hud_patch(&mut injured, &healthy.crop(100, 515, 56, 56), 100, 426);
+        let obscure = Frame::from_bgra(1920, 1080, [10, 20, 250, 255].repeat(1920 * 1080));
+        let uncertain = Frame::from_bgra(1920, 1080, vec![110; 1920 * 1080 * 4]);
+        let horns = ["left", "right"].map(|side| {
+            let png = image::open(root.join(format!("assets/ui/hud/chase_horn_{side}.png")))
+                .unwrap()
+                .to_luma8();
+            let data = png.pixels().flat_map(|p| [112 + p[0] / 2; 4]).collect();
+            Frame::from_bgra(png.width(), png.height(), data)
+        });
+        let with_horns = |portrait: &Frame, shift: usize| {
+            let mut frame = Frame::from_bgra(1920, 1080, vec![110; 1920 * 1080 * 4]);
+            paste_hud_patch(&mut frame, &portrait.crop(100, 426, 56, 56), 100, 426);
+            paste_hud_patch(&mut frame, &horns[0], 69 - shift, 448);
+            paste_hud_patch(&mut frame, &horns[1], 158 + shift, 448);
+            frame
+        };
+
+        let start_chase = |det: &mut ChaseDetector, timer: &mut ChaseTimerState, portrait: &Frame, base: Instant| {
+            assert_eq!(det.update_with_health(&with_horns(portrait, 0), 100, true, SurvivorHudStatus::Other, base).0, ChaseEvent::None);
+            assert_eq!(det.update_with_health(&with_horns(portrait, 4), 100, true, SurvivorHudStatus::Other, base + Duration::from_millis(80)).0, ChaseEvent::None);
+            let (ev, diag) = det.update_with_health(&with_horns(portrait, 0), 100, true, SurvivorHudStatus::Other, base + Duration::from_millis(160));
+            assert_eq!(ev, ChaseEvent::Started, "{diag:?}");
+            assert_eq!(det.chase_started_at, Some(base), "chase must backdate to very beginning without delay");
+            assert!(timer.on_chase_started_at(det.chase_started_at.unwrap()));
+        };
+
+        // 1. Accidental 3.5s drive-by chase (Healthy, no hit, no down) -> rejected from history.
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            start_chase(&mut det, &mut timer, &healthy, t0);
+            assert_eq!(det.update_with_health(&with_horns(&healthy, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(3_500)).0, ChaseEvent::None);
+            let (ev, _) = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(13_600));
+            let ChaseEvent::Ended(res) = ev else { panic!("expected Ended after 10s horn loss") };
+            assert!((3.4..=3.6).contains(&res.total_sec), "got {res:?}");
+            assert!(!det.last_ended_had_hit_or_down());
+            assert!(timer.on_chase_ended_with_contact(res, det.last_ended_had_hit_or_down()));
+            assert!(timer.history.is_empty(), "3.5s accidental chase must not be saved");
+            assert_eq!(timer.current_sec(), 0.0);
+        }
+
+        // 2. Accidental 3.5s chase starting ALREADY Injured + 600ms occlusion gap where Injured reconfirms -> STILL rejected!
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            start_chase(&mut det, &mut timer, &injured, t0);
+            assert_eq!(det.start_health, Some(LocalHealth::Injured));
+            for ms in (1_000..=1_640).step_by(160) {
+                let _ = det.update_with_health(&obscure, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(ms));
+            }
+            let _ = det.update_with_health(&with_horns(&injured, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(2_000));
+            let _ = det.update_with_health(&with_horns(&injured, 0), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(2_160));
+            let _ = det.update_with_health(&with_horns(&injured, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(3_500));
+            let (ev, _) = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(13_600));
+            let ChaseEvent::Ended(res) = ev else { panic!("expected Ended") };
+            assert!(!det.last_ended_had_hit_or_down(), "reconfirming already-injured state must not count as a hit");
+            assert!(timer.on_chase_ended_with_contact(res, det.last_ended_had_hit_or_down()));
+            assert!(timer.history.is_empty());
+        }
+
+        // 3. Killer switches onto player (real 6.2s escape, no hit) -> counted from t=0 with full 6.2s duration!
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            start_chase(&mut det, &mut timer, &healthy, t0);
+            let _ = det.update_with_health(&with_horns(&healthy, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(6_200));
+            let (ev, _) = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(16_300));
+            let ChaseEvent::Ended(res) = ev else { panic!("expected Ended") };
+            assert!((6.15..=6.25).contains(&res.total_sec), "must preserve full 6.2s from t=0, got {res:?}");
+            assert!(timer.on_chase_ended_with_contact(res, det.last_ended_had_hit_or_down()));
+            assert_eq!(timer.history.len(), 1);
+            assert!((6.15..=6.25).contains(&timer.history[0].total_sec));
+        }
+
+        // 4. Short 3.0s chase starting Healthy -> >=450ms hit-splash gap -> Injured confirmed (`breakdown == None`) -> SAVED!
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            start_chase(&mut det, &mut timer, &healthy, t0);
+            assert_eq!(det.start_health, Some(LocalHealth::Healthy));
+            for ms in (1_500..=2_140).step_by(160) {
+                let _ = det.update_with_health(&obscure, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(ms));
+            }
+            let _ = det.update_with_health(&with_horns(&injured, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(2_840));
+            let _ = det.update_with_health(&with_horns(&injured, 0), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(3_000));
+            let (ev, _) = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(13_100));
+            let ChaseEvent::Ended(res) = ev else { panic!("expected Ended") };
+            assert_eq!(res.breakdown, None, "must not fabricate hit split after >=450ms gap");
+            assert!(det.last_ended_had_hit_or_down(), "confirmed Healthy->Injured after gap must preserve short chase");
+            assert!(timer.on_chase_ended_with_contact(res, det.last_ended_had_hit_or_down()));
+            assert_eq!(timer.history.len(), 1);
+            assert!((2.9..=3.1).contains(&timer.history[0].total_sec));
+        }
+
+        // 5. Short 3.0s chase with unknown start health -> confirmed Dying (`breakdown == None`) -> SAVED!
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            start_chase(&mut det, &mut timer, &uncertain, t0);
+            assert_eq!(det.start_health, None);
+            let _ = det.update_with_health(&uncertain, 100, true, SurvivorHudStatus::Dying, t0 + Duration::from_millis(3_000));
+            let (ev, _) = det.update_with_health(&uncertain, 100, true, SurvivorHudStatus::Dying, t0 + Duration::from_millis(3_160));
+            let ChaseEvent::Ended(res) = ev else { panic!("expected EndedDown") };
+            assert_eq!(res.breakdown, None);
+            assert!(det.last_ended_had_hit_or_down());
+            assert!(timer.on_chase_ended_with_contact(res, det.last_ended_had_hit_or_down()));
+            assert_eq!(timer.history.len(), 1);
+            assert!((2.95..=3.05).contains(&timer.history[0].total_sec));
+        }
+
+        // 6. Short 2.8s chase ending in pallet/window/locker grab (`Carried` -> `Unavailable`, `breakdown == None`) -> SAVED!
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            start_chase(&mut det, &mut timer, &healthy, t0);
+            let _ = det.update_with_health(&with_horns(&healthy, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(2_800));
+            let _ = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Carried, t0 + Duration::from_millis(2_900));
+            let (ev, _) = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Carried, t0 + Duration::from_millis(3_060));
+            let ChaseEvent::Ended(res) = ev else { panic!("expected Ended on grab") };
+            assert_eq!(res.breakdown, None);
+            assert!(det.last_ended_had_hit_or_down());
+            assert!(timer.on_chase_ended_with_contact(res, det.last_ended_had_hit_or_down()));
+            assert_eq!(timer.history.len(), 1);
+            assert!((2.75..=2.85).contains(&timer.history[0].total_sec));
+        }
+
+        // 7. Short 3.0s chase with unknown start health -> confirmed Healthy mid-chase -> Injured (`breakdown == None`) -> SAVED!
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            start_chase(&mut det, &mut timer, &uncertain, t0);
+            assert_eq!(det.start_health, None);
+            let _ = det.update_with_health(&with_horns(&healthy, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(500));
+            let _ = det.update_with_health(&with_horns(&healthy, 0), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(660));
+            let _ = det.update_with_health(&with_horns(&injured, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(2_840));
+            let _ = det.update_with_health(&with_horns(&injured, 0), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(3_000));
+            let (ev, _) = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(13_100));
+            let ChaseEvent::Ended(res) = ev else { panic!("expected Ended") };
+            assert!(det.last_ended_had_hit_or_down());
+            assert!(timer.on_chase_ended_with_contact(res, det.last_ended_had_hit_or_down()));
+            assert_eq!(timer.history.len(), 1);
+        }
+
+        // 8. Negative case: unknown start health + already-injured survivor confirms Injured (never Healthy) -> REJECTED!
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            start_chase(&mut det, &mut timer, &uncertain, t0);
+            assert_eq!(det.start_health, None);
+            let _ = det.update_with_health(&with_horns(&injured, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(500));
+            let _ = det.update_with_health(&with_horns(&injured, 0), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(660));
+            let _ = det.update_with_health(&with_horns(&injured, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(3_500));
+            let (ev, _) = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(13_600));
+            let ChaseEvent::Ended(res) = ev else { panic!("expected Ended") };
+            assert!(!det.last_ended_had_hit_or_down(), "observing Injured without prior Healthy must not count as a hit");
+            assert!(timer.on_chase_ended_with_contact(res, det.last_ended_had_hit_or_down()));
+            assert!(timer.history.is_empty());
+        }
+
+        // 9. Ambush hit during the 130ms horn-onset buildup (Healthy right before horns -> Injured confirms during onset) -> SAVED!
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            // Confirmed Healthy immediately prior to chase onset.
+            let _ = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Other, t0);
+            let _ = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(80));
+            // Chase starts at +200ms while killer lands an ambush hit on onset frames!
+            let onset = t0 + Duration::from_millis(200);
+            assert_eq!(det.update_with_health(&with_horns(&injured, 0), 100, true, SurvivorHudStatus::Other, onset).0, ChaseEvent::None);
+            assert_eq!(det.update_with_health(&with_horns(&injured, 4), 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(80)).0, ChaseEvent::None);
+            let (ev_start, _) = det.update_with_health(&with_horns(&injured, 0), 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(160));
+            assert_eq!(ev_start, ChaseEvent::Started);
+            assert!(timer.on_chase_started_at(det.chase_started_at.unwrap()));
+            let _ = det.update_with_health(&with_horns(&injured, 4), 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(3_000));
+            let (ev_end, _) = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(13_100));
+            let ChaseEvent::Ended(res) = ev_end else { panic!("expected Ended") };
+            assert!(det.last_ended_had_hit_or_down(), "ambush hit during onset buildup must preserve short chase");
+            assert!(timer.on_chase_ended_with_contact(res, det.last_ended_had_hit_or_down()));
+            assert_eq!(timer.history.len(), 1);
+            assert!((2.95..=3.05).contains(&timer.history[0].total_sec));
+        }
+
+        // 10. Ambush hit whose first Injured sample lands on the exact Started frame -> confirms on next frame -> SAVED!
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            assert_eq!(det.update_with_health(&with_horns(&healthy, 0), 100, true, SurvivorHudStatus::Other, t0).0, ChaseEvent::None);
+            assert_eq!(det.update_with_health(&with_horns(&healthy, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(80)).0, ChaseEvent::None);
+            let (ev_start, _) = det.update_with_health(&with_horns(&injured, 0), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(160));
+            assert_eq!(ev_start, ChaseEvent::Started);
+            assert!(timer.on_chase_started_at(det.chase_started_at.unwrap()));
+            // Second Injured sample confirms on the frame right after Started!
+            let _ = det.update_with_health(&with_horns(&injured, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(240));
+            let _ = det.update_with_health(&with_horns(&injured, 0), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(2_800));
+            let (ev_end, _) = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(12_900));
+            let ChaseEvent::Ended(res) = ev_end else { panic!("expected Ended") };
+            assert!(det.last_ended_had_hit_or_down(), "hit starting on Started frame must preserve short chase");
+            assert!(timer.on_chase_ended_with_contact(res, det.last_ended_had_hit_or_down()));
+            assert_eq!(timer.history.len(), 1);
+        }
+
+        // 11. Short 3.5s accidental chase ended via 5s HUD_HIDDEN_STOP_TIMEOUT without hit -> REJECTED;
+        //     short 3.0s chase with hit ended via 5s HUD_HIDDEN_STOP_TIMEOUT -> SAVED!
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            start_chase(&mut det, &mut timer, &healthy, t0);
+            let _ = det.update_with_health(&with_horns(&healthy, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(3_500));
+            assert_eq!(det.observe_hud_hidden(t0 + Duration::from_millis(3_600)).0, ChaseEvent::None);
+            let (ev_end, _) = det.observe_hud_hidden(t0 + Duration::from_millis(8_700));
+            let ChaseEvent::Ended(res) = ev_end else { panic!("expected EndedHudHidden") };
+            assert!(!det.last_ended_had_hit_or_down());
+            assert!(timer.on_chase_ended_with_contact(res, det.last_ended_had_hit_or_down()));
+            assert!(timer.history.is_empty(), "3.5s accidental chase ended by HUD hidden must be rejected");
+
+            let t1 = t0 + Duration::from_secs(20);
+            start_chase(&mut det, &mut timer, &healthy, t1);
+            let _ = det.update_with_health(&with_horns(&injured, 4), 100, true, SurvivorHudStatus::Other, t1 + Duration::from_millis(2_000));
+            let _ = det.update_with_health(&with_horns(&injured, 0), 100, true, SurvivorHudStatus::Other, t1 + Duration::from_millis(2_160));
+            assert_eq!(det.observe_hud_hidden(t1 + Duration::from_millis(2_300)).0, ChaseEvent::None);
+            let (ev_hit_end, _) = det.observe_hud_hidden(t1 + Duration::from_millis(7_400));
+            let ChaseEvent::Ended(res_hit) = ev_hit_end else { panic!("expected EndedHudHidden with hit") };
+            assert!(det.last_ended_had_hit_or_down());
+            assert!(timer.on_chase_ended_with_contact(res_hit, det.last_ended_had_hit_or_down()));
+            assert_eq!(timer.history.len(), 1, "short chase with hit ended by HUD hidden must be saved");
+        }
+
+        // 12. Negative case: glyph_suppressed white overlay during strong claws (both AT onset and mid-chase,
+        //     and even if followed by one noisy unsuppressed Healthy frame) must NOT forge start_health=Healthy,
+        //     FirstHit breakdown, or a phantom Healthy->Injured hit!
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            // Onset with suppressed Dying glyph over Healthy-looking pixels: start_health must remain None!
+            assert_eq!(det.update_with_health(&with_horns(&healthy, 0), 100, true, SurvivorHudStatus::Dying, t0).0, ChaseEvent::None);
+            assert_eq!(det.update_with_health(&with_horns(&healthy, 4), 100, true, SurvivorHudStatus::Dying, t0 + Duration::from_millis(80)).0, ChaseEvent::None);
+            let (ev_s, _) = det.update_with_health(&with_horns(&healthy, 0), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(160));
+            assert_eq!(ev_s, ChaseEvent::Started);
+            assert_eq!(det.start_health, None, "suppressed onset glyphs + 1 unsuppressed Healthy frame must not confirm Healthy");
+            assert!(timer.on_chase_started_at(det.chase_started_at.unwrap()));
+            // Subsequent Injured samples for already-injured survivor must NOT forge FirstHit or had_hit_or_down!
+            let _ = det.update_with_health(&with_horns(&injured, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(1_000));
+            let _ = det.update_with_health(&with_horns(&injured, 0), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(1_160));
+            let _ = det.update_with_health(&with_horns(&injured, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(3_500));
+            let (ev, _) = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(13_600));
+            let ChaseEvent::Ended(res) = ev else { panic!("expected Ended") };
+            assert_eq!(res.breakdown, None, "suppressed onset must not forge FirstHit breakdown");
+            assert!(!det.last_ended_had_hit_or_down(), "suppressed onset must not forge a Healthy->Injured transition");
+            assert!(timer.on_chase_ended_with_contact(res, det.last_ended_had_hit_or_down()));
+            assert!(timer.history.is_empty());
+        }
+
+        // 13. Negative case (stale pre-chase Healthy + interrupted pre-chase Injured):
+        //     Healthy at -1.1s, interrupted Injured at -400ms, then accidental 3.5s chase as Injured -> REJECTED!
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            // Confirmed Healthy at t=0..80ms (1.1s before chase onset).
+            let _ = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Other, t0);
+            let _ = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(80));
+            // Single pre-chase Injured sample at +700ms (-400ms before onset), then unreadable frame clears pending.
+            let _ = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(700));
+            let _ = det.update_with_health(&obscure, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(780));
+            // Accidental 3.5s chase starts at +1100ms while already Injured.
+            let onset = t0 + Duration::from_millis(1_100);
+            start_chase(&mut det, &mut timer, &injured, onset);
+            let _ = det.update_with_health(&with_horns(&injured, 4), 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(3_500));
+            let (ev, _) = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(13_600));
+            let ChaseEvent::Ended(res) = ev else { panic!("expected Ended") };
+            assert!(!det.last_ended_had_hit_or_down(), "stale pre-chase Healthy must not forge a hit on an already-injured survivor");
+            assert!(timer.on_chase_ended_with_contact(res, det.last_ended_had_hit_or_down()));
+            assert!(timer.history.is_empty());
+        }
+
+        // 14. Genuine short hit when Healthy confirmed at 0/80ms, portrait unreadable on Started (160ms),
+        //     and Injured confirmed at 2.1s -> MUST BE SAVED!
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            assert_eq!(det.update_with_health(&with_horns(&healthy, 0), 100, true, SurvivorHudStatus::Other, t0).0, ChaseEvent::None);
+            assert_eq!(det.update_with_health(&with_horns(&healthy, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(80)).0, ChaseEvent::None);
+            // Portrait unreadable on the exact Started frame (+160ms) while horns still trigger Started!
+            let mut unreadable_started = with_horns(&uncertain, 0);
+            paste_hud_patch(&mut unreadable_started, &obscure.crop(100, 426, 56, 56), 100, 426);
+            let (ev_s, _) = det.update_with_health(&unreadable_started, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(160));
+            assert_eq!(ev_s, ChaseEvent::Started);
+            assert_eq!(det.start_health, None);
+            assert!(timer.on_chase_started_at(det.chase_started_at.unwrap()));
+            // Injured confirmed at 2.04s / 2.12s (>2s after 80ms), horns stop at 3.5s -> SAVED!
+            let _ = det.update_with_health(&with_horns(&injured, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(2_040));
+            let _ = det.update_with_health(&with_horns(&injured, 0), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(2_120));
+            let _ = det.update_with_health(&with_horns(&injured, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(3_500));
+            let (ev, _) = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(13_600));
+            let ChaseEvent::Ended(res) = ev else { panic!("expected Ended") };
+            assert!(det.last_ended_had_hit_or_down(), "Healthy confirmed during onset before unreadable Started frame must preserve 3.5s hit chase");
+            assert!(timer.on_chase_ended_with_contact(res, det.last_ended_had_hit_or_down()));
+            assert_eq!(timer.history.len(), 1);
+            assert!((3.4..=3.6).contains(&timer.history[0].total_sec));
+        }
+
+        // 15. Hit during horn-loss grace on an unknown-start chase extends last_chase_evidence to the hit timestamp
+        //     (matching start_health == Healthy behavior instead of saving a stale 3.5s duration!).
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            start_chase(&mut det, &mut timer, &uncertain, t0);
+            let _ = det.update_with_health(&with_horns(&healthy, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(500));
+            let _ = det.update_with_health(&with_horns(&healthy, 0), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(660));
+            let _ = det.update_with_health(&with_horns(&healthy, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(3_500));
+            // Hit arrives at 11.0s (inside 10s LoS window) -> extends last_chase_evidence to 11.0s!
+            let _ = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(11_000));
+            let _ = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(11_160));
+            let (ev_mid, _) = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(15_000));
+            assert_eq!(ev_mid, ChaseEvent::None, "hit at 11.0s refreshes 10s horn-loss grace");
+            let (ev_end, _) = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(21_100));
+            let ChaseEvent::Ended(res) = ev_end else { panic!("expected Ended after refreshed grace") };
+            assert!((10.9..=11.1).contains(&res.total_sec), "hit inside grace must record full 11.0s duration, got {res:?}");
+            assert!(det.last_ended_had_hit_or_down());
+            assert!(timer.on_chase_ended_with_contact(res, det.last_ended_had_hit_or_down()));
+            assert_eq!(timer.history.len(), 1);
+        }
+    }
+
+    #[test]
+    fn pablo_regression_lingering_claw_instadown_preserves_down_breakdown() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let healthy = hud_fixture(root, "live-hudslice-injured.png");
+        let horns = ["left", "right"].map(|side| {
+            let png = image::open(root.join(format!("assets/ui/hud/chase_horn_{side}.png")))
+                .unwrap()
+                .to_luma8();
+            let data = png.pixels().flat_map(|p| [112 + p[0] / 2; 4]).collect();
+            Frame::from_bgra(png.width(), png.height(), data)
+        });
+        let with_horns = |portrait: &Frame, shift: usize| {
+            let mut frame = Frame::from_bgra(1920, 1080, vec![110; 1920 * 1080 * 4]);
+            paste_hud_patch(&mut frame, &portrait.crop(100, 426, 56, 56), 100, 426);
+            paste_hud_patch(&mut frame, &horns[0], 69 - shift, 448);
+            paste_hud_patch(&mut frame, &horns[1], 158 + shift, 448);
+            frame
+        };
+
+        let mut det = ChaseDetector::load(root);
+        let t0 = Instant::now();
+        assert_eq!(det.update_with_health(&with_horns(&healthy, 0), 100, true, SurvivorHudStatus::Other, t0).0, ChaseEvent::None);
+        assert_eq!(det.update_with_health(&with_horns(&healthy, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(80)).0, ChaseEvent::None);
+        assert_eq!(det.update_with_health(&with_horns(&healthy, 0), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(160)).0, ChaseEvent::Started);
+        assert_eq!(det.start_health, Some(LocalHealth::Healthy));
+        // 600ms of lingering strong claws while Dying glyph is rendered (white-on-dark looks Healthy to patch classifier).
+        for ms in (3_000..=3_600).step_by(100) {
+            let shift = if (ms / 100) % 2 == 0 { 0 } else { 4 };
+            let (ev, _) = det.update_with_health(
+                &with_horns(&healthy, shift),
+                100,
+                true,
+                SurvivorHudStatus::Dying,
+                t0 + Duration::from_millis(ms),
+            );
+            assert_eq!(ev, ChaseEvent::None);
+        }
+        let _ = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Dying, t0 + Duration::from_millis(3_700));
+        let (ev_end, _) = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Dying, t0 + Duration::from_millis(3_820));
+        let ChaseEvent::Ended(res) = ev_end else { panic!("expected EndedDown") };
+        assert_eq!(
+            res.breakdown,
+            Some(ChaseBreakdown::Down),
+            "lingering-claw Healthy->Dying insta-down must preserve ChaseBreakdown::Down, got {res:?}"
+        );
+        assert!(det.last_ended_had_hit_or_down());
+
+        // Strong claws causing >=450ms false Dying glyph overlap while actually Healthy must NOT
+        // wipe FirstHit breakdown either!
+        let mut injured = healthy.clone();
+        paste_hud_patch(&mut injured, &healthy.crop(100, 515, 56, 56), 100, 426);
+        let mut det2 = ChaseDetector::load(root);
+        let t1 = t0 + Duration::from_secs(20);
+        assert_eq!(det2.update_with_health(&with_horns(&healthy, 0), 100, true, SurvivorHudStatus::Other, t1).0, ChaseEvent::None);
+        assert_eq!(det2.update_with_health(&with_horns(&healthy, 4), 100, true, SurvivorHudStatus::Other, t1 + Duration::from_millis(80)).0, ChaseEvent::None);
+        assert_eq!(det2.update_with_health(&with_horns(&healthy, 0), 100, true, SurvivorHudStatus::Other, t1 + Duration::from_millis(160)).0, ChaseEvent::Started);
+        for ms in (1_000..=1_600).step_by(100) {
+            let shift = if (ms / 100) % 2 == 0 { 0 } else { 4 };
+            let _ = det2.update_with_health(&with_horns(&healthy, shift), 100, true, SurvivorHudStatus::Dying, t1 + Duration::from_millis(ms));
+        }
+        let _ = det2.update_with_health(&with_horns(&injured, 0), 100, true, SurvivorHudStatus::Other, t1 + Duration::from_millis(2_000));
+        let _ = det2.update_with_health(&with_horns(&injured, 4), 100, true, SurvivorHudStatus::Other, t1 + Duration::from_millis(2_100));
+        assert_eq!(
+            det2.first_hit_at,
+            Some(t1 + Duration::from_millis(2_000)),
+            "strong-claw false glyph overlap while Healthy must not lose FirstHit breakdown"
+        );
+    }
+
+    #[test]
+    fn pablo_regression_already_injured_blink_during_grace_does_not_inflate_chase() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let healthy = hud_fixture(root, "live-hudslice-injured.png");
+        let mut injured = healthy.clone();
+        paste_hud_patch(&mut injured, &healthy.crop(100, 515, 56, 56), 100, 426);
+        let obscure = Frame::from_bgra(1920, 1080, [10, 20, 250, 255].repeat(1920 * 1080));
+        let horns = ["left", "right"].map(|side| {
+            let png = image::open(root.join(format!("assets/ui/hud/chase_horn_{side}.png")))
+                .unwrap()
+                .to_luma8();
+            let data = png.pixels().flat_map(|p| [112 + p[0] / 2; 4]).collect();
+            Frame::from_bgra(png.width(), png.height(), data)
+        });
+        let with_horns = |portrait: &Frame, shift: usize| {
+            let mut frame = Frame::from_bgra(1920, 1080, vec![110; 1920 * 1080 * 4]);
+            paste_hud_patch(&mut frame, &portrait.crop(100, 426, 56, 56), 100, 426);
+            paste_hud_patch(&mut frame, &horns[0], 69 - shift, 448);
+            paste_hud_patch(&mut frame, &horns[1], 158 + shift, 448);
+            frame
+        };
+
+        let mut det = ChaseDetector::load(root);
+        let t0 = Instant::now();
+        assert_eq!(det.update_with_health(&with_horns(&healthy, 0), 100, true, SurvivorHudStatus::Other, t0).0, ChaseEvent::None);
+        assert_eq!(det.update_with_health(&with_horns(&healthy, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(80)).0, ChaseEvent::None);
+        assert_eq!(det.update_with_health(&with_horns(&healthy, 0), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(160)).0, ChaseEvent::Started);
+        // Hit at 2.0s; killer leaves immediately (no more horns after 2.0s).
+        let _ = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(2_000));
+        let _ = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(2_160));
+        assert_eq!(det.first_hit_at, Some(t0 + Duration::from_millis(2_000)));
+        // At 10.0s (inside 10s grace), portrait blinks unreadable for 500ms, then Injured reconfirms at 10.6s!
+        let _ = det.update_with_health(&obscure, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(10_000));
+        let _ = det.update_with_health(&obscure, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(10_500));
+        let _ = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(10_600));
+        let _ = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(10_760));
+        let (ev_end, _) = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(12_100));
+        let ChaseEvent::Ended(res) = ev_end else {
+            panic!("already-injured portrait blink at 10.6s must NOT reset 10s horn-loss grace")
+        };
+        assert!(
+            (1.9..=2.1).contains(&res.total_sec),
+            "reconfirming already-injured state must NOT inflate 2.0s hit-and-run chase to {res:?}"
+        );
+        assert!(det.last_ended_had_hit_or_down());
+    }
+
+    #[test]
+    fn pablo_regression_ambush_onset_splash_stealth_hit_and_interrupted_pending_save_short_chases() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let healthy = hud_fixture(root, "live-hudslice-injured.png");
+        let mut injured = healthy.clone();
+        paste_hud_patch(&mut injured, &healthy.crop(100, 515, 56, 56), 100, 426);
+        let obscure = Frame::from_bgra(1920, 1080, [10, 20, 250, 255].repeat(1920 * 1080));
+        let uncertain = Frame::from_bgra(1920, 1080, vec![110; 1920 * 1080 * 4]);
+        let horns = ["left", "right"].map(|side| {
+            let png = image::open(root.join(format!("assets/ui/hud/chase_horn_{side}.png")))
+                .unwrap()
+                .to_luma8();
+            let data = png.pixels().flat_map(|p| [112 + p[0] / 2; 4]).collect();
+            Frame::from_bgra(png.width(), png.height(), data)
+        });
+        let with_horns = |portrait: &Frame, shift: usize| {
+            let mut frame = Frame::from_bgra(1920, 1080, vec![110; 1920 * 1080 * 4]);
+            paste_hud_patch(&mut frame, &portrait.crop(100, 426, 56, 56), 100, 426);
+            paste_hud_patch(&mut frame, &horns[0], 69 - shift, 448);
+            paste_hud_patch(&mut frame, &horns[1], 158 + shift, 448);
+            frame
+        };
+        let with_horns_obscure = |shift: usize| {
+            let mut frame = with_horns(&uncertain, shift);
+            paste_hud_patch(&mut frame, &obscure.crop(100, 426, 56, 56), 100, 426);
+            frame
+        };
+
+        // 3a. Confirmed Healthy immediately before chase -> >=450ms hit-splash right on onset -> Injured -> SAVED!
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            let _ = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Other, t0);
+            let _ = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(80));
+            let onset = t0 + Duration::from_millis(160);
+            assert_eq!(det.update_with_health(&with_horns_obscure(0), 100, true, SurvivorHudStatus::Other, onset).0, ChaseEvent::None);
+            assert_eq!(det.update_with_health(&with_horns_obscure(4), 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(80)).0, ChaseEvent::None);
+            let (ev_s, _) = det.update_with_health(&with_horns_obscure(0), 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(160));
+            assert_eq!(ev_s, ChaseEvent::Started);
+            assert!(timer.on_chase_started_at(det.chase_started_at.unwrap()));
+            let _ = det.update_with_health(&with_horns_obscure(4), 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(450));
+            let _ = det.update_with_health(&with_horns(&injured, 0), 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(540));
+            let _ = det.update_with_health(&with_horns(&injured, 4), 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(620));
+            let _ = det.update_with_health(&with_horns(&injured, 0), 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(3_500));
+            let (ev_end, _) = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(13_600));
+            let ChaseEvent::Ended(res) = ev_end else { panic!("expected Ended") };
+            assert!(det.last_ended_had_hit_or_down(), "ambush hit with >=450ms onset splash must preserve short chase");
+            assert!(timer.on_chase_ended_with_contact(res, det.last_ended_had_hit_or_down()));
+            assert_eq!(timer.history.len(), 1);
+        }
+
+        // 3b. Stealth ambush hit lands 80ms BEFORE chase horns appear -> 3.5s chase MUST be saved!
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            let _ = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Other, t0);
+            let _ = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(80));
+            let _ = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(160));
+            let onset = t0 + Duration::from_millis(240);
+            assert_eq!(det.update_with_health(&with_horns(&injured, 0), 100, true, SurvivorHudStatus::Other, onset).0, ChaseEvent::None);
+            assert_eq!(det.update_with_health(&with_horns(&injured, 4), 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(80)).0, ChaseEvent::None);
+            let (ev_s, _) = det.update_with_health(&with_horns(&injured, 0), 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(160));
+            assert_eq!(ev_s, ChaseEvent::Started);
+            assert!(timer.on_chase_started_at(det.chase_started_at.unwrap()));
+            let _ = det.update_with_health(&with_horns(&injured, 4), 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(3_500));
+            let (ev_end, _) = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(13_600));
+            let ChaseEvent::Ended(res) = ev_end else { panic!("expected Ended") };
+            assert!(det.last_ended_had_hit_or_down(), "stealth ambush hit immediately before horns must preserve short chase");
+            assert!(timer.on_chase_ended_with_contact(res, det.last_ended_had_hit_or_down()));
+            assert_eq!(timer.history.len(), 1);
+        }
+
+        // 3c. Ambush hit with a single hit-splash frame interrupting pending Injured right before horns MUST still be saved!
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            let _ = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Other, t0);
+            let _ = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(80));
+            let _ = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(140));
+            // Single hit-splash frame clears pending Injured right before horns start.
+            let _ = det.update_with_health(&obscure, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(200));
+            let onset = t0 + Duration::from_millis(260);
+            assert_eq!(det.update_with_health(&with_horns(&injured, 0), 100, true, SurvivorHudStatus::Other, onset).0, ChaseEvent::None);
+            assert_eq!(det.update_with_health(&with_horns(&injured, 4), 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(80)).0, ChaseEvent::None);
+            let (ev_s, _) = det.update_with_health(&with_horns(&injured, 0), 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(160));
+            assert_eq!(ev_s, ChaseEvent::Started);
+            assert!(timer.on_chase_started_at(det.chase_started_at.unwrap()));
+            let _ = det.update_with_health(&with_horns(&injured, 4), 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(3_500));
+            let (ev_end, _) = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(13_600));
+            let ChaseEvent::Ended(res) = ev_end else { panic!("expected Ended") };
+            assert!(det.last_ended_had_hit_or_down(), "single hit-splash frame during onset must not wipe confirmed Healthy");
+            assert!(timer.on_chase_ended_with_contact(res, det.last_ended_had_hit_or_down()));
+            assert_eq!(timer.history.len(), 1);
+        }
+
+        // 3d. Negative check: a hit taken >450ms BEFORE accidental chase onset must NOT preserve a drive-by!
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            let _ = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Other, t0);
+            let _ = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(80));
+            // Hit confirmed at +160ms, then 2 seconds pass before accidental 3.5s drive-by chase!
+            let _ = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(160));
+            let _ = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(240));
+            let onset = t0 + Duration::from_millis(2_200);
+            assert_eq!(det.update_with_health(&with_horns(&injured, 0), 100, true, SurvivorHudStatus::Other, onset).0, ChaseEvent::None);
+            assert_eq!(det.update_with_health(&with_horns(&injured, 4), 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(80)).0, ChaseEvent::None);
+            let (ev_s, _) = det.update_with_health(&with_horns(&injured, 0), 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(160));
+            assert_eq!(ev_s, ChaseEvent::Started);
+            assert!(timer.on_chase_started_at(det.chase_started_at.unwrap()));
+            let _ = det.update_with_health(&with_horns(&injured, 4), 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(3_500));
+            let (ev_end, _) = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(13_600));
+            let ChaseEvent::Ended(res) = ev_end else { panic!("expected Ended") };
+            assert!(!det.last_ended_had_hit_or_down(), "old hit 2s before accidental drive-by must not count");
+            assert!(timer.on_chase_ended_with_contact(res, det.last_ended_had_hit_or_down()));
+            assert!(timer.history.is_empty());
+        }
+    }
+
+    #[test]
+    fn pablo_regression_unknown_start_gap_and_rapid_consecutive_chases() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let healthy = hud_fixture(root, "live-hudslice-injured.png");
+        let mut injured = healthy.clone();
+        paste_hud_patch(&mut injured, &healthy.crop(100, 515, 56, 56), 100, 426);
+        let obscure = Frame::from_bgra(1920, 1080, [10, 20, 250, 255].repeat(1920 * 1080));
+        let uncertain = Frame::from_bgra(1920, 1080, vec![110; 1920 * 1080 * 4]);
+        let horns = ["left", "right"].map(|side| {
+            let png = image::open(root.join(format!("assets/ui/hud/chase_horn_{side}.png")))
+                .unwrap()
+                .to_luma8();
+            let data = png.pixels().flat_map(|p| [112 + p[0] / 2; 4]).collect();
+            Frame::from_bgra(png.width(), png.height(), data)
+        });
+        let with_horns = |portrait: &Frame, shift: usize| {
+            let mut frame = Frame::from_bgra(1920, 1080, vec![110; 1920 * 1080 * 4]);
+            paste_hud_patch(&mut frame, &portrait.crop(100, 426, 56, 56), 100, 426);
+            paste_hud_patch(&mut frame, &horns[0], 69 - shift, 448);
+            paste_hud_patch(&mut frame, &horns[1], 158 + shift, 448);
+            frame
+        };
+        let start_chase = |det: &mut ChaseDetector, timer: &mut ChaseTimerState, portrait: &Frame, base: Instant| {
+            assert_eq!(det.update_with_health(&with_horns(portrait, 0), 100, true, SurvivorHudStatus::Other, base).0, ChaseEvent::None);
+            assert_eq!(det.update_with_health(&with_horns(portrait, 4), 100, true, SurvivorHudStatus::Other, base + Duration::from_millis(80)).0, ChaseEvent::None);
+            let (ev, diag) = det.update_with_health(&with_horns(portrait, 0), 100, true, SurvivorHudStatus::Other, base + Duration::from_millis(160));
+            assert_eq!(ev, ChaseEvent::Started, "{diag:?}");
+            assert!(timer.on_chase_started_at(det.chase_started_at.unwrap()));
+        };
+
+        // Bug 4: Unknown-start chase confirming Healthy -> >=450ms unreadable gap -> Injured at 11.0s
+        // must STILL save the short hit chase, WITHOUT falsely extending last_chase_evidence to 11.0s!
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            start_chase(&mut det, &mut timer, &uncertain, t0);
+            let _ = det.update_with_health(&with_horns(&healthy, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(500));
+            let _ = det.update_with_health(&with_horns(&healthy, 0), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(660));
+            let _ = det.update_with_health(&with_horns(&healthy, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(3_500));
+            let _ = det.update_with_health(&obscure, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(4_000));
+            let _ = det.update_with_health(&obscure, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(5_000));
+            let _ = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(11_000));
+            let _ = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(11_160));
+            let (ev_end, _) = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(13_600));
+            let ChaseEvent::Ended(res) = ev_end else {
+                panic!("uncertain 7s gap must NOT extend last_chase_evidence to 11.0s")
+            };
+            assert!((3.4..=3.6).contains(&res.total_sec), "got {res:?}");
+            assert!(det.last_ended_had_hit_or_down(), "hit after gap must still save short chase");
+            assert!(timer.on_chase_ended_with_contact(res, det.last_ended_had_hit_or_down()));
+            assert_eq!(timer.history.len(), 1);
+        }
+
+        // Bug 5: Rapid consecutive chases (<450ms apart) must NEVER leak Chase #1's hit into accidental Chase #2!
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            start_chase(&mut det, &mut timer, &healthy, t0);
+            let _ = det.update_with_health(&with_horns(&healthy, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(2_000));
+            // Hit at 2.1s, then Chase #1 stops via HUD hidden 100ms later (e.g. menu/end boundary).
+            let _ = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(2_100));
+            let _ = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(2_180));
+            let _ = det.observe_hud_hidden(t0 + Duration::from_millis(2_200));
+            let (ev_end1, _) = det.observe_hud_hidden(t0 + Duration::from_millis(7_250));
+            let ChaseEvent::Ended(res1) = ev_end1 else { panic!("expected Chase #1 EndedHudHidden") };
+            assert!(det.last_ended_had_hit_or_down());
+            assert!(timer.on_chase_ended_with_contact(res1, det.last_ended_had_hit_or_down()));
+            assert_eq!(timer.history.len(), 1);
+
+            // Also test <450ms gap with strictly monotonic timestamps (hit at 5.0s, Chase #1 ends at 5.2s, Chase #2 starts at 5.35s).
+            let mut det2 = ChaseDetector::load(root);
+            let mut timer2 = ChaseTimerState::new();
+            start_chase(&mut det2, &mut timer2, &healthy, t0);
+            let _ = det2.update_with_health(&with_horns(&healthy, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(4_800));
+            let _ = det2.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(5_000));
+            let _ = det2.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(5_080));
+            det2.hud_hidden_since = Some(t0 + Duration::from_millis(100));
+            let (ev_c1, _) = det2.observe_hud_hidden(t0 + Duration::from_millis(5_200));
+            let ChaseEvent::Ended(res1) = ev_c1 else { panic!("expected Chase #1 EndedHudHidden") };
+            assert!(timer2.on_chase_ended_with_contact(res1, det2.last_ended_had_hit_or_down()));
+            assert_eq!(timer2.history.len(), 1);
+            // Accidental 3.5s Chase #2 starts 350ms after the 5.0s hit while ALREADY Injured -> MUST be rejected!
+            let t2 = t0 + Duration::from_millis(5_350);
+            start_chase(&mut det2, &mut timer2, &injured, t2);
+            let _ = det2.update_with_health(&with_horns(&injured, 4), 100, true, SurvivorHudStatus::Other, t2 + Duration::from_millis(3_500));
+            let (ev_c2, _) = det2.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t2 + Duration::from_millis(13_600));
+            let ChaseEvent::Ended(res2) = ev_c2 else { panic!("expected Chase #2 Ended") };
+            assert!(!det2.last_ended_had_hit_or_down(), "Chase #1's hit must NEVER leak into Chase #2");
+            assert!(timer2.on_chase_ended_with_contact(res2, det2.last_ended_had_hit_or_down()));
+            assert_eq!(timer2.history.len(), 1);
+
+            // Also verify observe_hud_hidden (>=450ms Esc pause) marks uncertain_mid_chase consistently with hud_visible=false!
+            let mut det3 = ChaseDetector::load(root);
+            let mut timer3 = ChaseTimerState::new();
+            start_chase(&mut det3, &mut timer3, &healthy, t0);
+            let _ = det3.update_with_health(&with_horns(&healthy, 4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(3_500));
+            let _ = det3.observe_hud_hidden(t0 + Duration::from_millis(4_000));
+            let _ = det3.observe_hud_hidden(t0 + Duration::from_millis(4_600));
+            let _ = det3.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(7_000));
+            let _ = det3.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(7_160));
+            assert_eq!(det3.first_hit_at, None, "hit after >=450ms Esc HUD-hidden gap must not fabricate FirstHit");
+            let (ev_c3, _) = det3.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(13_600));
+            let ChaseEvent::Ended(res3) = ev_c3 else { panic!("expected Chase #3 Ended at 13.6s without extending to 7.0s") };
+            assert!((3.4..=3.6).contains(&res3.total_sec), "got {res3:?}");
+            assert!(det3.last_ended_had_hit_or_down());
+        }
+    }
+
+    #[test]
+    fn pablo_astra_audit_regressions_onset_scale_grab_boundaries_tab_and_seq() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let healthy = hud_fixture(root, "live-hudslice-injured.png");
+        let mut injured = healthy.clone();
+        paste_hud_patch(&mut injured, &healthy.crop(100, 515, 56, 56), 100, 426);
+        let obscure = Frame::from_bgra(1920, 1080, [10, 20, 250, 255].repeat(1920 * 1080));
+        let uncertain = Frame::from_bgra(1920, 1080, vec![110; 1920 * 1080 * 4]);
+        let horns_strong = ["left", "right"].map(|side| {
+            let png = image::open(root.join(format!("assets/ui/hud/chase_horn_{side}.png")))
+                .unwrap()
+                .to_luma8();
+            let data = png.pixels().flat_map(|p| [112 + p[0] / 2; 4]).collect();
+            Frame::from_bgra(png.width(), png.height(), data)
+        });
+        let horns_mod = ["left", "right"].map(|side| {
+            let png = image::open(root.join(format!("assets/ui/hud/chase_horn_{side}.png")))
+                .unwrap()
+                .to_luma8();
+            let mut data = Vec::with_capacity((png.width() * png.height() * 4) as usize);
+            for (y, row) in png.rows().enumerate() {
+                for p in row {
+                    let v = if y < 30 { 112 + p[0] / 7 } else { 110 };
+                    data.extend_from_slice(&[v, v, v, 255]);
+                }
+            }
+            Frame::from_bgra(png.width(), png.height(), data)
+        });
+        let with_horns = |portrait: &Frame, shift: usize, strong: bool| {
+            let h = if strong { &horns_strong } else { &horns_mod };
+            let mut frame = Frame::from_bgra(1920, 1080, vec![110; 1920 * 1080 * 4]);
+            paste_hud_patch(&mut frame, &portrait.crop(100, 426, 56, 56), 100, 426);
+            paste_hud_patch(&mut frame, &h[0], 69 - shift, 448);
+            paste_hud_patch(&mut frame, &h[1], 158 + shift, 448);
+            frame
+        };
+        let with_horns_obscure = |shift: usize, strong: bool| {
+            let mut frame = with_horns(&uncertain, shift, strong);
+            paste_hud_patch(&mut frame, &obscure.crop(100, 426, 56, 56), 100, 426);
+            frame
+        };
+
+        // Astra #1: Healthy at 0/80ms -> moderate static horns + occlusion 160..560ms -> moving horns + Injured at 640/720ms -> SAVED!
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            let _ = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Other, t0);
+            let _ = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(80));
+            for ms in (160..=560).step_by(80) {
+                assert_eq!(
+                    det.update_with_health(&with_horns_obscure(0, false), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(ms)).0,
+                    ChaseEvent::None
+                );
+            }
+            let _ = det.update_with_health(&with_horns(&injured, 4, false), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(640));
+            let (ev_s, _) = det.update_with_health(&with_horns(&injured, 0, false), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(720));
+            assert_eq!(ev_s, ChaseEvent::Started);
+            assert!(timer.on_chase_started_at(det.chase_started_at.unwrap()));
+            let _ = det.update_with_health(&with_horns(&injured, 4, false), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(3_500));
+            let (ev_end, _) = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(13_600));
+            let ChaseEvent::Ended(res) = ev_end else { panic!("expected Ended") };
+            assert_eq!(res.breakdown, None, "occluded onset hit must not fabricate FirstHit timestamp");
+            assert!(det.last_ended_had_hit_or_down(), "Healthy confirmed at onset must preserve hit after occlusion");
+            assert!(timer.on_chase_ended_with_contact(res, det.last_ended_had_hit_or_down()));
+            assert_eq!(timer.history.len(), 1);
+        }
+
+        // Astra #2: HUD scale correction (95% -> 100%) on an already-injured survivor must NOT fabricate a hit!
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            let load_pablo_patch = |ms: u64| {
+                let path = root.join(format!("tests/fixtures/pablo/2026-11-28/t_{ms:07}ms.png"));
+                let img = image::open(path).unwrap().to_rgba8();
+                let (w, h) = img.dimensions();
+                let mut px = img.into_raw();
+                for p in px.as_chunks_mut::<4>().0 { p.swap(0, 2); }
+                let patch = Frame::from_bgra(w, h, px);
+                let mut frame = Frame::from_bgra(460, 1080, vec![0; 460 * 1080 * 4]);
+                paste_hud_patch(&mut frame, &patch, 56, 382);
+                frame
+            };
+            let f0 = load_pablo_patch(93_000);
+            let f1 = load_pablo_patch(93_100);
+            let f2 = load_pablo_patch(93_200);
+            let f3 = load_pablo_patch(93_300);
+            let f4 = load_pablo_patch(93_400);
+            let f5 = load_pablo_patch(93_500);
+            let _ = det.update_with_health(&f0, 95, true, SurvivorHudStatus::Other, t0);
+            let _ = det.update_with_health(&f1, 95, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(100));
+            let mut started = false;
+            for (ms, f) in [(200u64, &f2), (300, &f3), (400, &f4), (500, &f5)] {
+                let (ev, _) = det.update_with_health(f, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(ms));
+                if ev == ChaseEvent::Started {
+                    started = true;
+                    assert!(timer.on_chase_started_at(det.chase_started_at.unwrap()));
+                }
+            }
+            assert!(started, "expected chase start on 93.2..93.5s fixture");
+            let _ = det.update_with_health(&f4, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(3_500));
+            let (ev_end, _) = det.update_with_health(&f0, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(13_600));
+            let ChaseEvent::Ended(res) = ev_end else { panic!("expected Ended") };
+            assert!(!det.last_ended_had_hit_or_down(), "HUD scale change 95%->100% must never forge a hit");
+            assert!(timer.on_chase_ended_with_contact(res, det.last_ended_had_hit_or_down()));
+            assert!(timer.history.is_empty());
+        }
+
+        // Astra #3: One grab (`Carried`) followed by >450ms HUD blink + lingering strong claws must NOT create a 2nd 0.16s chase!
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            let _ = det.update_with_health(&with_horns(&healthy, 0, true), 100, true, SurvivorHudStatus::Other, t0);
+            let _ = det.update_with_health(&with_horns(&healthy, 4, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(80));
+            let (ev_s, _) = det.update_with_health(&with_horns(&healthy, 0, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(160));
+            assert_eq!(ev_s, ChaseEvent::Started);
+            assert!(timer.on_chase_started_at(det.chase_started_at.unwrap()));
+            let _ = det.update_with_health(&with_horns(&healthy, 4, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(2_800));
+            let _ = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Carried, t0 + Duration::from_millis(2_900));
+            let (ev_grab, _) = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Carried, t0 + Duration::from_millis(2_980));
+            let ChaseEvent::Ended(res1) = ev_grab else { panic!("expected Ended on grab") };
+            assert!(timer.on_chase_ended_with_contact(res1, det.last_ended_had_hit_or_down()));
+            assert_eq!(timer.history.len(), 1);
+            // 560ms HUD hide (>450ms FRESHNESS), then returning Carried + strong lingering claws!
+            let _ = det.observe_hud_hidden(t0 + Duration::from_millis(3_100));
+            for (ms, shift) in [(3_540u64, 0usize), (3_620, 4), (3_700, 0)] {
+                let (ev, _) = det.update_with_health(&with_horns(&healthy, shift, true), 100, true, SurvivorHudStatus::Carried, t0 + Duration::from_millis(ms));
+                assert_eq!(ev, ChaseEvent::None, "returning Carried + lingering claws must NOT start a phantom 2nd chase at {ms}ms");
+            }
+            let _ = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Carried, t0 + Duration::from_millis(3_780));
+            let (ev_after, _) = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Carried, t0 + Duration::from_millis(3_860));
+            assert_eq!(ev_after, ChaseEvent::None);
+            assert_eq!(timer.history.len(), 1, "one grab must produce exactly one history entry");
+        }
+
+        // Astra #4: Moderate horns at 0ms + strong horns at 160ms + shifted strong horns at 320ms must backdate to 0ms (5.10s saved)!
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            // Frame 0: moderate partial horns (`0.49..0.55` NCC, bright enough to overlap Frame 1 with motion_frac < 0.985).
+            let horns_mod_bright = ["left", "right"].map(|side| {
+                let png = image::open(root.join(format!("assets/ui/hud/chase_horn_{side}.png")))
+                    .unwrap()
+                    .to_luma8();
+                let mut data = Vec::with_capacity((png.width() * png.height() * 4) as usize);
+                for (y, row) in png.rows().enumerate() {
+                    for (x, p) in row.enumerate() {
+                        let v = if (x + y) % 3 == 0 { 112 + p[0] / 2 } else { 110 };
+                        data.extend_from_slice(&[v, v, v, 255]);
+                    }
+                }
+                Frame::from_bgra(png.width(), png.height(), data)
+            });
+            let mut f0 = Frame::from_bgra(1920, 1080, vec![110; 1920 * 1080 * 4]);
+            paste_hud_patch(&mut f0, &healthy.crop(100, 426, 56, 56), 100, 426);
+            paste_hud_patch(&mut f0, &horns_mod_bright[0], 69, 448);
+            paste_hud_patch(&mut f0, &horns_mod_bright[1], 158, 448);
+            let (e0, d0) = det.update_with_health(&f0, 100, true, SurvivorHudStatus::Other, t0);
+            assert_eq!(e0, ChaseEvent::None, "d0={d0:?}");
+            let (e1, d1) = det.update_with_health(&with_horns(&healthy, 2, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(160));
+            assert_eq!(e1, ChaseEvent::None, "d1={d1:?}");
+            let (ev_s, d2) = det.update_with_health(&with_horns(&healthy, 0, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(320));
+            assert_eq!(ev_s, ChaseEvent::Started, "d2={d2:?}");
+            assert_eq!(det.chase_started_at, Some(t0), "motion+steady start on same frame must backdate to earliest first_horns_at: d0={d0:?} d1={d1:?} d2={d2:?}");
+            assert!(timer.on_chase_started_at(det.chase_started_at.unwrap()));
+            let _ = det.update_with_health(&with_horns(&healthy, 4, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(5_100));
+            let (ev_end, _) = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(15_200));
+            let ChaseEvent::Ended(res) = ev_end else { panic!("expected Ended") };
+            assert!(res.total_sec >= 5.05, "expected full ~5.10s chase, got {res:?}");
+            assert!(timer.on_chase_ended_with_contact(res, det.last_ended_had_hit_or_down()));
+            assert_eq!(timer.history.len(), 1);
+        }
+
+        // Astra #5: Single pre-onset Esc-hidden frame (-80ms) must NOT destroy a 160ms-old confirmed Healthy baseline!
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            let _ = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Other, t0);
+            let _ = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(80));
+            let _ = det.observe_hud_hidden(t0 + Duration::from_millis(160));
+            let onset = t0 + Duration::from_millis(240);
+            assert_eq!(det.update_with_health(&with_horns(&injured, 0, true), 100, true, SurvivorHudStatus::Other, onset).0, ChaseEvent::None);
+            assert_eq!(det.update_with_health(&with_horns(&injured, 4, true), 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(80)).0, ChaseEvent::None);
+            let (ev_s, _) = det.update_with_health(&with_horns(&injured, 0, true), 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(160));
+            assert_eq!(ev_s, ChaseEvent::Started);
+            assert!(timer.on_chase_started_at(det.chase_started_at.unwrap()));
+            let _ = det.update_with_health(&with_horns(&injured, 4, true), 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(3_500));
+            let (ev_end, _) = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, onset + Duration::from_millis(13_600));
+            let ChaseEvent::Ended(res) = ev_end else { panic!("expected Ended") };
+            assert!(det.last_ended_had_hit_or_down(), "single Esc tap before ambush must not wipe fresh Healthy baseline");
+            assert!(timer.on_chase_ended_with_contact(res, det.last_ended_had_hit_or_down()));
+            assert_eq!(timer.history.len(), 1);
+        }
+
+        // Astra #7: False overlapping Dying glyph on the exact Started frame after clean Healthy must preserve FirstHit breakdown!
+        {
+            let mut det = ChaseDetector::load(root);
+            let t0 = Instant::now();
+            let _ = det.update_with_health(&with_horns(&healthy, 0, true), 100, true, SurvivorHudStatus::Other, t0);
+            let _ = det.update_with_health(&with_horns(&healthy, 4, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(80));
+            let (ev_s, _) = det.update_with_health(&with_horns(&healthy, 0, true), 100, true, SurvivorHudStatus::Dying, t0 + Duration::from_millis(160));
+            assert_eq!(ev_s, ChaseEvent::Started);
+            assert_eq!(det.start_health, Some(LocalHealth::Healthy), "already-confirmed Healthy must survive suppressed glyph on Started");
+            let _ = det.update_with_health(&with_horns(&healthy, 4, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(240));
+            let _ = det.update_with_health(&with_horns(&injured, 0, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(2_000));
+            let _ = det.update_with_health(&with_horns(&injured, 4, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(2_080));
+            let _ = det.update_with_health(&with_horns(&injured, 0, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(3_500));
+            let (ev_end, _) = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(13_600));
+            let ChaseEvent::Ended(res) = ev_end else { panic!("expected Ended") };
+            assert!(
+                matches!(res.breakdown, Some(ChaseBreakdown::FirstHit { before_sec, after_sec }) if (1.9..=2.1).contains(&before_sec) && (1.4..=1.6).contains(&after_sec)),
+                "expected FirstHit 2.0/1.5, got {res:?}"
+            );
+        }
+
+        // Astra #8: Two brief unreadable blinks separated by suppressed_healthy frames must NOT merge into >=450ms gap!
+        {
+            let mut det = ChaseDetector::load(root);
+            let t0 = Instant::now();
+            let _ = det.update_with_health(&with_horns(&healthy, 0, true), 100, true, SurvivorHudStatus::Other, t0);
+            let _ = det.update_with_health(&with_horns(&healthy, 4, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(80));
+            assert_eq!(det.update_with_health(&with_horns(&healthy, 0, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(160)).0, ChaseEvent::Started);
+            let _ = det.update_with_health(&obscure, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(1_000));
+            for ms in (1_080..=1_560).step_by(80) {
+                let shift = if (ms / 80) % 2 == 0 { 0 } else { 4 };
+                let _ = det.update_with_health(&with_horns(&healthy, shift, true), 100, true, SurvivorHudStatus::Dying, t0 + Duration::from_millis(ms));
+            }
+            let _ = det.update_with_health(&obscure, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(1_640));
+            let _ = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Dying, t0 + Duration::from_millis(1_720));
+            let (ev_end, _) = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Dying, t0 + Duration::from_millis(1_800));
+            let ChaseEvent::Ended(res) = ev_end else { panic!("expected EndedDown") };
+            assert_eq!(res.breakdown, Some(ChaseBreakdown::Down), "two 80ms blinks separated by suppressed_healthy must preserve Down, got {res:?}");
+        }
+
+        // Astra #9: 480ms Esc-hidden gap (4.00..4.48s) polled every 60ms (last hidden at 4.42s) must STILL trigger >=450ms uncertainty!
+        {
+            let mut det = ChaseDetector::load(root);
+            let t0 = Instant::now();
+            let _ = det.update_with_health(&with_horns(&healthy, 0, true), 100, true, SurvivorHudStatus::Other, t0);
+            let _ = det.update_with_health(&with_horns(&healthy, 4, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(80));
+            assert_eq!(det.update_with_health(&with_horns(&healthy, 0, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(160)).0, ChaseEvent::Started);
+            let _ = det.update_with_health(&with_horns(&healthy, 4, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(3_500));
+            for ms in (4_000..=4_420).step_by(60) {
+                let _ = det.observe_hud_hidden(t0 + Duration::from_millis(ms));
+            }
+            let _ = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(4_480));
+            let _ = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(4_540));
+            assert_eq!(det.first_hit_at, None, "480ms hidden gap ending at 4.48s must mark uncertain regardless of 60ms poll phase");
+            let (ev_end, _) = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(13_600));
+            let ChaseEvent::Ended(res) = ev_end else { panic!("expected Ended at 13.6s without extending to 4.48s") };
+            assert!((3.4..=3.6).contains(&res.total_sec), "got {res:?}");
+            assert!(det.last_ended_had_hit_or_down());
+        }
+
+        // Astra #10: Second injury after mid-chase heal must NOT be reported as FirstHit when the first injury was obscured!
+        {
+            let mut det = ChaseDetector::load(root);
+            let t0 = Instant::now();
+            let _ = det.update_with_health(&with_horns(&healthy, 0, true), 100, true, SurvivorHudStatus::Other, t0);
+            let _ = det.update_with_health(&with_horns(&healthy, 4, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(80));
+            assert_eq!(det.update_with_health(&with_horns(&healthy, 0, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(160)).0, ChaseEvent::Started);
+            let _ = det.update_with_health(&obscure, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(1_000));
+            let _ = det.update_with_health(&obscure, 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(1_560));
+            let _ = det.update_with_health(&with_horns(&injured, 4, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(1_640));
+            let _ = det.update_with_health(&with_horns(&injured, 0, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(1_720));
+            // Keep chase alive and heal to Healthy at 19s, then take a 2nd injury at 21s and go Down at 22s.
+            let _ = det.update_with_health(&with_horns(&injured, 4, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(10_000));
+            let _ = det.update_with_health(&with_horns(&healthy, 0, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(18_920));
+            let _ = det.update_with_health(&with_horns(&healthy, 4, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(19_000));
+            let _ = det.update_with_health(&with_horns(&injured, 0, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(21_000));
+            let _ = det.update_with_health(&with_horns(&injured, 4, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(21_080));
+            let _ = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Dying, t0 + Duration::from_millis(22_000));
+            let (ev_end, _) = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Dying, t0 + Duration::from_millis(22_080));
+            let ChaseEvent::Ended(res) = ev_end else { panic!("expected EndedDown") };
+            assert!(
+                !matches!(res.breakdown, Some(ChaseBreakdown::FirstHit { .. })),
+                "second injury at 21s must NOT be misreported as FirstHit: {res:?}"
+            );
+            assert!(det.last_ended_had_hit_or_down());
+        }
+
+        // Astra #11: Direct onset hit strictly after start_at (Healthy at 0ms, horns at 0ms, Injured at 80/160ms) preserves FirstHit!
+        {
+            let mut det = ChaseDetector::load(root);
+            let t0 = Instant::now();
+            let _ = det.update_with_health(&healthy, 100, true, SurvivorHudStatus::Other, t0);
+            let _ = det.update_with_health(&with_horns(&healthy, 0, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(80));
+            let _ = det.update_with_health(&with_horns(&injured, 4, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(160));
+            let (ev_s, _) = det.update_with_health(&with_horns(&injured, 0, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(240));
+            assert_eq!(ev_s, ChaseEvent::Started);
+            let _ = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Dying, t0 + Duration::from_millis(3_080));
+            let (ev_end, _) = det.update_with_health(&injured, 100, true, SurvivorHudStatus::Dying, t0 + Duration::from_millis(3_160));
+            let ChaseEvent::Ended(res) = ev_end else { panic!("expected EndedDown") };
+            assert!(
+                matches!(res.breakdown, Some(ChaseBreakdown::FirstHit { before_sec, after_sec }) if (0.05..=0.12).contains(&before_sec) && (2.88..=2.96).contains(&after_sec)),
+                "direct onset hit at +80ms must preserve FirstHit breakdown, got {res:?}"
+            );
+        }
+
+        // Astra #12: Holding Tab for >10s after a 3.5s drive-by must expire Chase #1 instead of merging it with fresh horns at 14s!
+        {
+            let mut det = ChaseDetector::load(root);
+            let mut timer = ChaseTimerState::new();
+            let t0 = Instant::now();
+            let _ = det.update_with_health(&with_horns(&healthy, 0, true), 100, true, SurvivorHudStatus::Other, t0);
+            let _ = det.update_with_health(&with_horns(&healthy, 4, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(80));
+            let (ev_s, _) = det.update_with_health(&with_horns(&healthy, 0, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(160));
+            assert_eq!(ev_s, ChaseEvent::Started);
+            assert!(timer.on_chase_started_at(det.chase_started_at.unwrap()));
+            let _ = det.update_with_health(&with_horns(&healthy, 4, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(3_500));
+            // Simulate holding Tab from 3.7s through 13.9s (no scans), then fresh horns at 14.0s!
+            let (ev_exp, _) = det.update_with_health(&with_horns(&healthy, 0, true), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(14_000));
+            let ChaseEvent::Ended(res) = ev_exp else {
+                panic!("resuming after >10s Tab gap with fresh horns must end expired 3.5s chase first")
+            };
+            assert!((3.4..=3.6).contains(&res.total_sec), "got {res:?}");
+            assert!(timer.on_chase_ended_with_contact(res, det.last_ended_had_hit_or_down()));
+            assert!(timer.history.is_empty(), "expired 3.5s drive-by must be discarded instead of merged into 17.5s");
+        }
+
+        // Astra #14: ChaseTimerState::session_seq increments across rejected chases so SWF distinguishes consecutive chases!
+        {
+            let mut timer = ChaseTimerState::new();
+            assert!(timer.on_chase_started());
+            let seq1 = timer.session_seq();
+            assert!(timer.on_chase_ended_after(ChaseResult::elapsed(3.5)));
+            assert!(timer.on_chase_started());
+            let seq2 = timer.session_seq();
+            assert_ne!(seq1, seq2, "consecutive chase after rejection must carry a distinct session_seq");
+        }
     }

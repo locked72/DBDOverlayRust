@@ -170,6 +170,7 @@ pub(in crate::ui) struct PabloBackdropKey {
     pub(in crate::ui) scale: i32,
     pub(in crate::ui) show_ms: bool,
     pub(in crate::ui) running: bool,
+    pub(in crate::ui) showing_latest: bool,
     pub(in crate::ui) breakdown: Option<String>,
     pub(in crate::ui) history_secs: [Option<u64>; 3],
 }
@@ -1254,9 +1255,11 @@ impl SharedRuntime {
         let was_running = self.chase_timer.running;
         if !was_running {
             self.flush_pending_pablo_clear_for_new_match();
-        }
-        self.chase_timer.toggle_manual();
-        if was_running && !self.chase_timer.running {
+            self.chase_timer.toggle_manual();
+        } else if self.chase_timer.is_automatic() {
+            let _ = self.stop_pablo_detection();
+        } else {
+            self.chase_timer.toggle_manual();
             let _ = self.chase_detector.reset();
         }
         self.overlays_dirty = true;
@@ -1625,9 +1628,14 @@ impl SharedRuntime {
         self.overlays_dirty = true;
     }
 
+    pub(in crate::ui) fn finish_auto_chase(&mut self, result: crate::memes::ChaseResult) -> bool {
+        let had_hit_or_down = self.chase_detector.last_ended_had_hit_or_down();
+        self.chase_timer.on_chase_ended_with_contact(result, had_hit_or_down)
+    }
+
     pub(in crate::ui) fn stop_pablo_detection(&mut self) -> bool {
         if let Some(result) = self.chase_detector.reset() {
-            self.chase_timer.on_chase_ended_after(result)
+            self.finish_auto_chase(result)
         } else {
             self.chase_timer.on_chase_ended()
         }
@@ -1702,6 +1710,10 @@ impl SharedRuntime {
         if was_pablo && !self.cfg.chase_timer.enabled {
             self.stop_pablo_detection();
             self.chase_timer.finish();
+        } else if !self.cfg.pablo_auto_timer
+            && (self.chase_detector.in_chase || self.chase_timer.is_automatic())
+        {
+            self.stop_pablo_detection();
         }
         if was_1v1 && !self.cfg.timer.enabled || self.cfg.chase_timer.enabled {
             if self.timer.state == OneVOneState::Running {

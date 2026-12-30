@@ -1246,4 +1246,87 @@ fn toggle_pablo_manual_resets_chase_detector_when_stopping_active_chase() {
         !s.chase_detector.in_chase,
         "manual Pablo stop must reset ChaseDetector so it cannot later record a duplicate auto-stop"
     );
+
+    // Stopping a real 3.5s accidental automatic chase sitting 8s into horn-loss grace must use
+    // ChaseDetector's measured 3.5s horn-evidence duration (and reject it), NOT 11.5s wall-clock elapsed time!
+    let now = Instant::now();
+    let t0 = now - Duration::from_millis(11_500);
+    let horns = ["left", "right"].map(|side| {
+        let png = image::open(root.join(format!("assets/ui/hud/chase_horn_{side}.png")))
+            .unwrap()
+            .to_luma8();
+        let data = png.pixels().flat_map(|p| [112 + p[0] / 2; 4]).collect();
+        Frame::from_bgra(png.width(), png.height(), data)
+    });
+    let with_horns = |shift: usize| {
+        let mut frame = Frame::from_bgra(1920, 1080, vec![110; 1920 * 1080 * 4]);
+        let stride = frame.width as usize * 4;
+        for (patch, (px, py)) in [(&horns[0], (69 - shift, 448usize)), (&horns[1], (158 + shift, 448usize))] {
+            let bgra = frame.bgra_mut();
+            for (dy, row) in patch.rows().enumerate() {
+                let start = (py + dy) * stride + px * 4;
+                bgra[start..start + row.len()].copy_from_slice(row);
+            }
+        }
+        frame
+    };
+    let _ = s.chase_detector.update_with_health(&with_horns(0), 100, true, crate::ds_tracker::SurvivorHudStatus::Other, t0);
+    let _ = s.chase_detector.update_with_health(&with_horns(4), 100, true, crate::ds_tracker::SurvivorHudStatus::Other, t0 + Duration::from_millis(80));
+    let (ev, _) = s.chase_detector.update_with_health(&with_horns(0), 100, true, crate::ds_tracker::SurvivorHudStatus::Other, t0 + Duration::from_millis(160));
+    assert_eq!(ev, crate::memes::ChaseEvent::Started);
+    assert!(s.chase_timer.on_chase_started_at(s.chase_detector.chase_started_at.unwrap()));
+    // Last horn evidence at +3.5s, then 8s of horn-loss grace (wall-clock elapsed = 11.5s):
+    let _ = s.chase_detector.update_with_health(&with_horns(4), 100, true, crate::ds_tracker::SurvivorHudStatus::Other, t0 + Duration::from_millis(3_500));
+    s.toggle_pablo_manual();
+    assert!(!s.chase_timer.running);
+    assert!(!s.chase_detector.in_chase);
+    assert!(
+        s.chase_timer.history.is_empty(),
+        "manual Stop of a 3.5s accidental auto-chase must use 3.5s measured duration and reject it"
+    );
+
+    // Quiet Graphite backdrop cache must invalidate when a rejected false chase resets last_result
+    // while prior history remains (switching from compact/latest readout to `prev 0:44` subline).
+    s.cfg.ui_theme = crate::config::UiTheme::QuietGraphite;
+    s.cfg.pablo_dim_idle = true;
+    s.cfg.chase_timer.enabled = true;
+    let mut caches = OverlayRenderCaches::default();
+    assert!(s.chase_timer.on_chase_started());
+    assert!(s.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
+        total_sec: 44.0,
+        breakdown: None,
+    }));
+    let before = crate::ui::overlays::pablo_overlay_update(&s, &mut caches, None);
+    let before_h = before.pixmap.as_ref().unwrap().height();
+    assert!(before_h <= 50, "single accepted chase without breakdown uses compact Quiet Graphite pill, got {before_h}");
+    // Now reject a 3.5s false chase WITHOUT rendering the intermediate running state:
+    assert!(s.chase_timer.on_chase_started());
+    assert!(s.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
+        total_sec: 3.5,
+        breakdown: None,
+    }));
+    let after = crate::ui::overlays::pablo_overlay_update(&s, &mut caches, None);
+    let after_h = after.pixmap.as_ref().unwrap().height();
+    assert!(
+        after_h >= 64,
+        "Quiet Graphite backdrop cache must invalidate and render subline (`пред. 0:44`) after rejected chase, got {after_h}"
+    );
+
+    // Astra #13: Switching profiles from Pablo auto-on to Pablo enabled + auto-off must finalize
+    // the active automatic chase instead of leaving it running indefinitely!
+    s.chase_timer.clear_history();
+    s.cfg.chase_timer.enabled = true;
+    s.cfg.pablo_auto_timer = true;
+    assert!(s.chase_timer.on_chase_started_at(Instant::now() - Duration::from_secs(3)));
+    assert!(s.chase_timer.is_automatic());
+    s.cfg.pablo_auto_timer = false;
+    s.sync_runtime_after_profile_change(true, false, false, false);
+    assert!(
+        !s.chase_timer.running && !s.chase_detector.in_chase,
+        "profile switch disabling pablo_auto_timer while Pablo stays enabled must finalize the active automatic chase"
+    );
+    assert!(
+        s.chase_timer.history.is_empty(),
+        "3s finalized auto-chase without contact must be rejected on profile switch"
+    );
 }
