@@ -742,7 +742,6 @@ fn streak_characters_for_role_strictly_separates_killers_and_survivors() {
 #[test]
 fn overlay_positions_snapshot_captures_and_restores_all_slots_and_anchors() {
     let mut cfg = Config::default();
-    cfg.ui_theme = UiTheme::OverlayTools;
     assert!(!cfg.any_overlay_position_custom());
 
     cfg.map.x = 340;
@@ -765,28 +764,10 @@ fn overlay_positions_snapshot_captures_and_restores_all_slots_and_anchors() {
     cfg.streak_right_margin = 44;
     cfg.swf_party.x = 1320;
     cfg.swf_party.y = 480;
-    cfg.ot_suite.event_timers.pos.x = 200;
-    cfg.ot_suite.event_timers.pos.y = 300;
-    cfg.ot_suite.spin_wheel.pos.x = 210;
-    cfg.ot_suite.spin_wheel.pos.y = 310;
-    cfg.ot_suite.win_loss.pos.x = 220;
-    cfg.ot_suite.win_loss.pos.y = 320;
-    cfg.ot_suite.scoreboard.pos.x = 230;
-    cfg.ot_suite.scoreboard.pos.y = 330;
-    cfg.ot_suite.scrims.pos.x = 240;
-    cfg.ot_suite.scrims.pos.y = 340;
-    cfg.ot_suite.tournament.pos.x = 250;
-    cfg.ot_suite.tournament.pos.y = 350;
-    cfg.ot_suite.broadcast.pos.x = 260;
-    cfg.ot_suite.broadcast.pos.y = 360;
-    cfg.ot_suite.countdown.pos.x = 270;
-    cfg.ot_suite.countdown.pos.y = 370;
-    cfg.ot_suite.ladder.pos.x = 280;
-    cfg.ot_suite.ladder.pos.y = 380;
 
     cfg.tp_position_mode = 0; // Left of portraits
     assert!(cfg.any_overlay_position_custom());
-    assert_eq!(cfg.custom_overlay_position_count(), OverlayPosSlot::ALL_WITH_OT.len());
+    assert_eq!(cfg.custom_overlay_position_count(), OverlayPosSlot::ALL.len());
 
     let snap = cfg.snapshot_overlay_positions();
     cfg.reset_overlay_positions();
@@ -798,15 +779,238 @@ fn overlay_positions_snapshot_captures_and_restores_all_slots_and_anchors() {
     assert!(cfg.restore_overlay_positions(&snap));
     assert_eq!(cfg.snapshot_overlay_positions(), snap);
     assert_eq!(cfg.tp_position_mode, 0);
-    assert_eq!(cfg.custom_overlay_position_count(), OverlayPosSlot::ALL_WITH_OT.len());
+    assert_eq!(cfg.custom_overlay_position_count(), OverlayPosSlot::ALL.len());
     assert_eq!(cfg.map_corner_preset, 0);
     assert_eq!(cfg.ds_position_mode, 2);
     assert!(!cfg.streak_anchor_right);
     assert_eq!(cfg.streak_right_margin, 44);
-    assert_eq!((cfg.ot_suite.ladder.pos.x, cfg.ot_suite.ladder.pos.y), (280, 380));
 
     // Second restore with identical layout is an idempotent no-op.
     assert!(!cfg.restore_overlay_positions(&snap));
+}
+
+#[test]
+fn legacy_overlay_tools_settings_migrate_to_google_ui_preserving_all_user_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings.json");
+    let legacy_json = r#"{
+        "ui_theme": "overlay_tools",
+        "ui_lang": "en",
+        "app_ui_scale": "125",
+        "hud_scale_pct": 85,
+        "ui_scale_pct": 92,
+        "accent_index": 22,
+        "only_when_dbd_active": true,
+        "exclude_from_capture": true,
+        "last_tab": "event_timers",
+        "tutorial_prompt_seen": true,
+        "player1": "Alice",
+        "player2": "Bob",
+        "ot_timer_theme": 5,
+        "timer_name_bg": 2,
+        "timer_sub60_compact": false,
+        "timer_show_history": true,
+        "ot_streak_theme": 4,
+        "streak_character": "The Nurse (Медсестра)",
+        "streak_title": "NURSE 4K",
+        "streak_current": 19,
+        "streak_best": 44,
+        "streak_world_record": 500,
+        "session_wins": 7,
+        "session_losses": 2,
+        "streak_theme": 3,
+        "streak_anchor_right": false,
+        "streak_right_margin": 32,
+        "other_role_streak": {
+            "character": "Surv: Meg Thomas (Мэг)",
+            "portrait_path": "",
+            "title": "SOLO Q STREAK",
+            "heading": "SURVIVOR STREAK",
+            "current": 5,
+            "best": 11,
+            "world_record": 250,
+            "wins": 5,
+            "losses": 1
+        },
+        "streak_by_character": {
+            "The Blight (Мор)": { "current": 8, "best": 21, "world_record": 1947 }
+        },
+        "all_killers_completed": ["The Nurse (Медсестра)", "The Blight (Мор)"],
+        "all_killers_best": 12,
+        "all_killers_runs": 3,
+        "map": { "x": 310, "y": 140, "scale": 115, "opacity": 88, "enabled": true },
+        "map_corner_preset": 0,
+        "timer": { "x": 520, "y": 48, "scale": 105, "opacity": 96, "enabled": true },
+        "chase_timer": { "x": 620, "y": 90, "scale": 100, "opacity": 95, "enabled": false },
+        "hex_x": 1440,
+        "hex_y": 260,
+        "ds": { "x": 700, "y": 310, "scale": 110, "opacity": 90, "enabled": true },
+        "ds_position_mode": 2,
+        "teammate_perks": { "x": 125, "y": 540, "scale": 100, "opacity": 96, "enabled": true },
+        "tp_enabled": true,
+        "tp_position_mode": 0,
+        "streak": { "x": 960, "y": 75, "scale": 108, "opacity": 94, "enabled": true },
+        "swf_party": { "x": 1310, "y": 490, "scale": 102, "opacity": 92, "enabled": true },
+        "swf_nick": "SableMain",
+        "active_profile": "public_killer",
+        "mode_profiles": {
+            "public_killer": {
+                "map": { "x": 310, "y": 140, "scale": 115, "opacity": 88, "enabled": true },
+                "map_corner_preset": 0,
+                "streak": { "x": 960, "y": 75, "scale": 108, "opacity": 94, "enabled": true },
+                "streak_anchor_right": false,
+                "streak_right_margin": 32,
+                "streak_theme": 3
+            },
+            "one_v_one": {
+                "timer": { "x": 520, "y": 48, "scale": 105, "opacity": 96, "enabled": true }
+            }
+        },
+        "bw_priorities_by_char": {
+            "killer:blight": ["blight_alchemist_ring", "blight_crow"]
+        },
+        "hotkeys": {
+            "t_main": "Mouse4",
+            "c_toggle": "Mouse5",
+            "ot_et_b:0": "Alt+1",
+            "ot_et_c:custom1": "Alt+2"
+        },
+        "ot_suite": {
+            "event_timers": {
+                "pos": { "x": 200, "y": 300, "scale": 110, "opacity": 95, "enabled": true },
+                "builtins": { "hook_stage": { "enabled": true, "hotkey": "Alt+1" } },
+                "custom": [{ "id": 1, "name": "Test", "duration_sec": 30, "hotkey": "Alt+2" }]
+            },
+            "spin_wheel": { "pos": { "x": 210, "y": 310, "scale": 100, "opacity": 95, "enabled": true } },
+            "ladder": { "pos": { "x": 280, "y": 380, "scale": 100, "opacity": 95, "enabled": true }, "player_name": "Alice" }
+        }
+    }"#;
+    fs::write(&file, legacy_json).unwrap();
+
+    let (cfg, summary) = Config::load_from_with_dbd_local_tracked(&file, None);
+    assert_eq!(
+        summary.health,
+        ConfigLoadHealth::Ok,
+        "legacy OverlayTools settings.json must load cleanly without fallback recovery"
+    );
+    assert_eq!(
+        cfg.ui_theme,
+        UiTheme::Graphite,
+        "OverlayTools theme must automatically switch to standard Google UI (Graphite)"
+    );
+    assert!(
+        cfg.migrated_legacy_overlay_tools,
+        "loading legacy OverlayTools config must mark migrated_legacy_overlay_tools for startup persistence"
+    );
+    assert!(
+        cfg.last_tab.is_empty(),
+        "removed OverlayTools last_tab (`event_timers`) must be cleared on load, got {:?}",
+        cfg.last_tab
+    );
+    // All non-OverlayTools user settings, profiles, statistics, hotkeys, and widget positions must remain intact.
+    assert_eq!(cfg.ui_lang, UiLang::En);
+    assert_eq!(cfg.app_ui_scale, AppUiScale::Pct125);
+    assert_eq!((cfg.hud_scale_pct, cfg.ui_scale_pct), (85, 92));
+    assert_eq!(cfg.accent_index, 22);
+    assert!(cfg.only_when_dbd_active);
+    assert!(cfg.exclude_from_capture);
+    assert!(cfg.tutorial_prompt_seen);
+    assert_eq!((cfg.player1.as_str(), cfg.player2.as_str()), ("Alice", "Bob"));
+    assert_eq!(cfg.streak_character, "The Nurse (Медсестра)");
+    assert_eq!(cfg.streak_title, "NURSE 4K");
+    assert_eq!((cfg.streak_current, cfg.streak_best, cfg.streak_world_record), (19, 44, 500));
+    assert_eq!((cfg.session_wins, cfg.session_losses), (7, 2));
+    assert_eq!(cfg.streak_theme, 3);
+    assert!(!cfg.streak_anchor_right);
+    assert_eq!(cfg.streak_right_margin, 32);
+    assert!(cfg.other_role_streak.is_some());
+    assert_eq!(cfg.streak_by_character.get("The Blight (Мор)").map(|r| r.best), Some(21));
+    assert_eq!(cfg.all_killers_completed.len(), 2);
+    assert_eq!((cfg.all_killers_best, cfg.all_killers_runs), (12, 3));
+    assert_eq!((cfg.map.x, cfg.map.y, cfg.map_corner_preset), (310, 140, 0));
+    assert_eq!((cfg.timer.x, cfg.timer.y), (520, 48));
+    assert_eq!((cfg.chase_timer.x, cfg.chase_timer.y), (620, 90));
+    assert_eq!((cfg.hex_x, cfg.hex_y), (1440, 260));
+    assert_eq!((cfg.ds.x, cfg.ds.y, cfg.ds_position_mode), (700, 310, 2));
+    assert_eq!((cfg.teammate_perks.x, cfg.teammate_perks.y, cfg.tp_position_mode), (125, 540, 0));
+    assert_eq!((cfg.streak.x, cfg.streak.y), (960, 75));
+    assert_eq!((cfg.swf_party.x, cfg.swf_party.y), (1310, 490));
+    assert_eq!(cfg.swf_nick, "SableMain");
+    assert_eq!(cfg.active_profile, Some(ModeProfileId::PublicKiller));
+    assert!(cfg.mode_profiles.contains_key(&ModeProfileId::PublicKiller));
+    assert!(cfg.mode_profiles.contains_key(&ModeProfileId::OneVOne));
+    assert_eq!(
+        cfg.bw_priorities_by_char.get("killer:blight").map(Vec::as_slice),
+        Some(["blight_alchemist_ring".to_owned(), "blight_crow".to_owned()].as_slice())
+    );
+    assert_eq!(cfg.hotkey("t_main"), Some("Mouse4"));
+    assert_eq!(cfg.hotkey("c_toggle"), Some("Mouse5"));
+    assert!(cfg.hotkey("ot_et_b:0").is_none(), "removed OverlayTools hotkeys must be pruned on load");
+    assert!(cfg.hotkey("ot_et_c:custom1").is_none(), "removed custom OverlayTools hotkeys must be pruned on load");
+
+    // Saving migrated config writes clean Google UI JSON with zero leftover OverlayTools keys or tabs.
+    cfg.save_to(&file).unwrap();
+    let saved_raw = fs::read_to_string(&file).unwrap();
+    assert!(saved_raw.contains(r#""ui_theme": "graphite""#));
+    assert!(!saved_raw.contains("overlay_tools"));
+    assert!(!saved_raw.contains("ot_suite"));
+    assert!(!saved_raw.contains("ot_timer_theme"));
+    assert!(!saved_raw.contains("timer_name_bg"));
+    assert!(!saved_raw.contains("timer_sub60_compact"));
+    assert!(!saved_raw.contains("timer_show_history"));
+    assert!(!saved_raw.contains("ot_streak_theme"));
+    assert!(!saved_raw.contains("ot_et_"));
+    assert!(!saved_raw.contains("event_timers"));
+
+    // Reloading the newly saved Google UI config does NOT re-trigger legacy OT migration.
+    let (clean_cfg, clean_summary) = Config::load_from_with_dbd_local_tracked(&file, None);
+    assert_eq!(clean_summary.health, ConfigLoadHealth::Ok);
+    assert_eq!(clean_cfg.ui_theme, UiTheme::Graphite);
+    assert!(!clean_cfg.migrated_legacy_overlay_tools);
+
+    // Every removed OverlayTools last_tab key is cleared by fix(), while valid/future tabs are preserved.
+    for removed_tab in [
+        "event_timers",
+        "spin_wheels",
+        "win_loss",
+        "scoreboard",
+        "scrims",
+        "tournament",
+        "broadcast",
+        "event_countdown",
+        "ladder",
+    ] {
+        let mut c = Config::default();
+        c.last_tab = removed_tab.into();
+        c.fix();
+        assert!(c.last_tab.is_empty(), "removed OT tab `{removed_tab}` must be cleared");
+        assert!(c.migrated_legacy_overlay_tools);
+    }
+    let mut keep_tab = Config::default();
+    keep_tab.last_tab = "map".into();
+    keep_tab.fix();
+    assert_eq!(keep_tab.last_tab, "map");
+    assert!(!keep_tab.migrated_legacy_overlay_tools);
+
+    // Partial recovery path (corrupt unrelated field alongside legacy OverlayTools fields)
+    // still switches to Google UI and preserves valid user data without dropping profiles/stats/positions.
+    let mut partial_val: serde_json::Value = serde_json::from_str(legacy_json).unwrap();
+    partial_val["hud_scale_pct"] = serde_json::json!("not_a_number");
+    let partial_file = dir.path().join("partial_legacy.json");
+    fs::write(&partial_file, partial_val.to_string()).unwrap();
+    let (pcfg, psummary) = Config::load_from_with_dbd_local_tracked(&partial_file, None);
+    assert_eq!(psummary.health, ConfigLoadHealth::RecoveredPartial);
+    assert_eq!(pcfg.ui_theme, UiTheme::Graphite);
+    assert!(
+        !pcfg.migrated_legacy_overlay_tools,
+        "partial recovery must not auto-persist legacy OverlayTools migration over a potentially healthy backup"
+    );
+    assert!(pcfg.last_tab.is_empty());
+    assert_eq!(pcfg.streak_current, 19);
+    assert_eq!((pcfg.map.x, pcfg.map.y), (310, 140));
+    assert!(pcfg.mode_profiles.contains_key(&ModeProfileId::PublicKiller));
+    assert_eq!(pcfg.hotkey("t_main"), Some("Mouse4"));
+    assert!(pcfg.hotkey("ot_et_b:0").is_none());
 }
 
 #[test]
@@ -905,4 +1109,457 @@ fn legacy_removed_options_deserialize_cleanly_and_normalize_streak_themes() {
     let (reloaded, sum2) = Config::load_from_with_dbd_local_tracked(&path, None);
     assert_eq!(sum2.health, ConfigLoadHealth::Ok);
     assert_eq!(reloaded.streak_theme, 2);
+}
+
+#[test]
+fn migrated_character_switches_never_overwrite_saved_per_killer_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings.json");
+    let legacy_json = r#"{
+        "ui_theme": "overlay_tools",
+        "streak_character": "The Nurse (Медсестра)",
+        "streak_current": 19,
+        "streak_best": 44,
+        "streak_world_record": 500,
+        "streak_by_character": {
+            "The Blight (Мор)": { "current": 8, "best": 21, "world_record": 1947 }
+        }
+    }"#;
+    fs::write(&file, legacy_json).unwrap();
+
+    let blight_expected = CharacterStreakRecord {
+        current: 8,
+        best: 21,
+        world_record: 1947,
+    };
+
+    // 1. Exact audit repro: select Blight, then select Nurse again -> Blight's saved record stays intact.
+    let (mut cfg, summary) = Config::load_from_with_dbd_local_tracked(&file, None);
+    assert_eq!(summary.health, ConfigLoadHealth::Ok);
+    assert_eq!(cfg.ui_theme, UiTheme::Graphite);
+
+    cfg.select_streak_character("The Blight (Мор)");
+    assert_eq!((cfg.streak_current, cfg.streak_best, cfg.streak_world_record), (19, 44, 500));
+    assert_eq!(cfg.streak_by_character.get("The Blight (Мор)"), Some(&blight_expected));
+
+    cfg.select_streak_character("The Nurse (Медсестра)");
+    assert_eq!(
+        cfg.streak_by_character.get("The Blight (Мор)"),
+        Some(&blight_expected),
+        "switching Blight -> Nurse must never overwrite Blight's saved streak with Nurse's 19/44"
+    );
+
+    // 2. Selecting a killer not in `streak_by_character` and switching away must not fabricate a record.
+    cfg.select_streak_character("The Trapper (Охотник)");
+    cfg.select_streak_character("The Nurse (Медсестра)");
+    assert!(!cfg.streak_by_character.contains_key("The Trapper (Охотник)"));
+
+    // 3. Switching Nurse -> Blight -> Survivor -> Killer -> Copycat -> AllKillers -> Standard must not corrupt Blight.
+    cfg.select_streak_character("The Blight (Мор)");
+    cfg.switch_streak_role(StreakRole::Survivor);
+    assert_eq!(cfg.streak_by_character.get("The Blight (Мор)"), Some(&blight_expected));
+    cfg.switch_streak_role(StreakRole::Killer);
+    assert_eq!(cfg.streak_character, "The Blight (Мор)");
+    assert_eq!(cfg.streak_by_character.get("The Blight (Мор)"), Some(&blight_expected));
+    cfg.set_streak_mode(StreakMode::Copycat);
+    assert_eq!(cfg.streak_by_character.get("The Blight (Мор)"), Some(&blight_expected));
+    cfg.set_streak_mode(StreakMode::AllKillers);
+    assert_eq!(cfg.streak_by_character.get("The Blight (Мор)"), Some(&blight_expected));
+    cfg.set_streak_mode(StreakMode::Standard);
+    assert_eq!(
+        (cfg.streak_current, cfg.streak_best, cfg.streak_world_record),
+        (8, 21, 1947),
+        "returning to Standard on Blight must restore Blight's uncorrupted 8/21/1947 record"
+    );
+
+    // 4. Persisting after Nurse -> Blight and restarting must still protect Blight's saved record across switches.
+    let restart_file = dir.path().join("restart.json");
+    fs::write(&restart_file, legacy_json).unwrap();
+    let (mut before_restart, _) = Config::load_from_with_dbd_local_tracked(&restart_file, None);
+    before_restart.select_streak_character("The Blight (Мор)");
+    before_restart.save_to(&restart_file).unwrap();
+
+    let (mut after_restart, _) = Config::load_from_with_dbd_local_tracked(&restart_file, None);
+    assert_eq!(after_restart.streak_character, "The Blight (Мор)");
+    assert_eq!(after_restart.streak_by_character.get("The Blight (Мор)"), Some(&blight_expected));
+    after_restart.select_streak_character("The Nurse (Медсестра)");
+    assert_eq!(after_restart.streak_by_character.get("The Blight (Мор)"), Some(&blight_expected));
+
+    let (mut after_restart_mode, _) = Config::load_from_with_dbd_local_tracked(&restart_file, None);
+    after_restart_mode.set_streak_mode(StreakMode::Copycat);
+    assert_eq!(after_restart_mode.streak_by_character.get("The Blight (Мор)"), Some(&blight_expected));
+
+    // 5. Explicit user actions (win, loss, WR reset, manual edit + sync, Copycat round-trip on owned Nurse) still sync.
+    let (mut owned, _) = Config::load_from_with_dbd_local_tracked(&file, None);
+    owned.set_streak_mode(StreakMode::Copycat);
+    owned.streak_win();
+    owned.streak_win();
+    assert_eq!(owned.copycat_streak.current, 2);
+    owned.set_streak_mode(StreakMode::Standard);
+    assert_eq!((owned.streak_current, owned.streak_best, owned.streak_world_record), (19, 44, 500));
+
+    owned.select_streak_character("The Trapper (Охотник)");
+    owned.streak_current = 4;
+    owned.streak_best = 9;
+    owned.sync_active_character_record();
+    assert_eq!(owned.streak_by_character.get("The Trapper (Охотник)").map(|r| (r.current, r.best)), Some((4, 9)));
+    owned.apply_builtin_world_record();
+    assert_eq!(
+        owned.streak_by_character.get("The Trapper (Охотник)").map(|r| r.world_record),
+        Some(builtin_world_record("The Trapper (Охотник)", StreakMode::Standard))
+    );
+    owned.streak_win();
+    assert_eq!(owned.streak_by_character.get("The Trapper (Охотник)").map(|r| r.current), Some(5));
+    owned.streak_loss();
+    assert_eq!(owned.streak_by_character.get("The Trapper (Охотник)").map(|r| r.current), Some(0));
+}
+
+#[test]
+fn standard_rotation_preserves_displayed_streak_and_undo_without_clobbering_next_killer() {
+    // 1. Next killer has NO saved streak: Win -> RosterOrder advances portrait, keeps streak=1 so Undo works.
+    let mut cfg = Config {
+        ui_theme: UiTheme::Graphite,
+        streak_mode: StreakMode::Standard,
+        streak_cycle_mode: StreakCycleMode::RosterOrder,
+        streak_character: "The Blight (Мор)".into(),
+        ..Config::default()
+    };
+    assert!(cfg.streak_win_and_cycle());
+    assert_eq!(cfg.streak_character, "The Executioner (Палач)");
+    assert_eq!(cfg.streak_current, 1, "Standard rotation must preserve displayed streak after +1 Win");
+    assert_eq!(cfg.session_wins, 1);
+    assert_eq!(cfg.streak_by_character.get("The Blight (Мор)").map(|r| r.current), Some(1));
+    assert!(cfg.undo_streak_win(), "Undo right after Standard RosterOrder win must succeed");
+    assert_eq!(cfg.streak_current, 0);
+    assert_eq!(cfg.session_wins, 0);
+    assert!(
+        !cfg.streak_by_character.contains_key("The Executioner (Палач)"),
+        "Undo on cycled next killer must not write a bogus record into Executioner"
+    );
+
+    // 2. Next killer HAS saved streak (5/12/150): Win + immediate Undo must neither jump to 5 nor decrement Executioner.
+    let exec_saved = CharacterStreakRecord {
+        current: 5,
+        best: 12,
+        world_record: 150,
+    };
+    let mut cfg2 = Config {
+        ui_theme: UiTheme::Graphite,
+        streak_mode: StreakMode::Standard,
+        streak_cycle_mode: StreakCycleMode::RosterOrder,
+        streak_character: "The Blight (Мор)".into(),
+        ..Config::default()
+    };
+    cfg2.streak_by_character
+        .insert("The Executioner (Палач)".into(), exec_saved.clone());
+    assert!(cfg2.streak_win_and_cycle());
+    assert_eq!(cfg2.streak_character, "The Executioner (Палач)");
+    assert_eq!(cfg2.streak_current, 1);
+    assert_eq!(cfg2.streak_by_character.get("The Executioner (Палач)"), Some(&exec_saved));
+    assert!(cfg2.undo_streak_win());
+    assert_eq!(cfg2.streak_current, 0);
+    assert_eq!(cfg2.session_wins, 0);
+    assert_eq!(
+        cfg2.streak_by_character.get("The Executioner (Палач)"),
+        Some(&exec_saved),
+        "Undo after Standard rotation must never decrement or overwrite the next killer's saved record"
+    );
+
+    // 3. Cycle Off: Win + Undo on the same killer still syncs that killer's record back to 0.
+    let mut cfg3 = Config {
+        ui_theme: UiTheme::Graphite,
+        streak_mode: StreakMode::Standard,
+        streak_cycle_mode: StreakCycleMode::Off,
+        streak_character: "The Blight (Мор)".into(),
+        ..Config::default()
+    };
+    assert!(!cfg3.streak_win_and_cycle());
+    assert_eq!(cfg3.streak_by_character.get("The Blight (Мор)").map(|r| r.current), Some(1));
+    assert!(cfg3.undo_streak_win());
+    assert_eq!(cfg3.streak_current, 0);
+    assert_eq!(cfg3.streak_by_character.get("The Blight (Мор)").map(|r| r.current), Some(0));
+}
+
+#[test]
+fn highest_first_rotation_in_copycat_and_standard_visits_distinct_killers_without_ping_pong() {
+    // 1. Copycat + HighestFirst with empty streak_by_character must visit all 45 distinct killers (no Blight<->Nurse ping-pong).
+    let mut copycat = Config {
+        streak_mode: StreakMode::Copycat,
+        streak_cycle_mode: StreakCycleMode::HighestFirst,
+        streak_character: "The Blight (Мор)".into(),
+        ..Config::default()
+    };
+    let mut visited_copycat = Vec::with_capacity(ALL_KILLERS_ROSTER_LEN);
+    visited_copycat.push(copycat.streak_character.clone());
+    for _ in 0..(ALL_KILLERS_ROSTER_LEN - 1) {
+        assert!(copycat.streak_win_and_cycle());
+        visited_copycat.push(copycat.streak_character.clone());
+    }
+    let unique_copycat: std::collections::HashSet<&str> =
+        visited_copycat.iter().map(String::as_str).collect();
+    assert_eq!(
+        unique_copycat.len(),
+        ALL_KILLERS_ROSTER_LEN,
+        "Copycat HighestFirst must visit all {} distinct killers without ping-pong, got first 8: {:?}",
+        ALL_KILLERS_ROSTER_LEN,
+        &visited_copycat[..8]
+    );
+    assert_eq!(visited_copycat[0], "The Blight (Мор)");
+    assert_eq!(visited_copycat[1], "The Nurse (Медсестра)");
+    assert_eq!(visited_copycat[2], "The Spirit (Дух)");
+    assert_eq!(visited_copycat[3], "The Mastermind (Вескер)");
+    assert!(copycat.streak_by_character.is_empty());
+    assert_eq!(copycat.copycat_streak.current, (ALL_KILLERS_ROSTER_LEN - 1) as i32);
+
+    // 2. Standard + HighestFirst with empty streak_by_character must also visit all 45 distinct killers without ping-pong.
+    let mut standard = Config {
+        streak_mode: StreakMode::Standard,
+        streak_cycle_mode: StreakCycleMode::HighestFirst,
+        streak_character: "The Blight (Мор)".into(),
+        ..Config::default()
+    };
+    let mut visited_standard = Vec::with_capacity(ALL_KILLERS_ROSTER_LEN);
+    visited_standard.push(standard.streak_character.clone());
+    for _ in 0..(ALL_KILLERS_ROSTER_LEN - 1) {
+        assert!(standard.streak_win_and_cycle());
+        visited_standard.push(standard.streak_character.clone());
+    }
+    let unique_standard: std::collections::HashSet<&str> =
+        visited_standard.iter().map(String::as_str).collect();
+    assert_eq!(
+        unique_standard.len(),
+        ALL_KILLERS_ROSTER_LEN,
+        "Standard HighestFirst must visit all {} distinct killers without ping-pong, got first 8: {:?}",
+        ALL_KILLERS_ROSTER_LEN,
+        &visited_standard[..8]
+    );
+    assert_eq!(visited_standard[0], "The Blight (Мор)");
+    assert_eq!(visited_standard[1], "The Nurse (Медсестра)");
+    assert_eq!(visited_standard[2], "The Spirit (Дух)");
+    assert_eq!(visited_standard[3], "The Mastermind (Вескер)");
+}
+
+#[test]
+fn partial_recovery_legacy_overlay_tools_never_auto_persists_or_overwrites_healthy_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings.json");
+    let bak = Config::sidecar_path(&file, ".bak");
+
+    let healthy_bak = r#"{
+        "ui_theme": "overlay_tools",
+        "streak_character": "The Nurse (Медсестра)",
+        "streak_current": 19,
+        "streak_best": 44,
+        "streak_world_record": 500,
+        "streak_by_character": {
+            "The Blight (Мор)": { "current": 8, "best": 21, "world_record": 1947 }
+        }
+    }"#;
+    let partial_primary = r#"{
+        "ui_theme": "overlay_tools",
+        "last_tab": "event_timers",
+        "streak_character": "The Nurse (Медсестра)",
+        "streak_current": 19,
+        "streak_best": 44,
+        "hotkeys": { "t_main": "Mouse4", "ot_et_b:0": "Alt+1" },
+        "streak_by_character": {
+            "The Blight (Мор)": { "current": "malformed_number", "best": 21, "world_record": 1947 }
+        }
+    }"#;
+    fs::write(&bak, healthy_bak).unwrap();
+    fs::write(&file, partial_primary).unwrap();
+
+    // 1. Partial recovery drops malformed streak_by_character, switches in-memory theme to Graphite,
+    //    and MUST NOT arm `migrated_legacy_overlay_tools` for automatic startup persistence.
+    let (cfg, summary) = Config::load_from_with_dbd_local_tracked(&file, None);
+    assert_eq!(summary.health, ConfigLoadHealth::RecoveredPartial);
+    assert_eq!(cfg.ui_theme, UiTheme::Graphite);
+    assert!(cfg.last_tab.is_empty());
+    assert!(cfg.hotkey("ot_et_b:0").is_none());
+    assert!(
+        !cfg.migrated_legacy_overlay_tools,
+        "RecoveredPartial must never trigger automatic legacy OverlayTools migration save"
+    );
+
+    // 2. Even if save_to is called later while the partially corrupted primary is on disk,
+    //    it must NEVER rotate the damaged primary over the healthy `.bak` backup.
+    cfg.save_to(&file).unwrap();
+    assert_eq!(
+        fs::read_to_string(&bak).unwrap(),
+        healthy_bak,
+        "healthy settings.json.bak must never be overwritten by a partially corrupted settings.json"
+    );
+
+    // 3. DefaultsFallback (corrupt primary, no backup) must never arm migrated_legacy_overlay_tools.
+    let fallback_file = dir.path().join("broken_no_bak.json");
+    fs::write(&fallback_file, "{broken json").unwrap();
+    let (fb_cfg, fb_summary) = Config::load_from_with_dbd_local_tracked(&fallback_file, None);
+    assert_eq!(fb_summary.health, ConfigLoadHealth::DefaultsFallback);
+    assert!(!fb_cfg.migrated_legacy_overlay_tools);
+
+    // 4. RecoveredFromBackup with a partially corrupted `.bak` must NOT arm migrated_legacy_overlay_tools.
+    let partial_bak_primary = dir.path().join("missing_primary.json");
+    let partial_bak = Config::sidecar_path(&partial_bak_primary, ".bak");
+    fs::write(&partial_bak, partial_primary).unwrap();
+    let (pb_cfg, pb_summary) = Config::load_from_with_dbd_local_tracked(&partial_bak_primary, None);
+    assert_eq!(pb_summary.health, ConfigLoadHealth::RecoveredFromBackup);
+    assert!(!pb_cfg.migrated_legacy_overlay_tools);
+
+    // 5. RecoveredFromBackup with a CLEAN legacy OT `.bak` + unparseable primary still migrates cleanly
+    //    and saving repairs primary without overwriting `.bak`.
+    let clean_bak_primary = dir.path().join("corrupt_primary_clean_bak.json");
+    let clean_bak = Config::sidecar_path(&clean_bak_primary, ".bak");
+    fs::write(&clean_bak, healthy_bak).unwrap();
+    fs::write(&clean_bak_primary, "{broken json").unwrap();
+    let (cb_cfg, cb_summary) = Config::load_from_with_dbd_local_tracked(&clean_bak_primary, None);
+    assert_eq!(cb_summary.health, ConfigLoadHealth::RecoveredFromBackup);
+    assert_eq!(cb_cfg.ui_theme, UiTheme::Graphite);
+    assert!(cb_cfg.migrated_legacy_overlay_tools);
+    cb_cfg.save_to(&clean_bak_primary).unwrap();
+    assert_eq!(fs::read_to_string(&clean_bak).unwrap(), healthy_bak);
+}
+
+#[test]
+fn browsing_back_to_original_killer_preserves_ownership_and_post_restart_undo_protects_saved_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let blight_saved = CharacterStreakRecord {
+        current: 8,
+        best: 21,
+        world_record: 1947,
+    };
+
+    // 1a. Browsing Nurse -> Blight -> Nurse on a migrated config (Nurse not yet in map)
+    //     must preserve Nurse's 19/44/500 across Standard -> Copycat -> Standard.
+    let file = dir.path().join("legacy_browse.json");
+    let legacy_json = r#"{
+        "ui_theme": "overlay_tools",
+        "streak_character": "The Nurse (Медсестра)",
+        "streak_current": 19,
+        "streak_best": 44,
+        "streak_world_record": 500,
+        "streak_by_character": {
+            "The Blight (Мор)": { "current": 8, "best": 21, "world_record": 1947 }
+        }
+    }"#;
+    fs::write(&file, legacy_json).unwrap();
+    let (mut cfg, _) = Config::load_from_with_dbd_local_tracked(&file, None);
+    cfg.select_streak_character("The Blight (Мор)");
+    cfg.select_streak_character("The Nurse (Медсестра)");
+    cfg.set_streak_mode(StreakMode::Copycat);
+    cfg.set_streak_mode(StreakMode::Standard);
+    assert_eq!(
+        (cfg.streak_current, cfg.streak_best, cfg.streak_world_record),
+        (19, 44, 500),
+        "browsing Nurse -> Blight -> Nurse must not lose Nurse's streak across Copycat -> Standard"
+    );
+    assert_eq!(cfg.streak_by_character.get("The Blight (Мор)"), Some(&blight_saved));
+
+    // 1b. Browsing Nurse -> Blight -> Nurse then pressing Undo must sync Nurse's record to 18.
+    cfg.select_streak_character("The Blight (Мор)");
+    cfg.select_streak_character("The Nurse (Медсестра)");
+    assert!(cfg.undo_streak_win());
+    assert_eq!(cfg.streak_current, 18);
+    assert_eq!(
+        cfg.streak_by_character.get("The Nurse (Медсестра)").map(|r| r.current),
+        Some(18),
+        "Undo after returning to original owner Nurse must sync Nurse's saved record"
+    );
+    cfg.set_streak_mode(StreakMode::Copycat);
+    cfg.set_streak_mode(StreakMode::Standard);
+    assert_eq!(cfg.streak_current, 18);
+
+    // 1c. Saving after Nurse -> Blight, restarting, and pressing Undo must NOT corrupt Blight's 8/21/1947.
+    let restart_file = dir.path().join("restart_undo.json");
+    fs::write(&restart_file, legacy_json).unwrap();
+    let (mut before_restart, _) = Config::load_from_with_dbd_local_tracked(&restart_file, None);
+    before_restart.select_streak_character("The Blight (Мор)");
+    before_restart.save_to(&restart_file).unwrap();
+
+    let (mut after_restart, _) = Config::load_from_with_dbd_local_tracked(&restart_file, None);
+    assert!(after_restart.undo_streak_win());
+    assert_eq!(after_restart.streak_current, 18);
+    assert_eq!(
+        after_restart.streak_by_character.get("The Blight (Мор)"),
+        Some(&blight_saved),
+        "Undo after restarting on inherited killer Blight must never overwrite Blight's saved 8/21/1947"
+    );
+    // Switching from inherited Blight -> unrecorded Trapper after restart must not let Trapper claim ownership.
+    after_restart.select_streak_character("The Trapper (Охотник)");
+    after_restart.set_streak_mode(StreakMode::Copycat);
+    assert!(
+        !after_restart.streak_by_character.contains_key("The Trapper (Охотник)"),
+        "switching Blight(inherited) -> Trapper after restart must not fabricate a Trapper record on mode switch"
+    );
+}
+
+#[test]
+fn standard_rotation_immediate_undo_reverts_pre_cycle_killer_record() {
+    // 1. Fresh Blight (not in streak_by_character): Win + RosterOrder -> Executioner, then immediate Undo
+    //    must revert Blight's phantom win as well as leaving Executioner untouched.
+    let mut rot = Config {
+        ui_theme: UiTheme::Graphite,
+        streak_mode: StreakMode::Standard,
+        streak_cycle_mode: StreakCycleMode::RosterOrder,
+        streak_character: "The Blight (Мор)".into(),
+        ..Config::default()
+    };
+    assert!(rot.streak_win_and_cycle());
+    assert_eq!(rot.streak_character, "The Executioner (Палач)");
+    assert_eq!(rot.streak_by_character.get("The Blight (Мор)").map(|r| r.current), Some(1));
+    assert!(rot.undo_streak_win());
+    assert_eq!(rot.streak_current, 0);
+    assert!(
+        !rot.streak_by_character.contains_key("The Blight (Мор)"),
+        "immediate Undo after Standard RosterOrder win must revert the phantom win on Blight"
+    );
+    assert!(!rot.streak_by_character.contains_key("The Executioner (Палач)"));
+
+    // 2. Existing Blight record (5/10/1947) + existing Executioner record (5/12/150):
+    //    Win + immediate Undo restores Blight to 5/10/1947 and leaves Executioner at 5/12/150.
+    let blight_pre = CharacterStreakRecord {
+        current: 5,
+        best: 10,
+        world_record: 1947,
+    };
+    let exec_pre = CharacterStreakRecord {
+        current: 5,
+        best: 12,
+        world_record: 150,
+    };
+    let mut rot2 = Config {
+        ui_theme: UiTheme::Graphite,
+        streak_mode: StreakMode::Standard,
+        streak_cycle_mode: StreakCycleMode::RosterOrder,
+        streak_character: "The Blight (Мор)".into(),
+        streak_current: 5,
+        streak_best: 10,
+        streak_world_record: 1947,
+        ..Config::default()
+    };
+    rot2.streak_by_character.insert("The Blight (Мор)".into(), blight_pre.clone());
+    rot2.streak_by_character.insert("The Executioner (Палач)".into(), exec_pre.clone());
+    assert!(rot2.streak_win_and_cycle());
+    assert_eq!(rot2.streak_character, "The Executioner (Палач)");
+    assert!(rot2.undo_streak_win());
+    assert_eq!(rot2.streak_current, 5);
+    assert_eq!(rot2.streak_by_character.get("The Blight (Мор)"), Some(&blight_pre));
+    assert_eq!(rot2.streak_by_character.get("The Executioner (Палач)"), Some(&exec_pre));
+}
+
+#[test]
+fn standard_highest_first_with_inherited_world_record_keeps_builtin_ranking() {
+    let mut hf = Config {
+        streak_mode: StreakMode::Standard,
+        streak_cycle_mode: StreakCycleMode::HighestFirst,
+        streak_character: "The Blight (Мор)".into(),
+        streak_world_record: 1947,
+        ..Config::default()
+    };
+    hf.select_streak_character("The Spirit (Дух)");
+    assert!(hf.streak_win_and_cycle());
+    assert_eq!(
+        hf.streak_character,
+        "The Mastermind (Вескер)",
+        "Spirit (WR 400) inheriting Blight's 1947 WR must still rank behind Nurse (500) and advance to Mastermind (300)"
+    );
 }

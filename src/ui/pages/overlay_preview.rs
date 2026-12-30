@@ -5,20 +5,15 @@ use tiny_skia::Pixmap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 enum PreviewScene {
-    Amethyst,
     #[default]
     Midwich,
     Ormond,
 }
 
-fn current_scene(ctx: &egui::Context, default_amethyst: bool) -> PreviewScene {
+fn current_scene(ctx: &egui::Context) -> PreviewScene {
     ctx.data(|d| {
         d.get_temp::<PreviewScene>(egui::Id::new("qg_overlay_preview_scene"))
-            .unwrap_or(if default_amethyst {
-                PreviewScene::Amethyst
-            } else {
-                PreviewScene::Midwich
-            })
+            .unwrap_or(PreviewScene::Midwich)
     })
 }
 
@@ -113,16 +108,6 @@ fn build_scene_backdrop_image(scene: PreviewScene) -> egui::ColorImage {
         for x in 0..W {
             let fx = x as f32 / (W - 1) as f32;
             let px = match scene {
-                PreviewScene::Amethyst => {
-                    // OverlayTools signature #160D24 deep amethyst preview studio with soft center glow
-                    let d_glow = ((fx - 0.50).powi(2) * 0.75 + (fy - 0.50).powi(2)).sqrt();
-                    let glow = (1.0 - d_glow / 0.68).clamp(0.0, 1.0).powi(2);
-                    Color32::from_rgb(
-                        (20.0 + glow * 22.0).clamp(0.0, 255.0) as u8,
-                        (12.0 + glow * 10.0).clamp(0.0, 255.0) as u8,
-                        (34.0 + glow * 34.0).clamp(0.0, 255.0) as u8,
-                    )
-                }
                 PreviewScene::Midwich => {
                     // Silky smooth dark Midwich fog atmosphere (no hard geometric shapes!)
                     let base_r = 15.0 + 6.0 * (1.0 - (fy - 0.5).abs() * 2.0).max(0.0);
@@ -163,7 +148,6 @@ fn build_scene_backdrop_image(scene: PreviewScene) -> egui::ColorImage {
 
 fn scene_backdrop_tex(ctx: &egui::Context, scene: PreviewScene) -> TextureHandle {
     let key = match scene {
-        PreviewScene::Amethyst => "qg_preview_bg_amethyst",
         PreviewScene::Midwich => "qg_preview_bg_midwich",
         PreviewScene::Ormond => "qg_preview_bg_ormond",
     };
@@ -190,7 +174,6 @@ fn paint_scene_backdrop(
         rect,
         r,
         match scene {
-            PreviewScene::Amethyst => Color32::from_rgb(22, 13, 36),
             PreviewScene::Midwich => Color32::from_rgb(16, 19, 20),
             PreviewScene::Ormond => Color32::from_rgb(234, 240, 246),
         },
@@ -233,19 +216,15 @@ fn render_preview_stage_with_footer(
     draw_footer: Option<impl FnOnce(&mut egui::Ui)>,
 ) {
     let has_footer = draw_footer.is_some();
-    let mut scene = current_scene(ui.ctx(), palette.overlay_tools);
-    if !palette.overlay_tools && scene == PreviewScene::Amethyst {
-        scene = PreviewScene::Midwich;
-    }
-    let card_r = if palette.overlay_tools { R_OT_CARD } else { R_CONTAINER };
+    let mut scene = current_scene(ui.ctx());
     egui::Frame::new()
         .fill(palette.card)
         .stroke(Stroke::new(1.0_f32, palette.border))
-        .corner_radius(CornerRadius::same(card_r))
+        .corner_radius(CornerRadius::same(R_CONTAINER))
         .inner_margin(egui::Margin::ZERO)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            // Header bar with Amethyst / Midwich / Ormond backdrop switcher
+            // Header bar with Midwich / Ormond backdrop switcher
             egui::Frame::NONE
                 .inner_margin(egui::Margin::symmetric(12, 5))
                 .show(ui, |ui| {
@@ -259,26 +238,14 @@ fn render_preview_stage_with_footer(
                             ui.label(RichText::new(format!("· {h}")).size(11.0).color(palette.muted));
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let changed_scene = if palette.overlay_tools {
-                                compact_segmented(
-                                    ui,
-                                    &mut scene,
-                                    &[
-                                        ("Amethyst", PreviewScene::Amethyst),
-                                        ("Midwich", PreviewScene::Midwich),
-                                        ("Ormond", PreviewScene::Ormond),
-                                    ],
-                                )
-                            } else {
-                                compact_segmented(
-                                    ui,
-                                    &mut scene,
-                                    &[
-                                        ("Midwich", PreviewScene::Midwich),
-                                        (lang.t("Ormond (снег)", "Ormond (snow)"), PreviewScene::Ormond),
-                                    ],
-                                )
-                            };
+                            let changed_scene = compact_segmented(
+                                ui,
+                                &mut scene,
+                                &[
+                                    ("Midwich", PreviewScene::Midwich),
+                                    (lang.t("Ormond (снег)", "Ormond (snow)"), PreviewScene::Ormond),
+                                ],
+                            );
                             if changed_scene {
                                 set_scene(ui.ctx(), scene);
                                 ui.ctx().request_repaint();
@@ -451,11 +418,6 @@ struct TimerPreviewKey {
     theme: UiTheme,
     lang: UiLang,
     style: i32,
-    ot_timer_theme: i32,
-    timer_name_bg: i32,
-    sub60_compact: bool,
-    show_history: bool,
-    rounds_sig: u64,
     accent_index: usize,
     show_ms: bool,
     square: bool,
@@ -486,24 +448,17 @@ pub(super) fn draw_timer_live_preview(
         theme: s.cfg.ui_theme,
         lang,
         style: s.cfg.timer_style,
-        ot_timer_theme: s.cfg.ot_timer_theme,
-        timer_name_bg: s.cfg.timer_name_bg,
-        sub60_compact: s.cfg.timer_sub60_compact,
-        show_history: s.cfg.timer_show_history,
-        rounds_sig: s.timer.rounds_signature(),
         accent_index: s.cfg.accent_index,
         show_ms: s.cfg.timer_show_ms,
         square: s.cfg.use_square_font,
         p1: s.cfg.player1.clone(),
         p2: s.cfg.player2.clone(),
-        score: if use_live { s.timer.score } else if palette.overlay_tools { [2, 1] } else { [1, 0] },
+        score: if use_live { s.timer.score } else { [1, 0] },
         state: if use_live { s.timer.state } else { OneVOneState::Running },
-        survivor: if use_live { s.timer.survivor } else if palette.overlay_tools { 1 } else { 0 },
+        survivor: if use_live { s.timer.survivor } else { 0 },
         warn: if use_live { live_warn } else { 0 },
         times_bucket: if use_live {
             [(live_times[0].max(0.0) * mult).floor() as u64, (live_times[1].max(0.0) * mult).floor() as u64]
-        } else if palette.overlay_tools {
-            [4512, 3046]
         } else {
             [7245, 0]
         },
@@ -515,26 +470,13 @@ pub(super) fn draw_timer_live_preview(
         preview_cfg.edit_mode = false;
         if use_live {
             render_timer_overlay(&preview_cfg, &s.timer)
-        } else if palette.overlay_tools {
-            let sample = OneVOneLogic::sample_preview_duel(45.12, 30.46, [2, 1]);
-            render_timer_overlay(&preview_cfg, &sample)
         } else {
             let sample = OneVOneLogic::sample_preview(72.45, [1, 0]);
             render_timer_overlay(&preview_cfg, &sample)
         }
     });
     let hint = (!use_live).then(|| lang.t("образец", "sample"));
-    let stage_h = if palette.overlay_tools {
-        (match s.cfg.ot_timer_theme {
-            2 => 154.0,
-            4 | 1 => 126.0,
-            5 => 72.0,
-            _ => 112.0,
-        }) + if s.cfg.timer_show_history { 22.0 } else { 0.0 }
-    } else {
-        78.0
-    };
-    render_preview_stage(ui, palette, lang, stage_h, hint, |p, rect| {
+    render_preview_stage(ui, palette, lang, 78.0, hint, |p, rect| {
         draw_tex_fitted(p, &tex, rect.shrink2(Vec2::new(14.0, 8.0)));
     });
 }
@@ -696,7 +638,6 @@ pub(super) fn draw_ds_live_preview(
 struct StreakPreviewKey {
     theme: UiTheme,
     lang: UiLang,
-    ot_streak_theme: i32,
     streak_mode: crate::config::StreakMode,
     all_killers_count: usize,
     all_killers_best: i32,
@@ -724,7 +665,6 @@ pub(super) fn draw_streak_live_preview(
     let skey = StreakPreviewKey {
         theme: s.cfg.ui_theme,
         lang,
-        ot_streak_theme: s.cfg.ot_streak_theme,
         streak_mode: s.cfg.streak_mode,
         all_killers_count: s.cfg.all_killers_completed.len(),
         all_killers_best: s.cfg.all_killers_best,
@@ -756,35 +696,8 @@ pub(super) fn draw_streak_live_preview(
         let (pm, _, _) = render_streak_overlay(&preview_cfg, s.loaded_portrait.as_ref(), Some(game));
         pm
     });
-    let stage_h = if palette.overlay_tools {
-        match s.cfg.ot_streak_theme {
-            0 | 1 => 152.0,
-            6 => 76.0,
-            _ => 126.0,
-        }
-    } else if s.cfg.streak_compact {
-        66.0
-    } else {
-        112.0
-    };
+    let stage_h = if s.cfg.streak_compact { 66.0 } else { 112.0 };
     render_preview_stage(ui, palette, lang, stage_h, None, |p, rect| {
-        draw_tex_fitted(p, &tex, rect.shrink2(Vec2::new(14.0, 8.0)));
-    });
-}
-
-/// Shared Live HUD Preview studio (`Amethyst / Midwich / Ormond`) for Wave 2 OverlayTools modules.
-pub(super) fn draw_custom_pixmap_preview<K: PartialEq + Clone + Send + Sync + 'static>(
-    ui: &mut egui::Ui,
-    palette: UiPalette,
-    lang: UiLang,
-    cache_id: &'static str,
-    stage_h: f32,
-    hint: Option<&str>,
-    key: K,
-    build: impl FnOnce() -> Pixmap,
-) {
-    let tex = update_cached_tex(ui.ctx(), cache_id, key, build);
-    render_preview_stage(ui, palette, lang, stage_h, hint, |p, rect| {
         draw_tex_fitted(p, &tex, rect.shrink2(Vec2::new(14.0, 8.0)));
     });
 }

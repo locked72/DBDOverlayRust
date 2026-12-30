@@ -14,57 +14,24 @@ impl DbdSuiteApp {
     pub(in crate::ui) fn ui_streak_crosshair(&mut self, ui: &mut egui::Ui) {
         let palette = ui_palette(ui);
         let lang = current_lang(ui.ctx());
-        let mut open_hud_editor = false;
         let mut changed = false;
         let mut reload_portrait = false;
 
-        if !palette.overlay_tools {
-            page_header(
-                ui,
-                lang.t("Винстрик и прицел", "Winstreak & Crosshair"),
-                lang.t(
-                    "Карточки серий побед с портретами персонажей и настраиваемый прицел по центру экрана",
-                    "Win streak overlay cards with character portraits and a custom centered crosshair",
-                ),
-            );
-        }
+        page_header(
+            ui,
+            lang.t("Винстрик и прицел", "Winstreak & Crosshair"),
+            lang.t(
+                "Карточки серий побед с портретами персонажей и настраиваемый прицел по центру экрана",
+                "Win streak overlay cards with character portraits and a custom centered crosshair",
+            ),
+        );
 
         {
             let mut s = self.shared.write_or_recover();
             let initial_role = s.cfg.streak_role();
             glass_section(ui, "streak");
 
-            if palette.overlay_tools {
-                let locked = !s.any_edit_mode();
-                let hero = overlay_tools_hero_card(
-                    ui,
-                    lang.t("ВИНСТРИК ОВЕРЛЕЙ", "WINSTREAK OVERLAY"),
-                    None,
-                    Some((&mut s.cfg.streak.scale, 50..=180)),
-                    locked,
-                    None,
-                    lang,
-                );
-                if hero.scale_changed {
-                    changed = true;
-                }
-                if hero.toggle_lock {
-                    if s.layout_studio_mode {
-                        s.layout_studio_mode = false;
-                        s.cfg.edit_mode = false;
-                    } else {
-                        s.cfg.edit_mode = !s.cfg.edit_mode;
-                    }
-                    s.overlays_dirty = true;
-                    changed = true;
-                }
-                if hero.open_position {
-                    open_hud_editor = true;
-                }
-                ui.add_space(12.0);
-                super::overlay_preview::draw_streak_live_preview(ui, &s, palette, lang);
-                ui.add_space(12.0);
-            } else if palette.quiet {
+            if palette.quiet {
                 super::overlay_preview::draw_streak_live_preview(ui, &s, palette, lang);
                 ui.add_space(12.0);
             }
@@ -86,7 +53,7 @@ impl DbdSuiteApp {
                     &mut s.cfg.streak_anchor_right,
                 );
                 row_divider(ui);
-                let solo = s.cfg.streak_theme == 3 && !palette.quiet && !palette.overlay_tools;
+                let solo = s.cfg.streak_theme == 3 && !palette.quiet;
                 let is_survivor = initial_role == StreakRole::Survivor;
                 if solo {
                     setting_row(ui, lang.t("Верхняя надпись", "Top Caption"), None, None, |ui| {
@@ -197,8 +164,6 @@ impl DbdSuiteApp {
                     lang.t("Набор портретов", "Portrait Pack"),
                     Some(if palette.quiet {
                         lang.t("Портрет виден в режиме «Портрет и метрики»", "Portrait appears in Portrait & Metrics mode")
-                    } else if palette.overlay_tools {
-                        lang.t("Портрет виден в темах с портретом", "Portraits appear in portrait streak themes")
                     } else {
                         lang.t("Портрет виден в темах Classic и Solo Q", "Portraits appear in Classic and Solo Q")
                     }),
@@ -317,20 +282,7 @@ impl DbdSuiteApp {
                     },
                 );
                 row_divider(ui);
-                if palette.overlay_tools {
-                    ui.label(RichText::new(lang.t("ТЕМА ОВЕРЛЕЯ (7 СТИЛЕЙ)", "STREAK OVERLAY THEME (7 STYLES)")).size(10.5).color(palette.muted));
-                    ui.add_space(5.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                        for (idx, &(ru, en)) in OT_STREAK_THEMES.iter().enumerate() {
-                            let sel = s.cfg.ot_streak_theme == idx as i32;
-                            if filter_chip(ui, sel, lang.t(ru, en)).clicked() && !sel {
-                                s.cfg.ot_streak_theme = idx as i32;
-                                changed = true;
-                            }
-                        }
-                    });
-                } else if palette.quiet {
+                if palette.quiet {
                     setting_row(
                         ui,
                         lang.t("Формат оверлея", "Overlay Layout"),
@@ -534,13 +486,11 @@ impl DbdSuiteApp {
                 if !s.streak_screenshots.is_empty() {
                     draw_scoreboard_screenshot_viewer(ui, &mut s, palette, lang);
                 }
-                if !palette.overlay_tools {
-                    row_divider(ui);
-                    setting_row(ui, lang.t("Масштаб", "Scale"), None, None, |ui| {
-                        changed |= clean_slider(ui, &mut s.cfg.streak.scale, 50..=180, "%", 160.0);
-                        changed |= reset_value_button(ui, &mut s.cfg.streak.scale, 100, "100%");
-                    });
-                }
+                row_divider(ui);
+                setting_row(ui, lang.t("Масштаб", "Scale"), None, None, |ui| {
+                    changed |= clean_slider(ui, &mut s.cfg.streak.scale, 50..=180, "%", 160.0);
+                    changed |= reset_value_button(ui, &mut s.cfg.streak.scale, 100, "100%");
+                });
             });
 
             if initial_role != s.cfg.streak_role() {
@@ -793,9 +743,6 @@ impl DbdSuiteApp {
             });
         }
 
-        if open_hud_editor {
-            self.toggle_hud_editor(ui.ctx());
-        }
         if reload_portrait {
             reload_portrait_async(&self.shared, self.root.clone());
         }

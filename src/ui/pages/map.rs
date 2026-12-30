@@ -4,17 +4,14 @@ impl DbdSuiteApp {
     pub(in crate::ui) fn ui_map(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let palette = ui_palette(ui);
         let lang = current_lang(ctx);
-        let mut open_hud_editor = false;
-        if !palette.overlay_tools {
-            page_header(
-                ui,
-                lang.t("Карта и коллауты", "Map & Callouts"),
-                lang.t(
-                    "Схемы LucaFontanot + hens333.com с автодетектом через WinRT OCR",
-                    "LucaFontanot + hens333.com callout maps with WinRT OCR auto-detection",
-                ),
-            );
-        }
+        page_header(
+            ui,
+            lang.t("Карта и коллауты", "Map & Callouts"),
+            lang.t(
+                "Схемы LucaFontanot + hens333.com с автодетектом через WinRT OCR",
+                "LucaFontanot + hens333.com callout maps with WinRT OCR auto-detection",
+            ),
+        );
         let mut changed = false;
         let mut pick_file: Option<String> = None;
         let mut refresh_index = false;
@@ -50,36 +47,6 @@ impl DbdSuiteApp {
 
         {
             let mut s = self.shared.write_or_recover();
-
-            if palette.overlay_tools {
-                let locked = !s.any_edit_mode();
-                let hero = overlay_tools_hero_card(
-                    ui,
-                    lang.t("КАРТА И КОЛЛАУТЫ", "MAP & CALLOUTS OVERLAY"),
-                    Some("AUTO"),
-                    Some((&mut s.cfg.map.scale, 50..=180)),
-                    locked,
-                    None,
-                    lang,
-                );
-                if hero.scale_changed {
-                    changed = true;
-                }
-                if hero.toggle_lock {
-                    if s.layout_studio_mode {
-                        s.layout_studio_mode = false;
-                        s.cfg.edit_mode = false;
-                    } else {
-                        s.cfg.edit_mode = !s.cfg.edit_mode;
-                    }
-                    s.overlays_dirty = true;
-                    changed = true;
-                }
-                if hero.open_position {
-                    open_hud_editor = true;
-                }
-                ui.add_space(12.0);
-            }
 
             // Status & quick actions bar
             surface_card(ui, |ui| {
@@ -288,13 +255,11 @@ impl DbdSuiteApp {
                         lang.t("Лев. верх", "Top-Left"),
                     );
                 });
-                if !palette.overlay_tools {
-                    row_divider(ui);
-                    setting_row(ui, lang.t("Масштаб", "Scale"), None, None, |ui| {
-                        changed |= clean_slider(ui, &mut s.cfg.map.scale, 50..=180, "%", 160.0);
-                        changed |= reset_value_button(ui, &mut s.cfg.map.scale, 100, "100%");
-                    });
-                }
+                row_divider(ui);
+                setting_row(ui, lang.t("Масштаб", "Scale"), None, None, |ui| {
+                    changed |= clean_slider(ui, &mut s.cfg.map.scale, 50..=180, "%", 160.0);
+                    changed |= reset_value_button(ui, &mut s.cfg.map.scale, 100, "100%");
+                });
                 row_divider(ui);
                 setting_row(ui, lang.t("Непрозрачность", "Opacity"), None, None, |ui| {
                     changed |= clean_slider(ui, &mut s.cfg.map.opacity, 30..=100, "%", 160.0);
@@ -648,9 +613,6 @@ impl DbdSuiteApp {
                     ctx_b.request_repaint();
                 }
             });
-        }
-        if open_hud_editor {
-            self.toggle_hud_editor(ctx);
         }
         if refresh_index {
             refresh_map_index(&self.shared, true);

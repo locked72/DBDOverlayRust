@@ -174,46 +174,6 @@ pub(in crate::ui) fn handle_hotkey(
                         handled = false;
                     }
                 }
-                key if key.starts_with("ot_et_b:") && s.cfg.ui_theme.is_overlay_tools() => {
-                    let k = &key["ot_et_b:".len()..];
-                    if let Some(id) = crate::overlay_tools::BuiltinEventTimerId::from_key(k) {
-                        let dur = crate::overlay_tools::effective_builtin_duration(&s.cfg, id);
-                        let slot = s.cfg.ot_suite.event_timers.slot_mut(id);
-                        if !slot.enabled {
-                            slot.enabled = true;
-                            cfg_mutated = true;
-                        }
-                        if !s.cfg.ot_suite.event_timers.pos.enabled {
-                            s.cfg.ot_suite.event_timers.pos.enabled = true;
-                            cfg_mutated = true;
-                        }
-                        s.event_timers.start_builtin(id, dur, Instant::now());
-                    } else {
-                        handled = false;
-                    }
-                }
-                key if key.starts_with("ot_et_c:") && s.cfg.ui_theme.is_overlay_tools() => {
-                    let id_str = &key["ot_et_c:".len()..];
-                    if let Ok(cid) = id_str.parse::<u64>() {
-                        if let Some(c) = s.cfg.ot_suite.event_timers.custom.iter_mut().find(|c| c.id == cid) {
-                            if !c.enabled {
-                                c.enabled = true;
-                                cfg_mutated = true;
-                            }
-                            let duration_sec = c.duration_sec;
-                            let has_end = !c.end_text.trim().is_empty();
-                            if !s.cfg.ot_suite.event_timers.pos.enabled {
-                                s.cfg.ot_suite.event_timers.pos.enabled = true;
-                                cfg_mutated = true;
-                            }
-                            s.event_timers.start_custom(cid, duration_sec, has_end, Instant::now());
-                        } else {
-                            handled = false;
-                        }
-                    } else {
-                        handled = false;
-                    }
-                }
                 _ => {
                     handled = false;
                 }
@@ -259,47 +219,6 @@ pub(in crate::ui) fn find_hotkey_conflicts(
                 out.push(HotkeyConflict {
                     action_id: id.to_owned(),
                     label: crate::i18n::hotkey_title(id, lang).to_owned(),
-                });
-            }
-        }
-    }
-    if cfg.ui_theme.is_overlay_tools() {
-        for id in crate::overlay_tools::BuiltinEventTimerId::ALL {
-            let full_id = format!("ot_et_b:{}", id.key());
-            if full_id == editing_action_id {
-                continue;
-            }
-            if let Some(slot) = cfg.ot_suite.event_timers.builtins.get(id.key()) {
-                if KeyCombo::parse(slot.hotkey.trim()) == Some(target) {
-                    out.push(HotkeyConflict {
-                        action_id: full_id,
-                        label: format!(
-                            "{} ({})",
-                            lang.t(id.name_ru(), id.name_en()),
-                            lang.t("Таймеры событий", "Event Timers")
-                        ),
-                    });
-                }
-            }
-        }
-        for c in &cfg.ot_suite.event_timers.custom {
-            let full_id = format!("ot_et_c:{}", c.id);
-            if full_id == editing_action_id {
-                continue;
-            }
-            if KeyCombo::parse(c.hotkey.trim()) == Some(target) {
-                let name = if c.name.trim().is_empty() {
-                    lang.t("Свой таймер", "Custom Timer")
-                } else {
-                    c.name.trim()
-                };
-                out.push(HotkeyConflict {
-                    action_id: full_id,
-                    label: format!(
-                        "{} ({})",
-                        name,
-                        lang.t("Таймеры событий", "Event Timers")
-                    ),
                 });
             }
         }
@@ -357,16 +276,5 @@ mod tests {
         assert_eq!(multi.len(), 2);
         assert!(multi.iter().any(|c| c.action_id == "t_toggle"));
         assert!(multi.iter().any(|c| c.action_id == "map_toggle"));
-
-        // OverlayTools event timer binds only conflict under OverlayTools theme.
-        cfg.ot_suite
-            .event_timers
-            .slot_mut(crate::overlay_tools::BuiltinEventTimerId::BorrowedTime)
-            .hotkey = "Mouse4".into();
-        assert!(find_hotkey_conflicts(&cfg, "c_toggle", "X1", UiLang::En).is_empty());
-        cfg.ui_theme = UiTheme::OverlayTools;
-        let ot_conf = find_hotkey_conflicts(&cfg, "c_toggle", "X1", UiLang::En);
-        assert_eq!(ot_conf.len(), 1);
-        assert_eq!(ot_conf[0].action_id, "ot_et_b:borrowed_time");
     }
 }

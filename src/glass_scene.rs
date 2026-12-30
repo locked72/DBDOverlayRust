@@ -913,7 +913,6 @@ unsafe extern "system" fn menu_snap_wnd_proc(
             let theme = match MENU_THEME_CODE.load(Ordering::Relaxed) {
                 1 => crate::config::UiTheme::LiquidGlass,
                 2 => crate::config::UiTheme::QuietGraphite,
-                3 => crate::config::UiTheme::OverlayTools,
                 _ => crate::config::UiTheme::Graphite,
             };
             caption(theme);
@@ -1542,10 +1541,8 @@ unsafe fn apply_wca_dark_mode(hwnd: HWND) {
 
 #[inline]
 fn caption_color_bgr(theme: crate::config::UiTheme) -> u32 {
-    // Exact BGR match for top bar / sidebar: `#121212` (OverlayTools), `#111214` (Quiet Graphite), `#12151B` (Google UI / Glass)
-    if theme.is_overlay_tools() {
-        0x0012_1212
-    } else if theme.is_quiet() {
+    // Exact BGR match for top bar / sidebar: `#111214` (Quiet Graphite), `#12151B` (Google UI / Glass)
+    if theme.is_quiet() {
         0x0014_1211
     } else {
         0x001b_1512
@@ -1647,7 +1644,6 @@ pub fn menu_theme() -> crate::config::UiTheme {
     match MENU_THEME_CODE.load(Ordering::Relaxed) {
         1 => crate::config::UiTheme::LiquidGlass,
         2 => crate::config::UiTheme::QuietGraphite,
-        3 => crate::config::UiTheme::OverlayTools,
         _ => crate::config::UiTheme::Graphite,
     }
 }
@@ -1661,7 +1657,6 @@ pub fn caption(theme: crate::config::UiTheme) {
         crate::config::UiTheme::Graphite => 0,
         crate::config::UiTheme::LiquidGlass => 1,
         crate::config::UiTheme::QuietGraphite => 2,
-        crate::config::UiTheme::OverlayTools => 3,
     };
     MENU_THEME_CODE.store(theme_code, Ordering::Relaxed);
     MENU_GLASS_ACTIVE.store(glass, Ordering::Relaxed);
@@ -2425,7 +2420,6 @@ mod tests {
                 crate::config::UiTheme::Graphite,
                 crate::config::UiTheme::LiquidGlass,
                 crate::config::UiTheme::QuietGraphite,
-                crate::config::UiTheme::OverlayTools,
             ] {
                 apply_dark_nonclient_chrome(HWND::default(), theme);
             }
@@ -2441,7 +2435,6 @@ mod tests {
             glass_before,
             "WM_SETTINGCHANGE/WM_THEMECHANGED must not touch DWM glass frame state"
         );
-        assert_eq!(caption_color_bgr(crate::config::UiTheme::OverlayTools), 0x0012_1212);
         assert_eq!(caption_color_bgr(crate::config::UiTheme::QuietGraphite), 0x0014_1211);
         assert_eq!(caption_color_bgr(crate::config::UiTheme::Graphite), 0x001b_1512);
         assert_eq!(caption_color_bgr(crate::config::UiTheme::LiquidGlass), 0x001b_1512);

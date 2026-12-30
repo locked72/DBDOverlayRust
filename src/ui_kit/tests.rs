@@ -1009,7 +1009,6 @@ mod rendering_tests {
         for theme in [
             UiTheme::Graphite,
             UiTheme::QuietGraphite,
-            UiTheme::OverlayTools,
             UiTheme::LiquidGlass,
         ] {
             let ctx = egui::Context::default();
@@ -1392,7 +1391,7 @@ mod rendering_tests {
     #[test]
     fn liquid_glass_palette_and_window_fill_remain_unchanged() {
         let p = theme_palette(UiTheme::LiquidGlass);
-        assert!(p.glass && !p.quiet && !p.overlay_tools);
+        assert!(p.glass && !p.quiet);
         assert_eq!(p.sidebar, Color32::from_rgba_premultiplied(9, 12, 18, 158));
         assert_eq!(p.canvas, Color32::from_rgba_premultiplied(7, 9, 14, 128));
         assert_eq!(p.card, Color32::from_rgba_premultiplied(12, 16, 24, 176));
@@ -1413,7 +1412,6 @@ mod rendering_tests {
             UiTheme::LiquidGlass,
             UiTheme::Graphite,
             UiTheme::QuietGraphite,
-            UiTheme::OverlayTools,
         ] {
             let ctx = egui::Context::default();
             configure_theme(&ctx, theme);
@@ -1723,7 +1721,6 @@ mod rendering_tests {
         for theme in [
             UiTheme::Graphite,
             UiTheme::QuietGraphite,
-            UiTheme::OverlayTools,
         ] {
             let ctx = egui::Context::default();
             configure_theme(&ctx, theme);
@@ -2160,12 +2157,11 @@ mod rendering_tests {
         assert_eq!(parse_slider_input("abc", "%", 70, 100), None);
         assert_eq!(parse_slider_input("85abc", "%", 70, 100), None);
 
-        // 2. Full egui double-click / Enter / Escape / clamp / invalid cycle across all 4 themes.
+        // 2. Full egui double-click / Enter / Escape / clamp / invalid cycle across all 3 themes.
         for theme in [
             UiTheme::Graphite,
             UiTheme::LiquidGlass,
             UiTheme::QuietGraphite,
-            UiTheme::OverlayTools,
         ] {
             let ctx = egui::Context::default();
             configure_theme(&ctx, theme);

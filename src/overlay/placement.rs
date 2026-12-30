@@ -59,15 +59,6 @@ pub fn overlay_size_signature(cfg: &crate::config::Config, id: OverlayId) -> u32
         }
         OverlayId::HexTracker => (cfg.hud_scale_pct.clamp(1, 1000) as u32).max(1),
         OverlayId::SwfParty => (cfg.swf_party.scale.clamp(1, 1000) as u32).max(1),
-        OverlayId::EventTimers => (cfg.ot_suite.event_timers.pos.scale.clamp(1, 1000) as u32).max(1),
-        OverlayId::SpinWheel => (cfg.ot_suite.spin_wheel.pos.scale.clamp(1, 1000) as u32).max(1),
-        OverlayId::WinLoss => (cfg.ot_suite.win_loss.pos.scale.clamp(1, 1000) as u32).max(1),
-        OverlayId::Scoreboard => (cfg.ot_suite.scoreboard.pos.scale.clamp(1, 1000) as u32).max(1),
-        OverlayId::Scrims => (cfg.ot_suite.scrims.pos.scale.clamp(1, 1000) as u32).max(1),
-        OverlayId::Tournament => (cfg.ot_suite.tournament.pos.scale.clamp(1, 1000) as u32).max(1),
-        OverlayId::Broadcast => (cfg.ot_suite.broadcast.pos.scale.clamp(1, 1000) as u32).max(1),
-        OverlayId::EventCountdown => (cfg.ot_suite.countdown.pos.scale.clamp(1, 1000) as u32).max(1),
-        OverlayId::Ladder => (cfg.ot_suite.ladder.pos.scale.clamp(1, 1000) as u32).max(1),
         OverlayId::Crosshair | OverlayId::BloodwebPreview | OverlayId::DiagTest => 1,
     }
 }
@@ -546,7 +537,7 @@ pub fn recover_offscreen_overlay_positions_for_slots(
         );
         (id, check, est)
     };
-    let sizes: [(OverlayId, (i32, i32), (i32, i32)); 17] = [
+    let sizes: [(OverlayId, (i32, i32), (i32, i32)); 8] = [
         size_entry(OverlayId::Map),
         size_entry(OverlayId::Timer),
         size_entry(OverlayId::ChaseTimer),
@@ -555,15 +546,6 @@ pub fn recover_offscreen_overlay_positions_for_slots(
         size_entry(OverlayId::Streak),
         size_entry(OverlayId::HexTracker),
         size_entry(OverlayId::SwfParty),
-        size_entry(OverlayId::EventTimers),
-        size_entry(OverlayId::SpinWheel),
-        size_entry(OverlayId::WinLoss),
-        size_entry(OverlayId::Scoreboard),
-        size_entry(OverlayId::Scrims),
-        size_entry(OverlayId::Tournament),
-        size_entry(OverlayId::Broadcast),
-        size_entry(OverlayId::EventCountdown),
-        size_entry(OverlayId::Ladder),
     ];
     let size_of = |id: OverlayId| -> ((i32, i32), (i32, i32)) {
         sizes
@@ -708,105 +690,6 @@ pub fn recover_offscreen_overlay_positions_for_slots(
             chk,
             sz,
             (gx + 16, gy + 16),
-            &mut moved,
-        );
-    }
-    if allow_slot(OverlayPosSlot::EventTimers) {
-        let (chk, sz) = size_of(OverlayId::EventTimers);
-        recover_pair(
-            &mut cfg.ot_suite.event_timers.pos.x,
-            &mut cfg.ot_suite.event_timers.pos.y,
-            chk,
-            sz,
-            (gx + 28, gy + 220),
-            &mut moved,
-        );
-    }
-    if allow_slot(OverlayPosSlot::SpinWheel) {
-        let (chk, sz) = size_of(OverlayId::SpinWheel);
-        recover_pair(
-            &mut cfg.ot_suite.spin_wheel.pos.x,
-            &mut cfg.ot_suite.spin_wheel.pos.y,
-            chk,
-            sz,
-            (gx + (gw - sz.0) / 2, gy + (gh - sz.1) / 2),
-            &mut moved,
-        );
-    }
-    if allow_slot(OverlayPosSlot::WinLoss) {
-        let (chk, sz) = size_of(OverlayId::WinLoss);
-        recover_pair(
-            &mut cfg.ot_suite.win_loss.pos.x,
-            &mut cfg.ot_suite.win_loss.pos.y,
-            chk,
-            sz,
-            (gx + (gw - sz.0 - 16).max(0), gy + 170),
-            &mut moved,
-        );
-    }
-    if allow_slot(OverlayPosSlot::Scoreboard) {
-        let (chk, sz) = size_of(OverlayId::Scoreboard);
-        recover_pair(
-            &mut cfg.ot_suite.scoreboard.pos.x,
-            &mut cfg.ot_suite.scoreboard.pos.y,
-            chk,
-            sz,
-            (gx + (gw - sz.0) / 2, gy + 18),
-            &mut moved,
-        );
-    }
-    if allow_slot(OverlayPosSlot::Scrims) {
-        let (chk, sz) = size_of(OverlayId::Scrims);
-        recover_pair(
-            &mut cfg.ot_suite.scrims.pos.x,
-            &mut cfg.ot_suite.scrims.pos.y,
-            chk,
-            sz,
-            (gx + (gw - sz.0 - 16).max(0), gy + 274),
-            &mut moved,
-        );
-    }
-    if allow_slot(OverlayPosSlot::Tournament) {
-        let (chk, sz) = size_of(OverlayId::Tournament);
-        recover_pair(
-            &mut cfg.ot_suite.tournament.pos.x,
-            &mut cfg.ot_suite.tournament.pos.y,
-            chk,
-            sz,
-            (gx + (gw - sz.0) / 2, gy + 92),
-            &mut moved,
-        );
-    }
-    if allow_slot(OverlayPosSlot::Broadcast) {
-        let (chk, sz) = size_of(OverlayId::Broadcast);
-        recover_pair(
-            &mut cfg.ot_suite.broadcast.pos.x,
-            &mut cfg.ot_suite.broadcast.pos.y,
-            chk,
-            sz,
-            (gx + (gw - sz.0) / 2, gy + 18),
-            &mut moved,
-        );
-    }
-    if allow_slot(OverlayPosSlot::EventCountdown) {
-        let (chk, sz) = size_of(OverlayId::EventCountdown);
-        recover_pair(
-            &mut cfg.ot_suite.countdown.pos.x,
-            &mut cfg.ot_suite.countdown.pos.y,
-            chk,
-            sz,
-            (gx + 28, gy + (gh - sz.1 - 16).max(0)),
-            &mut moved,
-        );
-    }
-    if allow_slot(OverlayPosSlot::Ladder) {
-        let (chk, sz) = size_of(OverlayId::Ladder);
-        recover_pair(
-            &mut cfg.ot_suite.ladder.pos.x,
-            &mut cfg.ot_suite.ladder.pos.y,
-            chk,
-            sz,
-            (gx + (gw - sz.0 - 16).max(0), gy + 120),
             &mut moved,
         );
     }

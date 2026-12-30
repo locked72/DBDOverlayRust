@@ -772,7 +772,6 @@ fn party_overlay_renders_cleanly_in_both_themes_and_languages() {
         UiTheme::Graphite,
         UiTheme::LiquidGlass,
         UiTheme::QuietGraphite,
-        UiTheme::OverlayTools,
     ] {
         for lang in [UiLang::Ru, UiLang::En] {
             cfg.ui_theme = theme;

@@ -63,8 +63,8 @@ impl DbdSuiteApp {
                     ui,
                     lang.t("Тема интерфейса", "UI Theme"),
                     Some(lang.t(
-                        "«Тихий Графит» и «OverlayTools» — новые дизайны в статусе Beta",
-                        "Quiet Graphite & OverlayTools are new designs currently in Beta",
+                        "«Тихий Графит» — новый дизайн в статусе Beta",
+                        "Quiet Graphite is a new design currently in Beta",
                     )),
                     None,
                     |ui| {
@@ -72,7 +72,6 @@ impl DbdSuiteApp {
                             ("Google UI", UiTheme::Graphite),
                             ("Liquid Glass", UiTheme::LiquidGlass),
                             (lang.t("Тихий Графит (Beta)", "Quiet Graphite (Beta)"), UiTheme::QuietGraphite),
-                            ("OverlayTools (Beta)", UiTheme::OverlayTools),
                         ]) | reset_value_button(ui, &mut s.cfg.ui_theme, UiTheme::Graphite, "Google UI") {
                             s.overlays_dirty = true;
                             changed = true;

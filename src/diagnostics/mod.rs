@@ -163,7 +163,7 @@ pub struct DiagInputs<'a> {
 }
 
 fn any_gameplay_overlay_enabled(cfg: &Config) -> bool {
-    let core = cfg.map.enabled
+    cfg.map.enabled
         || cfg.timer.enabled
         || cfg.chase_timer.enabled
         || cfg.ds.enabled
@@ -171,23 +171,7 @@ fn any_gameplay_overlay_enabled(cfg: &Config) -> bool {
         || cfg.streak.enabled
         || cfg.crosshair.enabled
         || cfg.pablo_hex_tracker
-        || cfg.swf_party.enabled;
-    if core {
-        return true;
-    }
-    if cfg.ui_theme.is_overlay_tools() {
-        let ot = &cfg.ot_suite;
-        return ot.event_timers.pos.enabled
-            || ot.spin_wheel.pos.enabled
-            || ot.win_loss.pos.enabled
-            || ot.scoreboard.pos.enabled
-            || ot.scrims.pos.enabled
-            || ot.tournament.pos.enabled
-            || ot.broadcast.pos.enabled
-            || ot.countdown.pos.enabled
-            || ot.ladder.pos.enabled;
-    }
-    false
+        || cfg.swf_party.enabled
 }
 
 fn needs_screen_capture(cfg: &Config) -> bool {
@@ -201,26 +185,11 @@ fn needs_screen_capture(cfg: &Config) -> bool {
 }
 
 fn has_always_visible_overlay(cfg: &Config) -> bool {
-    let core = (cfg.map.enabled && !cfg.map_hidden)
+    (cfg.map.enabled && !cfg.map_hidden)
         || cfg.timer.enabled
         || (cfg.chase_timer.enabled && !(cfg.ui_theme.is_quiet() && cfg.pablo_dim_idle))
         || cfg.streak.enabled
-        || (cfg.crosshair.enabled && !cfg.cross_hold_mode);
-    if core {
-        return true;
-    }
-    if cfg.ui_theme.is_overlay_tools() {
-        let ot = &cfg.ot_suite;
-        return ot.win_loss.pos.enabled
-            || ot.scoreboard.pos.enabled
-            || ot.scrims.pos.enabled
-            || ot.tournament.pos.enabled
-            || ot.broadcast.pos.enabled
-            || ot.countdown.pos.enabled
-            || ot.ladder.pos.enabled
-            || ot.spin_wheel.pos.enabled;
-    }
-    false
+        || (cfg.crosshair.enabled && !cfg.cross_hold_mode)
 }
 
 fn scale_dim(base: i32, scale_pct: i32) -> i32 {
@@ -256,42 +225,6 @@ pub(crate) fn estimated_overlay_size(cfg: &Config, id: OverlayId) -> (i32, i32) 
         OverlayId::SwfParty => (
             scale_dim(240, cfg.swf_party.scale),
             scale_dim(110, cfg.swf_party.scale),
-        ),
-        OverlayId::EventTimers => (
-            scale_dim(260, cfg.ot_suite.event_timers.pos.scale),
-            scale_dim(120, cfg.ot_suite.event_timers.pos.scale),
-        ),
-        OverlayId::SpinWheel => (
-            scale_dim(400, cfg.ot_suite.spin_wheel.pos.scale),
-            scale_dim(440, cfg.ot_suite.spin_wheel.pos.scale),
-        ),
-        OverlayId::WinLoss => (
-            scale_dim(280, cfg.ot_suite.win_loss.pos.scale),
-            scale_dim(96, cfg.ot_suite.win_loss.pos.scale),
-        ),
-        OverlayId::Scoreboard => (
-            scale_dim(420, cfg.ot_suite.scoreboard.pos.scale),
-            scale_dim(96, cfg.ot_suite.scoreboard.pos.scale),
-        ),
-        OverlayId::Scrims => (
-            scale_dim(340, cfg.ot_suite.scrims.pos.scale),
-            scale_dim(120, cfg.ot_suite.scrims.pos.scale),
-        ),
-        OverlayId::Tournament => (
-            scale_dim(480, cfg.ot_suite.tournament.pos.scale),
-            scale_dim(180, cfg.ot_suite.tournament.pos.scale),
-        ),
-        OverlayId::Broadcast => (
-            scale_dim(560, cfg.ot_suite.broadcast.pos.scale),
-            scale_dim(110, cfg.ot_suite.broadcast.pos.scale),
-        ),
-        OverlayId::EventCountdown => (
-            scale_dim(320, cfg.ot_suite.countdown.pos.scale),
-            scale_dim(110, cfg.ot_suite.countdown.pos.scale),
-        ),
-        OverlayId::Ladder => (
-            scale_dim(320, cfg.ot_suite.ladder.pos.scale),
-            scale_dim(120, cfg.ot_suite.ladder.pos.scale),
         ),
         OverlayId::Crosshair | OverlayId::BloodwebPreview | OverlayId::DiagTest => (64, 64),
     }
@@ -380,18 +313,6 @@ pub(crate) fn evaluate_configured_placements(
     }
     inspect(OverlayId::HexTracker, cfg.pablo_hex_tracker, cfg.hex_x, cfg.hex_y, (gx + (gw - 256).max(0), gy + gh / 3));
     inspect(OverlayId::SwfParty, cfg.swf_party.enabled, cfg.swf_party.x, cfg.swf_party.y, (gx + 16, gy + 16));
-    if cfg.ui_theme.is_overlay_tools() {
-        let ot = &cfg.ot_suite;
-        inspect(OverlayId::EventTimers, ot.event_timers.pos.enabled, ot.event_timers.pos.x, ot.event_timers.pos.y, (gx + 28, gy + 220));
-        inspect(OverlayId::SpinWheel, ot.spin_wheel.pos.enabled, ot.spin_wheel.pos.x, ot.spin_wheel.pos.y, (gx + (gw - 400) / 2, gy + (gh - 440) / 2));
-        inspect(OverlayId::WinLoss, ot.win_loss.pos.enabled, ot.win_loss.pos.x, ot.win_loss.pos.y, (gx + (gw - 332).max(0), gy + 170));
-        inspect(OverlayId::Scoreboard, ot.scoreboard.pos.enabled, ot.scoreboard.pos.x, ot.scoreboard.pos.y, (gx + (gw - 420) / 2, gy + 18));
-        inspect(OverlayId::Scrims, ot.scrims.pos.enabled, ot.scrims.pos.x, ot.scrims.pos.y, (gx + (gw - 392).max(0), gy + 274));
-        inspect(OverlayId::Tournament, ot.tournament.pos.enabled, ot.tournament.pos.x, ot.tournament.pos.y, (gx + (gw - 480) / 2, gy + 92));
-        inspect(OverlayId::Broadcast, ot.broadcast.pos.enabled, ot.broadcast.pos.x, ot.broadcast.pos.y, (gx + (gw - 560) / 2, gy + 18));
-        inspect(OverlayId::EventCountdown, ot.countdown.pos.enabled, ot.countdown.pos.x, ot.countdown.pos.y, (gx + 28, gy + (gh - 168).max(0)));
-        inspect(OverlayId::Ladder, ot.ladder.pos.enabled, ot.ladder.pos.x, ot.ladder.pos.y, (gx + (gw - 336).max(0), gy + 120));
-    }
     out
 }
 
@@ -1156,8 +1077,8 @@ pub fn evaluate_diagnostics(inp: &DiagInputs<'_>) -> DiagReport {
         });
     }
 
-    // Stable-sort highest severity first (Error > Warn > Info > Ok) so both Settings Diagnostics
-    // and the OverlayTools "Overlay Not Showing?" modal always lead with the most critical issue.
+    // Stable-sort highest severity first (Error > Warn > Info > Ok) so Settings Diagnostics
+    // always leads with the most critical issue.
     checks.sort_by_key(|c| std::cmp::Reverse(c.severity));
 
     let overall = checks
@@ -1286,15 +1207,6 @@ pub fn bring_outside_overlays_into_game(
             OverlayId::Streak => Some((&mut cfg.streak.x, &mut cfg.streak.y)),
             OverlayId::HexTracker => Some((&mut cfg.hex_x, &mut cfg.hex_y)),
             OverlayId::SwfParty => Some((&mut cfg.swf_party.x, &mut cfg.swf_party.y)),
-            OverlayId::EventTimers => Some((&mut cfg.ot_suite.event_timers.pos.x, &mut cfg.ot_suite.event_timers.pos.y)),
-            OverlayId::SpinWheel => Some((&mut cfg.ot_suite.spin_wheel.pos.x, &mut cfg.ot_suite.spin_wheel.pos.y)),
-            OverlayId::WinLoss => Some((&mut cfg.ot_suite.win_loss.pos.x, &mut cfg.ot_suite.win_loss.pos.y)),
-            OverlayId::Scoreboard => Some((&mut cfg.ot_suite.scoreboard.pos.x, &mut cfg.ot_suite.scoreboard.pos.y)),
-            OverlayId::Scrims => Some((&mut cfg.ot_suite.scrims.pos.x, &mut cfg.ot_suite.scrims.pos.y)),
-            OverlayId::Tournament => Some((&mut cfg.ot_suite.tournament.pos.x, &mut cfg.ot_suite.tournament.pos.y)),
-            OverlayId::Broadcast => Some((&mut cfg.ot_suite.broadcast.pos.x, &mut cfg.ot_suite.broadcast.pos.y)),
-            OverlayId::EventCountdown => Some((&mut cfg.ot_suite.countdown.pos.x, &mut cfg.ot_suite.countdown.pos.y)),
-            OverlayId::Ladder => Some((&mut cfg.ot_suite.ladder.pos.x, &mut cfg.ot_suite.ladder.pos.y)),
             OverlayId::Crosshair | OverlayId::BloodwebPreview | OverlayId::DiagTest => None,
         };
         let Some((x_ref, y_ref)) = target_xy else {
@@ -1454,14 +1366,14 @@ mod tests {
         // Enabled healthy overlay inside 720p MUST NOT be mutated!
         cfg.timer.x = 40;
         cfg.timer.y = 40;
-        // Stale recorded placement for disabled/switched-theme overlay MUST be ignored!
+        // Stale recorded placement for disabled overlay MUST be ignored!
         let stale_records = vec![
             RecordedPlacement {
-                id: OverlayId::SpinWheel,
+                id: OverlayId::Streak,
                 status: PlacementStatus::OnOtherMonitorOrOutsideGame,
                 saved_xy: (2500, 100),
                 resolved_xy: (2500, 100),
-                size: (400, 440),
+                size: (320, 120),
                 size_sig: 0,
             },
             RecordedPlacement {
@@ -1493,8 +1405,8 @@ mod tests {
         let rep = evaluate_diagnostics(&inp);
         assert!(rep.checks.iter().any(|c| c.code == "DBD_INI_SCALE_MISMATCH"));
         assert!(rep.checks.iter().any(|c| c.code == "PLACEMENT_AUTO_RECOVERED"));
-        // Stale SpinWheel record (wrong theme / disabled) MUST be filtered out!
-        assert!(!rep.placements.iter().any(|p| p.id == OverlayId::SpinWheel));
+        // Stale Streak record (disabled overlay) MUST be filtered out!
+        assert!(!rep.placements.iter().any(|p| p.id == OverlayId::Streak));
 
         // H8: Minimized/closed DBD OR LauncherOnly MUST refuse to mutate config!
         let minimized_tel = DbdWindowTelemetry {

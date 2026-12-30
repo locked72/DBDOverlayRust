@@ -1,6 +1,5 @@
 mod hud_checks;
 mod logic;
-mod ot_render;
 mod render;
 
 #[cfg(test)]
@@ -13,5 +12,4 @@ pub use logic::{AutoStartGate, OneVOneLogic, OneVOneState};
 #[cfg(test)]
 #[allow(unused_imports)]
 pub use logic::ChaseRound;
-pub use ot_render::{fill_accent_rect, OT_TIMER_THEMES, PRIDE_STOPS};
-pub use render::{accent, render_timer_overlay, PALETTE};
+pub use render::{accent, render_timer_overlay, PALETTE, PRIDE_STOPS};

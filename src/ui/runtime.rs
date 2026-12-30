@@ -58,7 +58,6 @@ pub(in crate::ui) struct StreakRenderKey {
     pub(in crate::ui) edit_mode: bool,
     pub(in crate::ui) enabled: bool,
     pub(in crate::ui) streak_theme: i32,
-    pub(in crate::ui) ot_streak_theme: i32,
     pub(in crate::ui) streak_mode: crate::config::StreakMode,
     pub(in crate::ui) all_killers_count: usize,
     pub(in crate::ui) all_killers_best: i32,
@@ -101,11 +100,6 @@ pub(in crate::ui) struct TimerRenderKey {
     pub(in crate::ui) edit_mode: bool,
     pub(in crate::ui) enabled: bool,
     pub(in crate::ui) style: i32,
-    pub(in crate::ui) ot_timer_theme: i32,
-    pub(in crate::ui) timer_name_bg: i32,
-    pub(in crate::ui) sub60_compact: bool,
-    pub(in crate::ui) show_history: bool,
-    pub(in crate::ui) rounds_sig: u64,
     pub(in crate::ui) accent_index: usize,
     pub(in crate::ui) use_square_font: bool,
     pub(in crate::ui) show_ms: bool,
@@ -482,8 +476,6 @@ pub struct SharedRuntime {
     pub streak_screenshots: Vec<PathBuf>,
     pub last_streak_screenshot: Option<PathBuf>,
     pub streak_screenshot_status: String,
-    pub event_timers: crate::overlay_tools::EventTimersRuntime,
-    pub spin_wheel: crate::overlay_tools::SpinWheelRuntime,
     pub(in crate::ui) diag_force_recover_seq: u64,
     pub(in crate::ui) diag_force_dxgi_reset_seq: u64,
     pub(in crate::ui) diag_compat_legacy_mode: bool,
@@ -575,8 +567,6 @@ impl SharedRuntime {
             streak_screenshots: initial_screenshots,
             last_streak_screenshot: last_screenshot,
             streak_screenshot_status: String::new(),
-            event_timers: crate::overlay_tools::EventTimersRuntime::new(),
-            spin_wheel: crate::overlay_tools::SpinWheelRuntime::new(),
             diag_force_recover_seq: 0,
             diag_force_dxgi_reset_seq: 0,
             diag_compat_legacy_mode: false,
@@ -617,38 +607,6 @@ impl SharedRuntime {
         }
     }
 
-    /// Commits a finished Spin Wheel winner into rolled list + history and persists config.
-    pub(in crate::ui) fn commit_wheel_winner(
-        &mut self,
-        kind: crate::overlay_tools::WheelKind,
-        winner: String,
-    ) {
-        let entry = crate::overlay_tools::WheelHistoryEntry {
-            character: winner.clone(),
-            outcome: String::new(),
-            note: String::new(),
-        };
-        let sw = &mut self.cfg.ot_suite.spin_wheel;
-        match kind {
-            crate::overlay_tools::WheelKind::Killer => {
-                if sw.killer_no_repeats && !sw.killer_rolled.iter().any(|c| c == &winner) {
-                    sw.killer_rolled.push(winner);
-                }
-                sw.killer_history.insert(0, entry);
-                sw.killer_history.truncate(40);
-            }
-            crate::overlay_tools::WheelKind::Survivor => {
-                if sw.survivor_no_repeats && !sw.survivor_rolled.iter().any(|c| c == &winner) {
-                    sw.survivor_rolled.push(winner);
-                }
-                sw.survivor_history.insert(0, entry);
-                sw.survivor_history.truncate(40);
-            }
-        }
-        self.overlays_dirty = true;
-        self.save_config();
-    }
-
     pub(in crate::ui) fn optical_active(&self) -> bool {
         self.cfg.ui_theme.is_glass() && self.cfg.optical_streak
     }
@@ -684,15 +642,6 @@ impl SharedRuntime {
                 OverlayId::Streak => { self.cfg.streak.x = sx; self.cfg.streak.y = sy; self.cfg.streak_anchor_right = false; }
                 OverlayId::HexTracker => { self.cfg.hex_x = sx; self.cfg.hex_y = sy; }
                 OverlayId::SwfParty => { self.cfg.swf_party.x = sx; self.cfg.swf_party.y = sy; }
-                OverlayId::EventTimers => { self.cfg.ot_suite.event_timers.pos.x = sx; self.cfg.ot_suite.event_timers.pos.y = sy; }
-                OverlayId::SpinWheel => { self.cfg.ot_suite.spin_wheel.pos.x = sx; self.cfg.ot_suite.spin_wheel.pos.y = sy; }
-                OverlayId::WinLoss => { self.cfg.ot_suite.win_loss.pos.x = sx; self.cfg.ot_suite.win_loss.pos.y = sy; }
-                OverlayId::Scoreboard => { self.cfg.ot_suite.scoreboard.pos.x = sx; self.cfg.ot_suite.scoreboard.pos.y = sy; }
-                OverlayId::Scrims => { self.cfg.ot_suite.scrims.pos.x = sx; self.cfg.ot_suite.scrims.pos.y = sy; }
-                OverlayId::Tournament => { self.cfg.ot_suite.tournament.pos.x = sx; self.cfg.ot_suite.tournament.pos.y = sy; }
-                OverlayId::Broadcast => { self.cfg.ot_suite.broadcast.pos.x = sx; self.cfg.ot_suite.broadcast.pos.y = sy; }
-                OverlayId::EventCountdown => { self.cfg.ot_suite.countdown.pos.x = sx; self.cfg.ot_suite.countdown.pos.y = sy; }
-                OverlayId::Ladder => { self.cfg.ot_suite.ladder.pos.x = sx; self.cfg.ot_suite.ladder.pos.y = sy; }
                 OverlayId::Crosshair | OverlayId::BloodwebPreview | OverlayId::DiagTest => {}
             }
         }

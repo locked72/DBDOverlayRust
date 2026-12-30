@@ -223,9 +223,8 @@ pub fn render_swf_party_overlay(
     let h = (header_h + rows.len() as f32 * row_h + pad_bottom).round() as u32;
     let mut pm = Pixmap::new(w, h)?;
 
-    let ot = cfg.ui_theme.is_overlay_tools();
     let any_chase = rows.iter().any(|r| r.in_chase);
-    let r_card = if ot { 11.0 * scale } else { 10.0 * scale };
+    let r_card = 10.0 * scale;
     if cfg.ui_theme.is_glass() {
         glass_plate(&mut pm, 1.0, 1.0, w as f32 - 2.0, h as f32 - 2.0, r_card);
         if any_chase {
@@ -240,31 +239,6 @@ pub fn render_swf_party_overlay(
                 [245, 130, 96, 175],
             );
         }
-    } else if ot {
-        fill_round_rect(
-            &mut pm,
-            1.0,
-            1.0,
-            w as f32 - 2.0,
-            h as f32 - 2.0,
-            r_card,
-            [14, 14, 18, 244],
-        );
-        let border = if any_chase {
-            [192, 118, 249, 230]
-        } else {
-            [42, 42, 50, 255]
-        };
-        stroke_round_rect(
-            &mut pm,
-            1.0,
-            1.0,
-            w as f32 - 2.0,
-            h as f32 - 2.0,
-            r_card,
-            1.0 * scale,
-            border,
-        );
     } else {
         fill_round_rect(
             &mut pm,
@@ -303,13 +277,7 @@ pub fn render_swf_party_overlay(
         7.5 * scale,
         (w as f32) * 0.62,
         12.0 * scale,
-        if ot {
-            if any_chase {
-                [251, 148, 200, 255]
-            } else {
-                [171, 141, 255, 255]
-            }
-        } else if any_chase {
+        if any_chase {
             [255, 186, 148, 255]
         } else {
             [168, 199, 250, 255]
@@ -355,8 +323,6 @@ pub fn render_swf_party_overlay(
         0.5,
         if cfg.ui_theme.is_glass() {
             [255, 255, 255, 36]
-        } else if ot {
-            [38, 38, 46, 255]
         } else {
             [168, 199, 250, 38]
         },
@@ -372,13 +338,11 @@ pub fn render_swf_party_overlay(
                 (w as f32 - 14.0 * scale).max(10.0),
                 row_h - 3.0 * scale,
                 5.0 * scale,
-                if ot { [251, 122, 184, 34] } else { [238, 92, 68, 42] },
+                [238, 92, 68, 42],
             );
         }
         let dot_col = if row.in_chase {
-            if ot { [251, 122, 184, 255] } else { [255, 118, 86, 255] }
-        } else if ot {
-            [52, 199, 89, 255]
+            [255, 118, 86, 255]
         } else {
             [110, 214, 158, 230]
         };

@@ -4643,15 +4643,6 @@ fn sidebar_recommended_labels_follow_active_mode_profile_in_ru_and_en_at_860x580
             Tab::Timer1v1 => lang.t("1v1 Таймер", "1v1 Timer"),
             Tab::StreakCrosshair => lang.t("Винстрик и прицел", "Streak & Crosshair"),
             Tab::Settings => lang.t("Настройки и бинды", "Settings & Binds"),
-            Tab::EventTimers
-            | Tab::SpinWheels
-            | Tab::WinLoss
-            | Tab::Scoreboard
-            | Tab::Scrims
-            | Tab::Tournament
-            | Tab::Broadcast
-            | Tab::EventCountdown
-            | Tab::Ladder => "",
         }
     };
 
@@ -5043,15 +5034,6 @@ fn sidebar_recommended_active_pill_settings_sync_and_banner_fit_at_860x580() {
                     Tab::Timer1v1 => lang.t("1v1 Таймер", "1v1 Timer"),
                     Tab::StreakCrosshair => lang.t("Винстрик и прицел", "Streak & Crosshair"),
                     Tab::Settings => lang.t("Настройки и бинды", "Settings & Binds"),
-                    Tab::EventTimers
-                    | Tab::SpinWheels
-                    | Tab::WinLoss
-                    | Tab::Scoreboard
-                    | Tab::Scrims
-                    | Tab::Tournament
-                    | Tab::Broadcast
-                    | Tab::EventCountdown
-                    | Tab::Ladder => "",
                 };
                 let (r, clip) = out
                     .shapes
@@ -7968,11 +7950,10 @@ fn windows_light_theme_keeps_dark_dropdowns_search_and_inputs_across_all_section
         run_light(ctx, app, frame, vec![])
     };
 
-    // 1. Winstreak character picker ComboBox + search_input under Windows Light Theme across ALL 4 themes.
+    // 1. Winstreak character picker ComboBox + search_input under Windows Light Theme across all 3 themes.
     for theme in [
         UiTheme::Graphite,
         UiTheme::QuietGraphite,
-        UiTheme::OverlayTools,
         UiTheme::LiquidGlass,
     ] {
         let ctx = egui::Context::default();
@@ -8081,8 +8062,7 @@ fn windows_light_theme_keeps_dark_dropdowns_search_and_inputs_across_all_section
         app.dirty_cfg = false;
     }
 
-    // 3. Click open Bloodweb killer ComboBox, OverlayTools Scrims ComboBox, and OverlayTools Tournament ComboBox
-    //    under Windows Light Theme and verify dark popup fill + readable character text on each.
+    // 3. Click open Bloodweb killer ComboBox under Windows Light Theme and verify dark popup fill + readable character text.
     {
         let ctx = egui::Context::default();
         configure_theme(&ctx, UiTheme::Graphite);
@@ -8127,7 +8107,7 @@ fn windows_light_theme_keeps_dark_dropdowns_search_and_inputs_across_all_section
         app.dirty_cfg = false;
     }
 
-    // 4. OverlayTools Scrims & Tournament character ComboBoxes + sweep every section of the app under Light Theme.
+    // 4. Sweep every section of the app under Windows Light Theme to ensure Dark visuals persist.
     let all_tabs = [
         Tab::Bloodweb,
         Tab::Pablo,
@@ -8138,109 +8118,15 @@ fn windows_light_theme_keeps_dark_dropdowns_search_and_inputs_across_all_section
         Tab::Timer1v1,
         Tab::StreakCrosshair,
         Tab::Settings,
-        Tab::EventTimers,
-        Tab::SpinWheels,
-        Tab::WinLoss,
-        Tab::Scoreboard,
-        Tab::Scrims,
-        Tab::Tournament,
-        Tab::Broadcast,
-        Tab::EventCountdown,
-        Tab::Ladder,
     ];
     let ctx = egui::Context::default();
-    configure_theme(&ctx, UiTheme::OverlayTools);
+    configure_theme(&ctx, UiTheme::Graphite);
     let mut cfg = Config::default();
     cfg.tutorial_prompt_seen = true;
-    cfg.ui_theme = UiTheme::OverlayTools;
+    cfg.ui_theme = UiTheme::Graphite;
     cfg.ui_lang = UiLang::Ru;
-    let mut app = new_test_ui_app(cfg, Tab::Scrims);
+    let mut app = new_test_ui_app(cfg, Tab::Bloodweb);
     let mut frame = eframe::Frame::_new_kittest();
-    {
-        // Click open Scrims character ComboBox under Windows Light Theme
-        let scrim_char = app.shared.read_or_recover().cfg.ot_suite.scrims.character.clone();
-        let scrim_disp = crate::i18n::format_character_name(&scrim_char, UiLang::Ru);
-        let scrim_lbl = scrim_disp.strip_prefix("Surv: ").unwrap_or(scrim_disp);
-        let _ = run_light(&ctx, &mut app, &mut frame, vec![]);
-        let out_sc = run_light(&ctx, &mut app, &mut frame, vec![]);
-        let (_, sc_texts0) = collect(&out_sc);
-        let (_, sc_r, _) = sc_texts0
-            .iter()
-            .find(|(t, _, _)| t == scrim_lbl)
-            .unwrap_or_else(|| panic!("locate OverlayTools Scrims ComboBox (`{scrim_lbl}`)"));
-        let out_sc_open = click(&ctx, &mut app, &mut frame, sc_r.center());
-        let (sc_rects, sc_texts) = collect(&out_sc_open);
-        let sc_roster = crate::overlay_tools::all_killer_roster();
-        let sc_other = sc_roster
-            .iter()
-            .copied()
-            .find(|&k| k != scrim_char)
-            .expect("second killer in roster");
-        let sc_other_lbl = crate::i18n::format_character_name(sc_other, UiLang::Ru);
-        let (_, sc_row_r, sc_row_col) = sc_texts
-            .iter()
-            .find(|(t, _, _)| t == sc_other_lbl)
-            .unwrap_or_else(|| panic!("expected `{sc_other_lbl}` row inside Scrims ComboBox popup"));
-        let sc_popup_bg = sc_rects
-            .iter()
-            .filter(|(r, _)| r.contains_rect(*sc_row_r) && r.width() >= 180.0 && r.height() >= 60.0)
-            .map(|(_, c)| *c)
-            .next_back()
-            .expect("expected Scrims ComboBox popup rect");
-        assert!(
-            luminance(sc_popup_bg) < 0.08 && contrast(*sc_row_col, sc_popup_bg) >= 4.5,
-            "Scrims ComboBox must keep dark bg & readable text under Light Theme: fg={sc_row_col:?}, bg={sc_popup_bg:?}"
-        );
-        // Close popup via Escape before testing Tournament
-        let _ = run_light(&ctx, &mut app, &mut frame, vec![egui::Event::Key {
-            key: egui::Key::Escape,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }]);
-
-        // Click open Tournament killer ComboBox under Windows Light Theme
-        app.tab = Tab::Tournament;
-        let tourn_k = app.shared.read_or_recover().cfg.ot_suite.tournament.killer_character.clone();
-        let tourn_lbl = crate::i18n::format_character_name(&tourn_k, UiLang::Ru);
-        let _ = run_light(&ctx, &mut app, &mut frame, vec![]);
-        let out_tn = run_light(&ctx, &mut app, &mut frame, vec![]);
-        let (_, tn_texts0) = collect(&out_tn);
-        let (_, tn_r, _) = tn_texts0
-            .iter()
-            .find(|(t, _, _)| t == tourn_lbl)
-            .unwrap_or_else(|| panic!("locate OverlayTools Tournament killer ComboBox (`{tourn_lbl}`)"));
-        let out_tn_open = click(&ctx, &mut app, &mut frame, tn_r.center());
-        let (tn_rects, tn_texts) = collect(&out_tn_open);
-        let tn_other = sc_roster
-            .iter()
-            .copied()
-            .find(|&k| k != tourn_k)
-            .expect("second killer in roster");
-        let tn_other_lbl = crate::i18n::format_character_name(tn_other, UiLang::Ru);
-        let (_, tn_row_r, tn_row_col) = tn_texts
-            .iter()
-            .find(|(t, _, _)| t == tn_other_lbl)
-            .unwrap_or_else(|| panic!("expected `{tn_other_lbl}` row inside Tournament ComboBox popup"));
-        let tn_popup_bg = tn_rects
-            .iter()
-            .filter(|(r, _)| r.contains_rect(*tn_row_r) && r.width() >= 150.0 && r.height() >= 60.0)
-            .map(|(_, c)| *c)
-            .next_back()
-            .expect("expected Tournament ComboBox popup rect");
-        assert!(
-            luminance(tn_popup_bg) < 0.08 && contrast(*tn_row_col, tn_popup_bg) >= 4.5,
-            "Tournament ComboBox must keep dark bg & readable text under Light Theme: fg={tn_row_col:?}, bg={tn_popup_bg:?}"
-        );
-        let _ = run_light(&ctx, &mut app, &mut frame, vec![egui::Event::Key {
-            key: egui::Key::Escape,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }]);
-    }
     for tab in all_tabs {
         app.tab = tab;
         let _ = run_light(&ctx, &mut app, &mut frame, vec![]);
@@ -8645,7 +8531,6 @@ fn swf_diagnostics_drawer_and_overlay_mismatch_banner_fit_860x580_all_themes() {
         UiTheme::Graphite,
         UiTheme::LiquidGlass,
         UiTheme::QuietGraphite,
-        UiTheme::OverlayTools,
     ];
     let langs = [UiLang::Ru, UiLang::En];
     let size = egui::vec2(860.0, 580.0);
@@ -8777,7 +8662,6 @@ fn swf_r2_diagnostics_error_state_clean_badge_and_localized_labels_fit_860x580()
         UiTheme::Graphite,
         UiTheme::LiquidGlass,
         UiTheme::QuietGraphite,
-        UiTheme::OverlayTools,
     ];
     let langs = [UiLang::Ru, UiLang::En];
     let size = egui::vec2(860.0, 580.0);
@@ -8876,7 +8760,7 @@ fn swf_r2_diagnostics_error_state_clean_badge_and_localized_labels_fit_860x580()
     }
 
     // 2. Item 14 + Item 16: Diagnostics accessible in Error state (e.g. failed Direct host bind)
-    //    AND localized RU/EN labels render cleanly without clipping at 860x580 across all 4 themes!
+    //    AND localized RU/EN labels render cleanly without clipping at 860x580 across all 3 themes!
     let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let busy_port = blocker.local_addr().unwrap().port();
     for theme in themes {
@@ -9067,7 +8951,6 @@ fn teammate_perks_settings_preview_shows_three_slots_without_game_running() {
         UiTheme::Graphite,
         UiTheme::LiquidGlass,
         UiTheme::QuietGraphite,
-        UiTheme::OverlayTools,
     ] {
         for lang in [UiLang::Ru, UiLang::En] {
             let ctx = egui::Context::default();
@@ -9208,7 +9091,6 @@ fn teammate_perks_settings_preview_shows_three_slots_without_game_running() {
         UiTheme::Graphite,
         UiTheme::LiquidGlass,
         UiTheme::QuietGraphite,
-        UiTheme::OverlayTools,
     ] {
         let mut cfg_xl_r = d2x2_xl.clone();
         cfg_xl_r.ui_theme = theme;
@@ -9223,12 +9105,12 @@ fn teammate_perks_settings_preview_shows_three_slots_without_game_running() {
 }
 
 #[test]
-fn reset_positions_warn_cancel_and_undo_work_in_hud_editor_ot_help_pablo_and_swf() {
+fn reset_positions_warn_cancel_and_undo_work_in_hud_editor_pablo_and_swf() {
     let ctx = egui::Context::default();
-    configure_theme(&ctx, UiTheme::OverlayTools);
+    configure_theme(&ctx, UiTheme::Graphite);
     let mut cfg = Config::default();
     cfg.tutorial_prompt_seen = true;
-    cfg.ui_theme = UiTheme::OverlayTools;
+    cfg.ui_theme = UiTheme::Graphite;
     cfg.ui_lang = UiLang::Ru;
     cfg.hex_x = 1350;
     cfg.hex_y = 240;
@@ -9238,8 +9120,6 @@ fn reset_positions_warn_cancel_and_undo_work_in_hud_editor_ot_help_pablo_and_swf
     cfg.streak.y = 74;
     cfg.streak_anchor_right = false;
     cfg.streak_right_margin = 38;
-    cfg.ot_suite.ladder.pos.x = 320;
-    cfg.ot_suite.ladder.pos.y = 180;
     let initial_snap = cfg.snapshot_overlay_positions();
     let mut app = new_test_ui_app(cfg, Tab::Pablo);
     let mut frame = eframe::Frame::_new_kittest();
@@ -9301,32 +9181,7 @@ fn reset_positions_warn_cancel_and_undo_work_in_hud_editor_ot_help_pablo_and_swf
     let _ = click(&ctx, &mut app, &mut frame, pablo_undo.center());
     assert_eq!(app.shared.read_or_recover().cfg.snapshot_overlay_positions(), initial_snap);
 
-    // 2. OverlayTools Help modal reset: warns -> Confirm resets ALL 17 slots -> 1-click Undo restores ALL!
-    crate::ui::ot_shell::set_ot_help_modal_open(&ctx, true);
-    let _ = run(&ctx, &mut app, &mut frame, vec![]);
-    let out_modal = run(&ctx, &mut app, &mut frame, vec![]);
-    let modal_reset = find_text(&out_modal, "Сбросить позиции").expect("OT Help modal reset");
-    let _ = click(&ctx, &mut app, &mut frame, modal_reset.center());
-    assert_eq!(
-        app.shared.read_or_recover().cfg.snapshot_overlay_positions(),
-        initial_snap,
-        "OT Help modal reset must warn first"
-    );
-    let out_modal_warn = run(&ctx, &mut app, &mut frame, vec![]);
-    let modal_confirm = find_text(&out_modal_warn, "Подтвердить").expect("OT Help modal confirm");
-    let _ = click(&ctx, &mut app, &mut frame, modal_confirm.center());
-    assert!(!app.shared.read_or_recover().cfg.any_overlay_position_custom());
-    let out_modal_done = run(&ctx, &mut app, &mut frame, vec![]);
-    let modal_undo = find_text(&out_modal_done, "↩ Вернуть раскладку").expect("OT Help modal 1-click undo");
-    let _ = click(&ctx, &mut app, &mut frame, modal_undo.center());
-    assert_eq!(
-        app.shared.read_or_recover().cfg.snapshot_overlay_positions(),
-        initial_snap,
-        "OT Help modal 1-click undo must restore full layout including anchors and OT slots"
-    );
-    crate::ui::ot_shell::set_ot_help_modal_open(&ctx, false);
-
-    // 3. HUD Editor banner reset: warns -> Confirm -> 1-click Undo restores full layout!
+    // 2. HUD Editor banner reset: warns -> Confirm -> 1-click Undo restores full layout!
     app.shared.write_or_recover().layout_studio_mode = true;
     let out_studio = run(&ctx, &mut app, &mut frame, vec![]);
     let studio_reset = find_text(&out_studio, "По умолчанию").expect("HUD Editor banner reset");
@@ -9467,51 +9322,7 @@ fn reset_positions_adversarial_layout_bounds_sequential_undo_and_profile_isolati
             .map(|(_, r)| r)
     };
 
-    // 1. OT Help modal footer must NEVER overflow or collide at 860x680 in RU or EN after confirmed reset.
-    for lang in [UiLang::Ru, UiLang::En] {
-        let ctx = egui::Context::default();
-        configure_theme(&ctx, UiTheme::OverlayTools);
-        let mut cfg = Config::default();
-        cfg.tutorial_prompt_seen = true;
-        cfg.ui_theme = UiTheme::OverlayTools;
-        cfg.ui_lang = lang;
-        cfg.map.x = 340;
-        cfg.map.y = 140;
-        cfg.map_corner_preset = 0;
-        let mut app = new_test_ui_app(cfg, Tab::Map);
-        let mut frame = eframe::Frame::_new_kittest();
-        let size = egui::vec2(860.0, 680.0);
-        crate::ui::ot_shell::set_ot_help_modal_open(&ctx, true);
-        let _ = run_at(&ctx, &mut app, &mut frame, size, vec![]);
-        let out_m0 = run_at(&ctx, &mut app, &mut frame, size, vec![]);
-        let reset_r = find_text(&out_m0, lang.t("Сбросить позиции", "Reset Positions"))
-            .expect("OT Help modal reset button");
-        let _ = click_at(&ctx, &mut app, &mut frame, size, reset_r.center());
-        let out_m_warn = run_at(&ctx, &mut app, &mut frame, size, vec![]);
-        let confirm_r = find_text(&out_m_warn, lang.t("Подтвердить", "Confirm"))
-            .expect("OT Help modal confirm");
-        let _ = click_at(&ctx, &mut app, &mut frame, size, confirm_r.center());
-        let out_m_done = run_at(&ctx, &mut app, &mut frame, size, vec![]);
-        let undo_r = find_text(&out_m_done, lang.t("↩ Вернуть раскладку", "↩ Restore Layout"))
-            .expect("OT Help modal undo button");
-        let tut_r = find_text(&out_m_done, lang.t("Запустить обучение", "Start Tutorial"))
-            .expect("OT Help modal tutorial button");
-        let done_r = find_text(&out_m_done, lang.t("Готово", "Done"))
-            .expect("OT Help modal Done button");
-        let modal_left = (size.x - 520.0) * 0.5;
-        let modal_right = modal_left + 520.0;
-        assert!(
-            undo_r.left() >= modal_left && done_r.right() <= modal_right && tut_r.right() <= modal_right,
-            "OT Help modal footer must fit inside modal ({lang:?}): undo={undo_r:?}, tut={tut_r:?}, done={done_r:?}, modal=[{modal_left}, {modal_right}]"
-        );
-        assert!(
-            !undo_r.intersects(tut_r) && !tut_r.intersects(done_r) && !undo_r.intersects(done_r),
-            "OT Help modal footer buttons must never overlap ({lang:?}): undo={undo_r:?}, tut={tut_r:?}, done={done_r:?}"
-        );
-        app.dirty_cfg = false;
-    }
-
-    // 2. HUD Editor & Move HUD banners at 860x580 in RU & EN:
+    // 1. HUD Editor & Move HUD banners at 860x580 in RU & EN:
     //    no overlap between text and right buttons, and Undo stays visible even after a single-slot reset!
     for lang in [UiLang::Ru, UiLang::En] {
         let ctx = egui::Context::default();
@@ -9641,8 +9452,8 @@ fn reset_positions_adversarial_layout_bounds_sequential_undo_and_profile_isolati
         app.dirty_cfg = false;
     }
 
-    // 3b. English Reset Popover at 860x580 across LiquidGlass & OverlayTools: warning, Confirm/Cancel, and Undo fit cleanly!
-    for theme in [UiTheme::LiquidGlass, UiTheme::OverlayTools] {
+    // 3b. English Reset Popover at 860x580 across Google UI, LiquidGlass & QuietGraphite: warning, Confirm/Cancel, and Undo fit cleanly!
+    for theme in [UiTheme::Graphite, UiTheme::LiquidGlass, UiTheme::QuietGraphite] {
         let ctx = egui::Context::default();
         configure_theme(&ctx, theme);
         let mut cfg = Config::default();
@@ -9682,26 +9493,6 @@ fn reset_positions_adversarial_layout_bounds_sequential_undo_and_profile_isolati
         app.dirty_cfg = false;
     }
 
-    // 3c. Non-OT theme consistency: hidden OT slot positions must not trigger Reset All in LiquidGlass!
-    {
-        let ctx = egui::Context::default();
-        configure_theme(&ctx, UiTheme::LiquidGlass);
-        let mut cfg = Config::default();
-        cfg.tutorial_prompt_seen = true;
-        cfg.ui_theme = UiTheme::LiquidGlass;
-        cfg.ot_suite.ladder.pos.x = 320;
-        cfg.ot_suite.ladder.pos.y = 180;
-        let mut app = new_test_ui_app(cfg, Tab::Map);
-        assert_eq!(app.shared.read_or_recover().cfg.custom_overlay_position_count(), 0);
-        app.request_position_reset(PendingPositionReset::All, UiLang::Ru);
-        assert!(
-            app.topbar_tools.pending_reset_confirm.is_none(),
-            "LiquidGlass Reset All must match custom_overlay_position_count() == 0"
-        );
-        assert_eq!(app.shared.read_or_recover().cfg.ot_suite.ladder.pos.x, 320);
-        let _ = ctx;
-    }
-
     // 4. Winstreak UI: clicking Survivor after AllKillers mode preserves Survivor's streak counters!
     {
         let ctx = egui::Context::default();
@@ -9735,7 +9526,7 @@ fn reset_positions_adversarial_layout_bounds_sequential_undo_and_profile_isolati
 }
 
 #[test]
-fn removed_controls_absent_across_all_four_themes_and_both_languages() {
+fn removed_controls_absent_across_all_three_themes_and_both_languages() {
     let ctx = egui::Context::default();
     let mut frame = eframe::Frame::_new_kittest();
     let run_tall = |ctx: &egui::Context, app: &mut DbdSuiteApp, frame: &mut eframe::Frame| {
@@ -9772,7 +9563,6 @@ fn removed_controls_absent_across_all_four_themes_and_both_languages() {
         UiTheme::Graphite,
         UiTheme::LiquidGlass,
         UiTheme::QuietGraphite,
-        UiTheme::OverlayTools,
     ] {
         for lang in [UiLang::Ru, UiLang::En] {
             configure_theme(&ctx, theme);
@@ -9872,29 +9662,6 @@ fn removed_controls_absent_across_all_four_themes_and_both_languages() {
             }
             app.dirty_cfg = false;
         }
-    }
-
-    // 6. OverlayTools must NOT leak Solo Q's `Top Caption` or hide `WR` when `cfg.streak_theme == 3`.
-    for lang in [UiLang::Ru, UiLang::En] {
-        configure_theme(&ctx, UiTheme::OverlayTools);
-        let mut cfg = Config::default();
-        cfg.tutorial_prompt_seen = true;
-        cfg.ui_theme = UiTheme::OverlayTools;
-        cfg.ui_lang = lang;
-        cfg.streak_theme = 3;
-        cfg.streak_world_record = 73;
-        let mut app = new_test_ui_app(cfg, Tab::StreakCrosshair);
-        let _ = run_tall(&ctx, &mut app, &mut frame);
-        let st_txt = collect_all_text(&run_tall(&ctx, &mut app, &mut frame));
-        assert!(
-            !st_txt.iter().any(|t| t == "Верхняя надпись" || t == "Top Caption"),
-            "OverlayTools must not show Google UI Solo Q Top Caption ({lang:?})"
-        );
-        assert!(
-            st_txt.iter().any(|t| t.contains("WR 73")),
-            "OverlayTools must keep WR editor visible even when cfg.streak_theme == 3 ({lang:?})"
-        );
-        app.dirty_cfg = false;
     }
 }
 
@@ -9998,4 +9765,593 @@ fn swf_party_overlay_cache_tracks_live_connect_idle_chase_and_reconnect_transiti
     let (upd_re, _) = build_swf_party_overlay(&shared, &mut caches, true, game);
     assert!(upd_re.visible && upd_re.pixmap.is_some());
     shared.swf.leave();
+}
+
+#[test]
+fn streaks_world_records_all_killers_copycat_and_cycle() {
+    use crate::config::{
+        builtin_world_record, is_individual_killer, ALL_KILLERS_ROSTER_LEN, COPYCAT_WORLD_RECORD,
+        KILLER_WORLD_RECORDS, SURVIVOR_ESCAPE_WORLD_RECORD,
+    };
+    use crate::small_overlays::POPULAR_CHARACTERS;
+
+    // 1. All 45 individual Killers in POPULAR_CHARACTERS exist in KILLER_WORLD_RECORDS.
+    let roster_killers: Vec<&str> = POPULAR_CHARACTERS
+        .iter()
+        .copied()
+        .filter(|name| is_individual_killer(name))
+        .collect();
+    assert_eq!(roster_killers.len(), ALL_KILLERS_ROSTER_LEN);
+    assert_eq!(KILLER_WORLD_RECORDS.len(), ALL_KILLERS_ROSTER_LEN);
+    let positive_wrs = roster_killers
+        .iter()
+        .filter(|&&k| builtin_world_record(k, StreakMode::Standard) > 0)
+        .count();
+    assert!(positive_wrs >= 42);
+    assert!(SURVIVOR_ESCAPE_WORLD_RECORD > 0);
+    assert!(COPYCAT_WORLD_RECORD > 0);
+    assert_eq!(
+        builtin_world_record("Surv: Meg Thomas (Мэг)", StreakMode::Standard),
+        SURVIVOR_ESCAPE_WORLD_RECORD
+    );
+    assert_eq!(
+        builtin_world_record("The Nurse (Медсестра)", StreakMode::Copycat),
+        COPYCAT_WORLD_RECORD
+    );
+
+    // 2. RosterOrder wraps cleanly from last killer to first; HighestFirst visits distinct killers
+    //    in descending streak/WR order without 2-killer ping-pong and preserves per-killer records.
+    let mut cfg = Config::default();
+    let last_killer = *roster_killers.last().unwrap();
+    cfg.select_streak_character(last_killer);
+    cfg.streak_cycle_mode = StreakCycleMode::RosterOrder;
+    assert!(cfg.streak_win_and_cycle());
+    assert_eq!(cfg.streak_character, roster_killers[0]);
+
+    let mut cyc = Config {
+        streak_mode: StreakMode::Standard,
+        streak_cycle_mode: StreakCycleMode::HighestFirst,
+        ..Config::default()
+    };
+    cyc.select_streak_character("The Blight (Мор)");
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(cyc.streak_character.clone());
+    for _ in 0..5 {
+        assert!(cyc.streak_win_and_cycle());
+        visited.insert(cyc.streak_character.clone());
+    }
+    assert!(visited.len() >= 5, "HighestFirst must visit distinct killers: {visited:?}");
+    assert_eq!(
+        cyc.streak_by_character.get("The Blight (Мор)").map(|r| r.current),
+        Some(1),
+        "cycled killer must retain its own saved streak count"
+    );
+
+    // 3. All-Killers mode (X/45, %, runs) + Copycat + Reset All Killers.
+    cfg.set_streak_mode(StreakMode::AllKillers);
+    assert_eq!(cfg.streak_mode, StreakMode::AllKillers);
+    assert_eq!(cfg.streak_world_record, ALL_KILLERS_ROSTER_LEN as i32);
+    for _ in 0..12 {
+        cfg.streak_win_and_cycle();
+    }
+    assert_eq!(cfg.all_killers_completed.len(), 12);
+    assert_eq!(cfg.all_killers_best, 12);
+    assert_eq!(cfg.all_killers_percent(), 27);
+    let prev_runs = cfg.all_killers_runs;
+    cfg.streak_loss();
+    assert!(cfg.all_killers_completed.is_empty());
+    assert_eq!(cfg.all_killers_best, 12);
+    assert_eq!(cfg.all_killers_runs, prev_runs + 1);
+
+    cfg.set_streak_mode(StreakMode::Copycat);
+    assert_eq!(cfg.streak_world_record, COPYCAT_WORLD_RECORD);
+
+    cfg.reset_all_killer_streaks();
+    assert!(cfg.streak_by_character.is_empty());
+    assert!(cfg.all_killers_completed.is_empty());
+}
+
+#[test]
+fn crosshair_preset_codes_mouse_hotkeys_obs_titles_and_dbd_folder() {
+    use crate::input::{format_key_combo, vk_to_name};
+    use crate::ui::pages::{capture_hotkey_input, resolve_dbd_config_folder};
+
+    for style in 0..=5 {
+        let mut src = Config::default();
+        src.cross_style = style;
+        src.cross_size = 18;
+        src.cross_thickness = 3;
+        src.cross_gap = 5;
+        src.cross_color = [255, 64, 168, 220];
+        src.cross_outline = style % 2 == 0;
+        src.cross_center_dot = style % 3 == 0;
+        let code = encode_crosshair_preset(&src);
+        assert!(code.starts_with("DBDCH1-"));
+        let mut dst = Config::default();
+        decode_crosshair_preset(&code, &mut dst).expect("valid preset code must decode");
+        assert_eq!(dst.cross_style, src.cross_style);
+        assert_eq!(dst.cross_size, src.cross_size);
+        assert_eq!(dst.cross_thickness, src.cross_thickness);
+        assert_eq!(dst.cross_gap, src.cross_gap);
+        assert_eq!(dst.cross_color, src.cross_color);
+        assert_eq!(dst.cross_outline, src.cross_outline);
+        assert_eq!(dst.cross_center_dot, src.cross_center_dot);
+    }
+
+    let mut untouched = Config::default();
+    let orig_size = untouched.cross_size;
+    for bad in [
+        "",
+        "INVALID",
+        "DBDCH2-0-10-2-3-1-0-FFFFFFFF",
+        "DBDCH1-99-10-2-3-1-0-FFFFFFFF",
+        "DBDCH1-0-10-2-3-1-0-ZZZZZZZZ",
+        "DBDCH1-0-10-2",
+    ] {
+        assert!(decode_crosshair_preset(bad, &mut untouched).is_err());
+    }
+    assert_eq!(untouched.cross_size, orig_size);
+
+    assert_eq!(KeyCombo::parse("MButton").unwrap().vk, 0x04);
+    assert_eq!(KeyCombo::parse("Mouse3").unwrap().vk, 0x04);
+    assert_eq!(KeyCombo::parse("Mouse4").unwrap().vk, 0x05);
+    assert_eq!(KeyCombo::parse("XButton1").unwrap().vk, 0x05);
+    assert_eq!(KeyCombo::parse("Mouse5").unwrap().vk, 0x06);
+    assert!(KeyCombo::parse("Ctrl+Mouse4").unwrap().ctrl);
+    assert!(KeyCombo::parse("Alt+Shift+MButton").unwrap().alt);
+    assert_eq!(vk_to_name(0x04), Some("MButton".to_string()));
+    assert_eq!(vk_to_name(0x05), Some("Mouse4".to_string()));
+    assert_eq!(vk_to_name(0x06), Some("Mouse5".to_string()));
+    assert_eq!(format_key_combo(true, false, false, 0x05), Some("Ctrl+Mouse4".to_string()));
+
+    let ctx = egui::Context::default();
+    let mut captured_mouse = None;
+    let _ = ctx.run(
+        egui::RawInput {
+            events: vec![egui::Event::PointerButton {
+                pos: egui::pos2(10.0, 10.0),
+                button: egui::PointerButton::Extra1,
+                pressed: true,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+            ..Default::default()
+        },
+        |ctx| captured_mouse = capture_hotkey_input(ctx),
+    );
+    assert_eq!(captured_mouse.as_deref(), Some("Ctrl+Mouse4"));
+
+    let mut titles = std::collections::HashSet::new();
+    for id in OverlayId::ALL {
+        let t = id.window_title();
+        assert!(t.starts_with("DBDOverlaySuite - "));
+        assert!(titles.insert(t), "duplicate OBS window title: {t}");
+    }
+
+    if std::env::var_os("LOCALAPPDATA").is_some() {
+        let dir = resolve_dbd_config_folder().expect("LOCALAPPDATA should resolve DBD config folder");
+        let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        assert!(matches!(name, "WindowsClient" | "EGS" | "WinGDK" | "WindowsNoEditor" | "Config"));
+    }
+}
+
+#[test]
+fn map_transparent_cutout_and_local_custom_folder_import() {
+    let picture = crate::map_overlay::decode_map(include_bytes!(
+        "../../../tests/fixtures/map-ocr/hens-midwich.webp"
+    ))
+    .expect("decode Midwich fixture");
+    let loaded_midwich = LoadedMapImage {
+        file_path: "hens/midwich.webp".into(),
+        md5: Some("fixture".into()),
+        creator: "Hens333".into(),
+        title: "Midwich Elementary School".into(),
+        picture,
+    };
+    let mut cfg_orig = Config::default();
+    cfg_orig.map_transparent_style = false;
+    cfg_orig.map.scale = 100;
+    let mut cfg_trans = cfg_orig.clone();
+    cfg_trans.map_transparent_style = true;
+
+    let (orig_pm, _, _) = render_map_overlay(&cfg_orig, Some(&loaded_midwich), None, 0);
+    let (trans_pm, _, _) = render_map_overlay(&cfg_trans, Some(&loaded_midwich), None, 0);
+    let count_transparent = |pm: &tiny_skia::Pixmap| -> usize {
+        pm.data().chunks_exact(4).filter(|px| px[3] < 24).count()
+    };
+    let count_opaque = |pm: &tiny_skia::Pixmap| -> usize {
+        pm.data().chunks_exact(4).filter(|px| px[3] > 200).count()
+    };
+    assert!(count_transparent(&trans_pm) > count_transparent(&orig_pm) + 2000);
+    assert!(count_opaque(&trans_pm) > 4000);
+
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let img_a = image::RgbaImage::from_pixel(64, 64, image::Rgba([40, 120, 210, 255]));
+    let img_b = image::RgbaImage::from_pixel(48, 48, image::Rgba([180, 60, 140, 255]));
+    img_a.save(tmp.path().join("My_Shack_Callout.png")).unwrap();
+    img_b.save(tmp.path().join("Main_Building.png")).unwrap();
+    std::fs::write(tmp.path().join("readme.txt"), "ignore me").unwrap();
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut catalog = MapCatalog::load(&root);
+    assert_eq!(catalog.load_custom_folder(tmp.path()), Ok(2));
+    let custom_entries: Vec<_> = catalog
+        .entries
+        .iter()
+        .filter(|m| m.creator == "Custom")
+        .cloned()
+        .collect();
+    assert_eq!(custom_entries.len(), 2);
+    let (loaded, _md5) = MapCatalog::download_or_cached_map(&custom_entries[0]).unwrap();
+    assert!(loaded.frame(0).width() >= 48);
+    let _ = catalog.apply_images_index_json("[]");
+    assert_eq!(catalog.entries.iter().filter(|m| m.creator == "Custom").count(), 2);
+    catalog.clear_custom_folder();
+    assert_eq!(catalog.entries.iter().filter(|m| m.creator == "Custom").count(), 0);
+}
+
+#[test]
+fn bloodweb_elevation_error_detector_and_uac_banner_states() {
+    use super::super::pages::{draw_bloodweb_elevation_strip, is_bloodweb_elevation_error};
+
+    assert!(!is_bloodweb_elevation_error("Готов — откройте паутину крови в DBD"));
+    assert!(!is_bloodweb_elevation_error("Остановлено: недостаточно Bloodpoints"));
+    assert!(is_bloodweb_elevation_error("Ошибка клика: SendInput failed (запустите приложение от имени администратора)"));
+    assert!(is_bloodweb_elevation_error("Ошибка клика: SetPhysicalCursorPos failed (нужны права администратора для клика в DBD)"));
+    assert!(is_bloodweb_elevation_error("Input blocked: run via run-admin.bat"));
+
+    let collect_texts = |elevated: bool, blocked: bool, lang: UiLang| -> Vec<String> {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, UiTheme::Graphite);
+        let palette = theme_palette(UiTheme::Graphite);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 260.0))),
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = draw_bloodweb_elevation_strip(ui, palette, lang, elevated, blocked, None);
+            });
+        });
+        out.shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    assert!(collect_texts(true, false, UiLang::Ru).is_empty());
+    let idle_ru = collect_texts(false, false, UiLang::Ru).join(" | ");
+    assert!(idle_ru.contains("Запустить от администратора"));
+    let blocked_ru = collect_texts(false, true, UiLang::Ru).join(" | ");
+    assert!(blocked_ru.contains("Клики заблокированы Windows"));
+    let blocked_en = collect_texts(false, true, UiLang::En).join(" | ");
+    assert!(blocked_en.contains("Clicks blocked by Windows"));
+}
+
+#[test]
+fn settings_auto_calibrate_from_dbd_ini_button_syncs_and_updates_ui() {
+    struct EnvRestore(Option<std::ffi::OsString>);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("DBD_OVERLAY_TEST_DBD_LOCALAPPDATA", v),
+                None => std::env::remove_var("DBD_OVERLAY_TEST_DBD_LOCALAPPDATA"),
+            }
+        }
+    }
+
+    let temp_local = tempfile::tempdir().unwrap();
+    let ini_dir = temp_local
+        .path()
+        .join("DeadByDaylight")
+        .join("Saved")
+        .join("Config")
+        .join("WindowsClient");
+    std::fs::create_dir_all(&ini_dir).unwrap();
+    std::fs::write(
+        ini_dir.join("GameUserSettings.ini"),
+        "[/Script/DeadByDaylight.DBDGameUserSettings]\n\
+         HUDScaleFactor=86\n\
+         MenuScaleFactor=94\n\
+         ResolutionSizeX=1920\n\
+         ResolutionSizeY=1080\n\
+         FullscreenMode=0\n",
+    )
+    .unwrap();
+    let _restore = EnvRestore(std::env::var_os("DBD_OVERLAY_TEST_DBD_LOCALAPPDATA"));
+    std::env::set_var("DBD_OVERLAY_TEST_DBD_LOCALAPPDATA", temp_local.path());
+
+    let mut cfg = Config {
+        ui_theme: UiTheme::Graphite,
+        ui_lang: UiLang::Ru,
+        hud_scale_pct: 100,
+        ui_scale_pct: 100,
+        tutorial_prompt_seen: true,
+        ..Config::default()
+    };
+    cfg.fix();
+    let mut app = new_test_ui_app(cfg, Tab::Settings);
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let mut frame = eframe::Frame::_new_kittest();
+    let size = egui::vec2(1200.0, 1400.0);
+    let mut sim_time = 0.0_f64;
+
+    let mut step = |app: &mut DbdSuiteApp, events: Vec<egui::Event>| -> egui::FullOutput {
+        sim_time += 0.04;
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            time: Some(sim_time),
+            events,
+            ..Default::default()
+        };
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, &mut frame))
+    };
+
+    let _ = step(&mut app, Vec::new());
+    let out = step(&mut app, Vec::new());
+    let sync_btn = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "Синхронизировать" => {
+                Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
+            }
+            _ => None,
+        })
+        .next()
+        .expect("find 'Синхронизировать' Auto-Calibrate button in Settings");
+    let pos = sync_btn.center();
+    let _ = step(&mut app, vec![egui::Event::PointerMoved(pos)]);
+    let _ = step(&mut app, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }]);
+    let _ = step(&mut app, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+    let after = step(&mut app, Vec::new());
+
+    {
+        let s = app.shared.read_or_recover();
+        assert_eq!(s.cfg.hud_scale_pct, 86);
+        assert_eq!(s.cfg.ui_scale_pct, 94);
+        assert_eq!(s.cfg.game_render_width, 1920);
+        assert_eq!(s.cfg.game_render_height, 1080);
+    }
+    let rendered = after
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(rendered.contains("Синхронизировано: HUD 86% · UI 94% · 1920×1080 · Fullscreen (WindowsClient)"));
+    app.dirty_cfg = false;
+}
+
+#[test]
+fn settings_and_search_never_expose_removed_overlay_tools_and_legacy_startup_falls_back_to_google_ui() {
+    // 1. Legacy OverlayTools config starts cleanly in Google UI on Bloodweb when last_tab was an OT tab.
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings.json");
+    std::fs::write(
+        &file,
+        r#"{
+            "ui_theme": "overlay_tools",
+            "ui_lang": "ru",
+            "last_tab": "spin_wheels",
+            "tutorial_prompt_seen": true,
+            "ot_suite": { "event_timers": { "pos": { "enabled": true } } }
+        }"#,
+    )
+    .unwrap();
+    let cfg = Config::load_from(&file);
+    assert_eq!(cfg.ui_theme, UiTheme::Graphite);
+    assert!(cfg.migrated_legacy_overlay_tools);
+    assert!(cfg.last_tab.is_empty());
+    assert_eq!(Tab::resolve_for_startup(&cfg, false), Tab::Bloodweb);
+
+    // 2. Settings UI shows only the 3 remaining themes (Google UI, Liquid Glass, Quiet Graphite)
+    //    and every remaining theme x language x tab renders cleanly with zero OverlayTools mentions.
+    let all_tabs = [
+        Tab::Bloodweb,
+        Tab::Pablo,
+        Tab::Map,
+        Tab::Ds,
+        Tab::TeammatePerks,
+        Tab::Swf,
+        Tab::Timer1v1,
+        Tab::StreakCrosshair,
+        Tab::Settings,
+    ];
+    let ctx = egui::Context::default();
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut sim_t = 1.0_f64;
+    for theme in [UiTheme::Graphite, UiTheme::LiquidGlass, UiTheme::QuietGraphite] {
+        for lang in [UiLang::Ru, UiLang::En] {
+            configure_theme(&ctx, theme);
+            let mut c = cfg.clone();
+            c.ui_theme = theme;
+            c.ui_lang = lang;
+            let mut app = new_test_ui_app(c, Tab::Settings);
+            for tab in all_tabs {
+                app.tab = tab;
+                sim_t += 0.1;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 1400.0))),
+                    time: Some(sim_t),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input.clone(), |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+                sim_t += 0.1;
+                let out = ctx.run(
+                    egui::RawInput {
+                        time: Some(sim_t),
+                        ..input
+                    },
+                    |ctx| eframe::App::update(&mut app, ctx, &mut frame),
+                );
+                let mut all_text = String::new();
+                for cs in &out.shapes {
+                    if let egui::Shape::Text(t) = &cs.shape {
+                        all_text.push_str(&t.galley.job.text);
+                        all_text.push('\n');
+                    }
+                }
+                let lower = all_text.to_lowercase();
+                assert!(
+                    !lower.contains("overlaytools")
+                        && !lower.contains("spin wheel")
+                        && !lower.contains("dbdleague ladder")
+                        && !lower.contains("event timers")
+                        && !lower.contains("event countdown")
+                        && !lower.contains("broadcast match")
+                        && !lower.contains("win/loss")
+                        && !lower.contains("таймеры событий")
+                        && !lower.contains("колесо персонажей")
+                        && !lower.contains("ладдер")
+                        && !lower.contains("обратный отсчёт")
+                        && !lower.contains("трансляция матча")
+                        && !lower.contains("табло матча"),
+                    "Theme {theme:?} ({lang:?}) tab {tab:?} must not expose removed OverlayTools UI"
+                );
+                if tab == Tab::Settings {
+                    assert!(all_text.contains("Google UI"));
+                    assert!(all_text.contains("Liquid Glass"));
+                    assert!(all_text.contains(lang.t("Тихий Графит (Beta)", "Quiet Graphite (Beta)")));
+                }
+            }
+            app.dirty_cfg = false;
+        }
+    }
+
+    // 3. Feature search returns zero results for removed OverlayTools modules/keywords (EN + RU).
+    for q in [
+        "overlaytools",
+        "spin wheel",
+        "dbdleague",
+        "event timers",
+        "scrims",
+        "tournament",
+        "broadcast",
+        "таймеры событий",
+        "колесо",
+        "ладдер",
+        "скримы",
+        "турнир",
+    ] {
+        let hits_en = search_features(q, UiLang::En);
+        let hits_ru = search_features(q, UiLang::Ru);
+        assert!(
+            hits_en.is_empty() && hits_ru.is_empty(),
+            "Feature search must not return removed OverlayTools entries for {q:?}: en={:?}, ru={:?}",
+            hits_en.iter().map(|e| e.id).collect::<Vec<_>>(),
+            hits_ru.iter().map(|e| e.id).collect::<Vec<_>>(),
+        );
+    }
+}
+
+#[test]
+fn startup_migration_persistence_blocks_partial_recovery_and_protects_healthy_backup() {
+    use crate::config::ConfigLoadHealth;
+
+    let dir = tempfile::tempdir().unwrap();
+    let healthy_bak = r#"{
+        "ui_theme": "overlay_tools",
+        "streak_character": "The Nurse (Медсестра)",
+        "streak_current": 19,
+        "streak_best": 44,
+        "streak_world_record": 500,
+        "streak_by_character": {
+            "The Blight (Мор)": { "current": 8, "best": 21, "world_record": 1947 }
+        }
+    }"#;
+    let partial_primary = r#"{
+        "ui_theme": "overlay_tools",
+        "last_tab": "event_timers",
+        "streak_character": "The Nurse (Медсестра)",
+        "streak_current": 19,
+        "streak_best": 44,
+        "streak_by_character": {
+            "The Blight (Мор)": { "current": "malformed", "best": 21, "world_record": 1947 }
+        }
+    }"#;
+
+    // 1. RecoveredPartial must NEVER auto-save on startup even when other startup migration flags
+    //    (e.g. pruned_priorities / recovered_offscreen / tutorial_migrated) fire — otherwise
+    //    overwriting primary with clean damaged JSON causes the next user save to clobber `.bak`!
+    let p_file = dir.path().join("partial_settings.json");
+    let p_bak = dir.path().join("partial_settings.json.bak");
+    std::fs::write(&p_bak, healthy_bak).unwrap();
+    std::fs::write(&p_file, partial_primary).unwrap();
+    let (mut p_cfg, p_sum) = Config::load_from_with_dbd_local_tracked(&p_file, None);
+    assert_eq!(p_sum.health, ConfigLoadHealth::RecoveredPartial);
+    assert!(!p_cfg.migrated_legacy_overlay_tools);
+
+    // Even if another startup flag fires (or migrated flag were manually forced), startup must not write.
+    assert!(persist_startup_migrations_to(&mut p_cfg, &p_file, p_sum.health, true).is_none());
+    p_cfg.migrated_legacy_overlay_tools = true;
+    assert!(persist_startup_migrations_to(&mut p_cfg, &p_file, p_sum.health, true).is_none());
+    assert_eq!(
+        std::fs::read_to_string(&p_file).unwrap(),
+        partial_primary,
+        "RecoveredPartial startup must leave primary untouched on disk"
+    );
+    assert_eq!(std::fs::read_to_string(&p_bak).unwrap(), healthy_bak);
+
+    // A subsequent explicit user save still sees the partial primary and leaves `.bak` intact.
+    p_cfg.only_when_dbd_active = true;
+    p_cfg.save_to(&p_file).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&p_bak).unwrap(),
+        healthy_bak,
+        "healthy .bak must survive a user save following RecoveredPartial startup"
+    );
+
+    // 2. Clean Ok legacy OverlayTools load persists clean Google UI JSON, backs up pre-update file,
+    //    and clears migrated_legacy_overlay_tools.
+    let ok_file = dir.path().join("clean_legacy.json");
+    let ok_bak = dir.path().join("clean_legacy.json.bak");
+    std::fs::write(&ok_file, healthy_bak).unwrap();
+    let (mut ok_cfg, ok_sum) = Config::load_from_with_dbd_local_tracked(&ok_file, None);
+    assert_eq!(ok_sum.health, ConfigLoadHealth::Ok);
+    assert!(ok_cfg.migrated_legacy_overlay_tools);
+    assert!(persist_startup_migrations_to(&mut ok_cfg, &ok_file, ok_sum.health, false).is_none());
+    assert!(!ok_cfg.migrated_legacy_overlay_tools);
+    assert!(std::fs::read_to_string(&ok_file).unwrap().contains(r#""ui_theme": "graphite""#));
+    assert_eq!(std::fs::read_to_string(&ok_bak).unwrap(), healthy_bak);
+
+    // 3. RecoveredFromBackup with a clean legacy OT `.bak` repairs primary without clobbering `.bak`.
+    let bak_file = dir.path().join("corrupt_primary.json");
+    let bak_sidecar = dir.path().join("corrupt_primary.json.bak");
+    std::fs::write(&bak_sidecar, healthy_bak).unwrap();
+    std::fs::write(&bak_file, "{corrupt json").unwrap();
+    let (mut bak_cfg, bak_sum) = Config::load_from_with_dbd_local_tracked(&bak_file, None);
+    assert_eq!(bak_sum.health, ConfigLoadHealth::RecoveredFromBackup);
+    assert!(bak_cfg.migrated_legacy_overlay_tools);
+    assert!(persist_startup_migrations_to(&mut bak_cfg, &bak_file, bak_sum.health, false).is_none());
+    assert!(!bak_cfg.migrated_legacy_overlay_tools);
+    assert!(std::fs::read_to_string(&bak_file).unwrap().contains(r#""ui_theme": "graphite""#));
+    assert_eq!(std::fs::read_to_string(&bak_sidecar).unwrap(), healthy_bak);
+
+    // 4. DefaultsFallback & ReadIoErrorFallback never auto-save on startup even with other flags.
+    let fb_file = dir.path().join("fallback.json");
+    std::fs::write(&fb_file, "{broken").unwrap();
+    let (mut fb_cfg, fb_sum) = Config::load_from_with_dbd_local_tracked(&fb_file, None);
+    assert_eq!(fb_sum.health, ConfigLoadHealth::DefaultsFallback);
+    assert!(persist_startup_migrations_to(&mut fb_cfg, &fb_file, fb_sum.health, true).is_none());
+    assert_eq!(std::fs::read_to_string(&fb_file).unwrap(), "{broken");
+
+    fb_cfg.save_inhibited_read_error = true;
+    assert!(
+        persist_startup_migrations_to(
+            &mut fb_cfg,
+            &fb_file,
+            ConfigLoadHealth::ReadIoErrorFallback,
+            true,
+        )
+        .is_none()
+    );
+    assert_eq!(std::fs::read_to_string(&fb_file).unwrap(), "{broken");
 }

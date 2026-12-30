@@ -55,7 +55,7 @@ use super::OverlayId;
 /// Deterministic bottom-to-top draw order for all gameplay overlays inside the unified DComp canvas.
 /// (`BloodwebPreview` stays isolated on its own capture-excluded Lobby slot so it never forces
 /// `WDA_EXCLUDEFROMCAPTURE` onto OBS-visible gameplay overlays.)
-pub(super) const GAMEPLAY_Z_ORDER: [OverlayId; 19] = [
+pub(super) const GAMEPLAY_Z_ORDER: [OverlayId; 10] = [
     OverlayId::Map,
     OverlayId::Streak,
     OverlayId::TeammatePerks,
@@ -64,15 +64,6 @@ pub(super) const GAMEPLAY_Z_ORDER: [OverlayId; 19] = [
     OverlayId::SwfParty,
     OverlayId::Timer,
     OverlayId::ChaseTimer,
-    OverlayId::EventTimers,
-    OverlayId::WinLoss,
-    OverlayId::Scoreboard,
-    OverlayId::Scrims,
-    OverlayId::Tournament,
-    OverlayId::Broadcast,
-    OverlayId::EventCountdown,
-    OverlayId::Ladder,
-    OverlayId::SpinWheel,
     OverlayId::Crosshair,
     OverlayId::DiagTest,
 ];

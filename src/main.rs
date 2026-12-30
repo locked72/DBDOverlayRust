@@ -20,7 +20,6 @@ mod onevone;
 mod optical_host;
 mod optical_native;
 mod overlay;
-mod overlay_tools;
 mod perf_diag;
 mod perk_artwork;
 mod portrait_assets;

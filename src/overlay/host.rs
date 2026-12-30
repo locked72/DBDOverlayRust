@@ -46,20 +46,11 @@ pub enum OverlayId {
     Crosshair,
     BloodwebPreview,
     SwfParty,
-    EventTimers,
-    SpinWheel,
-    WinLoss,
-    Scoreboard,
-    Scrims,
-    Tournament,
-    Broadcast,
-    EventCountdown,
-    Ladder,
     DiagTest,
 }
 
 impl OverlayId {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 11] = [
         Self::Timer,
         Self::Map,
         Self::Ds,
@@ -70,35 +61,8 @@ impl OverlayId {
         Self::HexTracker,
         Self::BloodwebPreview,
         Self::SwfParty,
-        Self::EventTimers,
-        Self::SpinWheel,
-        Self::WinLoss,
-        Self::Scoreboard,
-        Self::Scrims,
-        Self::Tournament,
-        Self::Broadcast,
-        Self::EventCountdown,
-        Self::Ladder,
         Self::DiagTest,
     ];
-
-    /// OverlayTools v2.0 Wave 2 exclusive overlays (auto-hidden when `ui_theme != OverlayTools`).
-    #[cfg(test)]
-    #[inline]
-    pub const fn is_overlay_tools_exclusive(self) -> bool {
-        matches!(
-            self,
-            Self::EventTimers
-                | Self::SpinWheel
-                | Self::WinLoss
-                | Self::Scoreboard
-                | Self::Scrims
-                | Self::Tournament
-                | Self::Broadcast
-                | Self::EventCountdown
-                | Self::Ladder
-        )
-    }
 
     /// Human-readable Win32 window title shown in OBS Window Capture pickers.
     pub const fn window_title(self) -> &'static str {
@@ -113,15 +77,6 @@ impl OverlayId {
             Self::Crosshair => "DBDOverlaySuite - Crosshair",
             Self::BloodwebPreview => "DBDOverlaySuite - Bloodweb Preview",
             Self::SwfParty => "DBDOverlaySuite - SWF Party",
-            Self::EventTimers => "DBDOverlaySuite - Event Timers",
-            Self::SpinWheel => "DBDOverlaySuite - Spin Wheel",
-            Self::WinLoss => "DBDOverlaySuite - Win/Loss Counter",
-            Self::Scoreboard => "DBDOverlaySuite - Scoreboard",
-            Self::Scrims => "DBDOverlaySuite - Scrims",
-            Self::Tournament => "DBDOverlaySuite - Tournament",
-            Self::Broadcast => "DBDOverlaySuite - Broadcast Match",
-            Self::EventCountdown => "DBDOverlaySuite - Event Countdown",
-            Self::Ladder => "DBDOverlaySuite - DBDLeague Ladder",
             Self::DiagTest => "DBDOverlaySuite - Diagnostics Test",
         }
     }

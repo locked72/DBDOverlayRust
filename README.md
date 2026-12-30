@@ -25,13 +25,11 @@
 
 ## Showcase
 
-### New Designs (Beta) — v5.5.0
+### New Design (Beta) — v5.6.0
 
-| Quiet Graphite (Beta) · Search & Reset | OverlayTools Control Panel (Beta) |
-| :---: | :---: |
-| ![DBD Overlay Suite v5.5.0 Quiet Graphite Beta theme, Feature Search Ctrl+K, and Quick Reset](docs/media/quiet-graphite-beta-en.jpg) | ![DBD Overlay Suite v5.5.0 OverlayTools Beta Obsidian control panel and Event Timers](docs/media/overlaytools-beta-en.jpg) |
+![DBD Overlay Suite v5.6.0 Quiet Graphite Beta theme, Feature Search Ctrl+K, and Quick Reset](docs/media/quiet-graphite-beta-en.jpg)
 
-*Both **Quiet Graphite** and **OverlayTools** are optional new designs currently in **Beta** — switch anytime in **Settings & Keybinds → UI Theme** (**Google UI** remains the default).*
+***Quiet Graphite** is an optional new monochrome design currently in **Beta** — switch anytime in **Settings & Keybinds → UI Theme** (**Google UI** remains the default).*
 
 ### Classic Desktop Application
 
@@ -55,14 +53,14 @@
 
 | Module | What it does |
 | --- | --- |
-| **UI Themes: Google UI, Liquid Glass, Quiet Graphite (Beta) & OverlayTools (Beta)** | Unified **Google Sans** typography (full Cyrillic & Latin) with Windows Light Theme contrast protection across dropdowns and search fields. Default theme is lightweight **Google UI**. **Liquid Glass** adds opt-in D3D11 + DirectComposition + Zero-Copy WGC optical glass (OFF by default). **Quiet Graphite (Beta)** offers a monochrome UI with frameless HUD overlays and idle-dim Pablo. **OverlayTools (Beta)** adds an Obsidian control panel with 7 1v1 themes, 28 accent swatches, 7 Streak themes + 45-Killer World Records / All-Killers / Copycat mode, 14 Event Timers + custom countdowns, Killer/Survivor Spin Wheels, Win/Loss, Scoreboard, Scrims, Tournament, Broadcast, Countdown, DBDLeague Ladder, Transparent/Custom Map mode, Crosshair Hold & preset codes, and Mouse4/Mouse5 bind recording. Zero Electron/WebView2 runtime. |
-| **Map Callouts** | Auto-detects maps from match intro or Tab scoreboard via native WinRT `Windows.Media.Ocr` with a built-in offline RTen PaddleOCR fallback for RU/EN (4K & 32:9 safe). Supports LucaFontanot & Hens333 catalogs, animated GIF/WebP/APNG multi-floor maps, offline cache, `0°/90°/180°/270°` rotation, corner presets, and endgame auto-hide. |
+| **UI Themes: Google UI, Liquid Glass & Quiet Graphite (Beta)** | Unified **Google Sans** typography (full Cyrillic & Latin) with Windows Light Theme contrast protection across dropdowns and search fields. Default theme is lightweight **Google UI**. **Liquid Glass** adds opt-in D3D11 + DirectComposition + Zero-Copy WGC optical glass (OFF by default). **Quiet Graphite (Beta)** offers a monochrome UI with frameless HUD overlays and idle-dim Pablo. Zero Electron/WebView2 runtime. |
+| **Map Callouts** | Auto-detects maps from match intro or Tab scoreboard via native WinRT `Windows.Media.Ocr` with a built-in offline RTen PaddleOCR fallback for RU/EN (4K & 32:9 safe). Supports LucaFontanot & Hens333 catalogs, transparent cutout & local custom map folder, animated GIF/WebP/APNG multi-floor maps, offline cache, `0°/90°/180°/270°` rotation, corner presets, and endgame auto-hide. |
 | **Teammate Perks** | Reads perk diamonds from a quick `Tab` press, matches against the 180-perk bundled library, and pins icons beside each survivor portrait in a compact 2×2 diamond. Includes a **live 3-slot settings preview with an overlay visibility status indicator** (works without DBD running and explains why perks are shown or hidden), and survives occluded portraits, colorblind filters, stretched screens, and duplicate characters via HUD name matching. |
 | **SWF Party** | Share a 6-character code for built-in end-to-end encrypted (E2EE) Cloud room sync of Map, revealed Hexes (including pre-map Hexes for late joiners), Teammate Perks, and live chase status with automatic late-load/reconnect catch-up (`SyncReq` + Lobby buffering), always-visible party mini-overlay, Guest Economy Mode (skips Map & idle Hex OCR while still tracking personal Hexes), and a lightweight collapsible **Diagnostics** panel (one-click disabled-overlay enable banner, manual resync, and privacy-sanitized report export). Also supports Direct TCP (LAN/VPN) and Custom WebSocket Relay (`wss://`). |
 | **Pablo & Hex Tracker** | Auto-times survivor chases from HUD cues (or manual controls), splits 1st-hit / down breakdown, keeps last 3 chases, and tracks 23 revealed Hex perks across 15 DBD languages with 4 font styles. |
-| **1v1 Timer** | Tracks two players' rounds & scores with auto-arming in matches, start on `Ctrl` / `LMB`, auto-stop on survivor down/carry/hook, and lobby protection (including 21:9/32:9 ultrawide). |
+| **1v1 Timer** | Tracks two players' rounds & scores with 28 accent swatches, auto-arming in matches, start on `Ctrl` / `LMB`, auto-stop on survivor down/carry/hook, and lobby protection (including 21:9/32:9 ultrawide). |
 | **Decisive Strike (60s)** | Clean post-unhook countdown in radial **Perk Diamond** or **Capsules** style (appears only after unhook, with no pre-unhook label or glow). Automatically stops when DS triggers, survivor is dropped/saved, and locks out the second hook once spent. |
-| **Winstreak & Crosshair** | **Classic** and **Solo Q** streak card styles with separate persistent Killer & Survivor profiles and role-filtered character lists, bundled Classic & Competitive (39 portraits) packs, PB/WR & W/L%, plus a pixel-exact centered crosshair (6 shapes, outline, center dot, custom RGBA color). |
+| **Winstreak & Crosshair** | **Classic** and **Solo Q** streak card styles with separate persistent Killer & Survivor profiles, Standard / All-Killers / Copycat modes with 45-Killer World Records, bundled Classic & Competitive (39 portraits) packs, PB/WR & W/L%, plus a pixel-exact centered crosshair (6 shapes, hold mode, preset codes, outline, center dot, custom RGBA color). |
 | **Auto Bloodweb** | Visual scanner for 1,073 Killer & Survivor items/addons/offerings, drag-and-drop priority queue, weighted Dijkstra routing, center auto-buy, level-50 Auto-Prestige, level limit, scanner overlay, built-in UAC hint with 1-click **Relaunch as Admin** when DBD runs elevated, and `F9` / mouse-move emergency stop. |
 | **Profiles, Search, Auto-Calibration & Smart Guides** | Instant presets (**Public Surv / Public Killer / 1v1**), read-only **Auto-Calibration from DBD `GameUserSettings.ini`** (Steam / EGS / Game Pass, automatic on first launch + 1-click **Sync from DBD**), topbar **Feature Search (`Ctrl+K`)** with **RU↔EN keyboard-layout awareness** & **live keybind search** (`F6`, `Ctrl+F5`, `Mouse4`), **keybind conflict warnings** with **Save Anyway**, **Quick Reset Positions (`↺`)** with warning and **1-click full-layout Undo**, **HUD Editor** & **Move HUD** (`Ctrl+Shift+E`) with magnetic alignment guides (`Alt` disables snap) and **`Ctrl+Z` widget-move undo**, **per-setting `↺` reset buttons** (with default-value tooltips), **double-click exact numeric input** on sliders (`Enter`/`Escape`), **last-tab persistence** across restarts, 6-step first-run tutorial, adaptive **Interface Scale** (`Auto / 90%–150%` for 2K/4K), toggleable **Show Recommendations** labels, 3-way OBS capture compatibility, and full **RU / EN** UI. |
 | **Stability, Diagnostics, Viewport & Rollback** | **0 Hz** settings UI when idle or behind DBD (`~0%` CPU when DBD is closed), unified single-HWND DirectComposition compositor with multi-level auto-recovery, automatic off-screen widget recovery after resolution changes or monitor disconnects (preserving visible widgets and clamping only lost ones), built-in **Diagnostics & Auto-Repair** (Windows FSO check & 1-click DBD repair, Tab/HUD/DXGI capture & zero-layer root-cause detection, 6s **Test Overlay**, session **Compatibility Mode**, and privacy-safe support report export), DXGI Desktop Duplication + GDI fallback, **Game Resolution & Viewport** (`Auto / 16:9 Bars / Native Full / Stretched / Custom`) for 4:3/5:4/16:10/HDR/ReShade, auto-updating Desktop shortcut, and SHA-256 auto-updater with 2-step **Roll Back** (`>= v4.6.0`). |
@@ -79,7 +77,7 @@
 2. Right-click the ZIP → **Extract All…** into a writable folder (keep the `assets` folder right next to `DBDOverlaySuite.exe`).
 3. Run **`DBDOverlaySuite.exe`**. *(On first launch, DBD HUD/UI scales auto-calibrate read-only from `GameUserSettings.ini`. If DBD runs elevated and Auto Bloodweb needs admin clicks, click the built-in **Relaunch as Admin** button right inside Auto Bloodweb.)*
 4. Open **Settings & Binds** (`Настройки и бинды`):
-   - Pick your interface language (**English** / **Русский**), theme (**Google UI**, **Liquid Glass**, **Quiet Graphite (Beta)**, or **OverlayTools (Beta)**), and optional **Interface Scale** (**Auto** by default for 2K/4K, or manual `90%–150%`).
+   - Pick your interface language (**English** / **Русский**), theme (**Google UI**, **Liquid Glass**, or **Quiet Graphite (Beta)**), and optional **Interface Scale** (**Auto** by default for 2K/4K, or manual `90%–150%`).
    - Click **Auto-Calibrate from DBD → Sync from DBD** anytime after changing in-game **HUD/UI Scale** (`70%–105%`), or adjust the sliders manually.
    - Optionally click **Create Shortcut** to add an auto-updating Desktop shortcut, toggle **Show Recommendations**, or click **Overlay Tutorial → Start Tutorial** to replay the guided tour anytime.
 5. Click **HUD Editor** (or press **`Ctrl+Shift+E`** for **Move HUD**) to drag overlays with magnetic alignment guides (hold **`Alt`** for free movement), then click **Done** to lock.
@@ -146,7 +144,7 @@ Press **Tab** in-game (if Tab detection is enabled), press **Ctrl+F8** while the
 Click **Auto-Calibrate from DBD → Sync from DBD** in **Settings & Binds** (or verify **DBD HUD Scale**, **DBD UI Scale**, and **Game Resolution & Viewport** (`Auto / 16:9 Bars / Stretched / Custom`) match your game setup), and confirm that either a Windows OCR language pack or the built-in RU/EN OCR model is available.
 
 **Why is the overlay not visible in-game?**  
-Open **Settings & Binds → Diagnostics & Auto-Repair** (or **Overlay Not Showing?** in OverlayTools). Click **Test Overlay (6s)** and switch to DBD, check the Windows **Fullscreen Optimizations (FSO)** status with 1-click repair, try **Move Into Game Window** / **Compatibility Mode**, or click **Copy Report** to share a privacy-safe diagnostic summary.
+Open **Settings & Binds → Diagnostics & Auto-Repair**. Click **Test Overlay (6s)** and switch to DBD, check the Windows **Fullscreen Optimizations (FSO)** status with 1-click repair, try **Move Into Game Window** / **Compatibility Mode**, or click **Copy Report** to share a privacy-safe diagnostic summary.
 
 ---
 
@@ -162,4 +160,4 @@ Open **Settings & Binds → Diagnostics & Auto-Repair** (or **Overlay Not Showin
 DBD Overlay Suite is an independent fan project. Dead by Daylight and all game assets belong to Behaviour Interactive Inc.
 
 ---
-*Latest release: **v5.5.0** — built in Rust with Google Antigravity (Gemini).*
+*Latest release: **v5.6.0** — built in Rust with Google Antigravity (Gemini).*

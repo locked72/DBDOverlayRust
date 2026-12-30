@@ -19,14 +19,6 @@ pub struct FontBank {
 }
 
 impl FontBank {
-    pub fn digits(&self, use_square: bool) -> &FontArc {
-        if use_square {
-            &self.square
-        } else {
-            &self.ui_bold
-        }
-    }
-
     pub fn hex_font(&self, style: crate::config::HexFontStyle) -> &FontArc {
         match style {
             crate::config::HexFontStyle::Gothic => &self.hex_gothic,
@@ -132,7 +124,7 @@ pub fn fonts() -> &'static FontBank {
 }
 
 /// Helper: rounded rectangle path for tiny-skia
-pub fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
     let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
     if r <= 0.5 {
         return Rect::from_xywh(x, y, w, h).map(PathBuilder::from_rect);

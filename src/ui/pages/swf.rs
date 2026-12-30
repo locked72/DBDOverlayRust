@@ -465,16 +465,14 @@ impl DbdSuiteApp {
         let mut show_advanced: bool = ctx.data(|d| d.get_temp::<bool>(adv_id)).unwrap_or(false);
         let mut show_diag: bool = ctx.data(|d| d.get_temp::<bool>(diag_id)).unwrap_or(false);
 
-        if !palette.overlay_tools {
-            page_header(
-                ui,
-                lang.t("SWF Пати", "SWF Party"),
-                lang.t(
-                    "Нажмите «Создать комнату» и отправьте короткий код друзьям — карта, порчи, перки и погони синхронизируются автоматически",
-                    "Click 'Create Room' and share the short code with friends — Map, Hexes, Perks, and Chases sync automatically",
-                ),
-            );
-        }
+        page_header(
+            ui,
+            lang.t("SWF Пати", "SWF Party"),
+            lang.t(
+                "Нажмите «Создать комнату» и отправьте короткий код друзьям — карта, порчи, перки и погони синхронизируются автоматически",
+                "Click 'Create Room' and share the short code with friends — Map, Hexes, Perks, and Chases sync automatically",
+            ),
+        );
 
         // Snapshot everything needed under a brief read lock so UI rendering, `detect_local_ips()`,
         // and clipboard operations NEVER hold `self.shared` write lock against the 60 Hz engine!
@@ -569,41 +567,10 @@ impl DbdSuiteApp {
         let active = snap.mode != SwfMode::Disconnected && snap.state != SwfConnState::Error;
 
         // ── Card 1: Room Connection (Balanced Status + Nickname Header + Side-by-Side Pods) ──
-        if palette.overlay_tools {
-            let locked = !self.shared.read_or_recover().any_edit_mode();
-            let hero = overlay_tools_hero_card(
-                ui,
-                lang.t("SWF ПАТИ", "SWF PARTY OVERLAY"),
-                Some("AUTO"),
-                Some((&mut swf_party_scale, 70..=160)),
-                locked,
-                None,
-                lang,
-            );
-            if hero.scale_changed {
-                changed_cfg = true;
-                overlays_dirty = true;
-            }
-            if hero.toggle_lock {
-                let mut s = self.shared.write_or_recover();
-                if s.layout_studio_mode {
-                    s.layout_studio_mode = false;
-                    s.cfg.edit_mode = false;
-                } else {
-                    s.cfg.edit_mode = !s.cfg.edit_mode;
-                }
-                s.overlays_dirty = true;
-                changed_cfg = true;
-            }
-            if hero.open_position {
-                self.toggle_hud_editor(ctx);
-            }
-            ui.add_space(12.0);
-        }
         glass_section(ui, "swf_room");
         let pod_fill = if palette.glass {
             Color32::from_rgba_premultiplied(8, 11, 17, 138)
-        } else if palette.quiet || palette.overlay_tools {
+        } else if palette.quiet {
             palette.track
         } else {
             Color32::from_rgb(19, 23, 31)

@@ -5,7 +5,6 @@ impl DbdSuiteApp {
         let palette = ui_palette(ui);
         let lang = current_lang(ui.ctx());
         let mut changed = false;
-        let mut open_hud_editor = false;
         let mut trigger_builtin_ocr_dl = false;
         let mut hex_pos_req = false;
         let mut hex_pos_confirm = false;
@@ -14,50 +13,19 @@ impl DbdSuiteApp {
         let confirming_hex_pos = !self.topbar_tools.reset_pos_open
             && self.topbar_tools.pending_reset_confirm
                 == Some(PendingPositionReset::Single(OverlayPosSlot::HexTracker));
-        if !palette.overlay_tools {
-            page_header(
-                ui,
-                "Pablo",
-                lang.t(
-                    "Таймер твоей погони, разбивка до и после первого хита и трекер раскрытых порч",
-                    "Personal chase timer with time-to-first-hit breakdown and revealed Hex tracker",
-                ),
-            );
-        }
+        page_header(
+            ui,
+            "Pablo",
+            lang.t(
+                "Таймер твоей погони, разбивка до и после первого хита и трекер раскрытых порч",
+                "Personal chase timer with time-to-first-hit breakdown and revealed Hex tracker",
+            ),
+        );
         {
             let mut s = self.shared.write_or_recover();
 
             glass_section(ui, "pablo_chase");
-            if palette.overlay_tools {
-                let locked = !s.any_edit_mode();
-                let hero = overlay_tools_hero_card(
-                    ui,
-                    lang.t("PABLO И ПОРЧИ", "PABLO & HEX OVERLAY"),
-                    Some("AUTO"),
-                    Some((&mut s.cfg.chase_timer.scale, 50..=180)),
-                    locked,
-                    None,
-                    lang,
-                );
-                if hero.scale_changed {
-                    changed = true;
-                }
-                if hero.toggle_lock {
-                    if s.layout_studio_mode {
-                        s.layout_studio_mode = false;
-                        s.cfg.edit_mode = false;
-                    } else {
-                        s.cfg.edit_mode = !s.cfg.edit_mode;
-                    }
-                    s.overlays_dirty = true;
-                    changed = true;
-                }
-                if hero.open_position {
-                    open_hud_editor = true;
-                }
-                ui.add_space(12.0);
-            }
-            if palette.quiet || palette.overlay_tools {
+            if palette.quiet {
                 super::overlay_preview::draw_pablo_live_preview(ui, &s, palette, lang);
                 ui.add_space(12.0);
             }
@@ -170,13 +138,11 @@ impl DbdSuiteApp {
                         changed = true;
                     }
                 }
-                if !palette.overlay_tools {
-                    row_divider(ui);
-                    setting_row(ui, lang.t("Масштаб оверлея", "Overlay Scale"), None, None, |ui| {
-                        changed |= clean_slider(ui, &mut s.cfg.chase_timer.scale, 50..=180, "%", 160.0);
-                        changed |= reset_value_button(ui, &mut s.cfg.chase_timer.scale, 100, "100%");
-                    });
-                }
+                row_divider(ui);
+                setting_row(ui, lang.t("Масштаб оверлея", "Overlay Scale"), None, None, |ui| {
+                    changed |= clean_slider(ui, &mut s.cfg.chase_timer.scale, 50..=180, "%", 160.0);
+                    changed |= reset_value_button(ui, &mut s.cfg.chase_timer.scale, 100, "100%");
+                });
                 row_divider(ui);
                 setting_row(ui, lang.t("Непрозрачность", "Opacity"), None, None, |ui| {
                     changed |= clean_slider(ui, &mut s.cfg.chase_timer.opacity, 35..=100, "%", 160.0);
@@ -292,9 +258,6 @@ impl DbdSuiteApp {
                 lang,
             );
             ui.ctx().request_repaint();
-        }
-        if open_hud_editor {
-            self.toggle_hud_editor(ui.ctx());
         }
         if trigger_builtin_ocr_dl {
             SharedRuntime::start_builtin_ocr_download_bg(&self.shared, ui.ctx(), true);

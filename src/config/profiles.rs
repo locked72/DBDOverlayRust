@@ -28,7 +28,6 @@ impl UiLang {
 pub enum UiTheme {
     LiquidGlass,
     QuietGraphite,
-    OverlayTools,
     #[default]
     #[serde(other)]
     Graphite,
@@ -41,10 +40,6 @@ impl UiTheme {
 
     pub fn is_quiet(self) -> bool {
         self == Self::QuietGraphite
-    }
-
-    pub fn is_overlay_tools(self) -> bool {
-        self == Self::OverlayTools
     }
 }
 

@@ -127,6 +127,8 @@ pub struct StoredStreak {
     world_record: i32,
     wins: i32,
     losses: i32,
+    #[serde(skip)]
+    counters_owner: Option<String>,
 }
 
 impl StoredStreak {
@@ -157,6 +159,7 @@ impl StoredStreak {
         swap(&mut self.world_record, &mut cfg.streak_world_record);
         swap(&mut self.wins, &mut cfg.session_wins);
         swap(&mut self.losses, &mut cfg.session_losses);
+        swap(&mut self.counters_owner, &mut cfg.streak_counters_owner);
     }
 }
 
@@ -165,10 +168,32 @@ impl Config {
         StreakRole::for_character(&self.streak_character)
     }
 
+    fn active_owns_counters(&self) -> bool {
+        if let Some(ref owner) = self.streak_counters_owner {
+            return !owner.is_empty() && owner.eq_ignore_ascii_case(&self.streak_character);
+        }
+        if let Some(rec) = self.streak_by_character.get(&self.streak_character) {
+            let expected_wr = if rec.world_record > 0 {
+                rec.world_record
+            } else {
+                builtin_world_record(&self.streak_character, StreakMode::Standard)
+            };
+            let wr = self.streak_world_record.max(0);
+            rec.current.max(0) == self.streak_current.max(0)
+                && rec.best.max(rec.current).max(0)
+                    == self.streak_best.max(self.streak_current).max(0)
+                && (wr == 0 || rec.world_record.max(0) == wr || expected_wr == wr)
+        } else {
+            true
+        }
+    }
+
     /// Saves the active counters into the mode-specific record (`streak_by_character` or `copycat_streak`).
     pub fn sync_active_character_record(&mut self) {
         match self.streak_mode {
             StreakMode::Standard if is_individual_killer(&self.streak_character) => {
+                self.streak_counters_owner = Some(self.streak_character.clone());
+                self.streak_last_cycled_win = None;
                 self.streak_by_character.insert(
                     self.streak_character.clone(),
                     CharacterStreakRecord {
@@ -179,6 +204,7 @@ impl Config {
                 );
             }
             StreakMode::Copycat => {
+                self.streak_last_cycled_win = None;
                 self.copycat_streak = CharacterStreakRecord {
                     current: self.streak_current.max(0),
                     best: self.streak_best.max(self.streak_current).max(0),
@@ -193,10 +219,13 @@ impl Config {
         if self.streak_role() == target {
             return;
         }
+        self.streak_last_cycled_win = None;
         if target == StreakRole::Survivor && self.streak_mode == StreakMode::AllKillers {
             self.set_streak_mode(StreakMode::Standard);
         }
-        self.sync_active_character_record();
+        if self.streak_mode == StreakMode::Copycat {
+            self.sync_active_character_record();
+        }
         let mut stored = self
             .other_role_streak
             .take()
@@ -204,6 +233,7 @@ impl Config {
         if stored.character.is_empty() || StreakRole::for_character(&stored.character) != target {
             stored.character = StoredStreak::new(target).character;
             stored.portrait_path.clear();
+            stored.counters_owner = None;
         }
         stored.exchange(self);
         self.other_role_streak = Some(stored);
@@ -211,36 +241,27 @@ impl Config {
     }
 
     pub fn select_streak_character(&mut self, character: &str) {
-        let prev_char = self.streak_character.clone();
-        let next_is_killer = is_individual_killer(character);
-        if is_individual_killer(&prev_char) && self.streak_mode == StreakMode::Standard {
-            self.sync_active_character_record();
-        }
+        self.streak_last_cycled_win = None;
         self.switch_streak_role(StreakRole::for_character(character));
-        let post_role_char = self.streak_character.clone();
-        if is_individual_killer(&post_role_char)
+        let changed_char = !self.streak_character.eq_ignore_ascii_case(character);
+        if changed_char
             && self.streak_mode == StreakMode::Standard
-            && !post_role_char.eq_ignore_ascii_case(character)
+            && self.streak_counters_owner.is_none()
         {
-            self.sync_active_character_record();
+            self.streak_counters_owner = if self.active_owns_counters() {
+                Some(self.streak_character.clone())
+            } else {
+                Some(String::new())
+            };
         }
         self.streak_character = character.into();
         self.streak_portrait_path.clear();
-        // In OverlayTools theme (Standard Killer mode), switching to any individual killer
-        // automatically restores that killer's own saved streak, PB, and world record
-        // (including when coming from Survivor or "All Killers (Общий)").
-        if self.ui_theme.is_overlay_tools()
-            && self.streak_mode == StreakMode::Standard
-            && next_is_killer
-            && (!prev_char.eq_ignore_ascii_case(character)
-                || !post_role_char.eq_ignore_ascii_case(character))
-        {
-            self.restore_character_record(character);
-        }
         self.normalize_streak();
     }
 
     fn restore_character_record(&mut self, character: &str) {
+        self.streak_counters_owner = Some(character.into());
+        self.streak_last_cycled_win = None;
         if let Some(rec) = self.streak_by_character.get(character).cloned() {
             self.streak_current = rec.current.max(0);
             self.streak_best = rec.best.max(self.streak_current).max(0);
@@ -260,7 +281,21 @@ impl Config {
         if self.streak_mode == mode {
             return;
         }
-        self.sync_active_character_record();
+        self.streak_last_cycled_win = None;
+        match self.streak_mode {
+            StreakMode::Copycat => self.sync_active_character_record(),
+            StreakMode::Standard
+                if self.active_owns_counters()
+                    && is_individual_killer(&self.streak_character)
+                    && (self.streak_by_character.contains_key(&self.streak_character)
+                        || self.streak_current > 0
+                        || self.streak_best > 0
+                        || self.streak_world_record > 0) =>
+            {
+                self.sync_active_character_record();
+            }
+            _ => {}
+        }
         self.streak_mode = mode;
         match mode {
             StreakMode::AllKillers => {
@@ -282,6 +317,7 @@ impl Config {
                 self.all_killers_best = self.all_killers_best.max(self.streak_current);
                 self.streak_best = self.all_killers_best;
                 self.streak_world_record = ALL_KILLERS_ROSTER_LEN as i32;
+                self.streak_counters_owner = None;
             }
             StreakMode::Copycat => {
                 if self.streak_title.is_empty()
@@ -298,6 +334,7 @@ impl Config {
                 } else {
                     COPYCAT_WORLD_RECORD
                 };
+                self.streak_counters_owner = None;
             }
             StreakMode::Standard => {
                 if self.streak_title == "ALL-KILLERS STREAK" || self.streak_title == "COPYCAT STREAK" {
@@ -310,6 +347,8 @@ impl Config {
                 if is_individual_killer(&self.streak_character) {
                     let key = self.streak_character.clone();
                     self.restore_character_record(&key);
+                } else {
+                    self.streak_counters_owner = None;
                 }
             }
         }
@@ -329,6 +368,8 @@ impl Config {
         self.all_killers_completed.clear();
         self.all_killers_best = 0;
         self.all_killers_runs = 1;
+        self.streak_counters_owner = None;
+        self.streak_last_cycled_win = None;
         if self.streak_role() == StreakRole::Killer || self.streak_mode == StreakMode::AllKillers {
             self.streak_current = 0;
             self.streak_best = 0;
@@ -400,11 +441,38 @@ impl Config {
                 self.streak_best = self.all_killers_best;
                 self.session_wins = self.session_wins.saturating_add(1);
                 if self.streak_cycle_mode != StreakCycleMode::Off {
-                    return self.advance_killer_cycle();
+                    return self.advance_killer_cycle(None);
                 }
                 false
             }
             StreakMode::Standard | StreakMode::Copycat => {
+                let prev_char = self.streak_character.clone();
+                let prev_rec = if self.streak_mode == StreakMode::Standard {
+                    self.streak_by_character.get(&prev_char).cloned()
+                } else {
+                    None
+                };
+                let prev_active_score = if self.streak_mode == StreakMode::Standard {
+                    let wr = builtin_world_record(&prev_char, StreakMode::Standard);
+                    Some(
+                        prev_rec
+                            .as_ref()
+                            .map(|r| (r.current, r.best, r.world_record.max(wr)))
+                            .unwrap_or_else(|| {
+                                if self.active_owns_counters() {
+                                    (
+                                        self.streak_current,
+                                        self.streak_best,
+                                        self.streak_world_record.max(wr),
+                                    )
+                                } else {
+                                    (0, 0, wr)
+                                }
+                            }),
+                    )
+                } else {
+                    None
+                };
                 self.streak_current = self.streak_current.saturating_add(1);
                 self.session_wins = self.session_wins.saturating_add(1);
                 self.streak_best = self.streak_best.max(self.streak_current);
@@ -413,7 +481,11 @@ impl Config {
                     && self.streak_role() == StreakRole::Killer
                     && is_individual_killer(&self.streak_character)
                 {
-                    return self.advance_killer_cycle();
+                    let cycled = self.advance_killer_cycle(prev_active_score);
+                    if cycled && self.streak_mode == StreakMode::Standard {
+                        self.streak_last_cycled_win = Some((prev_char, prev_rec));
+                    }
+                    return cycled;
                 }
                 false
             }
@@ -425,7 +497,7 @@ impl Config {
         let _ = self.streak_win_and_cycle();
     }
 
-    fn advance_killer_cycle(&mut self) -> bool {
+    fn advance_killer_cycle(&mut self, prev_active_score: Option<(i32, i32, i32)>) -> bool {
         let cur_idx = KILLER_WORLD_RECORDS
             .iter()
             .position(|&(k, _)| k.eq_ignore_ascii_case(&self.streak_character))
@@ -473,19 +545,25 @@ impl Config {
                     }
                     best_cand.map(|(_, _, name)| name)
                 } else {
-                    // Sort all 45 killers descending by (saved current, saved best, WR) and step
-                    // to the NEXT killer after the active one (wrapping around) so Standard mode
-                    // visits every killer instead of ping-ponging between only the top 2!
+                    // Rank active killer at its pre-win score so incrementing it never leapfrogs
+                    // back to #0 and ping-pongs between two killers.
                     let mut ranked: Vec<((i32, i32, i32), usize, &str)> = KILLER_WORLD_RECORDS
                         .iter()
                         .enumerate()
                         .map(|(i, &(cand, wr))| {
                             let rec = self.streak_by_character.get(cand);
-                            let score = (
-                                rec.map_or(0, |r| r.current),
-                                rec.map_or(0, |r| r.best),
-                                rec.map_or(wr, |r| r.world_record.max(wr)),
-                            );
+                            let default_score = || {
+                                (
+                                    rec.map_or(0, |r| r.current),
+                                    rec.map_or(0, |r| r.best),
+                                    rec.map_or(wr, |r| r.world_record.max(wr)),
+                                )
+                            };
+                            let score = if cand.eq_ignore_ascii_case(&self.streak_character) {
+                                prev_active_score.unwrap_or_else(default_score)
+                            } else {
+                                default_score()
+                            };
                             (score, i, cand)
                         })
                         .collect();
@@ -510,6 +588,7 @@ impl Config {
     }
 
     pub fn streak_loss(&mut self) {
+        self.streak_last_cycled_win = None;
         match self.streak_mode {
             StreakMode::AllKillers => {
                 self.all_killers_completed.clear();
@@ -541,7 +620,20 @@ impl Config {
                 }
                 self.streak_current -= 1;
                 self.session_wins = self.session_wins.saturating_sub(1).max(0);
-                self.sync_active_character_record();
+                if self.streak_mode == StreakMode::Copycat {
+                    self.sync_active_character_record();
+                } else if let Some((cycled_from, prev_rec)) = self.streak_last_cycled_win.take() {
+                    match prev_rec {
+                        Some(rec) => {
+                            self.streak_by_character.insert(cycled_from, rec);
+                        }
+                        None => {
+                            self.streak_by_character.remove(&cycled_from);
+                        }
+                    }
+                } else if self.active_owns_counters() {
+                    self.sync_active_character_record();
+                }
                 true
             }
         }

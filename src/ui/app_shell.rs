@@ -575,7 +575,6 @@ impl eframe::App for DbdSuiteApp {
         match theme {
             UiTheme::LiquidGlass => [0.0; 4],
             UiTheme::QuietGraphite => [22.0 / 255.0, 23.0 / 255.0, 25.0 / 255.0, 1.0],
-            UiTheme::OverlayTools => [6.0 / 255.0, 6.0 / 255.0, 6.0 / 255.0, 1.0],
             UiTheme::Graphite => [13.0 / 255.0, 16.0 / 255.0, 21.0 / 255.0, 1.0],
         }
     }
@@ -792,7 +791,6 @@ impl eframe::App for DbdSuiteApp {
             self.shared.write_or_recover().hotkey_editing = false;
             ctx.data_mut(|d| {
                 d.remove::<(String, String)>(egui::Id::new("hk_pending_conflict"));
-                d.remove::<(String, String)>(egui::Id::new("ot_hk_pending_conflict"));
             });
         }
         if minimized {
@@ -823,8 +821,7 @@ impl eframe::App for DbdSuiteApp {
             .clone();
         let modal_active = self.tutorial.is_open()
             || self.should_show_update_modal(&dismissed_update)
-            || self.editing_hotkey.is_some()
-            || ot_shell::is_ot_help_modal_open(ctx);
+            || self.editing_hotkey.is_some();
         let mut search_activate: Option<&'static FeatureEntry> = None;
         let mut search_kb_nav = false;
         if modal_active {
@@ -1001,18 +998,6 @@ impl eframe::App for DbdSuiteApp {
         let mut tutorial_anchors = TutorialAnchors::default();
         let mut search_box_rect: Option<egui::Rect> = None;
         let mut reset_btn_rect: Option<egui::Rect> = None;
-        let topbar_resp_rect = if palette.overlay_tools {
-            self.draw_overlay_tools_topbar(
-                ctx,
-                palette,
-                lang,
-                &mut tutorial_anchors,
-                &mut search_box_rect,
-                &mut reset_btn_rect,
-                &mut topbar_changed,
-            )
-            .rect
-        } else {
         let topbar_resp = egui::TopBottomPanel::top("top_command_bar")
             .resizable(false)
             .exact_height(46.0)
@@ -1420,8 +1405,7 @@ impl eframe::App for DbdSuiteApp {
                 Stroke::new(1.0_f32, palette.divider),
             );
         }
-        topbar_resp.response.rect
-        };
+        let topbar_resp_rect = topbar_resp.response.rect;
 
         // Contextual HUD Editor / Positions bar (shown while either drag mode is active)
         let (layout_studio_active, edit_mode_active, any_custom_pos, banner_has_undo, banner_has_move_undo) = {
@@ -1700,16 +1684,7 @@ impl eframe::App for DbdSuiteApp {
             self.execute_feature_target(ctx, entry.target, palette.glass);
         }
 
-        // Clean Theme Isolation: never strand the user on an OverlayTools-exclusive page under another theme
-        if !palette.overlay_tools && self.tab.is_overlay_tools_exclusive() {
-            self.tab = Tab::Timer1v1;
-            self.shared.write_or_recover().cfg.last_tab = Tab::Timer1v1.as_key().to_owned();
-        }
-
-        // Clean Breathable Left Navigation Rail (or OverlayTools live toggleable sidebar module cards)
-        if palette.overlay_tools {
-            self.draw_overlay_tools_sidebar(ctx, palette, lang, &mut tutorial_anchors);
-        } else {
+        // Clean Breathable Left Navigation Rail
         egui::SidePanel::left("sidebar")
             .resizable(false)
             .exact_width(214.0)
@@ -1856,16 +1831,7 @@ impl eframe::App for DbdSuiteApp {
                                     Tab::Swf => swf_on,
                                     Tab::StreakCrosshair => streak_on,
                                     Tab::Pablo => pablo_on,
-                                    Tab::Settings
-                                    | Tab::EventTimers
-                                    | Tab::SpinWheels
-                                    | Tab::WinLoss
-                                    | Tab::Scoreboard
-                                    | Tab::Scrims
-                                    | Tab::Tournament
-                                    | Tab::Broadcast
-                                    | Tab::EventCountdown
-                                    | Tab::Ladder => false,
+                                    Tab::Settings => false,
                                 };
                                 SidebarNavItem {
                                     section_header: section.map(|(ru, en)| lang.t(ru, en)),
@@ -1896,7 +1862,6 @@ impl eframe::App for DbdSuiteApp {
                     tutorial_anchors.sidebar_nav = Some(clipped_nav);
                 }
             });
-        }
 
         // Main Content Canvas
         let central_resp = egui::CentralPanel::default()
@@ -1933,15 +1898,6 @@ impl eframe::App for DbdSuiteApp {
                             Tab::StreakCrosshair => self.ui_streak_crosshair(ui),
                             Tab::Pablo => self.ui_pablo(ui),
                             Tab::Settings => self.ui_settings(ui),
-                            Tab::EventTimers => self.ui_ot_event_timers(ui),
-                            Tab::SpinWheels => self.ui_ot_spin_wheels(ui),
-                            Tab::WinLoss => self.ui_ot_win_loss(ui),
-                            Tab::Scoreboard => self.ui_ot_scoreboard(ui),
-                            Tab::Scrims => self.ui_ot_scrims(ui),
-                            Tab::Tournament => self.ui_ot_tournament(ui),
-                            Tab::Broadcast => self.ui_ot_broadcast(ui),
-                            Tab::EventCountdown => self.ui_ot_countdown(ui),
-                            Tab::Ladder => self.ui_ot_ladder(ui),
                         });
                 }
             });
@@ -1968,7 +1924,6 @@ impl eframe::App for DbdSuiteApp {
         if !self.ui_tutorial_overlay(ctx, palette, lang, &tutorial_anchors) {
             self.ui_update_prompt_modal(ctx, palette, lang);
         }
-        self.ui_ot_help_modal(ctx, palette, lang);
         self.sync_ui_search_open_flag();
         // Re-check post-interaction state (clicks on switches, sliders, or profile reset buttons
         // set `dirty_cfg` / `confirm_profile_reset` during this frame AFTER the top-of-frame check).
@@ -1999,9 +1954,6 @@ impl DbdSuiteApp {
                 self.dirty_cfg = true;
                 self.save_err_retries = 0;
             }
-        }
-        if let Some(family) = super::ot_shell::OtOverlayFamily::for_tab(tab) {
-            super::ot_shell::set_ot_family_expanded(ctx, family, true);
         }
         if tab == Tab::Bloodweb {
             let (role, ch) = {

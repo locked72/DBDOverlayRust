@@ -29,8 +29,6 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> Response {
             glass_switch_colors(response.enabled(), response.hovered(), pressed, how_on)
         } else if palette.quiet {
             quiet_switch_colors(response.enabled(), response.hovered(), pressed, how_on)
-        } else if palette.overlay_tools {
-            ot_switch_colors(response.enabled(), response.hovered(), pressed, how_on)
         } else {
             (
                 lerp_color(
@@ -59,8 +57,6 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> Response {
             radius - if pressed { 3.8 } else { 3.0 }
         } else if palette.quiet {
             if pressed { 6.1 } else { 6.5 }
-        } else if palette.overlay_tools {
-            radius - if pressed { 3.4 } else { 2.8 }
         } else {
             egui::lerp(5.6..=7.6, how_on) + if pressed { 0.8 } else { 0.0 }
         };
@@ -83,21 +79,6 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> Response {
     }
 
     response
-}
-
-/// OverlayTools v2.0 iOS-style `#34C759` green ON / dark `#2A2A2E` OFF switch with pure white thumb.
-pub(super) fn ot_switch_colors(enabled: bool, hover: bool, pressed: bool, t: f32) -> (Color32, Color32, Color32) {
-    let (off, on, edge_off, knob_off, knob_on) = match (enabled, pressed, hover) {
-        (false, _, _) => ([28, 28, 32], [38, 92, 54], [44, 44, 50], [116, 116, 124], [200, 200, 205]),
-        (true, true, _) => ([44, 44, 50], [44, 178, 78], [66, 66, 74], [225, 225, 232], [255, 255, 255]),
-        (true, false, true) => ([50, 50, 58], [64, 212, 102], [72, 72, 82], [235, 235, 240], [255, 255, 255]),
-        (true, false, false) => ([42, 42, 46], [52, 199, 89], [58, 58, 66], [216, 216, 224], [255, 255, 255]),
-    };
-    let rgb = |[r, g, b]: [u8; 3]| Color32::from_rgb(r, g, b);
-    let track = lerp_color(rgb(off), rgb(on), t);
-    let outline = lerp_color(rgb(edge_off), rgb(on), t);
-    let knob = lerp_color(rgb(knob_off), rgb(knob_on), t);
-    (track, outline, knob)
 }
 
 /// Calm jade `#4EC48B` ON / neutral graphite `#25282D` OFF switch colors for Quiet Graphite.
@@ -824,7 +805,7 @@ fn segment_choice_sized<T>(
     let mut choice = None;
     let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
     egui::Frame::new()
-        .fill(if palette.overlay_tools { super::overlay_tools::OT_RECESSED_INPUT } else { palette.track })
+        .fill(palette.track)
         .stroke(Stroke::new(1.0_f32, palette.border))
         .corner_radius(palette.radius(outer_r.0, outer_r.1))
         .inner_margin(Margin::same(frame_pad))
@@ -1019,20 +1000,14 @@ pub fn clean_slider(
             let t = ((*val - min) as f32 / span).clamp(0.0, 1.0);
             let kx = x0 + t * usable;
 
-            let track_h: f32 = if palette.glass || palette.quiet || palette.overlay_tools { 4.0 } else { 6.0 };
+            let track_h: f32 = if palette.glass || palette.quiet { 4.0 } else { 6.0 };
             let track_r = (track_h * 0.5_f32).round() as u8;
-            if palette.glass || palette.quiet || palette.overlay_tools {
+            if palette.glass || palette.quiet {
                 let track_rect = Rect::from_min_max(Pos2::new(x0, cy - track_h * 0.5), Pos2::new(x1, cy + track_h * 0.5));
                 ui.painter().rect_filled(
                     track_rect,
                     CornerRadius::same(track_r),
-                    if palette.overlay_tools {
-                        Color32::from_rgb(44, 44, 50)
-                    } else if palette.quiet {
-                        palette.control
-                    } else {
-                        palette.hover
-                    },
+                    if palette.quiet { palette.control } else { palette.hover },
                 );
                 let fill_rect = Rect::from_min_max(Pos2::new(x0, cy - track_h * 0.5), Pos2::new(kx, cy + track_h * 0.5));
                 ui.painter().rect_filled(fill_rect, CornerRadius::same(track_r), palette.accent);
@@ -1054,7 +1029,7 @@ pub fn clean_slider(
             let active = resp.hovered() || resp.dragged();
             let kr = if palette.glass {
                 7.0
-            } else if palette.quiet || palette.overlay_tools {
+            } else if palette.quiet {
                 if active { 6.6 } else { 5.8 }
             } else if active {
                 7.5
@@ -1079,7 +1054,7 @@ pub fn clean_slider(
                     palette.accent,
                     lift,
                 );
-            } else if palette.quiet || palette.overlay_tools {
+            } else if palette.quiet {
                 let c = Pos2::new(kx, cy);
                 ui.painter().circle(
                     c,
@@ -1328,11 +1303,7 @@ fn clean_slider_value_box(
         } else {
             Stroke::new(1.0_f32, palette.border)
         };
-        let fill = if palette.overlay_tools {
-            super::overlay_tools::OT_RECESSED_INPUT
-        } else {
-            palette.track
-        };
+        let fill = palette.track;
         ui.painter().rect(
             rect,
             CornerRadius::same(R_CONTROL),
@@ -1386,10 +1357,7 @@ pub fn secondary_button(ui: &mut Ui, text: &str, min_size: Vec2) -> Response {
     let r = R_CONTROL;
     let btn = egui::Button::new(text_medium(text, 12.0, palette.text))
         .fill(palette.control)
-        .stroke(Stroke::new(
-            1.0_f32,
-            if palette.overlay_tools { palette.strong_border } else { palette.border },
-        ))
+        .stroke(Stroke::new(1.0_f32, palette.border))
         .corner_radius(CornerRadius::same(r))
         .min_size(min_size);
     let response = ui.add(btn);
@@ -1440,4 +1408,99 @@ pub fn filter_chip(ui: &mut Ui, selected: bool, text: &str) -> Response {
     let response = ui.add(btn);
     if palette.glass { crate::glass_scene::control(ui, response.rect, f32::from(R_CONTROL)); }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn paint_horizontal_gradient_quad(painter: &egui::Painter, rect: Rect, stops: &[(f32, Color32)]) {
+    if stops.len() < 2 || !rect.is_positive() {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    for pair in stops.windows(2) {
+        let (t0, c0) = pair[0];
+        let (t1, c1) = pair[1];
+        let x0 = egui::lerp(rect.left()..=rect.right(), t0);
+        let x1 = egui::lerp(rect.left()..=rect.right(), t1);
+        let base = mesh.vertices.len() as u32;
+        mesh.colored_vertex(Pos2::new(x0, rect.top()), c0);
+        mesh.colored_vertex(Pos2::new(x1, rect.top()), c1);
+        mesh.colored_vertex(Pos2::new(x1, rect.bottom()), c1);
+        mesh.colored_vertex(Pos2::new(x0, rect.bottom()), c0);
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base, base + 2, base + 3);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// 2×14 (28-swatch) glossy gradient accent grid for overlay accent colors.
+pub fn accent_swatch_grid_2x14(ui: &mut Ui, selected_idx: &mut usize, lang: crate::config::UiLang) -> bool {
+    use crate::onevone::{PALETTE, PRIDE_STOPS};
+    let mut changed = false;
+    let avail_w = ui.available_width().max(240.0);
+    let cols = 14usize;
+    let gap = 5.0_f32;
+    let cell_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).clamp(18.0, 56.0);
+    let cell_h = (cell_w * 0.58).clamp(18.0, 26.0);
+
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = gap;
+        for row in 0..2usize {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for col in 0..cols {
+                    let idx = row * cols + col;
+                    if idx >= PALETTE.len() {
+                        break;
+                    }
+                    let def = PALETTE[idx];
+                    let sel = *selected_idx == idx;
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(cell_w, cell_h), Sense::click());
+                    if ui.is_rect_visible(rect) {
+                        let p = ui.painter();
+                        let inner = rect.shrink(1.0);
+                        let clip_p = p.with_clip_rect(inner);
+                        if def.rainbow {
+                            let stops: Vec<(f32, Color32)> = PRIDE_STOPS
+                                .iter()
+                                .map(|&(pos, rgb)| (pos, Color32::from_rgb(rgb[0], rgb[1], rgb[2])))
+                                .collect();
+                            paint_horizontal_gradient_quad(&clip_p, inner, &stops);
+                        } else {
+                            let c0 = Color32::from_rgb(def.c1[0], def.c1[1], def.c1[2]);
+                            let c1 = Color32::from_rgb(def.c2[0], def.c2[1], def.c2[2]);
+                            paint_horizontal_gradient_quad(&clip_p, inner, &[(0.0, c0), (1.0, c1)]);
+                        }
+                        let gloss = Rect::from_min_max(
+                            inner.min,
+                            Pos2::new(inner.max.x, inner.min.y + inner.height() * 0.42),
+                        );
+                        clip_p.rect_filled(gloss, CornerRadius::same(3), Color32::from_white_alpha(26));
+
+                        let stroke = if sel {
+                            Stroke::new(2.0_f32, Color32::WHITE)
+                        } else if resp.hovered() {
+                            Stroke::new(1.2_f32, Color32::from_white_alpha(190))
+                        } else {
+                            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 30))
+                        };
+                        p.rect_stroke(rect, CornerRadius::same(5), stroke, StrokeKind::Inside);
+
+                        if sel {
+                            let c = rect.center();
+                            let chk = Stroke::new(1.8_f32, Color32::WHITE);
+                            p.line_segment([Pos2::new(c.x - 4.0, c.y + 0.3), Pos2::new(c.x - 1.0, c.y + 3.2)], chk);
+                            p.line_segment([Pos2::new(c.x - 1.0, c.y + 3.2), Pos2::new(c.x + 4.5, c.y - 3.0)], chk);
+                        }
+                    }
+                    let resp = resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(crate::i18n::accent_name(idx, lang));
+                    if resp.clicked() {
+                        *selected_idx = idx;
+                        changed = true;
+                    }
+                }
+            });
+        }
+    });
+    changed
 }

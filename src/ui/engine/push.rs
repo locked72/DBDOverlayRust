@@ -65,24 +65,6 @@ impl EngineState {
         tick_started: Instant,
     ) {
         let push_start = crate::perf_diag::start();
-        // Finalize completed Spin Wheel animations cleanly on the engine tick (works even when settings window is closed!)
-        // Read-first guard ensures 0 write locks on idle ticks and in non-OverlayTools themes.
-        {
-            let now_spin = Instant::now();
-            let needs_commit = self
-                .shared
-                .read_or_recover()
-                .spin_wheel
-                .has_uncommitted_finish(now_spin);
-            if needs_commit {
-                let mut s = self.shared.write_or_recover();
-                if let Some((kind, winner)) = s.spin_wheel.tick_finish(now_spin) {
-                    s.commit_wheel_winner(kind, winner);
-                    drop(s);
-                    request_ui_repaint_if_visible(&self.egui_ctx);
-                }
-            }
-        }
         // 6. HUD changes refresh only the overlays positioned or populated by that HUD.
         let perks_visibility_changed = tick.perks_were_hidden != self.tab_hides_perks;
         let (
@@ -95,7 +77,6 @@ impl EngineState {
             tick_ds,
             tick_map,
             tick_swf_party,
-            tick_ot_suite,
             tick_diag_test,
         ) = {
             let s = self.shared.read_or_recover();
@@ -136,27 +117,12 @@ impl EngineState {
                 // Guarantees the final post-fade hide push fires right after the last DS timer expires.
                 hud_overlays_dirty = true;
             }
-            let ot_active = s.cfg.ui_theme.is_overlay_tools();
-            let ot_et_active = ot_active && s.cfg.ot_suite.event_timers.pos.enabled && s.event_timers.any_active(now_tick);
-            let ot_et_expired_edge = ot_et_active != self.prev_ot_et_active;
-            self.prev_ot_et_active = ot_et_active;
-            let ot_wheel_spinning = ot_active && s.cfg.ot_suite.spin_wheel.pos.enabled && s.spin_wheel.is_spinning(now_tick);
-            let ot_countdown_live = ot_active
-                && s.cfg.ot_suite.countdown.pos.enabled
-                && s.cfg.ot_suite.countdown.remaining_sec(crate::overlay_tools::now_unix_sec()) > 0;
-            let ot_countdown_edge = ot_countdown_live != self.prev_ot_countdown_live;
-            self.prev_ot_countdown_live = ot_countdown_live;
             let cur_diag_test_sec = s
                 .diag_test_overlay_until
                 .filter(|&u| u > now_tick)
                 .map(|u| u.saturating_duration_since(now_tick).as_secs().saturating_add(1));
             let diag_test_changed = cur_diag_test_sec != self.prev_diag_test_sec;
             self.prev_diag_test_sec = cur_diag_test_sec;
-            let need_ot_tick = ot_et_expired_edge
-                || ot_countdown_edge
-                || (ot_wheel_spinning && self.last_ot_suite_push.elapsed() >= Duration::from_millis(33))
-                || (ot_et_active && self.last_ot_suite_push.elapsed() >= Duration::from_millis(100))
-                || (ot_countdown_live && self.last_ot_suite_push.elapsed() >= Duration::from_secs(1));
             let swf_in_chase_now =
                 (s.cfg.swf_party.enabled || s.layout_studio_mode) && s.swf.any_in_chase();
             let swf_chase_edge = swf_in_chase_now != self.prev_swf_in_chase;
@@ -179,7 +145,6 @@ impl EngineState {
                         }),
                 swf_chase_edge
                     || (swf_in_chase_now && self.last_swf_party_push.elapsed() >= Duration::from_secs(1)),
-                need_ot_tick,
                 diag_test_changed,
             )
         };
@@ -189,7 +154,6 @@ impl EngineState {
             self.last_chase_timer_push = Instant::now();
             self.last_ds_push = Instant::now();
             self.last_swf_party_push = Instant::now();
-            self.last_ot_suite_push = Instant::now();
             self.last_1v1_sec = cur_1v1_sec;
             self.last_pablo_sec = cur_pablo_sec;
             push_all_overlays(
@@ -245,16 +209,6 @@ impl EngineState {
             if tick_swf_party {
                 self.last_swf_party_push = Instant::now();
                 push_swf_party_only(
-                    &self.shared,
-                    &mut self.overlay_caches,
-                    &self.host,
-                    tick.dbd_fg_for_overlays,
-                    tick.dbd_win,
-                );
-            }
-            if tick_ot_suite {
-                self.last_ot_suite_push = Instant::now();
-                push_ot_suite_only(
                     &self.shared,
                     &mut self.overlay_caches,
                     &self.host,
@@ -379,9 +333,6 @@ impl EngineState {
             let active_tick = (s.cfg.timer.enabled && s.timer.state == OneVOneState::Running)
                 || (s.cfg.chase_timer.enabled && s.chase_timer.running)
                 || (s.cfg.ds.enabled && s.ds.any_active_for(s.cfg.ds_duration_sec))
-                || (s.cfg.ui_theme.is_overlay_tools()
-                    && (s.spin_wheel.is_spinning(Instant::now())
-                        || s.event_timers.any_active(Instant::now())))
                 || s.any_edit_mode()
                 || s.diag_test_overlay_until.is_some_and(|u| u > Instant::now())
                 || s.overlays_dirty

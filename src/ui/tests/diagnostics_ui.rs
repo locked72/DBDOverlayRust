@@ -40,13 +40,12 @@ fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
 }
 
 #[test]
-fn diagnostics_section_renders_cleanly_across_all_4_themes_and_both_languages() {
+fn diagnostics_section_renders_cleanly_across_all_themes_and_both_languages() {
     let mut app = make_test_app(Config::default(), Tab::Settings);
     for theme in [
         UiTheme::Graphite,
         UiTheme::LiquidGlass,
         UiTheme::QuietGraphite,
-        UiTheme::OverlayTools,
     ] {
         let ru = render_diagnostics_section(&mut app, theme, UiLang::Ru).join(" ");
         assert!(
@@ -110,53 +109,6 @@ fn partial_sentinel_map_position_uses_default_axis_and_preview_does_not_pollute_
         "live map render must record resolved default axis (40, 120)"
     );
     crate::overlay::clear_overlay_placement(OverlayId::Map);
-}
-
-#[test]
-fn overlay_tools_help_modal_surfaces_warn_over_info_in_ru_and_en() {
-    let mut cfg = Config::default();
-    cfg.ui_theme = UiTheme::OverlayTools;
-    cfg.timer.enabled = false;
-    cfg.ds.enabled = false;
-    cfg.swf_party.enabled = false;
-    let mut app = make_test_app(cfg, Tab::Timer1v1);
-    for lang in [UiLang::Ru, UiLang::En] {
-        {
-            let mut s = app.shared.write_or_recover();
-            s.cfg.ui_lang = lang;
-        }
-        let ctx = egui::Context::default();
-        configure_theme(&ctx, UiTheme::OverlayTools);
-        set_lang(&ctx, lang);
-        crate::ui::ot_shell::set_ot_help_modal_open(&ctx, true);
-        let palette = theme_palette(UiTheme::OverlayTools);
-        let mut texts = Vec::new();
-        let raw_input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1060.0, 710.0))),
-            ..Default::default()
-        };
-        let _ = ctx.run(raw_input.clone(), |ctx| {
-            app.ui_ot_help_modal(ctx, palette, lang);
-        });
-        let out = ctx.run(raw_input, |ctx| {
-            app.ui_ot_help_modal(ctx, palette, lang);
-        });
-        for clipped in out.shapes {
-            collect_texts(&clipped.shape, &mut texts);
-        }
-        let joined = texts.join(" ");
-        if lang.is_en() {
-            assert!(
-                joined.contains("No gameplay overlays are currently enabled"),
-                "OT help modal must show Warn check over Info in EN: {joined}"
-            );
-        } else {
-            assert!(
-                joined.contains("Ни один игровой оверлей сейчас не включён"),
-                "OT help modal must show Warn check over Info in RU: {joined}"
-            );
-        }
-    }
 }
 
 fn render_teammate_perks_page(app: &mut DbdSuiteApp, theme: UiTheme, lang: UiLang) -> Vec<String> {
@@ -417,7 +369,7 @@ fn teammate_perks_preview_live_indicator_tracks_all_visibility_and_hide_reasons(
 }
 
 #[test]
-fn teammate_perks_preview_indicator_renders_cleanly_across_all_4_themes_and_both_languages() {
+fn teammate_perks_preview_indicator_renders_cleanly_across_all_themes_and_both_languages() {
     let mut cfg = Config::default();
     cfg.tp_enabled = true;
     let mut app = make_test_app(cfg, Tab::TeammatePerks);
@@ -431,7 +383,6 @@ fn teammate_perks_preview_indicator_renders_cleanly_across_all_4_themes_and_both
         UiTheme::Graphite,
         UiTheme::LiquidGlass,
         UiTheme::QuietGraphite,
-        UiTheme::OverlayTools,
     ] {
         let ru = render_teammate_perks_page(&mut app, theme, UiLang::Ru).join(" ");
         assert!(
@@ -455,6 +406,6 @@ fn teammate_perks_preview_indicator_renders_cleanly_across_all_4_themes_and_both
     }
     let ru_vis = render_teammate_perks_page(&mut app, UiTheme::QuietGraphite, UiLang::Ru).join(" ");
     assert!(ru_vis.contains("Поверх игры · демо-режим"), "RU visible demo indicator missing: {ru_vis}");
-    let en_vis = render_teammate_perks_page(&mut app, UiTheme::OverlayTools, UiLang::En).join(" ");
+    let en_vis = render_teammate_perks_page(&mut app, UiTheme::Graphite, UiLang::En).join(" ");
     assert!(en_vis.contains("Shown over game · demo active"), "EN visible demo indicator missing: {en_vis}");
 }

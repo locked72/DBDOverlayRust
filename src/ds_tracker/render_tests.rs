@@ -653,7 +653,7 @@ fn ds_overlay_stays_hidden_while_hooked_and_appears_only_after_unhook() {
     let mut disp_other = disp_hooked;
     disp_other[1].last_status = Other;
 
-    for theme in [UiTheme::Graphite, UiTheme::LiquidGlass, UiTheme::QuietGraphite, UiTheme::OverlayTools] {
+    for theme in [UiTheme::Graphite, UiTheme::LiquidGlass, UiTheme::QuietGraphite] {
         for style in [0, 1] {
             for lang in [UiLang::Ru, UiLang::En] {
                 let mut cfg = Config::default();

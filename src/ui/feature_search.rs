@@ -306,13 +306,13 @@ pub(in crate::ui) const FEATURE_CATALOG: &[FeatureEntry] = &[
     },
     FeatureEntry {
         id: "timer_1v1",
-        title_ru: "1v1 Таймер погони (7 тем OverlayTools)",
-        title_en: "1v1 Chase Timer (7 OverlayTools Themes)",
-        subtitle_ru: "7 тем (Minimal Glass, Circular, Arcade, Nano, Slate), 28 градиентов, +/- счёт, история",
-        subtitle_en: "7 themes (Minimal Glass, Circular, Arcade, Nano, Slate), 28 accents, +/- score, history",
+        title_ru: "1v1 Таймер погони",
+        title_en: "1v1 Chase Timer",
+        subtitle_ru: "Авто-старт по Ctrl/ЛКМ, авто-стоп по падению, подсчёт очков и 28 акцентов",
+        subtitle_en: "Auto-start on Ctrl/LMB, auto-stop on down, auto scoring, and 28 accent colors",
         category_ru: "Игровые модули",
         category_en: "Game Modules",
-        keywords: "1v1 1на1 дуэль таймер счёт раунд пауза своп миллисекунды очки minimal glass circular nostalgia arcade nano strip slate stack gradient rainbow pride history timer duel score arm swap accent",
+        keywords: "1v1 1на1 дуэль таймер счёт раунд пауза своп миллисекунды очки акцент градиент timer duel score arm swap accent",
         icon: NavIcon::Timer,
         target: FeatureTarget::Navigate { tab: Tab::Timer1v1, section: None },
         quick_access: false,
@@ -321,11 +321,11 @@ pub(in crate::ui) const FEATURE_CATALOG: &[FeatureEntry] = &[
         id: "streak",
         title_ru: "Винстрик (All-Killers 45 / Copycat / Скриншоты)",
         title_en: "Winstreak (All-Killers 45 / Copycat / Screenshots)",
-        subtitle_ru: "7 тем OverlayTools, 45 WR, цикл после +1, режим Все киллеры (X/45) и скриншот итогов",
-        subtitle_en: "7 OverlayTools themes, 45 WRs, cycle after +1, All-Killers (X/45), and scoreboard screenshots",
+        subtitle_ru: "Classic / Solo Q, 45 WR, цикл после +1, режим Все киллеры (X/45) и скриншот итогов",
+        subtitle_en: "Classic / Solo Q, 45 WRs, cycle after +1, All-Killers (X/45), and scoreboard screenshots",
         category_ru: "Винстрик и прицел",
         category_en: "Streak & Crosshair",
-        keywords: "винстрик стрик серия побед все киллеры 45 copycat скриншот таблица цикл steaxs chevron monolith nano glass editorial world record wr pb winstreak streak all killers portrait screenshot cycle",
+        keywords: "винстрик стрик серия побед все киллеры 45 copycat скриншот таблица цикл world record wr pb winstreak streak all killers portrait screenshot cycle solo q classic",
         icon: NavIcon::Flame,
         target: FeatureTarget::Navigate { tab: Tab::StreakCrosshair, section: Some("streak") },
         quick_access: false,
@@ -348,11 +348,11 @@ pub(in crate::ui) const FEATURE_CATALOG: &[FeatureEntry] = &[
         id: "appearance",
         title_ru: "Оформление, тема и масштаб окна",
         title_en: "Theme, Language & Interface Scale",
-        subtitle_ru: "Google UI / Liquid Glass / Тихий Графит / OverlayTools, масштаб окна (90–150%)",
-        subtitle_en: "Google UI / Liquid Glass / Quiet Graphite / OverlayTools, window scale (90–150%)",
+        subtitle_ru: "Google UI / Liquid Glass / Тихий Графит, масштаб окна (90–150%)",
+        subtitle_en: "Google UI / Liquid Glass / Quiet Graphite, window scale (90–150%)",
         category_ru: "Настройки",
         category_en: "Settings",
-        keywords: "оформление тема стекло гугл тихий графит overlaytools dbdoverlaytools без рамок liquid glass google ui quiet graphite frameless масштаб окна зум оптика размытие d3d11 appearance theme scale dpi zoom optical blur",
+        keywords: "оформление тема стекло гугл тихий графит без рамок liquid glass google ui quiet graphite frameless масштаб окна зум оптика размытие d3d11 appearance theme scale dpi zoom optical blur",
         icon: NavIcon::Settings,
         target: FeatureTarget::Navigate { tab: Tab::Settings, section: Some("appearance") },
         quick_access: false,
@@ -446,124 +446,6 @@ pub(in crate::ui) const FEATURE_CATALOG: &[FeatureEntry] = &[
         keywords: "обновления апдейт версия откат github скачать updates update version rollback downgrade",
         icon: NavIcon::Settings,
         target: FeatureTarget::Navigate { tab: Tab::Settings, section: Some("updates") },
-        quick_access: false,
-    },
-    // ── OverlayTools v2.0 Wave 2 Exclusive Overlays ──
-    FeatureEntry {
-        id: "ot_event_timers",
-        title_ru: "Таймеры событий (14 DBD + свои 1с–1ч)",
-        title_en: "Event Timers (14 Built-in + Custom 1s–1h)",
-        subtitle_ru: "11 ромбов перков, полосы Hook Stage и Ярость Они (+6/+8/+10с), Wiggle и свои отсчёты",
-        subtitle_en: "11 perk/power diamonds, Hook Stage & Oni Blood Fury (+6/+8/+10s) bars, Wiggle medallion, custom 1s–1h",
-        category_ru: "Таймеры и колёса",
-        category_en: "Timers & Wheels",
-        keywords: "таймеры событий bt ds otr mft wglf corrupt dragon grip dms bamboozle reassurance victor hook stage oni blood fury wiggle custom countdown event timers diamonds",
-        icon: NavIcon::Timer,
-        target: FeatureTarget::Navigate { tab: Tab::EventTimers, section: None },
-        quick_access: false,
-    },
-    FeatureEntry {
-        id: "ot_spin_wheels",
-        title_ru: "Колёса персонажей (45 киллеров / 55 сурвов)",
-        title_en: "Killer & Survivor Spin Wheels (45 / 55)",
-        subtitle_ru: "Анимированное колесо, 1v1 пресет из 12 киллеров, исключения, без повторов и история",
-        subtitle_en: "Animated portrait wheel, 1v1 12-killer preset, exclusions, no-repeats, All-Killers sync & history",
-        category_ru: "Таймеры и колёса",
-        category_en: "Timers & Wheels",
-        keywords: "колесо рулетка рандом киллер сурв выживший 45 55 1v1 пресет spin wheel roulette random killer survivor preset pool",
-        icon: NavIcon::Flame,
-        target: FeatureTarget::Navigate { tab: Tab::SpinWheels, section: None },
-        quick_access: false,
-    },
-    FeatureEntry {
-        id: "ot_win_loss",
-        title_ru: "Счётчик Win / Loss (4 стиля)",
-        title_en: "Win / Loss Counter (4 Styles)",
-        subtitle_ru: "Счёт побед/поражений за сессию и винрейт в 4 стилях (Neon Pill, Glass Split, Bar, Minimal)",
-        subtitle_en: "Session wins, losses & winrate across 4 styles (Neon Pill, Glass Split, Esports Bar, Minimal)",
-        category_ru: "Турниры и стрим",
-        category_en: "Competitive",
-        keywords: "вин лосс счетчик побед поражений винрейт win loss counter session winrate neon pill",
-        icon: NavIcon::Activity,
-        target: FeatureTarget::Navigate { tab: Tab::WinLoss, section: None },
-        quick_access: false,
-    },
-    FeatureEntry {
-        id: "ot_scoreboard",
-        title_ru: "Табло матча (Scoreboard · 3 стиля)",
-        title_en: "Match Scoreboard (3 Styles)",
-        subtitle_ru: "Компактное табло счёта 1v1 / лиги (Default Blue, White Plates, Long Names)",
-        subtitle_en: "Competitive 1v1 / ranked scoreboard (Default Blue, White Name Plates, Long Names)",
-        category_ru: "Турниры и стрим",
-        category_en: "Competitive",
-        keywords: "табло счет матч бо5 bo5 scoreboard dbdranked match score",
-        icon: NavIcon::Activity,
-        target: FeatureTarget::Navigate { tab: Tab::Scoreboard, section: None },
-        quick_access: false,
-    },
-    FeatureEntry {
-        id: "ot_scrims",
-        title_ru: "Скримы (Scrims · 5 тем)",
-        title_en: "Scrims Overlay (5 Themes)",
-        subtitle_ru: "Карточка скрима с портретом персонажа, стороной, оппонентом и регламентом",
-        subtitle_en: "Scrim card with character portrait, Killer/Survivor side, opponent & ruleset badge",
-        category_ru: "Турниры и стрим",
-        category_en: "Competitive",
-        keywords: "скримы скрим тренировка оппонент регламент scrims scrim opponent ruleset smoked glass",
-        icon: NavIcon::Shield,
-        target: FeatureTarget::Navigate { tab: Tab::Scrims, section: None },
-        quick_access: false,
-    },
-    FeatureEntry {
-        id: "ot_tournament",
-        title_ru: "Турнирный оверлей (7 тем · Bo1–Bo9 + Сетка)",
-        title_en: "Tournament Overlay (7 Themes · Bo1–Bo9 + Bracket)",
-        subtitle_ru: "7 тем (Classic, Bracket, Showcase, Neon HUD, Blood & Ice, Gold & Silver) и редактор сетов",
-        subtitle_en: "7 themes (Classic, Bracket, Showcase, Neon HUD, Blood & Ice, Gold & Silver) with Bo1–Bo9 sets",
-        category_ru: "Турниры и стрим",
-        category_en: "Competitive",
-        keywords: "турнир сетка брекет команды бо3 бо5 бо9 tournament bracket bo1 bo3 bo5 bo7 bo9 cup",
-        icon: NavIcon::Party,
-        target: FeatureTarget::Navigate { tab: Tab::Tournament, section: None },
-        quick_access: false,
-    },
-    FeatureEntry {
-        id: "ot_broadcast",
-        title_ru: "Трансляция матча (Broadcast · 7 тем)",
-        title_en: "Broadcast Match Overlay (7 Themes)",
-        subtitle_ru: "Worlds Glass, Apex Chevron, Rail, Carbon, эмблемы команд, хуки (1H/H) и генераторы",
-        subtitle_en: "Worlds Glass, Apex Chevron, Rail, Carbon, team emblems, 1st hooks / total hooks & gens",
-        category_ru: "Турниры и стрим",
-        category_en: "Competitive",
-        keywords: "трансляция бродкаст стрим worlds glass apex chevron carbon hooks gens broadcast match cast",
-        icon: NavIcon::Party,
-        target: FeatureTarget::Navigate { tab: Tab::Broadcast, section: None },
-        quick_access: false,
-    },
-    FeatureEntry {
-        id: "ot_countdown",
-        title_ru: "Обратный отсчёт события (3 темы)",
-        title_en: "Event Countdown (3 Themes)",
-        subtitle_ru: "Таймер до PTB / турнира / стрима (Horizon, Strip, Clear) с переходом в LIVE NOW",
-        subtitle_en: "Live countdown for PTB / tournaments / streams (Horizon, Strip, Clear) with LIVE NOW banner",
-        category_ru: "Турниры и стрим",
-        category_en: "Competitive",
-        keywords: "обратный отсчет событие птб стрим таймер event countdown ptb horizon strip live now",
-        icon: NavIcon::Timer,
-        target: FeatureTarget::Navigate { tab: Tab::EventCountdown, section: None },
-        quick_access: false,
-    },
-    FeatureEntry {
-        id: "ot_ladder",
-        title_ru: "Ладдер DBDLeague (6 тем + синк в 1v1)",
-        title_en: "DBDLeague Ladder (6 Themes + 1v1 Sync)",
-        subtitle_ru: "Ранг, ELO/PTS, винрейт, 10 последних матчей и перенос соперника в 1v1 Таймер в 1 клик",
-        subtitle_en: "Rank, ELO/PTS, winrate, 10-match form dots & 1-click opponent/rank sync to 1v1 Timer",
-        category_ru: "Турниры и стрим",
-        category_en: "Competitive",
-        keywords: "ладдер лига эло рейтинг ранг соперник синк 1v1 dbdleague ladder elo pts rank sync opponent",
-        icon: NavIcon::Timer,
-        target: FeatureTarget::Navigate { tab: Tab::Ladder, section: None },
         quick_access: false,
     },
 ];
@@ -712,7 +594,6 @@ fn hotkey_action_feature_id(action_id: &str) -> &'static str {
         | "t_reset_match" => "timer_1v1",
         "s_toggle" | "s_win" | "s_loss" | "s_undo" | "s_screenshot" => "streak",
         "c_toggle" => "crosshair",
-        k if k.starts_with("ot_et_") => "ot_event_timers",
         _ => "hotkeys",
     }
 }
@@ -728,7 +609,6 @@ fn feature_enabled_in_config(entry_id: &str, cfg: &Config) -> bool {
         "streak" => cfg.streak.enabled,
         "crosshair" => cfg.crosshair.enabled,
         "swf_room" | "swf_overlay" => cfg.swf_party.enabled,
-        "ot_event_timers" => cfg.ui_theme.is_overlay_tools() && cfg.ot_suite.event_timers.pos.enabled,
         _ => false,
     }
 }
@@ -865,7 +745,7 @@ fn score_bind_match(
 }
 
 fn collect_active_binds(cfg: &Config, lang: UiLang) -> Vec<(&'static str, String, String)> {
-    let mut out = Vec::with_capacity(HOTKEY_LIST.len() + 16);
+    let mut out = Vec::with_capacity(HOTKEY_LIST.len());
     for &(id, _, _) in HOTKEY_LIST {
         if let Some(combo) = cfg.hotkey(id) {
             out.push((
@@ -873,39 +753,6 @@ fn collect_active_binds(cfg: &Config, lang: UiLang) -> Vec<(&'static str, String
                 combo.to_owned(),
                 crate::i18n::hotkey_title(id, lang).to_owned(),
             ));
-        }
-    }
-    if cfg.ui_theme.is_overlay_tools() {
-        for id in crate::overlay_tools::BuiltinEventTimerId::ALL {
-            if let Some(slot) = cfg.ot_suite.event_timers.builtins.get(id.key()) {
-                let hk = slot.hotkey.trim();
-                if !hk.is_empty() {
-                    out.push((
-                        "ot_event_timers",
-                        hk.to_owned(),
-                        format!(
-                            "{}: {}",
-                            lang.t("Таймер события", "Event Timer"),
-                            lang.t(id.name_ru(), id.name_en())
-                        ),
-                    ));
-                }
-            }
-        }
-        for c in &cfg.ot_suite.event_timers.custom {
-            let hk = c.hotkey.trim();
-            if !hk.is_empty() {
-                let name = if c.name.trim().is_empty() {
-                    lang.t("Свой таймер", "Custom Timer")
-                } else {
-                    c.name.trim()
-                };
-                out.push((
-                    "ot_event_timers",
-                    hk.to_owned(),
-                    format!("{}: {}", lang.t("Таймер события", "Event Timer"), name),
-                ));
-            }
         }
     }
     out
@@ -916,19 +763,7 @@ fn collect_active_binds(cfg: &Config, lang: UiLang) -> Vec<(&'static str, String
 /// When `query` is empty, returns curated quick-access items for immediate discovery.
 #[cfg(test)]
 pub(in crate::ui) fn search_features(query: &str, lang: UiLang) -> Vec<&'static FeatureEntry> {
-    search_features_for_theme(query, lang, UiTheme::OverlayTools)
-}
-
-/// Theme-aware feature search (uses default keybinds when no `Config` is provided).
-#[cfg(test)]
-pub(in crate::ui) fn search_features_for_theme(
-    query: &str,
-    lang: UiLang,
-    theme: UiTheme,
-) -> Vec<&'static FeatureEntry> {
-    let mut cfg = Config::default();
-    cfg.ui_theme = theme;
-    search_features_with_config(query, lang, &cfg)
+    search_features_with_config(query, lang, &Config::default())
         .into_iter()
         .map(|r| r.entry)
         .collect()
@@ -937,27 +772,18 @@ pub(in crate::ui) fn search_features_for_theme(
 /// Full config-aware feature search:
 /// - Bilingual RU + EN + `ё`↔`е`
 /// - Bidirectional RU↔EN wrong-keyboard-layout matching (`ghbwtk` → «Прицел», `скщыырфшк` → `Crosshair`)
-/// - Keybind search against active profile bindings (`F6`, `Ctrl+F5`, `Mouse4`, rebound keys, OT timer binds)
-/// - Theme isolation (hides OverlayTools-exclusive modules outside OverlayTools theme)
+/// - Keybind search against active profile bindings (`F6`, `Ctrl+F5`, `Mouse4`, rebound keys)
 pub(in crate::ui) fn search_features_with_config(
     query: &str,
     lang: UiLang,
     cfg: &Config,
 ) -> Vec<FeatureSearchResult> {
     const MAX_RESULTS: usize = 10;
-    let allow_ot = cfg.ui_theme.is_overlay_tools();
-    let allowed = |e: &FeatureEntry| -> bool {
-        allow_ot
-            || !matches!(
-                e.target,
-                FeatureTarget::Navigate { tab, .. } if tab.is_overlay_tools_exclusive()
-            )
-    };
     let norm = normalize_search_text(query);
     if norm.is_empty() {
         return FEATURE_CATALOG
             .iter()
-            .filter(|e| e.quick_access && allowed(e))
+            .filter(|e| e.quick_access)
             .take(MAX_RESULTS)
             .map(|entry| FeatureSearchResult {
                 entry,
@@ -1020,9 +846,6 @@ pub(in crate::ui) fn search_features_with_config(
 
     let mut scored: Vec<(i32, usize, usize, FeatureSearchResult)> = Vec::new();
     for (idx, entry) in FEATURE_CATALOG.iter().enumerate() {
-        if !allowed(entry) {
-            continue;
-        }
         let (title_cur, title_alt) = if lang.is_en() {
             (
                 normalize_search_text(entry.title_en),
@@ -2014,7 +1837,7 @@ impl DbdSuiteApp {
             let before = s.cfg.snapshot_overlay_positions();
             match target {
                 PendingPositionReset::All => {
-                    for &slot in OverlayPosSlot::slots_for_theme(s.cfg.ui_theme) {
+                    for slot in OverlayPosSlot::ALL {
                         let _ = s.cfg.reset_overlay_position(slot);
                     }
                 }
@@ -2094,7 +1917,7 @@ impl DbdSuiteApp {
             let s = self.shared.read_or_recover();
             (
                 s.has_reset_undo_for(s.cfg.active_profile),
-                OverlayPosSlot::slots_for_theme(s.cfg.ui_theme)
+                OverlayPosSlot::ALL
                     .iter()
                     .map(|&slot| (slot, s.cfg.is_overlay_position_custom(slot)))
                     .collect(),
@@ -2506,7 +2329,7 @@ mod tests {
     }
 
     #[test]
-    fn search_features_with_config_reflects_rebound_hotkeys_wrong_layout_and_ot_timers() {
+    fn search_features_with_config_reflects_rebound_hotkeys_and_wrong_layout() {
         let mut cfg = Config::default();
         cfg.ui_theme = UiTheme::Graphite;
 
@@ -2557,25 +2380,6 @@ mod tests {
         let f7 = search_features_with_config("F7", UiLang::Ru, &cfg);
         assert_eq!(f7.first().map(|r| r.entry.id), Some("timer_1v1"));
 
-        // OverlayTools event timer hotkey only matches under OverlayTools theme.
-        cfg.ot_suite
-            .event_timers
-            .slot_mut(crate::overlay_tools::BuiltinEventTimerId::BorrowedTime)
-            .hotkey = "Alt+1".into();
-        assert!(
-            !search_features_with_config("Alt+1", UiLang::En, &cfg)
-                .iter()
-                .any(|r| r.entry.id == "ot_event_timers"),
-            "OT event timer binds must stay hidden outside OverlayTools theme"
-        );
-        cfg.ui_theme = UiTheme::OverlayTools;
-        let ot_hit = search_features_with_config("Alt+1", UiLang::En, &cfg);
-        assert_eq!(ot_hit.first().map(|r| r.entry.id), Some("ot_event_timers"));
-        assert_eq!(
-            ot_hit[0].matched_hotkey.as_ref().map(|(c, _)| c.as_str()),
-            Some("Alt+1")
-        );
-
         // Layout-aware generic text matcher works in both directions.
         assert!(search_text_matches_with_layout("The Blight (Мор)", "vjh"));
         assert!(search_text_matches_with_layout("The Blight (Мор)", "идшпре"));
@@ -2584,7 +2388,6 @@ mod tests {
 
         // Duplicate binds on the SAME feature must BOTH appear (never silently dropped).
         let mut dup_cfg = Config::default();
-        dup_cfg.ui_theme = UiTheme::OverlayTools;
         dup_cfg.hotkeys.insert("t_toggle".into(), "F6".into());
         dup_cfg.hotkeys.insert("t_pause".into(), "F6".into());
         let dup_hits = search_features_with_config("F6", UiLang::Ru, &dup_cfg);

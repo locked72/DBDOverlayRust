@@ -50,6 +50,15 @@ pub const PALETTE: &[AccentDef] = &[
     AccentDef { name: "Сумеречный фиолет (Dusk)", c1: [112, 98, 148], c2: [154, 140, 192], rainbow: false },
 ];
 
+pub const PRIDE_STOPS: [(f32, [u8; 3]); 6] = [
+    (0.00, [228, 3, 3]),
+    (0.20, [255, 140, 0]),
+    (0.40, [255, 237, 0]),
+    (0.60, [0, 180, 68]),
+    (0.80, [36, 114, 242]),
+    (1.00, [148, 56, 212]),
+];
+
 pub fn accent(idx: usize) -> AccentDef {
     PALETTE[idx.min(PALETTE.len() - 1)]
 }
@@ -58,9 +67,6 @@ pub fn accent(idx: usize) -> AccentDef {
 /// Crisp, flat modern dark 1v1 Timer renderer (large legible names & digits, ZERO Liquid Glass / blur!)
 pub fn render_timer_overlay(cfg: &Config, logic: &OneVOneLogic) -> Pixmap {
     let scale = (cfg.timer.scale as f32 / 100.0).clamp(0.5, 2.0);
-    if cfg.ui_theme.is_overlay_tools() {
-        return super::ot_render::render_overlay_tools_timer(cfg, logic, scale);
-    }
     if cfg.ui_theme.is_quiet() {
         return render_quiet_timer_overlay(cfg, logic, scale);
     }

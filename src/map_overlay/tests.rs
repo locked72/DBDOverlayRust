@@ -681,7 +681,6 @@ fn map_overlay_renders_without_title_bar_in_all_themes_and_styles() {
         crate::config::UiTheme::Graphite,
         crate::config::UiTheme::LiquidGlass,
         crate::config::UiTheme::QuietGraphite,
-        crate::config::UiTheme::OverlayTools,
     ] {
         for transparent in [false, true] {
             let mut cfg = Config::default();

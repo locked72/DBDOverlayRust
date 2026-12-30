@@ -5,11 +5,12 @@ pub use dbd_ini::{find_dbd_config_dir, read_local_dbd_ini};
 #[cfg(test)]
 pub use dbd_ini::{find_dbd_config_dir_in, parse_dbd_ini, read_dbd_ini_in};
 pub use streak::{
-    builtin_world_record, is_individual_killer, CharacterStreakRecord, StoredStreak, StreakRole,
-    ALL_KILLERS_ROSTER_LEN,
+    builtin_world_record, CharacterStreakRecord, StoredStreak, StreakRole, ALL_KILLERS_ROSTER_LEN,
 };
 #[cfg(test)]
-pub use streak::{COPYCAT_WORLD_RECORD, KILLER_WORLD_RECORDS, SURVIVOR_ESCAPE_WORLD_RECORD};
+pub use streak::{
+    is_individual_killer, COPYCAT_WORLD_RECORD, KILLER_WORLD_RECORDS, SURVIVOR_ESCAPE_WORLD_RECORD,
+};
 #[cfg(test)]
 mod tests;
 
@@ -63,15 +64,6 @@ pub struct OverlayPositionsSnapshot {
     pub streak_anchor_right: bool,
     pub streak_right_margin: i32,
     pub swf_party: (i32, i32),
-    pub ot_event_timers: (i32, i32),
-    pub ot_spin_wheel: (i32, i32),
-    pub ot_win_loss: (i32, i32),
-    pub ot_scoreboard: (i32, i32),
-    pub ot_scrims: (i32, i32),
-    pub ot_tournament: (i32, i32),
-    pub ot_broadcast: (i32, i32),
-    pub ot_countdown: (i32, i32),
-    pub ot_ladder: (i32, i32),
 }
 
 impl OverlayPositionsSnapshot {
@@ -97,39 +89,6 @@ impl OverlayPositionsSnapshot {
                     || self.streak_right_margin != cfg.streak_right_margin
             }
             OverlayPosSlot::SwfParty => self.swf_party != (cfg.swf_party.x, cfg.swf_party.y),
-            OverlayPosSlot::EventTimers => {
-                self.ot_event_timers
-                    != (
-                        cfg.ot_suite.event_timers.pos.x,
-                        cfg.ot_suite.event_timers.pos.y,
-                    )
-            }
-            OverlayPosSlot::SpinWheel => {
-                self.ot_spin_wheel != (cfg.ot_suite.spin_wheel.pos.x, cfg.ot_suite.spin_wheel.pos.y)
-            }
-            OverlayPosSlot::WinLoss => {
-                self.ot_win_loss != (cfg.ot_suite.win_loss.pos.x, cfg.ot_suite.win_loss.pos.y)
-            }
-            OverlayPosSlot::Scoreboard => {
-                self.ot_scoreboard
-                    != (cfg.ot_suite.scoreboard.pos.x, cfg.ot_suite.scoreboard.pos.y)
-            }
-            OverlayPosSlot::Scrims => {
-                self.ot_scrims != (cfg.ot_suite.scrims.pos.x, cfg.ot_suite.scrims.pos.y)
-            }
-            OverlayPosSlot::Tournament => {
-                self.ot_tournament
-                    != (cfg.ot_suite.tournament.pos.x, cfg.ot_suite.tournament.pos.y)
-            }
-            OverlayPosSlot::Broadcast => {
-                self.ot_broadcast != (cfg.ot_suite.broadcast.pos.x, cfg.ot_suite.broadcast.pos.y)
-            }
-            OverlayPosSlot::EventCountdown => {
-                self.ot_countdown != (cfg.ot_suite.countdown.pos.x, cfg.ot_suite.countdown.pos.y)
-            }
-            OverlayPosSlot::Ladder => {
-                self.ot_ladder != (cfg.ot_suite.ladder.pos.x, cfg.ot_suite.ladder.pos.y)
-            }
         }
     }
 }
@@ -158,15 +117,6 @@ pub enum OverlayPosSlot {
     TeammatePerks,
     Streak,
     SwfParty,
-    EventTimers,
-    SpinWheel,
-    WinLoss,
-    Scoreboard,
-    Scrims,
-    Tournament,
-    Broadcast,
-    EventCountdown,
-    Ladder,
 }
 
 impl OverlayPosSlot {
@@ -182,36 +132,6 @@ impl OverlayPosSlot {
         Self::SwfParty,
     ];
 
-    /// Complete 17-slot list shown under `UiTheme::OverlayTools`.
-    pub const ALL_WITH_OT: [Self; 17] = [
-        Self::Map,
-        Self::Timer,
-        Self::ChaseTimer,
-        Self::HexTracker,
-        Self::Ds,
-        Self::TeammatePerks,
-        Self::Streak,
-        Self::SwfParty,
-        Self::EventTimers,
-        Self::SpinWheel,
-        Self::WinLoss,
-        Self::Scoreboard,
-        Self::Scrims,
-        Self::Tournament,
-        Self::Broadcast,
-        Self::EventCountdown,
-        Self::Ladder,
-    ];
-
-    #[inline]
-    pub const fn slots_for_theme(theme: UiTheme) -> &'static [Self] {
-        if matches!(theme, UiTheme::OverlayTools) {
-            &Self::ALL_WITH_OT
-        } else {
-            &Self::ALL
-        }
-    }
-
     pub const fn from_overlay_id(id: crate::overlay::OverlayId) -> Option<Self> {
         use crate::overlay::OverlayId;
         match id {
@@ -223,15 +143,6 @@ impl OverlayPosSlot {
             OverlayId::TeammatePerks => Some(Self::TeammatePerks),
             OverlayId::Streak => Some(Self::Streak),
             OverlayId::SwfParty => Some(Self::SwfParty),
-            OverlayId::EventTimers => Some(Self::EventTimers),
-            OverlayId::SpinWheel => Some(Self::SpinWheel),
-            OverlayId::WinLoss => Some(Self::WinLoss),
-            OverlayId::Scoreboard => Some(Self::Scoreboard),
-            OverlayId::Scrims => Some(Self::Scrims),
-            OverlayId::Tournament => Some(Self::Tournament),
-            OverlayId::Broadcast => Some(Self::Broadcast),
-            OverlayId::EventCountdown => Some(Self::EventCountdown),
-            OverlayId::Ladder => Some(Self::Ladder),
             OverlayId::Crosshair | OverlayId::BloodwebPreview | OverlayId::DiagTest => None,
         }
     }
@@ -246,15 +157,6 @@ impl OverlayPosSlot {
             Self::TeammatePerks => lang.t("Перки тиммейтов", "Teammate Perks"),
             Self::Streak => lang.t("Винстрик", "Winstreak"),
             Self::SwfParty => lang.t("SWF Пати", "SWF Party"),
-            Self::EventTimers => lang.t("Таймеры событий", "Event Timers"),
-            Self::SpinWheel => lang.t("Колесо персонажей", "Spin Wheel"),
-            Self::WinLoss => lang.t("Счётчик Win/Loss", "Win/Loss Counter"),
-            Self::Scoreboard => lang.t("Табло матча", "Scoreboard"),
-            Self::Scrims => lang.t("Скримы (Scrims)", "Scrims"),
-            Self::Tournament => lang.t("Турнир", "Tournament"),
-            Self::Broadcast => lang.t("Трансляция матча", "Broadcast Match"),
-            Self::EventCountdown => lang.t("Обратный отсчёт", "Event Countdown"),
-            Self::Ladder => lang.t("Ладдер (DBDLeague)", "DBDLeague Ladder"),
         }
     }
 }
@@ -323,10 +225,6 @@ pub struct Config {
     pub player1: String,
     pub player2: String,
     pub timer_style: i32, // 0 = Modern Dark Flat, 1 = Classic Digital Banner
-    pub ot_timer_theme: i32, // 0=Default, 1=Minimal Glass, 2=Circular, 3=Nostalgia, 4=Arcade, 5=Nano Strip, 6=Slate Stack
-    pub timer_name_bg: i32,  // 0=Default, 1=Dark, 2=White
-    pub timer_sub60_compact: bool, // Format <60s as SS.CC (e.g. 45.12)
-    pub timer_show_history: bool,  // Optional on-overlay round history strip
     pub timer_show_ms: bool,
     pub timer_auto_mode: bool, // Auto-arm on match, auto-start on Ctrl/LMB, auto-stop on down
     pub auto_score_enabled: bool,
@@ -371,7 +269,6 @@ pub struct Config {
     pub session_wins: i32,
     pub session_losses: i32,
     pub streak_theme: i32, // 2 = Classic, 3 = Solo Q
-    pub ot_streak_theme: i32, // 0=Steaxs Chevron, 1=Classic, 2=Badges, 3=Editorial Minimal, 4=Nano Glass, 5=Split Monolith, 6=Simple Text
     pub streak_mode: StreakMode,
     pub streak_cycle_mode: StreakCycleMode,
     pub streak_by_character: HashMap<String, CharacterStreakRecord>,
@@ -426,15 +323,24 @@ pub struct Config {
     pub active_profile: Option<ModeProfileId>,
     pub mode_profiles: HashMap<ModeProfileId, ModeProfileSnapshot>,
 
-    // OverlayTools v2.0 Wave 2 exclusive overlays (Event Timers, Spin Wheels, Competitive & Broadcast)
-    pub ot_suite: crate::overlay_tools::OverlayToolsSuiteConfig,
-
     pub hotkeys: HashMap<String, String>,
     /// Runtime-only safeguard: set when `settings.json` (and `.bak`) failed to read due to a
     /// transient I/O lock (NOT JSON corruption), inhibiting automatic saves so defaults NEVER
     /// overwrite the user's real file once the lock clears.
     #[serde(skip)]
     pub save_inhibited_read_error: bool,
+    /// Runtime-only flag set when loading a legacy OverlayTools config so first startup
+    /// persists the clean Google UI migration to disk (rotating the pre-update file to `.bak`).
+    #[serde(skip)]
+    pub(crate) migrated_legacy_overlay_tools: bool,
+    /// Runtime-only owner of the active Standard-mode counters (`None` = freshly loaded/default,
+    /// `Some("")` = unowned inherited counters, `Some(char)` = character that owns them).
+    #[serde(skip)]
+    pub(super) streak_counters_owner: Option<String>,
+    /// One-shot snapshot of the previous killer's `streak_by_character` entry before a Standard
+    /// win-and-cycle so immediate Undo reverts the phantom win without touching the next killer.
+    #[serde(skip)]
+    pub(super) streak_last_cycled_win: Option<(String, Option<CharacterStreakRecord>)>,
 }
 
 impl Default for Config {
@@ -495,10 +401,6 @@ impl Default for Config {
             player1: "PLAYER 1".to_string(),
             player2: "PLAYER 2".to_string(),
             timer_style: 0,
-            ot_timer_theme: 0,
-            timer_name_bg: 0,
-            timer_sub60_compact: true,
-            timer_show_history: false,
             timer_show_ms: true,
             timer_auto_mode: true,
             auto_score_enabled: true,
@@ -547,7 +449,6 @@ impl Default for Config {
             session_wins: 0,
             session_losses: 0,
             streak_theme: 2,
-            ot_streak_theme: 0,
             streak_mode: StreakMode::Standard,
             streak_cycle_mode: StreakCycleMode::Off,
             streak_by_character: HashMap::new(),
@@ -597,10 +498,11 @@ impl Default for Config {
             active_profile: None,
             mode_profiles: HashMap::new(),
 
-            ot_suite: crate::overlay_tools::OverlayToolsSuiteConfig::default(),
-
             hotkeys: default_hotkeys(),
             save_inhibited_read_error: false,
+            migrated_legacy_overlay_tools: false,
+            streak_counters_owner: None,
+            streak_last_cycled_win: None,
         };
         c.fix();
         c
@@ -740,14 +642,62 @@ impl Config {
     /// Parses JSON text resiliently: strips UTF-8 BOM, migrates newly-promoted per-profile keys
     /// from top-level fields, ignores unknown `mode_profiles` enum keys (forward/rollback safety),
     /// and falls back to field-by-field merge over `Config::default()` if a single field has a bad type.
+    #[cfg(test)]
     fn parse_resilient(raw: &str) -> Result<Config, String> {
         Self::parse_resilient_tracked(raw).map(|(cfg, _)| cfg)
+    }
+
+    fn is_removed_overlay_tools_tab(key: &str) -> bool {
+        matches!(
+            key.trim(),
+            "event_timers"
+                | "spin_wheels"
+                | "win_loss"
+                | "scoreboard"
+                | "scrims"
+                | "tournament"
+                | "broadcast"
+                | "event_countdown"
+                | "ladder"
+        )
+    }
+
+    fn json_has_legacy_overlay_tools(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+        if obj
+            .get("ui_theme")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("overlay_tools"))
+        {
+            return true;
+        }
+        const REMOVED_OT_KEYS: &[&str] = &[
+            "ot_suite",
+            "ot_timer_theme",
+            "ot_streak_theme",
+            "timer_name_bg",
+            "timer_sub60_compact",
+            "timer_show_history",
+        ];
+        if REMOVED_OT_KEYS.iter().any(|k| obj.contains_key(*k)) {
+            return true;
+        }
+        if obj
+            .get("last_tab")
+            .and_then(|v| v.as_str())
+            .is_some_and(Self::is_removed_overlay_tools_tab)
+        {
+            return true;
+        }
+        obj.get("hotkeys")
+            .and_then(|v| v.as_object())
+            .is_some_and(|hk| hk.keys().any(|k| k.starts_with("ot_")))
     }
 
     fn parse_resilient_tracked(raw: &str) -> Result<(Config, bool), String> {
         let text = raw.trim_start_matches('\u{FEFF}');
         let mut val: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
         if let Some(obj) = val.as_object_mut() {
+            let migrated_ot = Self::json_has_legacy_overlay_tools(obj);
             // Normalize legacy serde aliases before fallback recovery so field-by-field merge preserves them.
             if !obj.contains_key("pablo_auto_timer") {
                 if let Some(v) = obj.get("memes_chase_auto_timer").cloned() {
@@ -827,7 +777,8 @@ impl Config {
                 }
             }
 
-            if let Ok(parsed) = serde_json::from_value::<Config>(serde_json::Value::Object(obj.clone())) {
+            if let Ok(mut parsed) = serde_json::from_value::<Config>(serde_json::Value::Object(obj.clone())) {
+                parsed.migrated_legacy_overlay_tools |= migrated_ot;
                 return Ok((parsed, false));
             }
 
@@ -940,10 +891,12 @@ impl Config {
     ) -> (Self, ConfigLoadSummary) {
         let bak_path = Self::sidecar_path(path, ".bak");
         let has_backup = bak_path.is_file();
-        let try_backup = |reason: &str, io_failure: bool| -> (Config, ConfigLoadHealth) {
+        let mut bak_partial = false;
+        let try_backup = |reason: &str, io_failure: bool, bak_partial: &mut bool| -> (Config, ConfigLoadHealth) {
             crate::log_step(&format!("CONFIG LOAD RECOVERY ({reason}): trying backup {:?}", bak_path));
             if let Ok(bak_s) = Self::read_with_retry(&bak_path) {
-                if let Ok((mut parsed, _)) = Self::parse_resilient_tracked(&bak_s) {
+                if let Ok((mut parsed, partial)) = Self::parse_resilient_tracked(&bak_s) {
+                    *bak_partial = partial;
                     if io_failure {
                         parsed.save_inhibited_read_error = true;
                         crate::log_step("CONFIG LOAD RECOVERY: loaded backup read-only while primary settings.json had I/O error");
@@ -979,12 +932,12 @@ impl Config {
                     // Preserve broken file separately — NEVER overwrite last-known-good settings.json.bak!
                     let corrupt = Self::sidecar_path(path, ".corrupt");
                     corrupt_preserved = fs::copy(path, &corrupt).is_ok();
-                    try_backup(&format!("parse error: {err}"), false)
+                    try_backup(&format!("parse error: {err}"), false, &mut bak_partial)
                 }
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if bak_path.exists() {
-                    try_backup("main settings.json missing", false)
+                    try_backup("main settings.json missing", false, &mut bak_partial)
                 } else {
                     let mut fresh = Config::default();
                     if let Some(local) = dbd_local_appdata {
@@ -1000,10 +953,19 @@ impl Config {
                     (fresh, ConfigLoadHealth::FreshDefaults)
                 }
             }
-            Err(e) => try_backup(&format!("io error: {e}"), true),
+            Err(e) => try_backup(&format!("io error: {e}"), true, &mut bak_partial),
         };
         cfg.edit_mode = false;
         cfg.fix();
+        // Never auto-persist legacy OverlayTools migration after partial recovery or fallbacks
+        // so a healthy `settings.json.bak` is never clobbered by a damaged primary config.
+        if !matches!(
+            health,
+            ConfigLoadHealth::Ok | ConfigLoadHealth::RecoveredFromBackup
+        ) || bak_partial
+        {
+            cfg.migrated_legacy_overlay_tools = false;
+        }
         (
             cfg,
             ConfigLoadSummary {
@@ -1032,13 +994,15 @@ impl Config {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
 
         // Rotate valid previous settings.json to settings.json.bak before replacing
-        // (strictly require a valid Config object so corrupt/scalar/array files NEVER overwrite a good backup!).
+        // (strictly require a clean non-partial Config object so corrupt/partial/scalar/array
+        // files NEVER overwrite a good backup!).
         if let Ok(prev) = fs::read_to_string(path) {
             if prev.as_bytes() == bytes.as_slice() {
                 return Ok(());
             }
             let trimmed = prev.trim_start_matches('\u{FEFF}').trim_start();
-            let valid_prev_obj = trimmed.starts_with('{') && Self::parse_resilient(&prev).is_ok();
+            let valid_prev_obj = trimmed.starts_with('{')
+                && matches!(Self::parse_resilient_tracked(&prev), Ok((_, false)));
             if valid_prev_obj {
                 let bak = Self::sidecar_path(path, ".bak");
                 let bak_same = fs::read(&bak).is_ok_and(|b| b.as_slice() == prev.as_bytes());
@@ -1125,6 +1089,15 @@ impl Config {
     }
 
     pub fn fix(&mut self) {
+        let hk_before = self.hotkeys.len();
+        self.hotkeys.retain(|k, _| !k.starts_with("ot_"));
+        if self.hotkeys.len() != hk_before {
+            self.migrated_legacy_overlay_tools = true;
+        }
+        if Self::is_removed_overlay_tools_tab(&self.last_tab) {
+            self.last_tab.clear();
+            self.migrated_legacy_overlay_tools = true;
+        }
         for (k, _, def) in HOTKEY_LIST {
             self.hotkeys
                 .entry(k.to_string())
@@ -1146,8 +1119,6 @@ impl Config {
         }
         self.map_corner_preset = self.map_corner_preset.clamp(0, 4);
         self.timer_style = self.timer_style.clamp(0, 1);
-        self.ot_timer_theme = self.ot_timer_theme.clamp(0, 6);
-        self.timer_name_bg = self.timer_name_bg.clamp(0, 2);
         self.auto_score_threshold_sec = self.auto_score_threshold_sec.clamp(0, 180);
         self.ds_style = self.ds_style.clamp(0, 1);
         self.ds_duration_sec = self.ds_duration_sec.clamp(30, 90);
@@ -1202,7 +1173,6 @@ impl Config {
                 snap.streak_theme = 2;
             }
         }
-        self.ot_streak_theme = self.ot_streak_theme.clamp(0, 6);
         self.streak_right_margin = self.streak_right_margin.clamp(0, 400);
         self.cross_style = self.cross_style.clamp(0, 5);
         self.cross_size = self.cross_size.clamp(3, 60);
@@ -1246,18 +1216,6 @@ impl Config {
         self.optical_specular_pct = self.optical_specular_pct.clamp(0, 150);
         self.optical_dispersion_x1000 = self.optical_dispersion_x1000.clamp(0, 30);
         self.optical_clarity_pct = self.optical_clarity_pct.clamp(0, 100);
-        self.ot_suite.fix();
-    }
-
-    /// Syncs DBDLeague Ladder player & opponent (+ rank) directly into 1v1 Timer names.
-    pub fn sync_ladder_to_1v1(&mut self) {
-        let p1 = self.ot_suite.ladder.player_name.trim();
-        self.player1 = if p1.is_empty() {
-            "PLAYER 1".to_owned()
-        } else {
-            p1.to_owned()
-        };
-        self.player2 = self.ot_suite.ladder.formatted_opponent_for_1v1();
     }
 
     pub fn optical_material(&self) -> crate::optical_native::OpticalMaterial {
@@ -1301,38 +1259,11 @@ impl Config {
                     || self.streak.y != -1
             }
             OverlayPosSlot::SwfParty => self.swf_party.x != -1 || self.swf_party.y != -1,
-            OverlayPosSlot::EventTimers => {
-                self.ot_suite.event_timers.pos.x != -1 || self.ot_suite.event_timers.pos.y != -1
-            }
-            OverlayPosSlot::SpinWheel => {
-                self.ot_suite.spin_wheel.pos.x != -1 || self.ot_suite.spin_wheel.pos.y != -1
-            }
-            OverlayPosSlot::WinLoss => {
-                self.ot_suite.win_loss.pos.x != -1 || self.ot_suite.win_loss.pos.y != -1
-            }
-            OverlayPosSlot::Scoreboard => {
-                self.ot_suite.scoreboard.pos.x != -1 || self.ot_suite.scoreboard.pos.y != -1
-            }
-            OverlayPosSlot::Scrims => {
-                self.ot_suite.scrims.pos.x != -1 || self.ot_suite.scrims.pos.y != -1
-            }
-            OverlayPosSlot::Tournament => {
-                self.ot_suite.tournament.pos.x != -1 || self.ot_suite.tournament.pos.y != -1
-            }
-            OverlayPosSlot::Broadcast => {
-                self.ot_suite.broadcast.pos.x != -1 || self.ot_suite.broadcast.pos.y != -1
-            }
-            OverlayPosSlot::EventCountdown => {
-                self.ot_suite.countdown.pos.x != -1 || self.ot_suite.countdown.pos.y != -1
-            }
-            OverlayPosSlot::Ladder => {
-                self.ot_suite.ladder.pos.x != -1 || self.ot_suite.ladder.pos.y != -1
-            }
         }
     }
 
     pub fn custom_overlay_position_count(&self) -> usize {
-        OverlayPosSlot::slots_for_theme(self.ui_theme)
+        OverlayPosSlot::ALL
             .iter()
             .filter(|&&slot| self.is_overlay_position_custom(slot))
             .count()
@@ -1379,42 +1310,6 @@ impl Config {
                 self.swf_party.x = -1;
                 self.swf_party.y = -1;
             }
-            OverlayPosSlot::EventTimers => {
-                self.ot_suite.event_timers.pos.x = -1;
-                self.ot_suite.event_timers.pos.y = -1;
-            }
-            OverlayPosSlot::SpinWheel => {
-                self.ot_suite.spin_wheel.pos.x = -1;
-                self.ot_suite.spin_wheel.pos.y = -1;
-            }
-            OverlayPosSlot::WinLoss => {
-                self.ot_suite.win_loss.pos.x = -1;
-                self.ot_suite.win_loss.pos.y = -1;
-            }
-            OverlayPosSlot::Scoreboard => {
-                self.ot_suite.scoreboard.pos.x = -1;
-                self.ot_suite.scoreboard.pos.y = -1;
-            }
-            OverlayPosSlot::Scrims => {
-                self.ot_suite.scrims.pos.x = -1;
-                self.ot_suite.scrims.pos.y = -1;
-            }
-            OverlayPosSlot::Tournament => {
-                self.ot_suite.tournament.pos.x = -1;
-                self.ot_suite.tournament.pos.y = -1;
-            }
-            OverlayPosSlot::Broadcast => {
-                self.ot_suite.broadcast.pos.x = -1;
-                self.ot_suite.broadcast.pos.y = -1;
-            }
-            OverlayPosSlot::EventCountdown => {
-                self.ot_suite.countdown.pos.x = -1;
-                self.ot_suite.countdown.pos.y = -1;
-            }
-            OverlayPosSlot::Ladder => {
-                self.ot_suite.ladder.pos.x = -1;
-                self.ot_suite.ladder.pos.y = -1;
-            }
         }
         if was_custom {
             self.sync_active_profile_snapshot();
@@ -1424,14 +1319,14 @@ impl Config {
 
     #[cfg(test)]
     pub fn reset_overlay_positions(&mut self) {
-        for slot in OverlayPosSlot::ALL_WITH_OT {
+        for slot in OverlayPosSlot::ALL {
             self.reset_overlay_position(slot);
         }
     }
 
     #[cfg(test)]
     pub fn any_overlay_position_custom(&self) -> bool {
-        OverlayPosSlot::ALL_WITH_OT
+        OverlayPosSlot::ALL
             .iter()
             .any(|&slot| self.is_overlay_position_custom(slot))
     }
@@ -1451,36 +1346,6 @@ impl Config {
             streak_anchor_right: self.streak_anchor_right,
             streak_right_margin: self.streak_right_margin,
             swf_party: (self.swf_party.x, self.swf_party.y),
-            ot_event_timers: (
-                self.ot_suite.event_timers.pos.x,
-                self.ot_suite.event_timers.pos.y,
-            ),
-            ot_spin_wheel: (
-                self.ot_suite.spin_wheel.pos.x,
-                self.ot_suite.spin_wheel.pos.y,
-            ),
-            ot_win_loss: (
-                self.ot_suite.win_loss.pos.x,
-                self.ot_suite.win_loss.pos.y,
-            ),
-            ot_scoreboard: (
-                self.ot_suite.scoreboard.pos.x,
-                self.ot_suite.scoreboard.pos.y,
-            ),
-            ot_scrims: (self.ot_suite.scrims.pos.x, self.ot_suite.scrims.pos.y),
-            ot_tournament: (
-                self.ot_suite.tournament.pos.x,
-                self.ot_suite.tournament.pos.y,
-            ),
-            ot_broadcast: (
-                self.ot_suite.broadcast.pos.x,
-                self.ot_suite.broadcast.pos.y,
-            ),
-            ot_countdown: (
-                self.ot_suite.countdown.pos.x,
-                self.ot_suite.countdown.pos.y,
-            ),
-            ot_ladder: (self.ot_suite.ladder.pos.x, self.ot_suite.ladder.pos.y),
         }
     }
 
@@ -1503,33 +1368,6 @@ impl Config {
         self.streak_anchor_right = snap.streak_anchor_right;
         self.streak_right_margin = snap.streak_right_margin;
         (self.swf_party.x, self.swf_party.y) = snap.swf_party;
-        (
-            self.ot_suite.event_timers.pos.x,
-            self.ot_suite.event_timers.pos.y,
-        ) = snap.ot_event_timers;
-        (
-            self.ot_suite.spin_wheel.pos.x,
-            self.ot_suite.spin_wheel.pos.y,
-        ) = snap.ot_spin_wheel;
-        (self.ot_suite.win_loss.pos.x, self.ot_suite.win_loss.pos.y) = snap.ot_win_loss;
-        (
-            self.ot_suite.scoreboard.pos.x,
-            self.ot_suite.scoreboard.pos.y,
-        ) = snap.ot_scoreboard;
-        (self.ot_suite.scrims.pos.x, self.ot_suite.scrims.pos.y) = snap.ot_scrims;
-        (
-            self.ot_suite.tournament.pos.x,
-            self.ot_suite.tournament.pos.y,
-        ) = snap.ot_tournament;
-        (
-            self.ot_suite.broadcast.pos.x,
-            self.ot_suite.broadcast.pos.y,
-        ) = snap.ot_broadcast;
-        (
-            self.ot_suite.countdown.pos.x,
-            self.ot_suite.countdown.pos.y,
-        ) = snap.ot_countdown;
-        (self.ot_suite.ladder.pos.x, self.ot_suite.ladder.pos.y) = snap.ot_ladder;
         self.sync_active_profile_snapshot();
         true
     }
@@ -1544,33 +1382,6 @@ impl Config {
             OverlayPosSlot::TeammatePerks => (self.teammate_perks.x, self.teammate_perks.y),
             OverlayPosSlot::Streak => (self.streak.x, self.streak.y),
             OverlayPosSlot::SwfParty => (self.swf_party.x, self.swf_party.y),
-            OverlayPosSlot::EventTimers => (
-                self.ot_suite.event_timers.pos.x,
-                self.ot_suite.event_timers.pos.y,
-            ),
-            OverlayPosSlot::SpinWheel => (
-                self.ot_suite.spin_wheel.pos.x,
-                self.ot_suite.spin_wheel.pos.y,
-            ),
-            OverlayPosSlot::WinLoss => (self.ot_suite.win_loss.pos.x, self.ot_suite.win_loss.pos.y),
-            OverlayPosSlot::Scoreboard => (
-                self.ot_suite.scoreboard.pos.x,
-                self.ot_suite.scoreboard.pos.y,
-            ),
-            OverlayPosSlot::Scrims => (self.ot_suite.scrims.pos.x, self.ot_suite.scrims.pos.y),
-            OverlayPosSlot::Tournament => (
-                self.ot_suite.tournament.pos.x,
-                self.ot_suite.tournament.pos.y,
-            ),
-            OverlayPosSlot::Broadcast => (
-                self.ot_suite.broadcast.pos.x,
-                self.ot_suite.broadcast.pos.y,
-            ),
-            OverlayPosSlot::EventCountdown => (
-                self.ot_suite.countdown.pos.x,
-                self.ot_suite.countdown.pos.y,
-            ),
-            OverlayPosSlot::Ladder => (self.ot_suite.ladder.pos.x, self.ot_suite.ladder.pos.y),
         };
         SingleOverlayPosState {
             slot,
@@ -1625,33 +1436,6 @@ impl Config {
                 self.streak_right_margin = state.streak_right_margin;
             }
             OverlayPosSlot::SwfParty => (self.swf_party.x, self.swf_party.y) = state.xy,
-            OverlayPosSlot::EventTimers => {
-                (self.ot_suite.event_timers.pos.x, self.ot_suite.event_timers.pos.y) = state.xy;
-            }
-            OverlayPosSlot::SpinWheel => {
-                (self.ot_suite.spin_wheel.pos.x, self.ot_suite.spin_wheel.pos.y) = state.xy;
-            }
-            OverlayPosSlot::WinLoss => {
-                (self.ot_suite.win_loss.pos.x, self.ot_suite.win_loss.pos.y) = state.xy;
-            }
-            OverlayPosSlot::Scoreboard => {
-                (self.ot_suite.scoreboard.pos.x, self.ot_suite.scoreboard.pos.y) = state.xy;
-            }
-            OverlayPosSlot::Scrims => {
-                (self.ot_suite.scrims.pos.x, self.ot_suite.scrims.pos.y) = state.xy;
-            }
-            OverlayPosSlot::Tournament => {
-                (self.ot_suite.tournament.pos.x, self.ot_suite.tournament.pos.y) = state.xy;
-            }
-            OverlayPosSlot::Broadcast => {
-                (self.ot_suite.broadcast.pos.x, self.ot_suite.broadcast.pos.y) = state.xy;
-            }
-            OverlayPosSlot::EventCountdown => {
-                (self.ot_suite.countdown.pos.x, self.ot_suite.countdown.pos.y) = state.xy;
-            }
-            OverlayPosSlot::Ladder => {
-                (self.ot_suite.ladder.pos.x, self.ot_suite.ladder.pos.y) = state.xy;
-            }
         }
         true
     }

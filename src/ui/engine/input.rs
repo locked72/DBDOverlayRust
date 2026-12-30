@@ -66,42 +66,6 @@ impl EngineState {
                             s.cfg.swf_party.enabled = !s.cfg.swf_party.enabled;
                             changed_any = true;
                         }
-                        OverlayId::EventTimers => {
-                            s.cfg.ot_suite.event_timers.pos.enabled = !s.cfg.ot_suite.event_timers.pos.enabled;
-                            changed_any = true;
-                        }
-                        OverlayId::SpinWheel => {
-                            s.cfg.ot_suite.spin_wheel.pos.enabled = !s.cfg.ot_suite.spin_wheel.pos.enabled;
-                            changed_any = true;
-                        }
-                        OverlayId::WinLoss => {
-                            s.cfg.ot_suite.win_loss.pos.enabled = !s.cfg.ot_suite.win_loss.pos.enabled;
-                            changed_any = true;
-                        }
-                        OverlayId::Scoreboard => {
-                            s.cfg.ot_suite.scoreboard.pos.enabled = !s.cfg.ot_suite.scoreboard.pos.enabled;
-                            changed_any = true;
-                        }
-                        OverlayId::Scrims => {
-                            s.cfg.ot_suite.scrims.pos.enabled = !s.cfg.ot_suite.scrims.pos.enabled;
-                            changed_any = true;
-                        }
-                        OverlayId::Tournament => {
-                            s.cfg.ot_suite.tournament.pos.enabled = !s.cfg.ot_suite.tournament.pos.enabled;
-                            changed_any = true;
-                        }
-                        OverlayId::Broadcast => {
-                            s.cfg.ot_suite.broadcast.pos.enabled = !s.cfg.ot_suite.broadcast.pos.enabled;
-                            changed_any = true;
-                        }
-                        OverlayId::EventCountdown => {
-                            s.cfg.ot_suite.countdown.pos.enabled = !s.cfg.ot_suite.countdown.pos.enabled;
-                            changed_any = true;
-                        }
-                        OverlayId::Ladder => {
-                            s.cfg.ot_suite.ladder.pos.enabled = !s.cfg.ot_suite.ladder.pos.enabled;
-                            changed_any = true;
-                        }
                         OverlayId::Crosshair | OverlayId::BloodwebPreview | OverlayId::DiagTest => {}
                     }
                 }
@@ -250,60 +214,22 @@ impl EngineState {
         //    so hotkey polling never stalls the UI thread or background workers.
         let (hk_editing, ui_modal_or_search, only_when_dbd, any_edit_mode) = {
             let s = self.shared.read_or_recover();
-            let is_ot = s.cfg.ui_theme.is_overlay_tools();
             // Zero-allocation order-independent signature check so idle 60 Hz ticks do 0 heap clones.
             let hk_sig = {
                 use std::hash::{Hash, Hasher};
-                let mut acc = if is_ot { 0x9E37_79B9_7F4A_7C15_u64 } else { 0x517C_C1B7_2722_0A95_u64 };
+                let mut acc = 0x517C_C1B7_2722_0A95_u64;
                 acc ^= (s.cfg.hotkeys.len() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
                 for (k, v) in &s.cfg.hotkeys {
                     let mut eh = std::collections::hash_map::DefaultHasher::new();
                     (k.as_str(), v.as_str()).hash(&mut eh);
                     acc ^= eh.finish().rotate_left(13);
                 }
-                if is_ot {
-                    for id in crate::overlay_tools::BuiltinEventTimerId::ALL {
-                        if let Some(slot) = s.cfg.ot_suite.event_timers.builtins.get(id.key()) {
-                            let hk = slot.hotkey.trim();
-                            if !hk.is_empty() {
-                                let mut eh = std::collections::hash_map::DefaultHasher::new();
-                                (1u8, id.key(), hk).hash(&mut eh);
-                                acc ^= eh.finish().rotate_left(7);
-                            }
-                        }
-                    }
-                    for c in &s.cfg.ot_suite.event_timers.custom {
-                        let hk = c.hotkey.trim();
-                        if !hk.is_empty() {
-                            let mut eh = std::collections::hash_map::DefaultHasher::new();
-                            (2u8, c.id, hk).hash(&mut eh);
-                            acc ^= eh.finish().rotate_left(19);
-                        }
-                    }
-                }
                 acc
             };
             if self.cached_hotkeys.is_empty() || self.cached_hotkeys_sig != hk_sig {
-                let mut effective_hotkeys = s.cfg.hotkeys.clone();
-                if is_ot {
-                    for id in crate::overlay_tools::BuiltinEventTimerId::ALL {
-                        if let Some(slot) = s.cfg.ot_suite.event_timers.builtins.get(id.key()) {
-                            let hk = slot.hotkey.trim();
-                            if !hk.is_empty() {
-                                effective_hotkeys.insert(format!("ot_et_b:{}", id.key()), hk.to_owned());
-                            }
-                        }
-                    }
-                    for c in &s.cfg.ot_suite.event_timers.custom {
-                        let hk = c.hotkey.trim();
-                        if !hk.is_empty() {
-                            effective_hotkeys.insert(format!("ot_et_c:{}", c.id), hk.to_owned());
-                        }
-                    }
-                }
                 self.cached_hotkeys_sig = hk_sig;
-                if self.cached_hotkeys != effective_hotkeys {
-                    self.cached_hotkeys = effective_hotkeys;
+                if self.cached_hotkeys != s.cfg.hotkeys {
+                    self.cached_hotkeys = s.cfg.hotkeys.clone();
                     self.hotkeys.sync_bindings(&self.cached_hotkeys);
                 }
             }

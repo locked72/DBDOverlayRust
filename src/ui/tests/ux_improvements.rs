@@ -419,15 +419,6 @@ fn last_active_tab_persists_handles_legacy_configs_theme_isolation_and_update_ov
         Tab::StreakCrosshair,
         Tab::Pablo,
         Tab::Settings,
-        Tab::EventTimers,
-        Tab::SpinWheels,
-        Tab::WinLoss,
-        Tab::Scoreboard,
-        Tab::Scrims,
-        Tab::Tournament,
-        Tab::Broadcast,
-        Tab::EventCountdown,
-        Tab::Ladder,
     ] {
         assert_eq!(Tab::from_key(tab.as_key()), Some(tab));
     }
@@ -439,22 +430,28 @@ fn last_active_tab_persists_handles_legacy_configs_theme_isolation_and_update_ov
     let legacy = Config::load_from(&cfg_path);
     assert_eq!(Tab::resolve_for_startup(&legacy, false), Tab::Bloodweb);
 
-    // 3. Unknown future `last_tab` value falls back safely to Bloodweb.
-    let mut future_cfg = Config::default();
-    future_cfg.last_tab = "future_v9_tab".into();
-    assert_eq!(Tab::resolve_for_startup(&future_cfg, false), Tab::Bloodweb);
+    // 3. Unknown future or removed legacy `last_tab` values fall back safely to Bloodweb.
+    for stale_key in [
+        "future_v9_tab",
+        "event_timers",
+        "spin_wheels",
+        "win_loss",
+        "scoreboard",
+        "scrims",
+        "tournament",
+        "broadcast",
+        "event_countdown",
+        "ladder",
+    ] {
+        let mut stale_cfg = Config::default();
+        stale_cfg.last_tab = stale_key.into();
+        assert_eq!(Tab::resolve_for_startup(&stale_cfg, false), Tab::Bloodweb);
+    }
 
-    // 4. OverlayTools-exclusive tab restores under OverlayTools, clamps to Timer1v1 under other themes.
-    let mut ot_cfg = Config::default();
-    ot_cfg.last_tab = Tab::Ladder.as_key().into();
-    ot_cfg.ui_theme = UiTheme::OverlayTools;
-    assert_eq!(Tab::resolve_for_startup(&ot_cfg, false), Tab::Ladder);
-    ot_cfg.ui_theme = UiTheme::QuietGraphite;
-    assert_eq!(Tab::resolve_for_startup(&ot_cfg, false), Tab::Timer1v1);
-
-    // 5. Post-update startup still opens Settings so user sees update confirmation banner.
-    ot_cfg.ui_theme = UiTheme::OverlayTools;
-    assert_eq!(Tab::resolve_for_startup(&ot_cfg, true), Tab::Settings);
+    // 4. Post-update startup still opens Settings so user sees update confirmation banner.
+    let mut upd_cfg = Config::default();
+    upd_cfg.last_tab = Tab::Map.as_key().into();
+    assert_eq!(Tab::resolve_for_startup(&upd_cfg, true), Tab::Settings);
 
     // 6. select_tab persists `last_tab` cleanly without needlessly flagging `overlays_dirty`!
     let ctx = egui::Context::default();
@@ -569,69 +566,24 @@ fn settings_slider_exact_input_and_per_setting_reset_interact_cleanly() {
 }
 
 #[test]
-fn ot_event_timer_hotkey_conflict_warns_allows_save_anyway_and_compact_banner_fits_860w() {
+fn compact_hud_editor_banner_with_ctrl_z_fits_860w() {
     let ctx = egui::Context::default();
-    configure_theme(&ctx, UiTheme::OverlayTools);
+    configure_theme(&ctx, UiTheme::Graphite);
     let mut cfg = Config::default();
     cfg.tutorial_prompt_seen = true;
-    cfg.ui_theme = UiTheme::OverlayTools;
+    cfg.ui_theme = UiTheme::Graphite;
     cfg.ui_lang = UiLang::En;
-    let mut app = make_test_app(cfg, Tab::EventTimers);
+    let mut app = make_test_app(cfg, Tab::Map);
     let mut frame = eframe::Frame::_new_kittest();
-    let size = egui::vec2(1080.0, 2600.0);
     let mut t = 0.0;
 
-    // 1. Recording F6 (already used by 1v1 Timer) on Builtin HookStage timer shows conflict warning & allows Save Anyway!
-    let hook_key = format!("ot_et_b:{}", crate::overlay_tools::BuiltinEventTimerId::HookStage.key());
-    app.editing_hotkey = Some(hook_key.clone());
-    app.hotkey_just_opened = false;
-    let _ = run_app(
-        &ctx,
-        &mut app,
-        &mut frame,
-        size,
-        &mut t,
-        vec![egui::Event::Key {
-            key: egui::Key::F6,
-            physical_key: Some(egui::Key::F6),
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }],
-    );
-    let out_warn = run_app(&ctx, &mut app, &mut frame, size, &mut t, vec![]);
-    let warn = find_text_containing(&out_warn, "is already used by")
-        .expect("OT Event Timer hotkey conflict warning must persist across frames");
-    assert!(
-        warn.0.contains("1v1 Timer"),
-        "OT conflict warning must name the 1v1 Timer owner, got {:?}",
-        warn.0
-    );
-    let save_btn = find_text(&out_warn, "Save Anyway").expect("OT Save Anyway button");
-    let _ = click_app(&ctx, &mut app, &mut frame, size, &mut t, save_btn.center());
-    assert!(app.editing_hotkey.is_none());
-    assert_eq!(
-        app.shared
-            .read_or_recover()
-            .cfg
-            .ot_suite
-            .event_timers
-            .builtins
-            .get(crate::overlay_tools::BuiltinEventTimerId::HookStage.key())
-            .map(|s| s.hotkey.as_str()),
-        Some("F6"),
-        "OT Event Timer Save Anyway must commit conflicting F6 bind"
-    );
-
-    // 2. Compact 860w HUD Editor banner with '↩ Ctrl+Z' active must NOT collide in RU or EN!
+    // Compact 860w HUD Editor banner with '↩ Ctrl+Z' active must NOT collide in RU or EN!
     let compact_size = egui::vec2(860.0, 580.0);
     {
         let mut s = app.shared.write_or_recover();
-        s.cfg.ui_theme = UiTheme::Graphite;
         s.layout_studio_mode = true;
         s.apply_overlay_moves(&[(OverlayId::Map, 300, 200)]);
     }
-    app.tab = Tab::Map;
     for lang in [UiLang::Ru, UiLang::En] {
         app.shared.write_or_recover().cfg.ui_lang = lang;
         let _ = run_app(&ctx, &mut app, &mut frame, compact_size, &mut t, vec![]);
@@ -736,23 +688,19 @@ fn hud_editor_ctrl_z_preserves_chronological_order_across_moves_and_reset_all() 
 }
 
 #[test]
-fn topbar_search_popup_multi_bind_and_ot_conflict_text_focus_safety() {
+fn topbar_search_popup_multi_bind_renders_compact_badges() {
     let ctx = egui::Context::default();
-    configure_theme(&ctx, UiTheme::OverlayTools);
+    configure_theme(&ctx, UiTheme::Graphite);
     let mut cfg = Config::default();
     cfg.tutorial_prompt_seen = true;
-    cfg.ui_theme = UiTheme::OverlayTools;
+    cfg.ui_theme = UiTheme::Graphite;
     cfg.ui_lang = UiLang::Ru;
-    let cid = cfg
-        .ot_suite
-        .event_timers
-        .add_custom("My Custom".into(), 30, [200, 120, 250], "DONE".into());
-    let mut app = make_test_app(cfg, Tab::EventTimers);
+    let mut app = make_test_app(cfg, Tab::Map);
     let mut frame = eframe::Frame::_new_kittest();
-    let size = egui::vec2(1080.0, 2200.0);
+    let size = egui::vec2(1080.0, 900.0);
     let mut t = 0.0;
 
-    // 1. Topbar search "Ctrl+Alt" renders 4 separate Streak badges cleanly without overlapping titles!
+    // Topbar search "Ctrl+Alt" renders 4 separate Streak badges cleanly without overlapping titles!
     app.topbar_tools.open_search();
     app.topbar_tools.search_query = "Ctrl+Alt".into();
     let _ = run_app(&ctx, &mut app, &mut frame, size, &mut t, vec![]);
@@ -767,68 +715,6 @@ fn topbar_search_popup_multi_bind_and_ot_conflict_text_focus_safety() {
         );
     }
     app.topbar_tools.close_all();
-
-    // 2. OT custom timer conflict: pressing Enter while a TextEdit has focus MUST NOT commit conflict!
-    let custom_key = format!("ot_et_c:{cid}");
-    app.editing_hotkey = Some(custom_key.clone());
-    app.hotkey_just_opened = false;
-    let _ = run_app(
-        &ctx,
-        &mut app,
-        &mut frame,
-        size,
-        &mut t,
-        vec![egui::Event::Key {
-            key: egui::Key::F6,
-            physical_key: Some(egui::Key::F6),
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }],
-    );
-    let out_ot = run_app(&ctx, &mut app, &mut frame, size, &mut t, vec![]);
-    let name_r = find_text(&out_ot, "My Custom").expect("custom timer name text edit");
-    let _ = click_app(&ctx, &mut app, &mut frame, size, &mut t, name_r.center());
-    assert!(ctx.wants_keyboard_input(), "custom timer name TextEdit must have focus");
-    let _ = run_app(
-        &ctx,
-        &mut app,
-        &mut frame,
-        size,
-        &mut t,
-        vec![egui::Event::Key {
-            key: egui::Key::Enter,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }],
-    );
-    assert_eq!(
-        app.shared
-            .read_or_recover()
-            .cfg
-            .ot_suite
-            .event_timers
-            .custom
-            .iter()
-            .find(|c| c.id == cid)
-            .map(|c| c.hotkey.as_str()),
-        Some(""),
-        "pressing Enter inside a TextEdit must NOT commit a pending OT hotkey conflict"
-    );
-
-    // Deleting the custom timer clears both editing_hotkey and pending conflict temp data!
-    let del_r = collect_texts(&out_ot)
-        .into_iter()
-        .find(|(txt, r)| txt == "×" && (r.center().y - name_r.center().y).abs() < 20.0)
-        .expect("custom timer delete button")
-        .1;
-    let _ = click_app(&ctx, &mut app, &mut frame, size, &mut t, del_r.center());
-    assert!(app.editing_hotkey.is_none());
-    assert!(ctx
-        .data(|d| d.get_temp::<(String, String)>(egui::Id::new("ot_hk_pending_conflict")))
-        .is_none());
     app.dirty_cfg = false;
 }
 
@@ -1075,50 +961,6 @@ fn astra_max_qol8_regressions_all_8_fixes() {
             "Resetting Auto Score switch must preserve custom 40s threshold"
         );
         drop(s);
-        app.dirty_cfg = false;
-    }
-
-    // #8: OverlayTools Event Timer keybind has conditional ↺ reset button!
-    {
-        let ctx = egui::Context::default();
-        configure_theme(&ctx, UiTheme::OverlayTools);
-        let mut cfg = Config::default();
-        cfg.tutorial_prompt_seen = true;
-        cfg.ui_theme = UiTheme::OverlayTools;
-        cfg.ui_lang = UiLang::Ru;
-        let cid = cfg
-            .ot_suite
-            .event_timers
-            .add_custom("ResetBind".into(), 30, [200, 120, 250], "DONE".into());
-        cfg.ot_suite
-            .event_timers
-            .custom
-            .iter_mut()
-            .find(|c| c.id == cid)
-            .unwrap()
-            .hotkey = "F7".into();
-        let mut app = make_test_app(cfg, Tab::EventTimers);
-        let mut frame = eframe::Frame::_new_kittest();
-        let size = egui::vec2(1080.0, 2200.0);
-        let mut t = 0.0;
-        let out = run_app(&ctx, &mut app, &mut frame, size, &mut t, vec![]);
-        let hk_r = find_text(&out, "F7").expect("custom timer F7 bind button");
-        // In right_to_left row: 94px bind button is drawn, then 22px ↺ immediately to its left.
-        let reset_pt = egui::pos2(hk_r.center().x - 64.0, hk_r.center().y);
-        let _ = click_app(&ctx, &mut app, &mut frame, size, &mut t, reset_pt);
-        assert_eq!(
-            app.shared
-                .read_or_recover()
-                .cfg
-                .ot_suite
-                .event_timers
-                .custom
-                .iter()
-                .find(|c| c.id == cid)
-                .map(|c| c.hotkey.as_str()),
-            Some(""),
-            "OT Event Timer keybind ↺ must reset hotkey back to unbound default"
-        );
         app.dirty_cfg = false;
     }
 }

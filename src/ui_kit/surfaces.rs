@@ -8,13 +8,6 @@ use super::*;
 /// Clean Google Sans page header with crisp Bold title and high-legibility subtitle
 pub fn page_header(ui: &mut Ui, title: &str, subtitle: &str) {
     let palette = ui_palette(ui);
-    if palette.overlay_tools {
-        super::overlay_tools::gradient_label(ui, &title.to_uppercase(), 20.0);
-        ui.add_space(4.0);
-        ui.label(RichText::new(subtitle).size(12.6).color(palette.secondary));
-        ui.add_space(14.0);
-        return;
-    }
     let title_sz = if palette.glass {
         26.0
     } else if palette.quiet {
@@ -33,9 +26,7 @@ pub fn page_header(ui: &mut Ui, title: &str, subtitle: &str) {
 /// Clear section caption above a settings block or card
 pub fn section_label(ui: &mut Ui, text: &str) {
     let palette = ui_palette(ui);
-    let col = if palette.overlay_tools {
-        palette.muted
-    } else if palette.glass {
+    let col = if palette.glass {
         Color32::from_rgb(196, 212, 236)
     } else if palette.quiet {
         palette.muted
@@ -119,14 +110,10 @@ pub(crate) fn glass_surface(ui: &Ui, rect: Rect, radius: f32) -> egui::Shape {
 pub fn surface_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     let palette = ui_palette(ui);
     let mut material = None;
-    let radius = if palette.overlay_tools {
-        super::overlay_tools::R_OT_CARD
-    } else {
-        R_CARD
-    };
+    let radius = R_CARD;
     let card = egui::Frame::new()
         .fill(palette.card)
-        .stroke(if palette.glass || palette.quiet || palette.overlay_tools {
+        .stroke(if palette.glass || palette.quiet {
             Stroke::new(1.0_f32, palette.border)
         } else {
             Stroke::new(1.0_f32, Color32::from_rgb(33, 39, 50))
@@ -137,7 +124,7 @@ pub fn surface_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
         } else {
             egui::epaint::Shadow::NONE
         })
-        .inner_margin(Margin::symmetric(16, if palette.overlay_tools { 14 } else { 12 }))
+        .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             if palette.glass { material = Some(ui.painter().add(egui::Shape::Noop)); }
             ui.set_min_width(ui.available_width());

@@ -412,9 +412,7 @@ mod streak_tests {
     }
 }
 
-mod ot_streak;
 mod solo_q;
-pub use ot_streak::OT_STREAK_THEMES;
 
 pub(super) fn resolve_streak_position(
     cfg: &Config,
@@ -509,18 +507,6 @@ fn render_streak_layer_ex(
     let fit_w = if !cfg.streak_anchor_right && cfg.streak.x != -1 { vw } else { sw }.max(1);
     let fit_h = if cfg.streak.y != -1 { vh } else { sh }.max(1);
 
-    if cfg.ui_theme.is_overlay_tools() {
-        return ot_streak::render_overlay_tools_streak(
-            cfg,
-            portrait,
-            scale,
-            (gx, gy, sw, sh),
-            game,
-            (fit_w, fit_h),
-            allow_outside_game,
-            record_placement,
-        );
-    }
     if quiet {
         return render_quiet_streak_overlay(
             cfg,

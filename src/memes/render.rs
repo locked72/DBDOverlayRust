@@ -1,7 +1,7 @@
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
 
 use crate::config::Config;
-use crate::onevone::{accent, fill_accent_rect, OneVOneLogic};
+use crate::onevone::{accent, OneVOneLogic};
 use crate::overlay::{
     draw_text, draw_text_outlined, fill_round_rect, fill_soft_scrim_pill, fonts, glass_plate,
     measure_text, stroke_round_rect, TextAlign,
@@ -155,20 +155,10 @@ pub fn render_chase_timer_backdrop_ex(cfg: &Config, ct: &ChaseTimerState, previe
     let fb = fonts();
     let digit_font = if cfg.use_square_font { &fb.square } else { &fb.ui_bold };
     let glass = cfg.ui_theme.is_glass();
-    let ot = cfg.ui_theme.is_overlay_tools();
-    let radius = if glass { 15.0 } else if ot { 12.0 } else { 10.0 };
+    let radius = if glass { 15.0 } else { 10.0 };
 
     if glass {
         glass_plate(&mut pm, s(1.0), s(1.0), s(base_w - 2.0), s(base_h - 2.0), s(radius));
-    } else if ot {
-        fill_round_rect(&mut pm, s(1.0), s(1.0), s(base_w - 2.0), s(base_h - 2.0), s(radius), [13, 13, 17, 246]);
-        let outer_brd = if ct.running { [52, 199, 89, 220] } else { [42, 42, 50, 255] };
-        stroke_round_rect(&mut pm, s(1.0), s(1.0), s(base_w - 2.0), s(base_h - 2.0), s(radius), s(1.2), outer_brd);
-        if ct.running {
-            fill_round_rect(&mut pm, s(14.0), s(1.5), s(base_w - 28.0), s(3.0), s(1.5), [52, 199, 89, 255]);
-        } else {
-            fill_accent_rect(&mut pm, s(14.0), s(1.5), s(base_w - 28.0), s(3.0), s(1.5), acc, 245);
-        }
     } else {
         fill_round_rect(&mut pm, s(1.0), s(1.0), s(base_w - 2.0), s(base_h - 2.0), s(radius), [14, 16, 22, 238]);
         stroke_round_rect(&mut pm, s(1.0), s(1.0), s(base_w - 2.0), s(base_h - 2.0), s(radius), s(1.5), [44, 50, 66, 255]);
@@ -180,12 +170,7 @@ pub fn render_chase_timer_backdrop_ex(cfg: &Config, ct: &ChaseTimerState, previe
     let lx = s(11.0);
     let lw = s(248.0);
     let card_h = s(base_h - 22.0);
-    if ot {
-        let left_bg = if ct.running { [15, 22, 18, 250] } else { [20, 20, 24, 250] };
-        let left_border = if ct.running { [44, 138, 72, 240] } else { [36, 36, 44, 255] };
-        fill_round_rect(&mut pm, lx, s(11.0), lw, card_h, s(9.0), left_bg);
-        stroke_round_rect(&mut pm, lx, s(11.0), lw, card_h, s(9.0), if ct.running { s(1.4) } else { s(1.0) }, left_border);
-    } else if !glass {
+    if !glass {
         let left_bg = if ct.running { [22, 30, 38, 255] } else { [19, 22, 30, 255] };
         let left_border = if ct.running { [16, 185, 129, 255] } else { [42, 48, 64, 255] };
         fill_round_rect(&mut pm, lx, s(11.0), lw, card_h, s(8.0), left_bg);
@@ -198,42 +183,27 @@ pub fn render_chase_timer_backdrop_ex(cfg: &Config, ct: &ChaseTimerState, previe
         (crate::config::UiLang::En, true) => "Chase",
         (crate::config::UiLang::En, false) => "CHASE",
     };
-    let title_col = if ot { [176, 176, 188, 255] } else { [186, 194, 212, 255] };
-    draw_text(&mut pm, &fb.ui_bold, chase_title, lx + s(14.0), s(17.0), s(120.0), s(15.5), title_col, TextAlign::Left, false);
+    draw_text(&mut pm, &fb.ui_bold, chase_title, lx + s(14.0), s(17.0), s(120.0), s(15.5), [186, 194, 212, 255], TextAlign::Left, false);
 
     let (badge_txt, badge_col, badge_bg) = if ct.running {
         (
             cfg.ui_lang.t("ИДЁТ", "LIVE"),
             if glass {
                 [159, 221, 197, 255]
-            } else if ot {
-                [74, 222, 128, 255]
             } else {
                 [16, 185, 129, 255]
             },
-            if ot { [14, 28, 19, 245] } else { [16, 185, 129, 45] },
+            [16, 185, 129, 45],
         )
     } else {
         (
             cfg.ui_lang.t("ЖДЁТ", "IDLE"),
-            if ot { [126, 126, 138, 255] } else { [135, 145, 165, 255] },
-            if ot { [28, 28, 34, 245] } else { [135, 145, 165, 45] },
+            [135, 145, 165, 255],
+            [135, 145, 165, 45],
         )
     };
     let bx = lx + lw - s(66.0);
     fill_round_rect(&mut pm, bx, s(16.0), s(54.0), s(20.0), s(5.0), badge_bg);
-    if ot {
-        stroke_round_rect(
-            &mut pm,
-            bx,
-            s(16.0),
-            s(54.0),
-            s(20.0),
-            s(5.0),
-            s(1.0),
-            if ct.running { [25, 86, 48, 240] } else { [46, 46, 56, 235] },
-        );
-    }
     draw_text(&mut pm, &fb.ui_bold, badge_txt, bx, s(18.5), s(54.0), s(13.0), badge_col, TextAlign::Center, false);
 
     if let Some(label) = ct.last_breakdown_label_lang(cfg.timer_show_ms, cfg.ui_lang) {
@@ -252,7 +222,7 @@ pub fn render_chase_timer_backdrop_ex(cfg: &Config, ct: &ChaseTimerState, previe
             s(80.0),
             max_label_w,
             label_px,
-            if ot { [198, 198, 212, 255] } else { [202, 214, 233, 255] },
+            [202, 214, 233, 255],
             TextAlign::Center,
             false,
         );
@@ -263,26 +233,20 @@ pub fn render_chase_timer_backdrop_ex(cfg: &Config, ct: &ChaseTimerState, previe
     let rw = s(152.0);
     if glass {
         fill_round_rect(&mut pm, rx, s(11.0), s(1.0), card_h, s(0.5), [211, 224, 255, 52]);
-    } else if ot {
-        fill_round_rect(&mut pm, rx, s(11.0), rw, card_h, s(9.0), [17, 17, 21, 250]);
-        stroke_round_rect(&mut pm, rx, s(11.0), rw, card_h, s(9.0), s(1.0), [36, 36, 44, 255]);
     } else {
         fill_round_rect(&mut pm, rx, s(11.0), rw, card_h, s(8.0), [18, 21, 29, 255]);
         stroke_round_rect(&mut pm, rx, s(11.0), rw, card_h, s(8.0), s(1.0), [38, 43, 58, 255]);
     }
 
-    draw_text(&mut pm, &fb.ui_bold, cfg.ui_lang.t("ИСТОРИЯ", "HISTORY"), rx + s(8.0), s(15.0), rw - s(16.0), s(12.5), if ot { [126, 126, 138, 255] } else { [138, 146, 166, 255] }, TextAlign::Center, false);
+    draw_text(&mut pm, &fb.ui_bold, cfg.ui_lang.t("ИСТОРИЯ", "HISTORY"), rx + s(8.0), s(15.0), rw - s(16.0), s(12.5), [138, 146, 166, 255], TextAlign::Center, false);
 
     for i in 0..3 {
         let ry = s(34.0 + i as f32 * 21.5);
-        let idx_col = if ot { [108, 108, 120, 255] } else { [110, 118, 138, 255] };
-        draw_text(&mut pm, &fb.ui_bold, &format!("#{}", i + 1), rx + s(12.0), ry + s(1.5), s(26.0), s(14.5), idx_col, TextAlign::Left, false);
+        draw_text(&mut pm, &fb.ui_bold, &format!("#{}", i + 1), rx + s(12.0), ry + s(1.5), s(26.0), s(14.5), [110, 118, 138, 255], TextAlign::Left, false);
         if let Some(result) = ct.history.get(i) {
             let h_str = OneVOneLogic::format_time(result.total_sec, cfg.timer_show_ms);
             let h_col = if i == 0 {
                 [255, 255, 255, 255]
-            } else if ot {
-                [164, 164, 176, 255]
             } else {
                 [172, 180, 198, 255]
             };

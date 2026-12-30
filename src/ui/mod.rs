@@ -3,7 +3,6 @@ mod engine;
 mod app_shell;
 mod feature_search;
 mod hotkeys;
-mod ot_shell;
 mod overlays;
 mod pages;
 mod runtime;
@@ -50,7 +49,7 @@ use crate::memes::{ChaseDetector, ChaseEvent, ChaseTimerState};
 use crate::memes::render_chase_timer_overlay;
 use crate::onevone::{
     is_lobby_play_button_bar, is_menu_esc_bar, is_post_match_continue_bar, killer_match_hud_visible,
-    render_timer_overlay, AutoStartGate, OneVOneLogic, OneVOneState, OT_TIMER_THEMES,
+    render_timer_overlay, AutoStartGate, OneVOneLogic, OneVOneState,
 };
 use crate::match_state::{
     HudObservation, LobbyReason, LobbyTransition, MatchState,
@@ -59,7 +58,6 @@ use crate::overlay::{OverlayHost, OverlayId, OverlayUpdate};
 use crate::small_overlays::{
     decode_crosshair_preset, encode_crosshair_preset, render_crosshair_in_bounds,
     render_streak_overlay, render_streak_overlay_ex, streak_characters_for_role, StreakPortrait,
-    OT_STREAK_THEMES,
 };
 use crate::teammate_perks::{
     TabReadAnalysis, TeammatePerksState,
@@ -67,20 +65,17 @@ use crate::teammate_perks::{
 #[cfg(test)]
 use crate::teammate_perks::analyze_tab_scoreboard;
 use crate::ui_kit::{
-    accent_swatch_grid_2x14, auto_badge, clean_slider, compact_segmented, configure_theme,
-    configured_theme, current_lang, danger_button, draw_brand_emblem, filter_chip, font_medium,
-    font_semibold, gradient_label, kbd, list_box, list_item_row, ot_card_heading,
-    ot_outlined_button, ot_subcard, overlay_tools_hero_card, page_header, paint_gradient_text,
-    primary_button, recommended_badge, reset_default_button, reset_value_button, row_divider,
-    search_input, secondary_button, section_label, segmented, segmented_str, set_lang,
-    set_show_recommendations, setting_row, setting_row_recommended, setting_toggle_row,
-    setting_toggle_row_recommended, setting_toggle_row_recommended_reset, setting_toggle_row_reset,
-    settings_group,
-    show_recommendations, sidebar_nav_grouped, status_dot, stepper_button, styled_text_input,
-    surface_card, sync_frame_font_weights, text_medium, text_semibold, theme_palette,
-    toggle_switch, topbar_ghost_button, topbar_pill_button, topbar_reset_button, ui_palette,
-    NavIcon, SidebarBtnTone, SidebarNavItem, UiPalette, OT_HEADER_BG, OT_HEADER_BORDER,
-    OT_RECESSED_INPUT, OT_SIDEBAR_CARD, R_CARD, R_CONTAINER, R_CONTROL, R_MICRO, R_NAV, R_OT_CARD,
+    accent_swatch_grid_2x14, clean_slider, compact_segmented, configure_theme, configured_theme,
+    current_lang, danger_button, draw_brand_emblem, filter_chip, font_medium, kbd,
+    list_box, list_item_row, page_header, primary_button, recommended_badge, reset_default_button,
+    reset_value_button, row_divider, search_input, secondary_button, section_label, segmented,
+    segmented_str, set_lang, set_show_recommendations, setting_row, setting_row_recommended,
+    setting_toggle_row, setting_toggle_row_recommended, setting_toggle_row_recommended_reset,
+    setting_toggle_row_reset, settings_group, show_recommendations, sidebar_nav_grouped,
+    status_dot, styled_text_input, surface_card, sync_frame_font_weights, text_medium,
+    text_semibold, theme_palette, topbar_ghost_button, topbar_pill_button,
+    topbar_reset_button, ui_palette, NavIcon, SidebarBtnTone, SidebarNavItem, UiPalette, R_CARD,
+    R_CONTAINER, R_CONTROL, R_MICRO, R_NAV,
 };
 #[cfg(test)]
 use crate::ui_kit::current_theme;
@@ -96,17 +91,16 @@ pub(in crate::ui) use feature_search::{
     TopbarToolsState,
 };
 #[cfg(test)]
-pub(in crate::ui) use feature_search::{search_features, search_features_for_theme};
+pub(in crate::ui) use feature_search::search_features;
 pub(in crate::ui) use hotkeys::{
     find_hotkey_conflicts, format_conflict_labels, handle_hotkey, should_dispatch_hotkey,
 };
 pub(in crate::ui) use overlays::{
     build_ds_overlay, build_teammate_perks_overlay, push_all_overlays, push_chase_timer_only,
-    push_map_overlay, push_ot_suite_only, push_swf_party_only, push_timer_only,
-    OverlayRenderCaches,
+    push_map_overlay, push_swf_party_only, push_timer_only, OverlayRenderCaches,
 };
 #[cfg(test)]
-pub(in crate::ui) use overlays::{build_ot_suite_overlay_updates, timer_position};
+pub(in crate::ui) use overlays::timer_position;
 pub(in crate::ui) use pages::{catalog_thumbnail, TutorialAnchors, TutorialState};
 #[cfg(test)]
 pub(in crate::ui) use pages::{reorder_priority_item, TutorialStage, TUTORIAL_STEP_COUNT};
@@ -137,15 +131,6 @@ pub enum Tab {
     StreakCrosshair,
     Pablo,
     Settings,
-    EventTimers,
-    SpinWheels,
-    WinLoss,
-    Scoreboard,
-    Scrims,
-    Tournament,
-    Broadcast,
-    EventCountdown,
-    Ladder,
 }
 
 impl Tab {
@@ -160,15 +145,6 @@ impl Tab {
             Self::StreakCrosshair => "streak_crosshair",
             Self::Pablo => "pablo",
             Self::Settings => "settings",
-            Self::EventTimers => "event_timers",
-            Self::SpinWheels => "spin_wheels",
-            Self::WinLoss => "win_loss",
-            Self::Scoreboard => "scoreboard",
-            Self::Scrims => "scrims",
-            Self::Tournament => "tournament",
-            Self::Broadcast => "broadcast",
-            Self::EventCountdown => "event_countdown",
-            Self::Ladder => "ladder",
         }
     }
 
@@ -183,15 +159,6 @@ impl Tab {
             "streak_crosshair" => Some(Self::StreakCrosshair),
             "pablo" => Some(Self::Pablo),
             "settings" => Some(Self::Settings),
-            "event_timers" => Some(Self::EventTimers),
-            "spin_wheels" => Some(Self::SpinWheels),
-            "win_loss" => Some(Self::WinLoss),
-            "scoreboard" => Some(Self::Scoreboard),
-            "scrims" => Some(Self::Scrims),
-            "tournament" => Some(Self::Tournament),
-            "broadcast" => Some(Self::Broadcast),
-            "event_countdown" => Some(Self::EventCountdown),
-            "ladder" => Some(Self::Ladder),
             _ => None,
         }
     }
@@ -200,28 +167,7 @@ impl Tab {
         if after_update_startup {
             return Self::Settings;
         }
-        let restored = Self::from_key(&cfg.last_tab).unwrap_or(Self::Bloodweb);
-        if !cfg.ui_theme.is_overlay_tools() && restored.is_overlay_tools_exclusive() {
-            Self::Timer1v1
-        } else {
-            restored
-        }
-    }
-
-    #[inline]
-    pub(in crate::ui) const fn is_overlay_tools_exclusive(self) -> bool {
-        matches!(
-            self,
-            Self::EventTimers
-                | Self::SpinWheels
-                | Self::WinLoss
-                | Self::Scoreboard
-                | Self::Scrims
-                | Self::Tournament
-                | Self::Broadcast
-                | Self::EventCountdown
-                | Self::Ladder
-        )
+        Self::from_key(&cfg.last_tab).unwrap_or(Self::Bloodweb)
     }
 
     pub(in crate::ui) fn is_recommended_for_profile(self, profile: ModeProfileId) -> bool {
@@ -406,17 +352,12 @@ impl DbdSuiteApp {
             game_bounds(find_dbd_window()),
         ) > 0;
         let initial_tab = Tab::resolve_for_startup(&cfg, update_startup.is_some());
-        if cfg.ui_theme.is_overlay_tools() {
-            if let Some(family) = ot_shell::OtOverlayFamily::for_tab(initial_tab) {
-                ot_shell::set_ot_family_expanded(&cc.egui_ctx, family, true);
-            }
-        }
-        let migration_error =
-            if pruned_priorities || tutorial_migrated || (recovered_offscreen && !cfg.save_inhibited_read_error) {
-                cfg.save().err()
-            } else {
-                None
-            };
+        let migration_error = persist_startup_migrations_to(
+            &mut cfg,
+            &Config::file_path(),
+            crate::config::last_config_load_summary().health,
+            pruned_priorities || tutorial_migrated || recovered_offscreen,
+        );
         let bw_ctrl = Arc::new(Mutex::new(BloodwebController::new()));
 
         let initial_entry = map_catalog.find_same_map_for_creator(&cfg.map_last_key, &cfg.map_creator)
@@ -592,5 +533,31 @@ impl DbdSuiteApp {
             s.save_config();
         }
     }
+}
+
+pub(in crate::ui) fn persist_startup_migrations_to(
+    cfg: &mut Config,
+    path: &std::path::Path,
+    load_health: crate::config::ConfigLoadHealth,
+    other_startup_migration: bool,
+) -> Option<String> {
+    if cfg.save_inhibited_read_error {
+        return None;
+    }
+    let clean_load = matches!(
+        load_health,
+        crate::config::ConfigLoadHealth::Ok | crate::config::ConfigLoadHealth::RecoveredFromBackup
+    );
+    let persist_legacy_ot = cfg.migrated_legacy_overlay_tools && clean_load;
+    let persist_other = other_startup_migration
+        && (clean_load || load_health == crate::config::ConfigLoadHealth::FreshDefaults);
+    if !(persist_legacy_ot || persist_other) {
+        return None;
+    }
+    let err = cfg.save_to(path).err();
+    if err.is_none() {
+        cfg.migrated_legacy_overlay_tools = false;
+    }
+    err
 }
 
