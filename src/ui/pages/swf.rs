@@ -1,8 +1,8 @@
 use super::super::*;
 use crate::match_state::MatchPhase;
 use crate::swf::{
-    detect_local_ips, sanitize_nick, LocalIpCandidate, SwfConnState, SwfDiagDir, SwfMode,
-    SWF_DEFAULT_PORT,
+    detect_local_ips, player_color_for_peer, sanitize_nick, LocalIpCandidate, SwfConnState,
+    SwfDiagDir, SwfMapPinKind, SwfMode, DEFAULT_MAP_PIN_TTL_SEC, SWF_DEFAULT_PORT,
 };
 
 fn format_chase_mm_ss(sec: f64) -> String {
@@ -474,6 +474,23 @@ impl DbdSuiteApp {
             ),
         );
 
+        struct PinUiState {
+            sync_pins: bool,
+            hold_mode: bool,
+            close_on_place: bool,
+            permanent: bool,
+            clear_on_open: bool,
+            height_pct: i32,
+            opacity: i32,
+            ttl_sec: i32,
+            show_mini: bool,
+            selected_kind: SwfMapPinKind,
+            tactical_open: bool,
+            active_count: usize,
+            own_count: usize,
+            hotkey: Option<String>,
+        }
+
         // Snapshot everything needed under a brief read lock so UI rendering, `detect_local_ips()`,
         // and clipboard operations NEVER hold `self.shared` write lock against the 60 Hz engine!
         let (
@@ -505,13 +522,33 @@ impl DbdSuiteApp {
             mut swf_party_enabled,
             mut swf_party_scale,
             mut swf_party_opacity,
+            mut pin_ui,
         ) = {
             let s = self.shared.read_or_recover();
+            let now_ui = Instant::now();
             let (phase_code, phase_label) = match s.match_state.phase {
                 MatchPhase::Unknown => ("Unknown", lang.t("Неизвестно", "Unknown")),
                 MatchPhase::Lobby { .. } => ("Lobby", lang.t("Лобби", "Lobby")),
                 MatchPhase::InMatch { .. } => ("InMatch", lang.t("В матче", "InMatch")),
                 MatchPhase::HudAbsent { .. } => ("HudAbsent", lang.t("Без HUD", "HudAbsent")),
+            };
+            let active_count = s.map_pins.active_count(now_ui) + s.preview_map_pins.active_count(now_ui);
+            let own_count = s.map_pins.own_active_count(now_ui) + s.preview_map_pins.own_active_count(now_ui);
+            let pin_snap = PinUiState {
+                sync_pins: s.cfg.swf_sync_pins,
+                hold_mode: s.cfg.swf_map_ping_hold_mode,
+                close_on_place: s.cfg.swf_map_ping_close_on_place,
+                permanent: s.cfg.swf_map_ping_permanent,
+                clear_on_open: s.cfg.swf_map_ping_clear_on_open,
+                height_pct: s.cfg.swf_map_ping_height_pct,
+                opacity: s.cfg.swf_map_ping_opacity,
+                ttl_sec: s.cfg.swf_map_ping_ttl_sec,
+                show_mini: s.cfg.swf_map_ping_show_mini,
+                selected_kind: s.tactical_pin_kind,
+                tactical_open: s.tactical_map_open,
+                active_count,
+                own_count,
+                hotkey: s.cfg.hotkey("swf_map_ping").map(str::to_owned),
             };
             (
                 s.swf.snapshot(),
@@ -542,6 +579,7 @@ impl DbdSuiteApp {
                 s.cfg.swf_party.enabled,
                 s.cfg.swf_party.scale,
                 s.cfg.swf_party.opacity,
+                pin_snap,
             )
         };
 
@@ -553,7 +591,10 @@ impl DbdSuiteApp {
             SetAdvertisedIp(String),
             RequestResync,
             EnableMissingOverlays { map: bool, hex: bool, tp: bool },
+            ToggleTacticalPreview,
+            ClearOwnPins,
         }
+        let mut pin_kind_changed = false;
 
         let mut changed_cfg = false;
         let mut overlays_dirty = false;
@@ -1163,7 +1204,7 @@ impl DbdSuiteApp {
                                             ));
                                         }
                                         rep.push_str(&format!(
-                                            "phase={match_phase_code} overlays(map={},hex={},tp={}) sync(map={},hex={},perks={},chase={},econ={}) caps(loc={:?},rem=({},{}))\n",
+                                            "phase={match_phase_code} overlays(map={},hex={},tp={}) sync(map={},hex={},perks={},chase={},pins={},econ={}) caps(loc={:?},rem=({},{}))\n",
                                             master_map_on,
                                             master_hex_on,
                                             master_tp_on,
@@ -1171,6 +1212,7 @@ impl DbdSuiteApp {
                                             swf_sync_hex,
                                             swf_sync_perks,
                                             swf_sync_chase,
+                                            pin_ui.sync_pins,
                                             swf_economy_mode,
                                             local_caps,
                                             has_map_peer,
@@ -1272,6 +1314,8 @@ impl DbdSuiteApp {
             section_label(ui, lang.t("УЧАСТНИКИ ПАТИ", "PARTY MEMBERS"));
             surface_card(ui, |ui| {
                 let now = Instant::now();
+                let roster_refs: Vec<&str> =
+                    snap.members.iter().map(|m| m.peer_id.as_str()).collect();
                 for (i, m) in snap.members.iter().enumerate() {
                     if i > 0 {
                         row_divider(ui);
@@ -1290,6 +1334,18 @@ impl DbdSuiteApp {
                             palette.status_ok
                         };
                         status_dot(ui, dot_col);
+                        let [pr, pg, pb] = player_color_for_peer(&m.peer_id, &roster_refs);
+                        let (sw_rect, sw_resp) =
+                            ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                        ui.painter().circle_filled(
+                            sw_rect.center(),
+                            4.0,
+                            Color32::from_rgb(pr, pg, pb),
+                        );
+                        sw_resp.on_hover_text(lang.t(
+                            "Цвет меток этого игрока на карте",
+                            "This player's map marker color",
+                        ));
                         let mut title = m.nick.clone();
                         if m.is_local {
                             title.push_str(lang.t(" (вы)", " (you)"));
@@ -1399,6 +1455,20 @@ impl DbdSuiteApp {
                 )),
                 None,
                 &mut swf_sync_chase,
+                true,
+            ) {
+                changed_cfg = true;
+            }
+            row_divider(ui);
+            if setting_toggle_row_reset(
+                ui,
+                lang.t("Интерактивные метки на карте", "Interactive Map Pins"),
+                Some(lang.t(
+                    "Мгновенно синхронизирует метки на карте между всеми участниками пати",
+                    "Instantly syncs tactical map pins across all party members",
+                )),
+                None,
+                &mut pin_ui.sync_pins,
                 true,
             ) {
                 changed_cfg = true;
@@ -1600,7 +1670,266 @@ impl DbdSuiteApp {
             );
         });
 
-        // ── Card 5: Optional Advanced Settings (Custom Relay / Direct LAN Host) ──
+        // ── Card 5: Interactive Tactical Map Pins ──
+        ui.add_space(14.0);
+        glass_section(ui, "swf_map_pins");
+        section_label(
+            ui,
+            lang.t("ИНТЕРАКТИВНЫЕ МЕТКИ НА КАРТЕ", "INTERACTIVE MAP PINS"),
+        );
+        settings_group(ui, |ui| {
+            let preview_hint = lang.t(
+                "Открывает полупрозрачную карту для установки меток (предпросмотр работает без запущенной игры). Esc или повторный бинд мгновенно закрывают карту.",
+                "Opens a semi-transparent tactical map to place pins (preview works without the game running). Esc or pressing the bind again closes it immediately.",
+            );
+            setting_row(
+                ui,
+                lang.t("Тактическая карта", "Tactical Map"),
+                Some(preview_hint),
+                pin_ui.hotkey.as_deref(),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if pin_ui.active_count > 0 {
+                        egui::Frame::new()
+                            .fill(palette.track)
+                            .stroke(Stroke::new(1.0_f32, palette.border))
+                            .corner_radius(CornerRadius::same(R_MICRO))
+                            .inner_margin(egui::Margin::symmetric(7, 3))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} {}",
+                                        pin_ui.active_count,
+                                        lang.t("акт.", "live")
+                                    ))
+                                    .monospace()
+                                    .size(10.8)
+                                    .color(palette.status_ok),
+                                );
+                            });
+                    }
+                    if pin_ui.own_count > 0
+                        && secondary_button(
+                            ui,
+                            lang.t("Очистить свои", "Clear Mine"),
+                            Vec2::new(0.0, 26.0),
+                        )
+                        .clicked()
+                    {
+                        pending_action = Some(SwfUiAction::ClearOwnPins);
+                    }
+                    let btn_lbl = if pin_ui.tactical_open {
+                        lang.t("Закрыть карту", "Close Map")
+                    } else {
+                        lang.t("Предпросмотр карты", "Preview Map")
+                    };
+                    if primary_button(ui, btn_lbl, Vec2::new(0.0, 26.0)).clicked() {
+                        pending_action = Some(SwfUiAction::ToggleTacticalPreview);
+                    }
+                },
+            );
+            row_divider(ui);
+            ui.label(
+                RichText::new(lang.t(
+                    "Типы меток (переключение клавишами 1–7 или колесом мыши)",
+                    "Marker types (switch with keys 1–7 or mouse wheel)",
+                ))
+                .size(11.8)
+                .color(palette.secondary),
+            );
+            ui.add_space(5.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                for (idx, kind) in SwfMapPinKind::ALL.iter().enumerate() {
+                    let lbl = format!("{} · {}", idx + 1, kind.label(lang));
+                    if filter_chip(ui, pin_ui.selected_kind == *kind, &lbl).clicked() {
+                        pin_ui.selected_kind = *kind;
+                        pin_kind_changed = true;
+                    }
+                }
+            });
+            row_divider(ui);
+            let mode_hint = if pin_ui.hold_mode {
+                lang.t(
+                    "Карта открыта, пока зажат бинд — отпускание клавиши или Esc мгновенно закрывают её",
+                    "Map stays open while holding the key — releasing the key or pressing Esc closes it immediately",
+                )
+            } else {
+                lang.t(
+                    "Нажатие бинда открывает карту; повторное нажатие, Esc или Space мгновенно закрывают её",
+                    "Press key to open; pressing again, Esc, or Space closes it immediately",
+                )
+            };
+            setting_row(
+                ui,
+                lang.t("Режим клавиши", "Hotkey Mode"),
+                Some(mode_hint),
+                None,
+                |ui| {
+                    if segmented(
+                        ui,
+                        &mut pin_ui.hold_mode,
+                        &[
+                            (lang.t("Переключение", "Toggle"), false),
+                            (lang.t("Удержание", "Hold"), true),
+                        ],
+                    ) | reset_value_button(
+                        ui,
+                        &mut pin_ui.hold_mode,
+                        false,
+                        lang.t("Переключение", "Toggle"),
+                    ) {
+                        changed_cfg = true;
+                    }
+                },
+            );
+            row_divider(ui);
+            if setting_toggle_row_reset(
+                ui,
+                lang.t(
+                    "Закрывать карту сразу после установки метки",
+                    "Close map right after placing a pin",
+                ),
+                Some(lang.t(
+                    "Выкл. (по умолчанию) — можно поставить несколько меток подряд; Вкл. — карта сразу закроется после клика (переключается и под картой)",
+                    "Off (default) — place multiple pins without reopening; On — closes immediately after one click (also toggleable under the map)",
+                )),
+                None,
+                &mut pin_ui.close_on_place,
+                false,
+            ) {
+                changed_cfg = true;
+            }
+            row_divider(ui);
+            if setting_toggle_row_reset(
+                ui,
+                lang.t(
+                    "Очищать свои метки сразу при открытии карты",
+                    "Clear own pins immediately when opening map",
+                ),
+                Some(lang.t(
+                    "Как только нажат бинд и появилась карта, ваши прошлые метки удаляются автоматически (метки тиммейтов остаются; также доступно кнопкой «Очистить свои» под картой)",
+                    "Automatically clears your previous pins the moment you press the bind to open the map (teammate pins stay; also available via 'Clear mine' under the map)",
+                )),
+                None,
+                &mut pin_ui.clear_on_open,
+                false,
+            ) {
+                changed_cfg = true;
+            }
+            row_divider(ui);
+            let dur_hint = if pin_ui.permanent {
+                lang.t(
+                    "Метки остаются на карте до ручной очистки (ПКМ по метке, кнопка «Очистить свои» или конец матча)",
+                    "Pins stay on the map until cleared manually (RMB on pin, 'Clear mine', or match end)",
+                )
+            } else {
+                lang.t(
+                    "Метки исчезают автоматически по таймеру ниже (переключается и прямо под картой)",
+                    "Pins expire automatically after the timer below (also switchable right under the map)",
+                )
+            };
+            setting_row(
+                ui,
+                lang.t("Длительность новых меток", "New Pin Lifetime Mode"),
+                Some(dur_hint),
+                None,
+                |ui| {
+                    if segmented(
+                        ui,
+                        &mut pin_ui.permanent,
+                        &[
+                            (lang.t("Временная", "Temporary"), false),
+                            (lang.t("Навсегда", "Permanent"), true),
+                        ],
+                    ) | reset_value_button(
+                        ui,
+                        &mut pin_ui.permanent,
+                        false,
+                        lang.t("Временная", "Temporary"),
+                    ) {
+                        changed_cfg = true;
+                    }
+                },
+            );
+            row_divider(ui);
+            let sec_suffix = lang.t(" с", " s");
+            let def_ttl_i32 = i32::from(DEFAULT_MAP_PIN_TTL_SEC);
+            let def_ttl_lbl = lang.t("15 с", "15 s");
+            let ttl_hint = if pin_ui.permanent {
+                Some(lang.t(
+                    "Используется, когда выбран режим «Временная»",
+                    "Used when 'Temporary' mode is selected",
+                ))
+            } else {
+                None
+            };
+            setting_row(
+                ui,
+                lang.t("Таймер временных меток", "Temporary Pin Timer"),
+                ttl_hint,
+                None,
+                |ui| {
+                    if clean_slider(ui, &mut pin_ui.ttl_sec, 5..=120, sec_suffix, 160.0)
+                        | reset_value_button(ui, &mut pin_ui.ttl_sec, def_ttl_i32, def_ttl_lbl)
+                    {
+                        overlays_dirty = true;
+                        changed_cfg = true;
+                    }
+                },
+            );
+            row_divider(ui);
+            setting_row(
+                ui,
+                lang.t("Размер карты (высота экрана)", "Map Size (Screen Height)"),
+                None,
+                None,
+                |ui| {
+                    if clean_slider(ui, &mut pin_ui.height_pct, 50..=95, "%", 160.0)
+                        | reset_value_button(ui, &mut pin_ui.height_pct, 80, "80%")
+                    {
+                        changed_cfg = true;
+                    }
+                },
+            );
+            row_divider(ui);
+            setting_row(
+                ui,
+                lang.t("Прозрачность карты", "Map Opacity"),
+                Some(lang.t(
+                    "65% по умолчанию — карта остаётся полупрозрачной, чтобы замечать скиллчеки и убийцу",
+                    "65% default — semi-transparent so skill checks and killer movement stay visible",
+                )),
+                None,
+                |ui| {
+                    if clean_slider(ui, &mut pin_ui.opacity, 25..=100, "%", 160.0)
+                        | reset_value_button(ui, &mut pin_ui.opacity, 65, "65%")
+                    {
+                        changed_cfg = true;
+                    }
+                },
+            );
+            row_divider(ui);
+            if setting_toggle_row_reset(
+                ui,
+                lang.t(
+                    "Показывать метки на мини-оверлее карты",
+                    "Show Pins on Mini Map Overlay",
+                ),
+                Some(lang.t(
+                    "Отображает активные метки пати на обычном мини-оверлее карты с учётом поворота",
+                    "Renders active party pins on the regular mini map overlay matching your map rotation",
+                )),
+                None,
+                &mut pin_ui.show_mini,
+                true,
+            ) {
+                overlays_dirty = true;
+                changed_cfg = true;
+            }
+        });
+
+        // ── Card 6: Optional Advanced Settings (Custom Relay / Direct LAN Host) ──
         ui.add_space(14.0);
         surface_card(ui, |ui| {
             let adv_cap_col = if palette.glass {
@@ -1743,7 +2072,7 @@ impl DbdSuiteApp {
 
         let mut clipboard_copy: Option<(String, bool)> = None;
         let mut resync_sent = false;
-        if changed_cfg || overlays_dirty || pending_action.is_some() {
+        if changed_cfg || overlays_dirty || pin_kind_changed || pending_action.is_some() {
             let mut s = self.shared.write_or_recover();
             if changed_cfg {
                 s.cfg.swf_nick = swf_nick;
@@ -1754,16 +2083,40 @@ impl DbdSuiteApp {
                 s.cfg.swf_sync_hex = swf_sync_hex;
                 s.cfg.swf_sync_perks = swf_sync_perks;
                 s.cfg.swf_sync_chase = swf_sync_chase;
+                s.cfg.swf_sync_pins = pin_ui.sync_pins;
                 s.cfg.swf_economy_mode = swf_economy_mode;
+                s.cfg.swf_map_ping_hold_mode = pin_ui.hold_mode;
+                s.cfg.swf_map_ping_close_on_place = pin_ui.close_on_place;
+                s.cfg.swf_map_ping_permanent = pin_ui.permanent;
+                s.cfg.swf_map_ping_clear_on_open = pin_ui.clear_on_open;
+                s.cfg.swf_map_ping_height_pct = pin_ui.height_pct;
+                s.cfg.swf_map_ping_opacity = pin_ui.opacity;
+                s.cfg.swf_map_ping_ttl_sec = pin_ui.ttl_sec;
+                s.cfg.swf_map_ping_show_mini = pin_ui.show_mini;
                 s.cfg.swf_party.enabled = swf_party_enabled;
                 s.cfg.swf_party.scale = swf_party_scale;
                 s.cfg.swf_party.opacity = swf_party_opacity;
+            }
+            if pin_kind_changed {
+                s.tactical_pin_kind = pin_ui.selected_kind;
             }
             if overlays_dirty {
                 s.overlays_dirty = true;
             }
             if let Some(act) = pending_action {
                 match act {
+                    SwfUiAction::ToggleTacticalPreview => {
+                        if s.tactical_map_open {
+                            s.tactical_map_request_close = true;
+                            s.tactical_map_request_open = None;
+                        } else {
+                            s.tactical_map_request_open = Some(true);
+                            s.tactical_map_request_close = false;
+                        }
+                    }
+                    SwfUiAction::ClearOwnPins => {
+                        s.clear_local_map_pins();
+                    }
                     SwfUiAction::Leave => {
                         s.swf.leave();
                         s.overlays_dirty = true;

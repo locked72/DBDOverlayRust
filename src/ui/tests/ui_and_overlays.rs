@@ -10355,3 +10355,1223 @@ fn startup_migration_persistence_blocks_partial_recovery_and_protects_healthy_ba
     );
     assert_eq!(std::fs::read_to_string(&fb_file).unwrap(), "{broken");
 }
+
+#[test]
+fn swf_map_pins_ui_all_themes_langs_preview_conflicts_and_engine_sync() {
+    use crate::swf::{SwfMapPinKind, player_color_for_peer};
+
+    // 1. Hotkey conflict detection includes `swf_map_ping` (default Alt+M) in both RU & EN.
+    {
+        let cfg = Config::default();
+        let ru = find_hotkey_conflicts(&cfg, "map_toggle", "Alt+M", UiLang::Ru);
+        assert_eq!(ru.len(), 1);
+        assert_eq!(ru[0].action_id, "swf_map_ping");
+        let en = find_hotkey_conflicts(&cfg, "map_toggle", "alt + m", UiLang::En);
+        assert_eq!(en.len(), 1);
+        assert_eq!(en[0].action_id, "swf_map_ping");
+        assert!(find_hotkey_conflicts(&cfg, "swf_map_ping", "Alt+M", UiLang::En).is_empty());
+    }
+
+    // 2. Render Tab::Swf across all 3 active themes & RU/EN; verify Interactive Map Pins card
+    //    (7 types, Hold/Toggle, sliders, Preview button without game running) works cleanly.
+    let collect_texts = |out: &egui::FullOutput| -> Vec<(String, egui::Rect)> {
+        let mut acc = Vec::new();
+        fn walk(shape: &egui::Shape, acc: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => acc.push((t.galley.job.text.clone(), t.visual_bounding_rect())),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, acc);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            walk(&cs.shape, &mut acc);
+        }
+        acc
+    };
+
+    for theme in [UiTheme::Graphite, UiTheme::LiquidGlass, UiTheme::QuietGraphite] {
+        for lang in [UiLang::Ru, UiLang::En] {
+            let ctx = egui::Context::default();
+            configure_theme(&ctx, theme);
+            let mut cfg = Config::default();
+            cfg.tutorial_prompt_seen = true;
+            cfg.ui_theme = theme;
+            cfg.ui_lang = lang;
+            let mut app = new_test_ui_app(cfg, Tab::Swf);
+            let mut frame = eframe::Frame::_new_kittest();
+            let tall = egui::vec2(1040.0, 2200.0);
+            let run = |ctx: &egui::Context, app: &mut DbdSuiteApp, frame: &mut eframe::Frame, events: Vec<egui::Event>| {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, tall)),
+                    events,
+                    ..Default::default()
+                };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+                ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+            };
+            let _ = run(&ctx, &mut app, &mut frame, vec![]);
+            let out = run(&ctx, &mut app, &mut frame, vec![]);
+            let texts = collect_texts(&out);
+            let section_title = lang.t("ИНТЕРАКТИВНЫЕ МЕТКИ НА КАРТЕ", "INTERACTIVE MAP PINS");
+            assert!(
+                texts.iter().any(|(t, _)| t == section_title),
+                "missing Interactive Map Pins header in ({theme:?}, {lang:?})"
+            );
+            for (idx, kind) in SwfMapPinKind::ALL.iter().enumerate() {
+                let chip = format!("{} · {}", idx + 1, kind.label(lang));
+                assert!(
+                    texts.iter().any(|(t, _)| t == &chip),
+                    "missing marker chip {chip:?} in ({theme:?}, {lang:?})"
+                );
+            }
+            let preview_lbl = lang.t("Предпросмотр карты", "Preview Map");
+            let preview_rect = texts
+                .iter()
+                .find(|(t, _)| t == preview_lbl)
+                .map(|(_, r)| *r)
+                .expect("Preview Map button must render");
+            assert!(
+                preview_rect.right() <= tall.x - 4.0,
+                "Preview Map button clipped in ({theme:?}, {lang:?}): {preview_rect:?}"
+            );
+
+            // Clicking Preview Map requests tactical map preview even with NO game running!
+            let pt = preview_rect.center();
+            let _ = run(&ctx, &mut app, &mut frame, vec![
+                egui::Event::PointerMoved(pt),
+                egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            let _ = run(&ctx, &mut app, &mut frame, vec![
+                egui::Event::PointerMoved(pt),
+                egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            assert_eq!(
+                app.shared.read_or_recover().tactical_map_request_open,
+                Some(true),
+                "Preview Map button must trigger preview open without DBD running ({theme:?}, {lang:?})"
+            );
+            app.dirty_cfg = false;
+        }
+    }
+
+    // 3. End-to-end SwfSyncTracker pin sync over Direct TCP loopback:
+    //    place pin -> peer receives with distinct player color -> remove pin -> syncs removal
+    //    -> swf_sync_pins=false filters inbound remote pins cleanly.
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg_a = Config::default();
+    cfg_a.swf_nick = "Alice".into();
+    cfg_a.swf_sync_pins = true;
+    let mut cfg_b = Config::default();
+    cfg_b.swf_nick = "Bob".into();
+    cfg_b.swf_sync_pins = true;
+    let shared_a = Arc::new(RwLock::new(SharedRuntime::new(cfg_a, &root, MapCatalog::load(&root), None)));
+    let shared_b = Arc::new(RwLock::new(SharedRuntime::new(cfg_b, &root, MapCatalog::load(&root), None)));
+    let ctx_a = egui::Context::default();
+    let ctx_b = egui::Context::default();
+    let mut tr_a = crate::ui::engine::SwfSyncTracker::default();
+    let mut tr_b = crate::ui::engine::SwfSyncTracker::default();
+
+    let port = {
+        let mut sa = shared_a.write_or_recover();
+        let _ = sa
+            .swf
+            .start_direct_host("127.0.0.1", "127.0.0.1", 0, "Alice".into(), Some("SYNC99".into()))
+            .unwrap();
+        sa.swf.snapshot().host_port
+    };
+    {
+        let mut sb = shared_b.write_or_recover();
+        sb.swf.join_direct("127.0.0.1".into(), port, "SYNC99".into(), "Bob".into());
+    }
+    let t_start = Instant::now();
+    while t_start.elapsed() < Duration::from_secs(3) {
+        tr_a.tick(&shared_a, &ctx_a);
+        tr_b.tick(&shared_b, &ctx_b);
+        if shared_a.read_or_recover().swf.snapshot().members.len() == 2
+            && shared_b.read_or_recover().swf.snapshot().members.len() == 2
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(shared_a.read_or_recover().swf.snapshot().members.len(), 2);
+    assert_eq!(shared_b.read_or_recover().swf.snapshot().members.len(), 2);
+
+    // Load a real Coal Tower map image on Alice & Bob so live pins are allowed to transmit (Finding #5).
+    let make_loaded = |fp: &str, title: &str| {
+        crate::map_overlay::LoadedMapImage {
+            file_path: fp.into(),
+            md5: Some("abc123".into()),
+            creator: "Hens333".into(),
+            title: title.into(),
+            picture: image::RgbaImage::from_pixel(128, 128, image::Rgba([40, 44, 52, 255])).into(),
+        }
+    };
+    {
+        let coal_fp = shared_a
+            .read_or_recover()
+            .map_catalog
+            .entries
+            .iter()
+            .find(|e| e.name_en.eq_ignore_ascii_case("Coal Tower"))
+            .map(|e| e.file_path.clone())
+            .unwrap_or_else(|| "maps/Hens333/MacMillan Estate/Coal Tower.webp".into());
+        shared_a.write_or_recover().loaded_map = Some(make_loaded(&coal_fp, "Coal Tower"));
+        shared_b.write_or_recover().loaded_map = Some(make_loaded(&coal_fp, "Coal Tower"));
+    }
+
+    // Alice places a Killer pin; Bob must receive it via SwfSyncTracker with Alice's deterministic color.
+    let now = Instant::now();
+    let pin_id = {
+        let mut sa = shared_a.write_or_recover();
+        sa.place_local_map_pin(SwfMapPinKind::Killer, 0.35, 0.65, now);
+        sa.map_pins.active_pins(now)[0].id.clone()
+    };
+    let t_wait = Instant::now();
+    let mut bob_got = false;
+    while t_wait.elapsed() < Duration::from_secs(3) {
+        tr_a.tick(&shared_a, &ctx_a);
+        tr_b.tick(&shared_b, &ctx_b);
+        let sb = shared_b.read_or_recover();
+        let views = sb.map_pins.active_pins(Instant::now());
+        if views.iter().any(|v| v.id == pin_id && !v.is_local && v.kind == SwfMapPinKind::Killer) {
+            // Confirm Alice and Bob have distinct deterministic player colors on both sides!
+            let snap_b = sb.swf.snapshot();
+            let roster: Vec<&str> = snap_b.members.iter().map(|m| m.peer_id.as_str()).collect();
+            let c0 = player_color_for_peer(roster[0], &roster);
+            let c1 = player_color_for_peer(roster[1], &roster);
+            assert_ne!(c0, c1, "teammates must have distinct marker colors");
+            bob_got = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(bob_got, "Bob must receive Alice's map pin via SwfSyncTracker");
+
+    // Alice removes her own pin; Bob must drop it immediately.
+    {
+        let mut sa = shared_a.write_or_recover();
+        sa.remove_local_map_pin(&pin_id);
+    }
+    let t_rem = Instant::now();
+    let mut bob_removed = false;
+    while t_rem.elapsed() < Duration::from_secs(3) {
+        tr_a.tick(&shared_a, &ctx_a);
+        tr_b.tick(&shared_b, &ctx_b);
+        let sb = shared_b.read_or_recover();
+        if sb.map_pins.active_count(Instant::now()) == 0 {
+            bob_removed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(bob_removed, "Bob must drop Alice's pin when Alice removes it");
+
+    // When Bob turns `swf_sync_pins = false`, new pins from Alice are ignored cleanly.
+    {
+        shared_b.write_or_recover().cfg.swf_sync_pins = false;
+        let mut sa = shared_a.write_or_recover();
+        sa.place_local_map_pin(SwfMapPinKind::Danger, 0.5, 0.5, Instant::now());
+    }
+    for _ in 0..8 {
+        tr_a.tick(&shared_a, &ctx_a);
+        tr_b.tick(&shared_b, &ctx_b);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    {
+        let sb = shared_b.read_or_recover();
+        assert_eq!(
+            sb.map_pins.active_count(Instant::now()),
+            0,
+            "Bob must ignore remote pins when swf_sync_pins is disabled"
+        );
+    }
+
+    shared_b.write_or_recover().swf.leave();
+    shared_a.write_or_recover().swf.leave();
+
+    // 4. Verify unbound `swf_map_ping` hotkey does NOT fabricate a ghost "Alt+M" bind or badge,
+    //    Hold mode still lets the hotkey close an open Preview, and minimum width (860px) with
+    //    active own pins (live pill + Clear Mine + Preview Map) fits cleanly without clipping.
+    {
+        let mut cfg_u = Config::default();
+        cfg_u.tutorial_prompt_seen = true;
+        cfg_u.swf_map_ping_hold_mode = true;
+        cfg_u.hotkeys.insert("swf_map_ping".into(), String::new());
+        let mut app = new_test_ui_app(cfg_u, Tab::Swf);
+        {
+            let mut s = app.shared.write_or_recover();
+            s.place_local_map_pin(SwfMapPinKind::Killer, 0.5, 0.5, Instant::now());
+            let tac_st = s.build_tactical_map_state(Instant::now(), None, false, true);
+            assert!(tac_st.hotkey_label.is_empty());
+            assert!(tac_st.hotkey_combo.is_none());
+            // Hold mode + open preview -> hotkey closes preview cleanly!
+            s.tactical_map_open = true;
+            s.tactical_map_open_preview = true;
+        }
+        handle_hotkey(
+            "swf_map_ping",
+            &app.shared,
+            &app.bw_catalog,
+            &app.bw_detector,
+            &app.bw_ctrl,
+        );
+        assert!(
+            app.shared.read_or_recover().tactical_map_request_close,
+            "swf_map_ping hotkey must close an open Preview even in Hold mode"
+        );
+        {
+            let mut s = app.shared.write_or_recover();
+            s.tactical_map_open = false;
+            s.tactical_map_open_preview = false;
+            s.tactical_map_request_close = false;
+        }
+
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, UiTheme::QuietGraphite);
+        let mut frame = eframe::Frame::_new_kittest();
+        let min_w_tall = egui::vec2(860.0, 2200.0);
+        let mut run = || {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, min_w_tall)),
+                ..Default::default()
+            };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+            ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame))
+        };
+        let _ = run();
+        let out = run();
+        let texts = collect_texts(&out);
+        assert!(
+            !texts.iter().any(|(t, _)| t == "Alt+M"),
+            "unbound swf_map_ping must NOT render a fake Alt+M badge"
+        );
+        for lbl in ["1 акт.", "Очистить свои", "Предпросмотр карты"] {
+            let rect = texts
+                .iter()
+                .find(|(t, _)| t == lbl)
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| panic!("expected {lbl:?} to render when own pin is active"));
+            assert!(
+                rect.right() <= min_w_tall.x - 4.0,
+                "{lbl:?} clipped at minimum 860px width: {rect:?}"
+            );
+        }
+        app.dirty_cfg = false;
+
+        // Verify minimum width (860px) across all 3 themes & RU/EN renders ALL new Interactive Map Pins
+        // controls (Permanent/Temp, Auto-close, Clear-on-open, Clear Mine, Preview) without clipping or collisions!
+        for theme in [UiTheme::Graphite, UiTheme::LiquidGlass, UiTheme::QuietGraphite] {
+            for lang in [UiLang::Ru, UiLang::En] {
+                let mut cfg_min = Config::default();
+                cfg_min.tutorial_prompt_seen = true;
+                cfg_min.ui_theme = theme;
+                cfg_min.ui_lang = lang;
+                cfg_min.swf_map_ping_permanent = true;
+                cfg_min.swf_map_ping_close_on_place = true;
+                cfg_min.swf_map_ping_clear_on_open = true;
+                let mut app_min = new_test_ui_app(cfg_min, Tab::Swf);
+                app_min
+                    .shared
+                    .write_or_recover()
+                    .place_local_map_pin(SwfMapPinKind::Totem, 0.5, 0.5, Instant::now());
+                let ctx_min = egui::Context::default();
+                configure_theme(&ctx_min, theme);
+                let mut frame_min = eframe::Frame::_new_kittest();
+                let min_w_tall = egui::vec2(860.0, 2600.0);
+                let mut run_min = || {
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, min_w_tall)),
+                        ..Default::default()
+                    };
+                    input
+                        .viewports
+                        .get_mut(&egui::ViewportId::ROOT)
+                        .unwrap()
+                        .native_pixels_per_point = Some(1.0);
+                    ctx_min.run(input, |ctx| eframe::App::update(&mut app_min, ctx, &mut frame_min))
+                };
+                let _ = run_min();
+                let _ = run_min();
+                let out_min = run_min();
+                let texts_min = collect_texts(&out_min);
+                for lbl in [
+                    lang.t("Временная", "Temporary"),
+                    lang.t("Навсегда", "Permanent"),
+                    lang.t(
+                        "Закрывать карту сразу после установки метки",
+                        "Close map right after placing a pin",
+                    ),
+                    lang.t(
+                        "Очищать свои метки сразу при открытии карты",
+                        "Clear own pins immediately when opening map",
+                    ),
+                    lang.t("Очистить свои", "Clear Mine"),
+                    lang.t("Предпросмотр карты", "Preview Map"),
+                ] {
+                    let rect = texts_min
+                        .iter()
+                        .find(|(t, _)| t == lbl)
+                        .map(|(_, r)| *r)
+                        .unwrap_or_else(|| {
+                            panic!("expected {lbl:?} in ({theme:?}, {lang:?}) at 860w")
+                        });
+                    assert!(
+                        rect.right() <= min_w_tall.x - 4.0,
+                        "{lbl:?} clipped at 860w ({theme:?}, {lang:?}): {rect:?}"
+                    );
+                }
+                if let (Some((_, hint_r)), Some((_, temp_r))) = (
+                    texts_min.iter().find(|(t, _)| {
+                        t.contains(lang.t("до ручной очистки", "until cleared manually"))
+                    }),
+                    texts_min
+                        .iter()
+                        .find(|(t, _)| t == lang.t("Временная", "Temporary")),
+                ) {
+                    assert!(
+                        hint_r.right() + 6.0 <= temp_r.left(),
+                        "Permanent hint collided with segmented at 860w ({theme:?}, {lang:?}): hint={hint_r:?}, temp={temp_r:?}"
+                    );
+                }
+                app_min.dirty_cfg = false;
+            }
+        }
+    }
+}
+
+#[test]
+fn swf_map_pins_audit_regressions_decoupled_map_session_ttl_diagram_cache_and_retry() {
+    use crate::swf::{SwfInboundEvent, SwfMapPinKind, SwfMapPinWire, SwfMapWire};
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let ctx = egui::Context::default();
+    let sample_cat = MapCatalog::load(&root);
+    let coal_fp = sample_cat
+        .entries
+        .iter()
+        .find(|e| e.creator == "Hens333" && e.name_en.eq_ignore_ascii_case("Coal Tower"))
+        .map(|e| e.file_path.clone())
+        .unwrap_or_else(|| "maps/Hens333/The MacMillan Estate/Coal Tower.webp".into());
+    let game_fp = sample_cat
+        .entries
+        .iter()
+        .find(|e| e.creator == "Hens333" && e.name_en.eq_ignore_ascii_case("The Game"))
+        .map(|e| e.file_path.clone())
+        .unwrap_or_else(|| "maps/Hens333/Gideon Meat Plant/The Game.webp".into());
+    let make_loaded = |fp: &str, creator: &str, title: &str| crate::map_overlay::LoadedMapImage {
+        file_path: fp.into(),
+        md5: Some(format!("md5-{creator}-{title}")),
+        creator: creator.into(),
+        title: title.into(),
+        picture: image::RgbaImage::from_pixel(256, 256, image::Rgba([38, 42, 50, 255])).into(),
+    };
+
+    // 1. Finding #5: With `cfg.map.enabled == false` (mini-map OFF) and `swf_sync_pins == true`:
+    //    - Placeholder grid (`loaded_map == None`) MUST NEVER publish live SWF pins!
+    //    - Incoming SWF Map MUST still be acquired in background for tactical map WITHOUT turning on mini-map!
+    {
+        let mut cfg_a = Config::default();
+        cfg_a.map.enabled = false;
+        cfg_a.swf_sync_map = true;
+        cfg_a.swf_sync_pins = true;
+        let mut cfg_b = cfg_a.clone();
+        cfg_a.swf_nick = "Alice".into();
+        cfg_b.swf_nick = "Bob".into();
+        let sa = Arc::new(RwLock::new(SharedRuntime::new(cfg_a, &root, MapCatalog::load(&root), None)));
+        let sb = Arc::new(RwLock::new(SharedRuntime::new(cfg_b, &root, MapCatalog::load(&root), None)));
+        let mut tr_a = crate::ui::engine::SwfSyncTracker::default();
+        let mut tr_b = crate::ui::engine::SwfSyncTracker::default();
+
+        let port = {
+            let mut g = sa.write_or_recover();
+            g.swf.start_direct_host("127.0.0.1", "127.0.0.1", 0, "Alice".into(), Some("DEC001".into())).unwrap();
+            g.swf.snapshot().host_port
+        };
+        sb.write_or_recover().swf.join_direct("127.0.0.1".into(), port, "DEC001".into(), "Bob".into());
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(3) {
+            tr_a.tick(&sa, &ctx);
+            tr_b.tick(&sb, &ctx);
+            if sa.read_or_recover().swf.snapshot().members.len() == 2
+                && sb.read_or_recover().swf.snapshot().members.len() == 2
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(sb.read_or_recover().swf.snapshot().members.len(), 2);
+
+        // Alice has NO real map loaded (`loaded_map == None`): placing a pin stays in preview_map_pins
+        // and MUST NOT transmit to Bob!
+        sa.write_or_recover().place_local_map_pin(SwfMapPinKind::Killer, 0.5, 0.5, Instant::now());
+        for _ in 0..8 {
+            tr_a.tick(&sa, &ctx);
+            tr_b.tick(&sb, &ctx);
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(sa.read_or_recover().map_pins.active_count(Instant::now()), 0);
+        assert_eq!(sa.read_or_recover().preview_map_pins.active_count(Instant::now()), 1);
+        assert_eq!(
+            sb.read_or_recover().map_pins.active_count(Instant::now()),
+            0,
+            "Finding #5: placeholder pin with no loaded map MUST NOT transmit to teammates"
+        );
+
+        // Incoming Map while Bob has `cfg.map.enabled == false` & `swf_sync_pins == true`
+        // MUST trigger map acquisition (`map_requests.generation > 0`) WITHOUT enabling mini-map!
+        let gen_before = sb.read_or_recover().map_requests.generation;
+        assert!(sa.read_or_recover().swf.publish_map(SwfMapWire {
+            name_en: "Coal Tower".into(),
+            name_ru: String::new(),
+            realm: "MacMillan Estate".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 5000,
+            from_intro: true,
+            match_gen: 1,
+        }));
+        let t_map = Instant::now();
+        let mut bob_acquired = false;
+        while t_map.elapsed() < Duration::from_secs(3) {
+            tr_a.tick(&sa, &ctx);
+            tr_b.tick(&sb, &ctx);
+            let g = sb.read_or_recover();
+            if g.map_requests.generation > gen_before || g.loaded_map.is_some() {
+                assert!(
+                    !g.cfg.map.enabled,
+                    "Finding #5: tactical map acquisition must NOT flip mini-map overlay on"
+                );
+                bob_acquired = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(bob_acquired, "Finding #5: Bob with mini-map OFF and pins ON must still acquire SWF match map");
+
+        sb.write_or_recover().map_requests.invalidate();
+        sb.write_or_recover().swf.leave();
+        sa.write_or_recover().swf.leave();
+    }
+
+    // 2. Findings #6, #7, #8, #9, #10, #12:
+    //    - Sender 5s TTL expires at 5s even when receiver configured 120s TTL (#8)
+    //    - Preview & previous-room pins NEVER leak across rooms or SyncReq (#7)
+    //    - Stale match_gen pin rejected by receiver SwfSyncTracker (#6)
+    //    - Failed outbound pin delete retries cleanly on next tick (#9)
+    //    - MembersChanged `in_match: true -> false` clears remote pins even without MapPinRemove (#10)
+    //    - Different diagram_key pins are hidden from plotting & counted in incompatible_pin_count (#12)
+    {
+        let mut cfg = Config::default();
+        cfg.swf_sync_pins = true;
+        cfg.swf_map_ping_ttl_sec = 120; // Receiver wants 120s
+        let shared = Arc::new(RwLock::new(SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None)));
+        let mut tr = crate::ui::engine::SwfSyncTracker::default();
+        let _rx1 = shared.write_or_recover().swf.attach_test_connected_queue(8);
+        tr.tick(&shared, &ctx);
+
+        let now = Instant::now();
+        {
+            let mut s = shared.write_or_recover();
+            s.loaded_map = Some(make_loaded(&game_fp, "Hens333", "The Game"));
+            // Place a Preview pin AND a Room 1 live pin
+            s.tactical_map_open_preview = true;
+            s.place_local_map_pin(SwfMapPinKind::Totem, 0.2, 0.2, now);
+            s.tactical_map_open_preview = false;
+            s.place_local_map_pin(SwfMapPinKind::Killer, 0.5, 0.5, now);
+            assert_eq!(s.preview_map_pins.active_count(now), 1);
+            assert_eq!(s.map_pins.active_count(now), 1);
+        }
+
+        // Switch to Room 2 (new session_id) + receive SyncReq -> NEITHER Room 1 pin NOR preview pin leaks!
+        let rx2 = shared.write_or_recover().swf.attach_test_connected_queue(8);
+        tr.tick(&shared, &ctx);
+        assert_eq!(
+            shared.read_or_recover().map_pins.active_count(now),
+            0,
+            "Finding #7: switching rooms must clear Room 1 live pins"
+        );
+        shared.read_or_recover().swf.push_test_inbound(SwfInboundEvent::SyncRequested {
+            from_peer_id: "teammate-r2".into(),
+        });
+        tr.tick(&shared, &ctx);
+        assert_eq!(rx2.drain_all().len(), 0);
+
+        // Advance room to gen=2 via Map event, then deliver a stale gen=1 pin -> MUST be rejected (#6).
+        shared.read_or_recover().swf.push_test_inbound(SwfInboundEvent::Map {
+            from_nick: "Mate".into(),
+            data: SwfMapWire {
+                name_en: "The Game".into(),
+                name_ru: String::new(),
+                realm: "Gideon Meat Plant".into(),
+                file_path: String::new(),
+                unavailable_name: None,
+                sent_ms: 8000,
+                from_intro: true,
+                match_gen: 2,
+            },
+            from_snapshot: false,
+        });
+        tr.tick(&shared, &ctx);
+        {
+            let mut s = shared.write_or_recover();
+            s.map_requests.invalidate();
+            s.loaded_map = Some(make_loaded(&game_fp, "Hens333", "The Game"));
+        }
+        shared.read_or_recover().swf.push_test_inbound(SwfInboundEvent::MapPin {
+            from_peer_id: "mate-1".into(),
+            from_nick: "Mate".into(),
+            pin: SwfMapPinWire {
+                id: "stale-r2".into(),
+                peer_id: "mate-1".into(),
+                nick: "Mate".into(),
+                kind: SwfMapPinKind::Killer,
+                x: 0.5,
+                y: 0.5,
+                ttl_sec: 15,
+                age_ms: 0,
+                sent_ms: 8100,
+                match_gen: 1,
+                map_id: String::new(),
+                diagram_key: game_fp.to_ascii_lowercase(),
+                auth_sig: String::new(),
+            },
+            from_snapshot: false,
+        });
+    tr.tick(&shared, &ctx);
+    assert_eq!(
+        shared.read_or_recover().map_pins.active_count(Instant::now()),
+        0,
+        "Finding #6: SwfSyncTracker must reject stale gen=1 pin after gen=2 map"
+    );
+
+    // Sender TTL = 5s on a gen=2 pin with an incompatible floor diagram (#8 + #12):
+    shared.read_or_recover().swf.push_test_inbound(SwfInboundEvent::MapPin {
+        from_peer_id: "mate-1".into(),
+        from_nick: "Mate".into(),
+        pin: SwfMapPinWire {
+            id: "upper-5s".into(),
+            peer_id: "mate-1".into(),
+            nick: "Mate".into(),
+            kind: SwfMapPinKind::ThreeGen,
+            x: 0.4,
+            y: 0.6,
+            ttl_sec: 5,
+            age_ms: 0,
+            sent_ms: 8200,
+            match_gen: 2,
+            map_id: String::new(),
+            diagram_key: "maps/kaiseraleex/gideon/the_game_upper.webp".into(),
+            auth_sig: String::new(),
+        },
+            from_snapshot: false,
+        });
+        tr.tick(&shared, &ctx);
+        {
+            let s = shared.read_or_recover();
+            let t_check = Instant::now();
+            // Finding #12: tactical state hides incompatible diagram pin & reports incompatible_pin_count == 1
+            let tac = s.build_tactical_map_state(t_check, None, false, false);
+            assert!(tac.pins.is_empty(), "incompatible floor pin must not plot on combined diagram");
+            assert_eq!(tac.incompatible_pin_count, 1);
+            // Finding #8: expires at +6s (sender's 5s TTL), NOT receiver's 120s setting!
+            assert_eq!(s.map_pins.active_count(t_check), 1);
+            assert_eq!(
+                s.map_pins.active_count(t_check + Duration::from_secs(6)),
+                0,
+                "Finding #8: sender 5s TTL must expire at 5s even when receiver TTL is 120s"
+            );
+        }
+
+        // Finding #7: Preview Clear must NOT delete live room pins!
+        {
+            let mut s = shared.write_or_recover();
+            let now_c = Instant::now();
+            s.loaded_map = Some(make_loaded(&game_fp, "Hens333", "The Game"));
+            s.tactical_map_open_preview = true;
+            s.place_local_map_pin(SwfMapPinKind::Totem, 0.25, 0.25, now_c);
+            assert!(s.preview_map_pins.active_count(now_c) >= 1);
+            s.tactical_map_open_preview = false;
+            s.place_local_map_pin(SwfMapPinKind::Killer, 0.55, 0.55, now_c);
+            assert!(s.map_pins.own_active_count(now_c) >= 1);
+            // Clearing OR removing by ID from preview tactical map must NEVER touch live pins!
+            let live_id = s.map_pins.active_pins(now_c)[0].id.clone();
+            s.tactical_map_open_preview = true;
+            assert!(
+                !s.remove_local_map_pin(&live_id),
+                "Finding #7: preview RMB remove must NEVER delete a live room pin"
+            );
+            assert!(s.clear_local_map_pins_for_tactical());
+            assert_eq!(s.preview_map_pins.active_count(now_c), 0);
+            assert!(
+                s.map_pins.own_active_count(now_c) >= 1,
+                "Finding #7: clearing preview pins must NEVER clear live room pins"
+            );
+            s.tactical_map_open_preview = false;
+        }
+
+        // Finding #10: Returning to Lobby clears live pins even when mini-map overlay is OFF!
+        {
+            let mut s = shared.write_or_recover();
+            let now_l = Instant::now();
+            s.cfg.map.enabled = false;
+            assert!(s.map_pins.active_count(now_l) >= 1);
+            let _ = s.enter_lobby_and_cleanup(now_l, LobbyReason::EndgameOcr, "Lobby");
+            assert_eq!(
+                s.map_pins.active_count(now_l),
+                0,
+                "Finding #10: enter_lobby_and_cleanup must clear live pins even when map overlay is OFF"
+            );
+        }
+
+        // Finding #9: Outbound pin deletion failure queues into `pending_pin_removes`,
+        // survives a transient `Reconnecting` tick in the same room, and retries cleanly on reconnect!
+        let rx_full = shared.write_or_recover().swf.attach_test_connected_queue(1);
+        tr.tick(&shared, &ctx);
+        let removed_pid = {
+            let mut s = shared.write_or_recover();
+            s.loaded_map = Some(make_loaded(&game_fp, "Hens333", "The Game"));
+            s.place_local_map_pin(SwfMapPinKind::Pallet, 0.5, 0.5, Instant::now());
+            // Queue capacity = 1 is now FULL from the pin publish above! Removing must queue retry!
+            let pid = s.map_pins.active_pins(Instant::now())[0].id.clone();
+            assert!(s.remove_local_map_pin(&pid));
+            assert_eq!(
+                s.pending_pin_removes.len(),
+                1,
+                "Finding #9: failed outbound MapPinRemove must queue for retry"
+            );
+            // Transient Reconnecting state must NOT wipe pending_pin_removes!
+            s.swf.set_test_conn_state(crate::swf::SwfConnState::Reconnecting, 1);
+            pid
+        };
+        tr.tick(&shared, &ctx);
+        assert_eq!(
+            shared.read_or_recover().pending_pin_removes.len(),
+            1,
+            "Finding #9: transient Reconnecting tick must preserve pending_pin_removes for same-room reconnect"
+        );
+        // Reconnect to same room (conn_gen=2): first tick may enqueue reconnect SyncReq/clears
+        // into the 1-slot test queue, then once the worker drains slots the queued delete flushes!
+        let _ = rx_full.drain_all();
+        shared
+            .read_or_recover()
+            .swf
+            .set_test_conn_state(crate::swf::SwfConnState::Connected, 2);
+        let mut flushed_removes = Vec::new();
+        for _ in 0..5 {
+            tr.tick(&shared, &ctx);
+            flushed_removes.extend(rx_full.drain_pin_removes());
+            if shared.read_or_recover().pending_pin_removes.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            shared.read_or_recover().pending_pin_removes.is_empty(),
+            "Finding #9: queued MapPinRemove must flush once reconnected & outbound queue frees up"
+        );
+        assert!(
+            flushed_removes.iter().any(|id| id == &removed_pid),
+            "Finding #9: expected flushed MapPinRemove for {removed_pid:?} after reconnect, got {flushed_removes:?}"
+        );
+        // Leaving directly from Reconnecting MUST clear all live pins & pending_pin_removes!
+        {
+            let mut s = shared.write_or_recover();
+            s.place_local_map_pin(SwfMapPinKind::Generator, 0.4, 0.4, Instant::now());
+            s.swf.set_test_conn_state(crate::swf::SwfConnState::Reconnecting, 2);
+        }
+        tr.tick(&shared, &ctx);
+        assert_eq!(shared.read_or_recover().map_pins.own_active_count(Instant::now()), 1);
+        shared.write_or_recover().swf.leave();
+        tr.tick(&shared, &ctx);
+        assert_eq!(
+            shared.read_or_recover().map_pins.active_count(Instant::now()),
+            0,
+            "Finding #7: leaving from Reconnecting must wipe all live room pins"
+        );
+    }
+
+    // 2.5. Finding #6 (manual map pick gen alignment): Alice manually picks a map (from_intro=false)
+    //      and places a pin -> Bob receives the map AND accepts Alice's live pin!
+    {
+        let mut cfg_a = Config::default();
+        cfg_a.map.enabled = true;
+        cfg_a.swf_sync_map = true;
+        cfg_a.swf_sync_pins = true;
+        let mut cfg_b = cfg_a.clone();
+        cfg_a.swf_nick = "Alice".into();
+        cfg_b.swf_nick = "Bob".into();
+        let sa = Arc::new(RwLock::new(SharedRuntime::new(cfg_a, &root, MapCatalog::load(&root), None)));
+        let sb = Arc::new(RwLock::new(SharedRuntime::new(cfg_b, &root, MapCatalog::load(&root), None)));
+        let mut tr_a = crate::ui::engine::SwfSyncTracker::default();
+        let mut tr_b = crate::ui::engine::SwfSyncTracker::default();
+
+        let port = {
+            let mut g = sa.write_or_recover();
+            g.swf.start_direct_host("127.0.0.1", "127.0.0.1", 0, "Alice".into(), Some("MAN001".into())).unwrap();
+            g.swf.snapshot().host_port
+        };
+        sb.write_or_recover().swf.join_direct("127.0.0.1".into(), port, "MAN001".into(), "Bob".into());
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(3) {
+            tr_a.tick(&sa, &ctx);
+            tr_b.tick(&sb, &ctx);
+            if sa.read_or_recover().swf.snapshot().members.len() == 2
+                && sb.read_or_recover().swf.snapshot().members.len() == 2
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        // Alice selects Coal Tower manually (from_intro=false) and ticks SwfSyncTracker to publish it!
+        {
+            let mut g = sa.write_or_recover();
+            g.loaded_map = Some(make_loaded(&coal_fp, "Hens333", "Coal Tower"));
+            g.map_from_startup = false;
+            g.map_from_intro = false;
+        }
+        tr_a.tick(&sa, &ctx);
+        for _ in 0..10 {
+            tr_a.tick(&sa, &ctx);
+            tr_b.tick(&sb, &ctx);
+            if sb.read_or_recover().swf_room_map_gen >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(sa.read_or_recover().swf_room_map_gen, 1);
+        assert_eq!(sb.read_or_recover().swf_room_map_gen, 1);
+        {
+            let mut gb = sb.write_or_recover();
+            gb.map_requests.invalidate();
+            gb.loaded_map = Some(make_loaded(&coal_fp, "Hens333", "Coal Tower"));
+        }
+        sa.write_or_recover().place_local_map_pin(SwfMapPinKind::Generator, 0.35, 0.65, Instant::now());
+        let t_pin = Instant::now();
+        let mut bob_got_pin = false;
+        while t_pin.elapsed() < Duration::from_secs(3) {
+            tr_a.tick(&sa, &ctx);
+            tr_b.tick(&sb, &ctx);
+            if sb.read_or_recover().map_pins.active_count(Instant::now()) == 1 {
+                bob_got_pin = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            bob_got_pin,
+            "Finding #6: manual map pick must align match_gen>=1 so Bob accepts Alice's live pins"
+        );
+        sb.write_or_recover().swf.leave();
+        sa.write_or_recover().swf.leave();
+    }
+
+    // 3. Finding #13: Caching base mini-map independently of pins ensures 6 staggered pins ticking
+    //    over 1 second rebuild the resized/rotated/cutout base mini-map ONLY ONCE!
+    {
+        let mut cfg = Config::default();
+        cfg.map.enabled = true;
+        cfg.map_hidden = false;
+        cfg.map_rotation = 90;
+        cfg.map_transparent_style = true;
+        cfg.swf_map_ping_show_mini = true;
+        let mut rt = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+        rt.loaded_map = Some(make_loaded(&coal_fp, "Hens333", "Coal Tower"));
+        let t0 = Instant::now();
+        for i in 0..6 {
+            rt.place_local_map_pin(
+                SwfMapPinKind::Generator,
+                0.1 + i as f32 * 0.12,
+                0.5,
+                t0 + Duration::from_millis(i as u64 * 40),
+            );
+        }
+        let mut caches = OverlayRenderCaches::default();
+        let mut distinct_pixmaps = 0usize;
+        let mut last_ptr: Option<*const tiny_skia::Pixmap> = None;
+        for step in 0..=40 {
+            let now = t0 + Duration::from_millis(300 + step * 25);
+            let (upd, _) = build_map_overlay_at(&rt, &mut caches, true, None, now);
+            let ptr = Arc::as_ptr(upd.pixmap.as_ref().unwrap());
+            if last_ptr != Some(ptr) {
+                distinct_pixmaps += 1;
+                last_ptr = Some(ptr);
+            }
+        }
+        assert_eq!(
+            caches.map_base_rebuilds, 1,
+            "Finding #13: base resized/rotated/cutout mini-map must build ONCE across all pin countdown ticks"
+        );
+        assert!(
+            distinct_pixmaps <= 6,
+            "Finding #13: 6 staggered pins over 1s must share one 250ms cadence (<=6 frames, got {distinct_pixmaps})"
+        );
+    }
+
+    // 4. Permanent pins (`ttl_sec == 0`) & `clear_on_open`:
+    //    - Permanent pins sync over SWF, stay alive indefinitely, and incur ZERO idle redraws on mini-map.
+    //    - `clear_on_open = true` clears ONLY own pins (local + SWF broadcast) on opening tactical map,
+    //      leaving teammate pins intact; `clear_on_open = false` preserves own pins on open!
+    {
+        let mut cfg_a = Config::default();
+        cfg_a.map.enabled = true;
+        cfg_a.swf_sync_map = true;
+        cfg_a.swf_sync_pins = true;
+        cfg_a.swf_map_ping_permanent = true;
+        cfg_a.swf_map_ping_clear_on_open = false;
+        let mut cfg_b = cfg_a.clone();
+        cfg_a.swf_nick = "Alice".into();
+        cfg_b.swf_nick = "Bob".into();
+        let sa = Arc::new(RwLock::new(SharedRuntime::new(cfg_a, &root, MapCatalog::load(&root), None)));
+        let sb = Arc::new(RwLock::new(SharedRuntime::new(cfg_b, &root, MapCatalog::load(&root), None)));
+        let mut tr_a = crate::ui::engine::SwfSyncTracker::default();
+        let mut tr_b = crate::ui::engine::SwfSyncTracker::default();
+
+        let port = {
+            let mut g = sa.write_or_recover();
+            g.swf.start_direct_host("127.0.0.1", "127.0.0.1", 0, "Alice".into(), Some("PRM001".into())).unwrap();
+            g.swf.snapshot().host_port
+        };
+        sb.write_or_recover().swf.join_direct("127.0.0.1".into(), port, "PRM001".into(), "Bob".into());
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(3) {
+            tr_a.tick(&sa, &ctx);
+            tr_b.tick(&sb, &ctx);
+            if sa.read_or_recover().swf.snapshot().members.len() == 2
+                && sb.read_or_recover().swf.snapshot().members.len() == 2
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        // Load matching map on both peers & sync room gen
+        {
+            let mut g = sa.write_or_recover();
+            g.loaded_map = Some(make_loaded(&coal_fp, "Hens333", "Coal Tower"));
+            g.map_from_startup = false;
+            g.map_from_intro = false;
+        }
+        let t_map = Instant::now();
+        while t_map.elapsed() < Duration::from_secs(3) {
+            tr_a.tick(&sa, &ctx);
+            tr_b.tick(&sb, &ctx);
+            if sa.read_or_recover().swf_room_map_gen >= 1
+                && sb.read_or_recover().swf_room_map_gen >= 1
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        {
+            let mut gb = sb.write_or_recover();
+            gb.map_requests.invalidate();
+            gb.loaded_map = Some(make_loaded(&coal_fp, "Hens333", "Coal Tower"));
+        }
+
+        // Alice places a permanent pin and Bob places a permanent pin
+        let t_place = Instant::now();
+        sa.write_or_recover().place_local_map_pin(SwfMapPinKind::Totem, 0.25, 0.75, t_place);
+        sb.write_or_recover().place_local_map_pin(SwfMapPinKind::ThreeGen, 0.75, 0.25, t_place);
+
+        let t_sync = Instant::now();
+        while t_sync.elapsed() < Duration::from_secs(3) {
+            tr_a.tick(&sa, &ctx);
+            tr_b.tick(&sb, &ctx);
+            if sa.read_or_recover().map_pins.active_count(Instant::now()) == 2
+                && sb.read_or_recover().map_pins.active_count(Instant::now()) == 2
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        // 1 hour later: both permanent pins are still active and marked `is_permanent == true`!
+        let t_future = t_place + Duration::from_secs(3600);
+        {
+            let gb = sb.read_or_recover();
+            let views = gb.map_pins.active_pins(t_future);
+            assert_eq!(views.len(), 2, "permanent pins must stay alive 1 hour later across SWF");
+            assert!(views.iter().all(|v| v.is_permanent));
+
+            // Mini-map overlay with ONLY permanent pins does ZERO redundant redraws over 10 seconds!
+            let mut caches = OverlayRenderCaches::default();
+            let mut first_ptr = None;
+            let mut redraws = 0usize;
+            for step in 0..20 {
+                let (upd, _) = build_map_overlay_at(&gb, &mut caches, true, None, t_future + Duration::from_millis(step * 500));
+                let ptr = Arc::as_ptr(upd.pixmap.as_ref().unwrap());
+                if first_ptr != Some(ptr) {
+                    redraws += 1;
+                    first_ptr = Some(ptr);
+                }
+            }
+            assert_eq!(redraws, 1, "permanent-only pins must produce exactly 1 cached mini-map pixmap with 0 idle ticks");
+        }
+
+        // Opening tactical map with `clear_on_open = false` preserves Alice's own permanent pin!
+        {
+            let mut ga = sa.write_or_recover();
+            let tac = ga.prepare_tactical_map_open(Instant::now(), None, false, false);
+            assert_eq!(tac.pins.len(), 2);
+            assert!(tac.pin_permanent);
+            assert!(!tac.close_on_place);
+            assert!(!tac.clear_on_open);
+            ga.tactical_map_open = false;
+        }
+
+        // Preview actions carry explicit `from_preview: true` so even if `tactical_map_open_preview`
+        // was already cleared (e.g. Esc closed preview before draining queue), preview Place/Clear
+        // NEVER affects live room pins!
+        {
+            let mut ga = sa.write_or_recover();
+            ga.tactical_map_open = false;
+            ga.tactical_map_open_preview = false;
+            ga.place_local_map_pin_for(SwfMapPinKind::Danger, 0.1, 0.1, Instant::now(), true);
+            assert_eq!(ga.preview_map_pins.active_count(Instant::now()), 1);
+            assert_eq!(ga.map_pins.active_count(Instant::now()), 2);
+            assert!(ga.clear_local_map_pins_for_tactical_ctx(true));
+            assert_eq!(ga.preview_map_pins.active_count(Instant::now()), 0);
+            assert_eq!(
+                ga.map_pins.active_count(Instant::now()),
+                2,
+                "preview ClearOwnPins must NEVER clear live pins even after preview flag reset"
+            );
+        }
+
+        // Enabling `clear_on_open = true`: prepare_tactical_map_open passes `clear_on_open: true`
+        // without prematurely deleting pins before window show; once window emits `ClearOwnPins { from_preview: false }`,
+        // ONLY Alice's own pins clear and broadcast removal to Bob while Bob's pin stays intact!
+        {
+            let mut ga = sa.write_or_recover();
+            ga.cfg.swf_map_ping_clear_on_open = true;
+            let tac = ga.prepare_tactical_map_open(Instant::now(), None, false, false);
+            assert!(tac.clear_on_open);
+            assert_eq!(
+                ga.map_pins.active_count(Instant::now()),
+                2,
+                "prepare_tactical_map_open must not delete pins before HWND actually opens"
+            );
+            assert!(ga.clear_local_map_pins_for_tactical_ctx(false));
+            assert_eq!(ga.map_pins.own_active_count(Instant::now()), 0);
+            assert_eq!(ga.map_pins.active_count(Instant::now()), 1);
+        }
+        let t_rm = Instant::now();
+        while t_rm.elapsed() < Duration::from_secs(3) {
+            tr_a.tick(&sa, &ctx);
+            tr_b.tick(&sb, &ctx);
+            if sb.read_or_recover().map_pins.active_count(Instant::now()) == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        {
+            let gb = sb.read_or_recover();
+            let views = gb.map_pins.active_pins(Instant::now());
+            assert_eq!(views.len(), 1, "Bob must receive Alice's clear-on-open removal broadcast");
+            assert!(views[0].is_local, "Bob's own permanent pin must survive Alice's clear-on-open");
+        }
+
+        // Disabling `swf_sync_pins` mid-match immediately clears BOTH our previously shared permanent
+        // pins on teammates' screens AND teammates' remote permanent pins on our own screen!
+        // First re-place a permanent pin from Alice so Bob has a remote permanent pin to clear.
+        sa.write_or_recover().place_local_map_pin(SwfMapPinKind::Killer, 0.2, 0.2, Instant::now());
+        let t_alice_re = Instant::now();
+        while t_alice_re.elapsed() < Duration::from_secs(3) {
+            tr_a.tick(&sa, &ctx);
+            tr_b.tick(&sb, &ctx);
+            if sb.read_or_recover().map_pins.active_count(Instant::now()) == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(sb.read_or_recover().map_pins.active_count(Instant::now()), 2);
+
+        sb.write_or_recover().cfg.swf_sync_pins = false;
+        let t_dis = Instant::now();
+        while t_dis.elapsed() < Duration::from_secs(3) {
+            tr_b.tick(&sb, &ctx);
+            tr_a.tick(&sa, &ctx);
+            if sa.read_or_recover().map_pins.active_count(Instant::now()) == 1
+                && sb.read_or_recover().map_pins.active_count(Instant::now()) == 1
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(
+            sa.read_or_recover().map_pins.active_count(Instant::now()),
+            1,
+            "turning off swf_sync_pins on Bob must clear Bob's shared permanent pin on Alice while keeping Alice's own pin"
+        );
+        assert!(sa.read_or_recover().map_pins.active_pins(Instant::now())[0].is_local);
+        assert_eq!(
+            sb.read_or_recover().map_pins.active_count(Instant::now()),
+            1,
+            "turning off swf_sync_pins on Bob must also clear Alice's remote permanent pin from Bob while keeping Bob's own local pin"
+        );
+        assert!(sb.read_or_recover().map_pins.active_pins(Instant::now())[0].is_local);
+
+        sb.write_or_recover().swf.leave();
+        sa.write_or_recover().swf.leave();
+    }
+
+    // 5. Reconnect republish (including pins placed DURING Reconnecting) + FIFO remove ordering
+    //    even under concurrent `SyncReq` backpressure:
+    //    - Pins placed while `SwfConnState::Reconnecting` inherit the room's session & peer_id and
+    //      republish automatically once reconnected (`conn_gen = 2`).
+    //    - Queued wildcard `MapPinRemove("")` ALWAYS flushes strictly BEFORE newer pins, even when
+    //      a `SyncRequested` arrives on the same tick!
+    {
+        let mut cfg = Config::default();
+        cfg.map.enabled = true;
+        cfg.swf_sync_pins = true;
+        cfg.swf_map_ping_permanent = true;
+        let shared = Arc::new(RwLock::new(SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None)));
+        let mut tr = crate::ui::engine::SwfSyncTracker::default();
+        let rx = shared.write_or_recover().swf.attach_test_connected_queue(16);
+        tr.tick(&shared, &ctx);
+        let _ = rx.drain_all();
+
+        {
+            let mut s = shared.write_or_recover();
+            s.loaded_map = Some(make_loaded(&coal_fp, "Hens333", "Coal Tower"));
+            s.place_local_map_pin_for(SwfMapPinKind::Totem, 0.4, 0.6, Instant::now(), false);
+        }
+        let _ = rx.drain_all();
+
+        // Simulate transient disconnect -> place a NEW permanent pin while Reconnecting ->
+        // reconnect in same room (`conn_gen = 2`) -> BOTH pins must republish!
+        shared.read_or_recover().swf.set_test_conn_state(crate::swf::SwfConnState::Reconnecting, 1);
+        tr.tick(&shared, &ctx);
+        {
+            let mut s = shared.write_or_recover();
+            s.place_local_map_pin_for(SwfMapPinKind::ThreeGen, 0.6, 0.4, Instant::now(), false);
+        }
+        shared.read_or_recover().swf.set_test_conn_state(crate::swf::SwfConnState::Connected, 2);
+        tr.tick(&shared, &ctx);
+
+        let pins_repub = rx.drain_pins();
+        assert!(
+            pins_repub.iter().any(|pin| {
+                pin.ttl_sec == crate::swf::PERMANENT_MAP_PIN_TTL_SEC
+                    && pin.kind == SwfMapPinKind::Totem
+            }),
+            "reconnecting in same room must republish pre-existing local permanent pin, got {pins_repub:?}"
+        );
+        assert!(
+            pins_repub.iter().any(|pin| {
+                pin.ttl_sec == crate::swf::PERMANENT_MAP_PIN_TTL_SEC
+                    && pin.kind == SwfMapPinKind::ThreeGen
+            }),
+            "pin placed during transient Reconnecting must inherit session & republish on reconnect, got {pins_repub:?}"
+        );
+
+        // Concurrent SyncReq while wildcard `pending_pin_removes = [""]` is queued:
+        // `MapPinRemove("")` MUST hit the wire strictly BEFORE the newly placed pin!
+        {
+            let mut s = shared.write_or_recover();
+            s.map_pins.clear_local_pins();
+            s.enqueue_pin_remove_retry(String::new());
+            // Temporarily switch to Reconnecting so place_local_map_pin_for queues republish behind ""
+            s.swf.set_test_conn_state(crate::swf::SwfConnState::Reconnecting, 2);
+            s.place_local_map_pin_for(SwfMapPinKind::Pallet, 0.7, 0.3, Instant::now(), false);
+            s.swf.set_test_conn_state(crate::swf::SwfConnState::Connected, 2);
+            s.swf.push_test_inbound(SwfInboundEvent::SyncRequested {
+                from_peer_id: "late-peer".into(),
+            });
+        }
+        tr.tick(&shared, &ctx);
+        let ops = rx.drain_pin_ops();
+        let rm_pos = ops.iter().position(|(op, id)| *op == "rm" && id.is_empty());
+        let pin_pos = ops.iter().position(|(op, _)| *op == "pin");
+        assert!(
+            rm_pos.is_some() && pin_pos.is_some() && rm_pos.unwrap() < pin_pos.unwrap(),
+            "wildcard MapPinRemove(\"\") must flush strictly BEFORE newer MapPin even on concurrent SyncReq, got {ops:?}"
+        );
+    }
+
+    // 6. Floor-switch local pin diagram isolation, off-floor `own_pin_count` for `clear_on_open`,
+    //    and `request_map` stale-pin pruning while `loaded_map == None`:
+    {
+        let mut cfg = Config::default();
+        cfg.map.enabled = true;
+        cfg.swf_sync_pins = true;
+        cfg.swf_map_ping_permanent = true;
+        cfg.swf_map_ping_clear_on_open = true;
+        let shared = Arc::new(RwLock::new(SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None)));
+        let (upper_fp, lower_fp, midwich_entry) = {
+            let s = shared.read_or_recover();
+            let u = s
+                .map_catalog
+                .entries
+                .iter()
+                .find(|e| e.name_en.contains("The Game") && e.name_en.contains("Upper"))
+                .map(|e| e.file_path.clone())
+                .unwrap_or_else(|| "maps/KaiserAleex/Gideon Meat Plant/The Game 1 (Upper Floor).png".into());
+            let l = s
+                .map_catalog
+                .entries
+                .iter()
+                .find(|e| e.name_en.contains("The Game") && e.name_en.contains("Lower"))
+                .map(|e| e.file_path.clone())
+                .unwrap_or_else(|| "maps/KaiserAleex/Gideon Meat Plant/The Game 2 (Lower Floor).png".into());
+            let mid = s
+                .map_catalog
+                .entries
+                .iter()
+                .find(|e| e.name_en.eq_ignore_ascii_case("Midwich Elementary School"))
+                .cloned()
+                .expect("Midwich entry in catalog");
+            (u, l, mid)
+        };
+        let now = Instant::now();
+        {
+            let mut s = shared.write_or_recover();
+            s.loaded_map = Some(make_loaded(&upper_fp, "KaiserAleex", "The Game 1 (Upper Floor)"));
+            s.place_local_map_pin_for(SwfMapPinKind::Totem, 0.3, 0.4, now, false);
+            assert_eq!(s.map_pins.own_active_count(now), 1);
+
+            // Switch to Lower Floor of the same map: Upper Floor local pin MUST NOT plot onto Lower Floor,
+            // yet `own_pin_count` MUST remain 1 so `clear_on_open` and "Clear mine" still work!
+            s.loaded_map = Some(make_loaded(&lower_fp, "KaiserAleex", "The Game 2 (Lower Floor)"));
+            let tac_lower = s.build_tactical_map_state(now, None, false, false);
+            assert!(
+                tac_lower.pins.is_empty(),
+                "Upper Floor local pin must NOT be plotted onto Lower Floor diagram"
+            );
+            assert_eq!(tac_lower.incompatible_pin_count, 1);
+            assert_eq!(tac_lower.own_pin_count, 1);
+
+            // Switching back to Upper Floor restores the local permanent pin intact!
+            s.loaded_map = Some(make_loaded(&upper_fp, "KaiserAleex", "The Game 1 (Upper Floor)"));
+            let tac_upper = s.build_tactical_map_state(now, None, false, false);
+            assert_eq!(tac_upper.pins.len(), 1);
+            assert_eq!(tac_upper.incompatible_pin_count, 0);
+
+            // Switching maps via `request_map` while `loaded_map == None` MUST still prune stale
+            // previous-map pins (`The Game` -> `Midwich`)!
+            s.loaded_map = None;
+            request_map(&shared, &mut s, midwich_entry);
+            s.map_requests.invalidate();
+            assert_eq!(
+                s.map_pins.active_count(now),
+                0,
+                "request_map to a different map while loaded_map==None must prune stale previous-map pins"
+            );
+        }
+    }
+}

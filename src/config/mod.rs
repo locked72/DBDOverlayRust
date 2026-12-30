@@ -308,7 +308,16 @@ pub struct Config {
     pub swf_sync_hex: bool,
     pub swf_sync_perks: bool,
     pub swf_sync_chase: bool,
+    pub swf_sync_pins: bool,
     pub swf_economy_mode: bool,
+    pub swf_map_ping_hold_mode: bool,     // false=Toggle, true=Hold hotkey
+    pub swf_map_ping_close_on_place: bool, // false=keep map open after pin (default), true=close on click
+    pub swf_map_ping_permanent: bool,     // false=temporary (uses ttl_sec), true=permanent until cleared
+    pub swf_map_ping_clear_on_open: bool, // false=keep own pins on open, true=auto-clear own pins on open
+    pub swf_map_ping_height_pct: i32,     // 50..=95% of screen height (default 80%)
+    pub swf_map_ping_opacity: i32,        // 25..=100% opacity (default 65%)
+    pub swf_map_ping_ttl_sec: i32,        // 5..=120s temporary marker duration (default 15s)
+    pub swf_map_ping_show_mini: bool,     // render pins on regular mini map overlay
 
     // Startup update prompt suppression (skips prompt only for this exact version; newer releases reappear)
     pub dismissed_update_version: String,
@@ -489,7 +498,16 @@ impl Default for Config {
             swf_sync_hex: true,
             swf_sync_perks: true,
             swf_sync_chase: true,
+            swf_sync_pins: true,
             swf_economy_mode: false,
+            swf_map_ping_hold_mode: false,
+            swf_map_ping_close_on_place: false,
+            swf_map_ping_permanent: false,
+            swf_map_ping_clear_on_open: false,
+            swf_map_ping_height_pct: 80,
+            swf_map_ping_opacity: 65,
+            swf_map_ping_ttl_sec: i32::from(crate::swf::DEFAULT_MAP_PIN_TTL_SEC),
+            swf_map_ping_show_mini: true,
 
             dismissed_update_version: String::new(),
             tutorial_prompt_seen: false,
@@ -519,6 +537,7 @@ pub const HOTKEY_LIST: &[(&str, &str, &str)] = &[
     ("map_rotate", "Карта: Повернуть на 90°", "Ctrl+R"),
     ("map_detect_now", "Карта: Считать название с экрана (OCR)", "Ctrl+F8"),
     ("map_next_creator", "Карта: Переключить автора схем", "Ctrl+F1"),
+    ("swf_map_ping", "SWF Карта: Интерактивные метки", "Alt+M"),
     ("ds_toggle", "Decisive Strike (60с): Показать / скрыть", "Ctrl+F6"),
     ("ds_test", "Decisive Strike (60с): Демо-тест / Сброс", "Alt+F6"),
     ("tp_toggle", "Teammate Perks: Показать / скрыть", "Ctrl+F9"),
@@ -1144,6 +1163,12 @@ impl Config {
         self.ds.opacity = self.ds.opacity.clamp(25, 100);
         self.swf_party.scale = self.swf_party.scale.clamp(70, 160);
         self.swf_party.opacity = self.swf_party.opacity.clamp(35, 100);
+        self.swf_map_ping_height_pct = self.swf_map_ping_height_pct.clamp(50, 95);
+        self.swf_map_ping_opacity = self.swf_map_ping_opacity.clamp(25, 100);
+        self.swf_map_ping_ttl_sec = self.swf_map_ping_ttl_sec.clamp(
+            i32::from(crate::swf::MIN_MAP_PIN_TTL_SEC),
+            i32::from(crate::swf::MAX_MAP_PIN_TTL_SEC),
+        );
         if self.swf_direct_port < 1024 {
             self.swf_direct_port = crate::swf::SWF_DEFAULT_PORT;
         }

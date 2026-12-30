@@ -1,6 +1,7 @@
 mod cloud;
 mod codec;
 mod direct;
+mod pins;
 mod render;
 mod ws;
 
@@ -22,13 +23,31 @@ pub(super) fn same_map_wire(a: &SwfMapWire, b: &SwfMapWire) -> bool {
     a.name_en.eq_ignore_ascii_case(&b.name_en) && a.realm.eq_ignore_ascii_case(&b.realm)
 }
 
+/// Canonical map identity check for room-scoped pin retention so switching floors
+/// (`The Game - Upper` → `Lower`) or map variants (`Coal Tower I` → `Coal Tower`) does not wipe pins.
+pub(super) fn same_pin_map_wire(a: &SwfMapWire, b: &SwfMapWire) -> bool {
+    let id_a = codec::map_wire_id(a);
+    let id_b = codec::map_wire_id(b);
+    if !id_a.is_empty() && !id_b.is_empty() {
+        codec::pin_map_ids_compatible(&id_a, &id_b)
+    } else {
+        same_map_wire(a, b)
+    }
+}
+
 use crate::sync_util::MutexExt;
 
 pub use codec::{
-    base64_decode, base64_encode, default_swf_nick, detect_local_ips, format_direct_invite,
-    generate_peer_id, generate_room_code, now_epoch_ms, parse_invite, sanitize_nick,
-    sanitize_room_code, InviteTarget, LocalIpCandidate, SwfHexWire, SwfMapWire, SwfMemberWire,
-    SwfPerkRowWire, SwfPerksWire, SwfRoomSnapshotWire, SwfWireMsg, SWF_DEFAULT_PORT,
+    base64_decode, base64_encode, canonical_pin_map_id, default_swf_nick, detect_local_ips,
+    format_direct_invite, generate_peer_id, generate_room_code, now_epoch_ms,
+    parse_invite, pin_map_ids_compatible, sanitize_nick, sanitize_room_code, InviteTarget,
+    LocalIpCandidate, SwfHexWire, SwfMapPinWire, SwfMapWire, SwfMemberWire, SwfPerkRowWire,
+    SwfPerksWire, SwfRoomSnapshotWire, SwfWireMsg, SWF_DEFAULT_PORT,
+};
+pub use pins::{
+    canonical_to_rotated, diagram_keys_compatible, is_permanent_pin_ttl, player_color_for_peer,
+    rotated_to_canonical, ActivePinView, MapPinStore, SwfMapPinKind, DEFAULT_MAP_PIN_TTL_SEC,
+    LOCAL_PREVIEW_PEER_ID, MAX_MAP_PIN_TTL_SEC, MIN_MAP_PIN_TTL_SEC, PERMANENT_MAP_PIN_TTL_SEC,
 };
 pub use render::{render_swf_party_overlay, swf_party_default_position};
 
@@ -228,6 +247,21 @@ pub enum SwfInboundEvent {
         from_nick: String,
         data: SwfPerksWire,
         from_snapshot: bool,
+    },
+    MapPin {
+        from_peer_id: String,
+        from_nick: String,
+        pin: SwfMapPinWire,
+        from_snapshot: bool,
+    },
+    MapPinRemove {
+        from_peer_id: String,
+        pin_id: String,
+    },
+    /// Authoritative recovery snapshot prune: remove every remote pin not listed in `keep_pins`
+    /// (`(peer_id, pin_id)` pairs), including pruning all remote pins when `keep_pins` is empty.
+    MapPinsPruneExcept {
+        keep_pins: Vec<(String, String)>,
     },
     MembersChanged,
     PeerLeft {
@@ -463,6 +497,38 @@ impl SwfManagerState {
                 from_snapshot: true,
             });
         }
+        let mut sanitized_pins: Vec<SwfMapPinWire> = Vec::new();
+        for mut pin in snap.map_pins.into_iter().take(pins::MAX_PINS_TOTAL) {
+            if !codec::sanitize_map_pin(&mut pin) {
+                continue;
+            }
+            if pin.peer_id == self.peer_id {
+                continue;
+            }
+            sanitized_pins.push(pin);
+        }
+        if snap.authoritative_pins {
+            let keep_pins: Vec<(String, String)> = sanitized_pins
+                .iter()
+                .map(|p| (p.peer_id.clone(), p.id.clone()))
+                .collect();
+            self.inbound
+                .push(SwfInboundEvent::MapPinsPruneExcept { keep_pins });
+        }
+        for pin in sanitized_pins {
+            let from_peer_id = pin.peer_id.clone();
+            let from_nick = if !pin.nick.trim().is_empty() {
+                pin.nick.clone()
+            } else {
+                self.nick_for(&from_peer_id)
+            };
+            self.inbound.push(SwfInboundEvent::MapPin {
+                from_peer_id,
+                from_nick,
+                pin,
+                from_snapshot: true,
+            });
+        }
     }
 
     fn to_snapshot(&self) -> SwfStatusSnapshot {
@@ -599,6 +665,131 @@ pub(super) fn update_peer_hex_snapshot(
     recompute_peer_hex_snapshot(peer_hexes, sent_ms)
 }
 
+pub(super) fn prune_peer_pins(pins: &mut Vec<(SwfMapPinWire, Instant)>, now: Instant) {
+    pins.retain(|(pin, at)| {
+        if is_permanent_pin_ttl(pin.ttl_sec) {
+            return true;
+        }
+        let ttl = Duration::from_secs(u64::from(
+            pin.ttl_sec.clamp(MIN_MAP_PIN_TTL_SEC, MAX_MAP_PIN_TTL_SEC),
+        ));
+        now.saturating_duration_since(*at) < ttl
+    });
+}
+
+pub(super) fn pin_matches_room_context(
+    pin: &SwfMapPinWire,
+    min_pin_gen: u64,
+    cur_map: Option<&SwfMapWire>,
+) -> bool {
+    if min_pin_gen > 0 && pin.match_gen < min_pin_gen {
+        return false;
+    }
+    if !pin.map_id.is_empty() {
+        if let Some(m) = cur_map {
+            let cur_id = codec::map_wire_id(m);
+            if !cur_id.is_empty() && !codec::pin_map_ids_compatible(&cur_id, &pin.map_id) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub(super) fn upsert_peer_pin(
+    pins: &mut Vec<(SwfMapPinWire, Instant)>,
+    mut pin: SwfMapPinWire,
+    owner_peer_id: &str,
+    owner_nick: &str,
+    now: Instant,
+) -> Option<SwfMapPinWire> {
+    if owner_peer_id.is_empty() {
+        return None;
+    }
+    pin.peer_id = owner_peer_id.to_string();
+    if !owner_nick.trim().is_empty() && owner_nick != "SWF" {
+        pin.nick = sanitize_nick(owner_nick);
+    }
+    if !codec::sanitize_map_pin(&mut pin) {
+        return None;
+    }
+    let age = Duration::from_millis(u64::from(pin.age_ms));
+    if !is_permanent_pin_ttl(pin.ttl_sec) {
+        let ttl = Duration::from_secs(u64::from(pin.ttl_sec));
+        if age >= ttl {
+            return None;
+        }
+    }
+    let created_at = now.checked_sub(age).unwrap_or(now);
+    prune_peer_pins(pins, now);
+    // Prevent a different peer from colliding with or overwriting another owner's pin id.
+    if pins
+        .iter()
+        .any(|(p, _)| p.id == pin.id && p.peer_id != pin.peer_id)
+    {
+        return None;
+    }
+    if let Some((existing, at)) = pins
+        .iter_mut()
+        .find(|(p, _)| p.id == pin.id && p.peer_id == pin.peer_id)
+    {
+        *existing = pin.clone();
+        *at = created_at;
+        return Some(pin);
+    }
+    while pins
+        .iter()
+        .filter(|(p, _)| p.peer_id == pin.peer_id)
+        .count()
+        >= pins::MAX_PINS_PER_PEER
+    {
+        if let Some(pos) = pins.iter().position(|(p, _)| p.peer_id == pin.peer_id) {
+            pins.remove(pos);
+        } else {
+            break;
+        }
+    }
+    while pins.len() >= pins::MAX_PINS_TOTAL {
+        pins.remove(0);
+    }
+    pins.push((pin.clone(), created_at));
+    Some(pin)
+}
+
+pub(super) fn remove_peer_pin(
+    pins: &mut Vec<(SwfMapPinWire, Instant)>,
+    owner_peer_id: &str,
+    pin_id: &str,
+) -> bool {
+    if owner_peer_id.is_empty() {
+        return false;
+    }
+    let before = pins.len();
+    if pin_id.trim().is_empty() {
+        pins.retain(|(p, _)| p.peer_id != owner_peer_id);
+    } else {
+        pins.retain(|(p, _)| !(p.peer_id == owner_peer_id && p.id == pin_id));
+    }
+    pins.len() != before
+}
+
+pub(super) fn snapshot_peer_pins(
+    pins: &mut Vec<(SwfMapPinWire, Instant)>,
+    now: Instant,
+) -> Vec<SwfMapPinWire> {
+    prune_peer_pins(pins, now);
+    pins.iter()
+        .map(|(p, at)| {
+            let mut out = p.clone();
+            out.age_ms = now
+                .saturating_duration_since(*at)
+                .as_millis()
+                .min(u32::MAX as u128) as u32;
+            out
+        })
+        .collect()
+}
+
 pub struct SwfManager {
     state: Arc<Mutex<SwfManagerState>>,
     stop: Option<Arc<AtomicBool>>,
@@ -703,6 +894,10 @@ impl SwfManager {
         self.session_id
     }
 
+    pub fn local_peer_id(&self) -> String {
+        self.peer_id.clone()
+    }
+
     pub fn connection_gen(&self) -> u64 {
         if self.out_tx.is_none() {
             return 0;
@@ -765,6 +960,13 @@ impl SwfManager {
             self.state.lock_or_recover().state,
             SwfConnState::Connecting | SwfConnState::Reconnecting
         )
+    }
+
+    pub fn is_reconnecting(&self) -> bool {
+        if self.out_tx.is_none() {
+            return false;
+        }
+        self.state.lock_or_recover().state == SwfConnState::Reconnecting
     }
 
     pub fn has_remote_map_scanner(&self) -> bool {
@@ -1328,6 +1530,55 @@ impl SwfManager {
         )
     }
 
+    pub fn publish_map_pin(&self, mut pin: SwfMapPinWire) -> bool {
+        if self.peer_id.is_empty() || !self.is_connected() {
+            return false;
+        }
+        pin.peer_id = self.peer_id.clone();
+        if pin.sent_ms == 0 {
+            pin.sent_ms = now_epoch_ms();
+        }
+        if !codec::sanitize_map_pin(&mut pin) {
+            return false;
+        }
+        let kind = pin.kind;
+        let ok = self.send_outbound(
+            "map_pin",
+            SwfWireMsg::MapPin {
+                peer_id: self.peer_id.clone(),
+                pin,
+            },
+        );
+        if ok {
+            self.record_diag(SwfDiagDir::Tx, "pin", format!("Pin [{kind:?}]"));
+        }
+        ok
+    }
+
+    pub fn publish_map_pin_remove(&self, pin_id: String) -> bool {
+        if self.peer_id.is_empty() || !self.is_connected() {
+            return false;
+        }
+        let label = if pin_id.trim().is_empty() {
+            "Pin clear (own)".to_string()
+        } else {
+            format!("Pin remove [{pin_id}]")
+        };
+        let ok = self.send_outbound(
+            "map_pin_remove",
+            SwfWireMsg::MapPinRemove {
+                peer_id: self.peer_id.clone(),
+                pin_id,
+                sent_ms: now_epoch_ms(),
+                auth_sig: String::new(),
+            },
+        );
+        if ok {
+            self.record_diag(SwfDiagDir::Tx, "pin", label);
+        }
+        ok
+    }
+
     pub fn poll_inbound(&self) -> Vec<SwfInboundEvent> {
         if self.out_tx.is_none() {
             return Vec::new();
@@ -1347,6 +1598,13 @@ impl SwfManager {
     #[cfg(test)]
     pub fn push_test_inbound(&self, ev: SwfInboundEvent) {
         self.state.lock_or_recover().inbound.push(ev);
+    }
+
+    #[cfg(test)]
+    pub fn set_test_conn_state(&self, next: SwfConnState, conn_gen: u64) {
+        let mut st = self.state.lock_or_recover();
+        st.state = next;
+        st.conn_gen = conn_gen;
     }
 
     #[cfg(test)]
@@ -1383,5 +1641,43 @@ impl TestSwfOutboundRx {
             }
         }
         maps
+    }
+
+    pub fn drain_pin_removes(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = self.0.try_recv() {
+            if let SwfOutboundCmd::Send(msg) = cmd {
+                if let SwfWireMsg::MapPinRemove { pin_id, .. } = *msg {
+                    out.push(pin_id);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn drain_pins(&self) -> Vec<SwfMapPinWire> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = self.0.try_recv() {
+            if let SwfOutboundCmd::Send(msg) = cmd {
+                if let SwfWireMsg::MapPin { pin, .. } = *msg {
+                    out.push(pin);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn drain_pin_ops(&self) -> Vec<(&'static str, String)> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = self.0.try_recv() {
+            if let SwfOutboundCmd::Send(msg) = cmd {
+                match *msg {
+                    SwfWireMsg::MapPinRemove { pin_id, .. } => out.push(("rm", pin_id)),
+                    SwfWireMsg::MapPin { pin, .. } => out.push(("pin", pin.id)),
+                    _ => {}
+                }
+            }
+        }
+        out
     }
 }

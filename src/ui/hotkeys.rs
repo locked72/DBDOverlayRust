@@ -117,6 +117,22 @@ pub(in crate::ui) fn handle_hotkey(
                         cfg_mutated = true;
                     }
                 }
+                "swf_map_ping" => {
+                    if !s.cfg.swf_map_ping_hold_mode {
+                        if s.tactical_map_open {
+                            s.tactical_map_request_close = true;
+                            s.tactical_map_request_open = None;
+                        } else {
+                            s.tactical_map_request_open = Some(false);
+                            s.tactical_map_request_close = false;
+                        }
+                    } else if s.tactical_map_open && s.tactical_map_open_preview {
+                        s.tactical_map_request_close = true;
+                        s.tactical_map_request_open = None;
+                    } else {
+                        handled = false;
+                    }
+                }
                 "ds_toggle" => {
                     s.cfg.ds.enabled = !s.cfg.ds.enabled;
                     cfg_mutated = true;

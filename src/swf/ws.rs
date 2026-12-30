@@ -731,6 +731,40 @@ pub(super) fn spawn_relay_client(
                                 drop(st);
                                 crate::ui::notify_ui_repaint_if_visible();
                             }
+                            SwfWireMsg::MapPin { peer_id: from, mut pin } => {
+                                if from != peer_id {
+                                    pin.peer_id = from.clone();
+                                    if super::codec::sanitize_map_pin(&mut pin) {
+                                        let mut st = state.lock_or_recover();
+                                        st.rx_count = st.rx_count.saturating_add(1);
+                                        let from_nick = if !pin.nick.trim().is_empty() {
+                                            pin.nick.clone()
+                                        } else {
+                                            st.nick_for(&from)
+                                        };
+                                        st.inbound.push(SwfInboundEvent::MapPin {
+                                            from_peer_id: from,
+                                            from_nick,
+                                            pin,
+                                            from_snapshot: false,
+                                        });
+                                        drop(st);
+                                        crate::ui::notify_ui_repaint_if_visible();
+                                    }
+                                }
+                            }
+                            SwfWireMsg::MapPinRemove { peer_id: from, pin_id, .. } => {
+                                if from != peer_id {
+                                    let mut st = state.lock_or_recover();
+                                    st.rx_count = st.rx_count.saturating_add(1);
+                                    st.inbound.push(SwfInboundEvent::MapPinRemove {
+                                        from_peer_id: from,
+                                        pin_id,
+                                    });
+                                    drop(st);
+                                    crate::ui::notify_ui_repaint_if_visible();
+                                }
+                            }
                             SwfWireMsg::Ping { ts_ms } => {
                                 let _ = ws.send_json(&SwfWireMsg::Pong { ts_ms });
                             }

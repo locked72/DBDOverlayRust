@@ -181,16 +181,17 @@ impl EngineState {
             // Even in SWF Economy Mode with all local detectors delegated, keep lightweight Lobby
             // HUD watching active while in confirmed Lobby so we detect `Lobby -> InMatch` cleanly
             // and replay buffered teammate Hexes / Perks / Map immediately on spawn!
+            let wants_map = s.wants_map_acquisition();
             let swf_lobby_watch = tick.dbd_fg
                 && s.swf.is_connected()
                 && s.match_state.is_confirmed_lobby()
                 && ((s.cfg.pablo_hex_tracker && s.cfg.swf_sync_hex)
-                    || (s.cfg.map.enabled && s.cfg.swf_sync_map)
+                    || (wants_map && s.cfg.swf_sync_map)
                     || (s.cfg.tp_enabled && s.cfg.swf_sync_perks));
             // DBD Map Intro only appears in the first ~18s of a match; stop background lower-left
             // probing once uninterrupted InMatch exceeds 25s (Tab and manual Ctrl+F8 stay active).
             let past_intro_window = s.match_state.in_match_past_intro_window(now_ocr) && !new_match_win;
-            let map_probe = s.cfg.map.enabled
+            let map_probe = wants_map
                 && s.cfg.map_auto_detect
                 && !swf_skip_map
                 && !past_intro_window
@@ -231,7 +232,7 @@ impl EngineState {
                 // or silently to clean up stale match state when disabled.
                 tick.dbd_fg
                     && !tick.tab_covering_hud
-                    && ((s.cfg.map.enabled && s.cfg.map_auto_detect && !swf_skip_map) || intro_cleanup),
+                    && ((wants_map && s.cfg.map_auto_detect && !swf_skip_map) || intro_cleanup),
                 s.force_ocr_now,
                 s.cfg.map_ocr_lang_mode,
                 tick.dbd_fg

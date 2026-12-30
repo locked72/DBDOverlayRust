@@ -1,6 +1,58 @@
 use super::super::*;
 use super::{EngineState, TickInput};
 
+fn tactical_render_signature(
+    s: &SharedRuntime,
+    dbd_win: Option<WindowRect>,
+    now_tick: Instant,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let local_diag = s.loaded_diagram_key();
+    let use_preview = s.tactical_map_open_preview || s.loaded_map.is_none();
+    let pins_sig = if use_preview {
+        s.preview_map_pins.render_signature(now_tick, "")
+    } else {
+        s.map_pins.render_signature(now_tick, &local_diag)
+    };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    pins_sig.hash(&mut h);
+    use_preview.hash(&mut h);
+    s.cfg.map_rotation.hash(&mut h);
+    s.cfg.swf_map_ping_height_pct.hash(&mut h);
+    s.cfg.swf_map_ping_opacity.hash(&mut h);
+    s.cfg.swf_map_ping_ttl_sec.hash(&mut h);
+    s.cfg.swf_map_ping_permanent.hash(&mut h);
+    s.cfg.swf_map_ping_close_on_place.hash(&mut h);
+    s.cfg.swf_map_ping_clear_on_open.hash(&mut h);
+    let active_game = s.hud_window(dbd_win);
+    let menu_raw = crate::glass_scene::menu_hwnd().map_or(0, |hw| hw.0 as isize);
+    let target_bounds = if active_game.is_some() {
+        game_bounds(active_game)
+    } else {
+        crosshair_target_bounds(None, menu_raw)
+    };
+    target_bounds.hash(&mut h);
+    (s.cfg.ui_theme as u8).hash(&mut h);
+    (s.cfg.ui_lang as u8).hash(&mut h);
+    s.tactical_pin_kind.index().hash(&mut h);
+    s.cfg.swf_map_ping_hold_mode.hash(&mut h);
+    s.cfg.map_transparent_style.hash(&mut h);
+    s.cfg.exclude_from_capture.hash(&mut h);
+    s.cfg.hotkey("swf_map_ping").hash(&mut h);
+    s.map_requests.generation.hash(&mut h);
+    if let Some(ref m) = s.loaded_map {
+        true.hash(&mut h);
+        m.file_path.hash(&mut h);
+        m.md5.hash(&mut h);
+        m.picture.playback(now_tick).0.hash(&mut h);
+    } else {
+        false.hash(&mut h);
+    }
+    let (_, legend) = s.swf_roster_ids_and_legend();
+    legend.hash(&mut h);
+    h.finish().max(1)
+}
+
 impl EngineState {
     pub(super) fn tick_edit_mode_and_map_refresh(&mut self) {
         if self.last_map_index_refresh.elapsed() >= Duration::from_secs(60 * 60) {
@@ -80,8 +132,77 @@ impl EngineState {
 
     pub(super) fn tick_focus_hotkeys_and_tab(&mut self) -> TickInput {
         let now_tick = Instant::now();
+        // 0. Drain any instant user actions from the interactive Tactical Map window first.
+        let tac_consumed_mouse = self.tactical_map.take_consumed_mouse_click();
+        let mut tac_closed_this_tick = false;
+        if self.tactical_map.is_reopen_suppressed() {
+            self.tactical_suppress_reopen = true;
+        }
+        let tac_actions = self.tactical_map.take_actions();
+        if !tac_actions.is_empty() {
+            let mut s = self.shared.write_or_recover();
+            let mut cfg_changed = false;
+            for act in tac_actions {
+                match act {
+                    TacticalMapAction::PlacePin {
+                        kind,
+                        x,
+                        y,
+                        from_preview,
+                    } => {
+                        s.place_local_map_pin_for(kind, x, y, now_tick, from_preview);
+                    }
+                    TacticalMapAction::RemovePin {
+                        pin_id,
+                        from_preview,
+                    } => {
+                        s.remove_local_map_pin_for(&pin_id, from_preview);
+                    }
+                    TacticalMapAction::ClearOwnPins { from_preview } => {
+                        s.clear_local_map_pins_for_tactical_ctx(from_preview);
+                    }
+                    TacticalMapAction::SelectKind(kind) => {
+                        s.tactical_pin_kind = kind;
+                    }
+                    TacticalMapAction::SetPermanent(perm) => {
+                        if s.cfg.swf_map_ping_permanent != perm {
+                            s.cfg.swf_map_ping_permanent = perm;
+                            cfg_changed = true;
+                        }
+                    }
+                    TacticalMapAction::SetCloseOnPlace(val) => {
+                        if s.cfg.swf_map_ping_close_on_place != val {
+                            s.cfg.swf_map_ping_close_on_place = val;
+                            cfg_changed = true;
+                        }
+                    }
+                    TacticalMapAction::SetClearOnOpen(val) => {
+                        if s.cfg.swf_map_ping_clear_on_open != val {
+                            s.cfg.swf_map_ping_clear_on_open = val;
+                            cfg_changed = true;
+                        }
+                    }
+                    TacticalMapAction::Closed => {
+                        s.tactical_map_open = false;
+                        s.tactical_map_open_preview = false;
+                        tac_closed_this_tick = true;
+                    }
+                }
+            }
+            if cfg_changed {
+                s.save_config();
+            }
+            // Force a fresh reconciled Update carrying the new drained action_seq so any stale
+            // update dropped while local window actions were unread is immediately re-synced.
+            self.last_tactical_render_sig = 0;
+            drop(s);
+            request_ui_repaint_if_visible(&self.egui_ctx);
+        }
+
         let raw_dbd_win = find_dbd_window();
-        let dbd_fg = is_dbd_foreground();
+        let dbd_fg_raw = is_dbd_foreground();
+        let tac_over_dbd = self.tactical_map.was_opened_over_dbd();
+        let dbd_fg = dbd_fg_raw || (tac_over_dbd && raw_dbd_win.is_some());
         let (dbd_win, next_valid) = resolve_dbd_window_with_grace(
             raw_dbd_win,
             dbd_fg,
@@ -244,14 +365,22 @@ impl EngineState {
         let emergency_stop = fired.iter().any(|key| key == "bw_stop");
         let mut any_hotkey_fired = emergency_stop;
         for hk in fired.iter().filter(|key| key.as_str() != "bw_stop") {
-            if should_dispatch_hotkey(
-                hk,
-                hk_editing,
-                ui_modal_or_search,
-                only_when_dbd,
-                dbd_fg,
-                emergency_stop,
-            ) {
+            let reopen_suppressed =
+                self.tactical_suppress_reopen || self.tactical_map.is_reopen_suppressed();
+            if hk == "swf_map_ping" && (tac_closed_this_tick || reopen_suppressed) {
+                continue;
+            }
+            let allow_tac_close = hk == "swf_map_ping" && self.tactical_map.is_open();
+            if allow_tac_close
+                || should_dispatch_hotkey(
+                    hk,
+                    hk_editing,
+                    ui_modal_or_search,
+                    only_when_dbd,
+                    dbd_fg,
+                    emergency_stop,
+                )
+            {
                 handle_hotkey(hk, &self.shared, &self.bw_catalog, &self.bw_detector, &self.bw_ctrl);
                 any_hotkey_fired = true;
             }
@@ -288,11 +417,25 @@ impl EngineState {
         self.prev_hud_undo_chord = ctrl_z_phys;
 
         // Crosshair Hold Mode: update live held visibility without re-triggering toggle state.
-        let (cross_hold_mode, prev_hold_active, want_screenshot, screenshot_char, screenshot_cur) = {
+        let (
+            cross_hold_mode,
+            prev_hold_active,
+            tac_hold_mode,
+            tac_open_preview,
+            tac_req_open,
+            tac_req_close,
+            want_screenshot,
+            screenshot_char,
+            screenshot_cur,
+        ) = {
             let s = self.shared.read_or_recover();
             (
                 s.cfg.cross_hold_mode,
                 s.crosshair_hold_active,
+                s.cfg.swf_map_ping_hold_mode,
+                s.tactical_map_open_preview,
+                s.tactical_map_request_open,
+                s.tactical_map_request_close,
                 s.streak_screenshot_requested,
                 s.cfg.streak_character.clone(),
                 s.cfg.streak_current,
@@ -307,6 +450,121 @@ impl EngineState {
             let mut s = self.shared.write_or_recover();
             s.crosshair_hold_active = next_hold_active;
             s.overlays_dirty = true;
+        }
+
+        // SWF Interactive Tactical Map lifecycle (Toggle + Hold + instant Esc fallback + live pin sync).
+        // Finding #3: dismissal stays atomically latched until the physical base key is released!
+        let tac_bind_held = self.hotkeys.is_binding_held("swf_map_ping");
+        let tac_base_vk_down = self.hotkeys.is_binding_base_vk_down("swf_map_ping");
+        let tac_is_open = self.tactical_map.is_open();
+        if step_tactical_hold_reopen_latch(
+            &mut self.tactical_suppress_reopen,
+            self.tactical_map.is_reopen_suppressed(),
+            tac_is_open,
+            tac_bind_held,
+            tac_base_vk_down,
+            tac_closed_this_tick,
+        ) {
+            self.tactical_map.clear_reopen_suppression();
+        }
+        let esc_now = is_escape_down();
+        let esc_edge = esc_now && !self.prev_tactical_esc;
+        self.prev_tactical_esc = esc_now;
+
+        let mut tac_should_close = tac_req_close;
+        let mut tac_close_suppress = tac_bind_held || tac_base_vk_down;
+        let mut tac_should_open = tac_req_open;
+        if tac_is_open {
+            if esc_edge {
+                tac_should_close = true;
+                tac_close_suppress = true;
+                self.tactical_suppress_reopen = true;
+                self.tactical_map.latch_reopen_suppression();
+            } else if tac_hold_mode && !tac_open_preview && !tac_bind_held {
+                tac_should_close = true;
+                tac_close_suppress = false;
+            }
+        } else if tac_hold_mode
+            && tac_bind_held
+            && !tac_closed_this_tick
+            && !self.tactical_suppress_reopen
+            && !self.tactical_map.is_reopen_suppressed()
+            && !hk_editing
+            && !(ui_modal_or_search && !dbd_fg)
+            && (!only_when_dbd || dbd_fg)
+        {
+            tac_should_open = Some(false);
+        }
+
+        let mut tac_opened_this_tick = false;
+        if tac_req_close || tac_req_open.is_some() || tac_should_close || tac_should_open.is_some() {
+            if tac_should_close {
+                self.tactical_map.close(tac_close_suppress);
+                if tac_close_suppress {
+                    self.tactical_suppress_reopen = true;
+                }
+                tac_closed_this_tick = true;
+                let mut s = self.shared.write_or_recover();
+                s.tactical_map_open = false;
+                s.tactical_map_open_preview = false;
+                s.tactical_map_request_close = false;
+                s.tactical_map_request_open = None;
+                drop(s);
+                request_ui_repaint_if_visible(&self.egui_ctx);
+            } else if let Some(from_preview) = tac_should_open {
+                let mut s = self.shared.write_or_recover();
+                s.tactical_map_request_open = None;
+                s.tactical_map_request_close = false;
+                let blocked = self.tactical_suppress_reopen || self.tactical_map.is_reopen_suppressed();
+                if from_preview || !blocked {
+                    let over_dbd = !from_preview && dbd_fg_raw && dbd_win.is_some();
+                    let st = s.prepare_tactical_map_open(now_tick, dbd_win, over_dbd, from_preview);
+                    self.last_tactical_render_sig = tactical_render_signature(&s, dbd_win, now_tick);
+                    drop(s);
+                    self.tactical_map.open(st);
+                    tac_opened_this_tick = true;
+                    request_ui_repaint_if_visible(&self.egui_ctx);
+                }
+            }
+        }
+
+        // Prune expired pins lazily & live-update the tactical map window if open.
+        let (need_prune, live_tac_update) = {
+            let s = self.shared.read_or_recover();
+            let need_prune = s.map_pins.has_expired_entries(now_tick)
+                || s.preview_map_pins.has_expired_entries(now_tick);
+            let tac_update = if !tac_opened_this_tick && self.tactical_map.is_open() {
+                let sig = tactical_render_signature(&s, dbd_win, now_tick);
+                if sig != self.last_tactical_render_sig {
+                    self.last_tactical_render_sig = sig;
+                    Some(s.build_tactical_map_state(
+                        now_tick,
+                        dbd_win,
+                        self.tactical_map.was_opened_over_dbd(),
+                        s.tactical_map_open_preview,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (need_prune, tac_update)
+        };
+        if need_prune {
+            let mut s = self.shared.write_or_recover();
+            let live_pruned = s.map_pins.prune_expired(now_tick);
+            let prev_pruned = s.preview_map_pins.prune_expired(now_tick);
+            if live_pruned {
+                s.overlays_dirty = true;
+            }
+            drop(s);
+            if live_pruned || prev_pruned {
+                request_ui_repaint_if_visible(&self.egui_ctx);
+            }
+        }
+        if let Some(st) = live_tac_update {
+            self.tactical_map.update(st);
         }
 
         // End-Game Scoreboard Screenshot capture (triggered via hotkey or UI button; runs off UI thread).
@@ -719,9 +977,20 @@ impl EngineState {
         }
 
         // Track physical edges even while unfocused, so a held click/key cannot start 1v1 on return.
+        // Finding #14: suppress 1v1 auto-start mouse/Ctrl triggers while the tactical map is open
+        // AND until physical release of any mouse button consumed by the tactical map!
         let lmb_now = is_lmb_down();
+        let rmb_now = is_rmb_down();
         let ctrl_now = is_ctrl_down();
-        let lmb_trigger = lmb_now && !self.prev_lmb;
+        let tac_blocks_gameplay = step_tactical_mouse_suppression(
+            &mut self.tactical_suppress_mouse_until_up,
+            self.tactical_map.is_open(),
+            tac_closed_this_tick,
+            tac_consumed_mouse || self.tactical_map.take_consumed_mouse_click(),
+            lmb_now,
+            rmb_now,
+        );
+        let lmb_trigger = lmb_now && !self.prev_lmb && !tac_blocks_gameplay;
         let (auto_start_on, current_epoch) = {
             let s = self.shared.read_or_recover();
             (s.cfg.timer.enabled && s.cfg.timer_auto_mode && !hk_editing && dbd_fg && !tab_down, s.match_state.epoch)
@@ -730,7 +999,7 @@ impl EngineState {
             self.auto_start_gate = AutoStartGate::default();
             self.ctrl_chord_tainted = true;
         }
-        if any_hotkey_fired {
+        if any_hotkey_fired || tac_blocks_gameplay {
             self.auto_start_gate.cancel_pending();
         }
         let mut ctrl_trigger = false;
@@ -738,10 +1007,10 @@ impl EngineState {
             self.ctrl_down_since = Some(Instant::now());
             self.ctrl_press_epoch = Some(current_epoch);
             self.ctrl_chord_tainted = !auto_start_on || !self.auto_start_gate.can_queue(current_epoch, Instant::now())
-                || any_hotkey_fired || is_any_modifier_other_than_ctrl_down();
+                || any_hotkey_fired || tac_blocks_gameplay || is_any_modifier_other_than_ctrl_down();
             self.ctrl_armed_fired = false;
         } else if ctrl_now {
-            if any_hotkey_fired || is_any_modifier_other_than_ctrl_down() || self.ctrl_press_epoch != Some(current_epoch) {
+            if any_hotkey_fired || tac_blocks_gameplay || is_any_modifier_other_than_ctrl_down() || self.ctrl_press_epoch != Some(current_epoch) {
                 self.ctrl_chord_tainted = true;
             } else if !self.ctrl_chord_tainted
                 && !self.ctrl_armed_fired
@@ -751,7 +1020,7 @@ impl EngineState {
                 self.ctrl_armed_fired = true;
             }
         } else if self.prev_ctrl {
-            if !self.ctrl_chord_tainted && !self.ctrl_armed_fired && !any_hotkey_fired && self.ctrl_press_epoch == Some(current_epoch) {
+            if !self.ctrl_chord_tainted && !self.ctrl_armed_fired && !any_hotkey_fired && !tac_blocks_gameplay && self.ctrl_press_epoch == Some(current_epoch) {
                 ctrl_trigger = true;
             }
             self.ctrl_down_since = None;
@@ -762,7 +1031,7 @@ impl EngineState {
         self.prev_lmb = lmb_now;
         self.prev_ctrl = ctrl_now;
 
-        if auto_start_on && !any_hotkey_fired && (lmb_trigger || ctrl_trigger)
+        if auto_start_on && !any_hotkey_fired && !tac_blocks_gameplay && (lmb_trigger || ctrl_trigger)
             && self.shared.read_or_recover().timer.state == OneVOneState::Armed
         {
             self.auto_start_gate.queue(current_epoch, Instant::now());
@@ -833,7 +1102,7 @@ impl EngineState {
                 || s.cfg.tp_enabled
                 || (s.cfg.chase_timer.enabled && s.cfg.pablo_auto_timer)
                 || s.cfg.pablo_hex_tracker
-                || (s.cfg.map.enabled && s.cfg.map_auto_detect)
+                || (s.wants_map_acquisition() && s.cfg.map_auto_detect)
                 || s.cfg.bw_preview_enabled;
             let any_overlay = s.cfg.timer.enabled
                 || s.cfg.chase_timer.enabled
@@ -917,7 +1186,7 @@ impl EngineState {
         if let Some(wr) = dbd_win.filter(|_| dbd_fg && !bw_running) {
             let (enabled, ui_scale_pct, revision, map_generation, map_ocr_lang_mode, match_tab_complete) = {
                 let s = self.shared.read_or_recover();
-                let map_generation = (s.cfg.map.enabled && s.cfg.map_detect_on_tab).then_some(s.map_requests.generation);
+                let map_generation = (s.wants_map_acquisition() && s.cfg.map_detect_on_tab).then_some(s.map_requests.generation);
                 let need_own_for_swf = s.swf.is_connected() && s.cfg.swf_sync_perks;
                 let perks_complete = s.tp.has_all_twelve_perks()
                     && s.tp.scoreboard_read_complete()
@@ -1195,9 +1464,93 @@ pub(super) fn resolve_dbd_window_with_grace(
     (None, None)
 }
 
+/// Tracks tactical-map Hold-mode dismissal latch: stays suppressed after any dismissal
+/// (Esc, Space, pin click, or foreground app switch) until the physical hotkey base key is
+/// observed released (independent of modifier toggles). Returns `true` when the host atomic
+/// latch should also be cleared.
+pub(in crate::ui) fn step_tactical_hold_reopen_latch(
+    local_suppressed: &mut bool,
+    host_suppressed: bool,
+    tac_is_open: bool,
+    tac_bind_held: bool,
+    tac_base_vk_down: bool,
+    tac_closed_this_tick: bool,
+) -> bool {
+    if !tac_is_open && !tac_bind_held && !tac_base_vk_down && !tac_closed_this_tick {
+        *local_suppressed = false;
+        true
+    } else {
+        if host_suppressed {
+            *local_suppressed = true;
+        }
+        false
+    }
+}
+
+/// Tracks tactical-map mouse suppression so clicks while the tactical map is open AND any
+/// still-held mouse buttons consumed by closing/placing a marker can NEVER trigger 1v1 auto-start.
+pub(in crate::ui) fn step_tactical_mouse_suppression(
+    suppress_until_up: &mut bool,
+    tac_is_open: bool,
+    tac_closed_this_tick: bool,
+    tac_consumed_mouse: bool,
+    lmb_now: bool,
+    rmb_now: bool,
+) -> bool {
+    if tac_is_open || tac_closed_this_tick || tac_consumed_mouse {
+        *suppress_until_up = true;
+    } else if !lmb_now && !rmb_now {
+        *suppress_until_up = false;
+    }
+    *suppress_until_up
+}
+
 #[cfg(test)]
 mod grace_tests {
     use super::*;
+
+    #[test]
+    fn tactical_hold_reopen_latch_stays_suppressed_until_physical_base_key_release() {
+        let mut local_sup = false;
+        let mut host_sup = true; // Dismissed via app switch / Esc / placement while holding Alt+M
+
+        // 1. Still holding Alt+M on next tick over newly focused app -> latch MUST stay active!
+        assert!(!step_tactical_hold_reopen_latch(&mut local_sup, host_sup, false, true, true, false));
+        assert!(local_sup);
+
+        // 2. User releases Alt while physical M is STILL held -> MUST STILL stay suppressed!
+        assert!(!step_tactical_hold_reopen_latch(&mut local_sup, host_sup, false, false, true, false));
+        assert!(local_sup);
+
+        // 3. User re-presses Alt while M was never released -> STILL suppressed!
+        assert!(!step_tactical_hold_reopen_latch(&mut local_sup, host_sup, false, true, true, false));
+        assert!(local_sup);
+
+        // 4. Same tick as close even if keys went up -> stays latched for this tick
+        assert!(!step_tactical_hold_reopen_latch(&mut local_sup, host_sup, false, false, false, true));
+        assert!(local_sup);
+
+        // 5. Physical base key M finally released on subsequent tick -> clears both latches!
+        assert!(step_tactical_hold_reopen_latch(&mut local_sup, host_sup, false, false, false, false));
+        host_sup = false;
+        assert!(!local_sup);
+        assert!(!host_sup);
+    }
+
+    #[test]
+    fn tactical_map_mouse_suppression_blocks_1v1_trigger_until_physical_release() {
+        let mut sup = false;
+        // 1. Tactical map open -> LMB click on pill or map is suppressed
+        assert!(step_tactical_mouse_suppression(&mut sup, true, false, false, true, false));
+        // 2. Click places pin and closes map immediately while physical LMB is still down -> suppressed
+        assert!(step_tactical_mouse_suppression(&mut sup, false, true, true, true, false));
+        // 3. Subsequent ticks while LMB is STILL held down after map closed -> STILL suppressed!
+        assert!(step_tactical_mouse_suppression(&mut sup, false, false, false, true, false));
+        // 4. Physical LMB released -> suppression clears cleanly!
+        assert!(!step_tactical_mouse_suppression(&mut sup, false, false, false, false, false));
+        // 5. Next genuine gameplay LMB press -> NOT suppressed!
+        assert!(!step_tactical_mouse_suppression(&mut sup, false, false, false, true, false));
+    }
 
     #[test]
     fn dbd_window_transition_grace_bridges_mode_switch_and_rejects_destroyed_hwnds() {

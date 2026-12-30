@@ -1563,3 +1563,57 @@ fn standard_highest_first_with_inherited_world_record_keeps_builtin_ranking() {
         "Spirit (WR 400) inheriting Blight's 1947 WR must still rank behind Nurse (500) and advance to Mastermind (300)"
     );
 }
+
+#[test]
+fn legacy_settings_loads_swf_map_pin_defaults_and_clamps_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+
+    // Pre-v5.6 settings.json without any `swf_map_ping_*` or `swf_sync_pins` keys
+    let legacy = r#"{
+        "swf_nick": "Meg",
+        "hotkeys": { "map_toggle": "Alt+F10" }
+    }"#;
+    fs::write(&path, legacy).unwrap();
+    let (mut cfg, summary) = Config::load_from_with_dbd_local_tracked(&path, None);
+    assert_eq!(summary.health, ConfigLoadHealth::Ok);
+    assert!(cfg.swf_sync_pins);
+    assert!(!cfg.swf_map_ping_hold_mode);
+    assert!(!cfg.swf_map_ping_close_on_place);
+    assert!(!cfg.swf_map_ping_permanent);
+    assert!(!cfg.swf_map_ping_clear_on_open);
+    assert_eq!(cfg.swf_map_ping_height_pct, 80);
+    assert_eq!(cfg.swf_map_ping_opacity, 65);
+    assert_eq!(cfg.swf_map_ping_ttl_sec, 15);
+    assert!(cfg.swf_map_ping_show_mini);
+    assert_eq!(cfg.hotkey("swf_map_ping"), Some("Alt+M"));
+    assert_eq!(cfg.hotkey("map_toggle"), Some("Alt+F10"));
+
+    // New pin behavior flags persist and round-trip cleanly
+    cfg.swf_map_ping_close_on_place = true;
+    cfg.swf_map_ping_permanent = true;
+    cfg.swf_map_ping_clear_on_open = true;
+    cfg.save_to(&path).unwrap();
+    let (reloaded, summary2) = Config::load_from_with_dbd_local_tracked(&path, None);
+    assert_eq!(summary2.health, ConfigLoadHealth::Ok);
+    assert!(reloaded.swf_map_ping_close_on_place);
+    assert!(reloaded.swf_map_ping_permanent);
+    assert!(reloaded.swf_map_ping_clear_on_open);
+
+    // Out-of-range values clamp cleanly via Config::fix()
+    cfg.swf_map_ping_height_pct = 10;
+    cfg.swf_map_ping_opacity = 5;
+    cfg.swf_map_ping_ttl_sec = 0;
+    cfg.fix();
+    assert_eq!(cfg.swf_map_ping_height_pct, 50);
+    assert_eq!(cfg.swf_map_ping_opacity, 25);
+    assert_eq!(cfg.swf_map_ping_ttl_sec, 5);
+
+    cfg.swf_map_ping_height_pct = 200;
+    cfg.swf_map_ping_opacity = 180;
+    cfg.swf_map_ping_ttl_sec = 999;
+    cfg.fix();
+    assert_eq!(cfg.swf_map_ping_height_pct, 95);
+    assert_eq!(cfg.swf_map_ping_opacity, 100);
+    assert_eq!(cfg.swf_map_ping_ttl_sec, 120);
+}

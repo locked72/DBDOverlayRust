@@ -30,6 +30,7 @@ pub(in crate::ui) struct SwfSyncTracker {
     last_session_id: u64,
     last_conn_gen: u64,
     known_member_ids: Vec<String>,
+    known_member_in_match: HashMap<String, bool>,
     was_confirmed_lobby: bool,
     saw_match_hud_this_match: bool,
     last_epoch: u64,
@@ -54,6 +55,7 @@ pub(in crate::ui) struct SwfSyncTracker {
     pending_chase_clear: bool,
     last_chase_heartbeat: Option<Instant>,
     prev_recv_enabled: (bool, bool, bool),
+    prev_sync_pins: bool,
     deferred_remote_hexes: Vec<(String, String, Vec<String>, Instant)>,
     deferred_remote_perks: Vec<(String, String, SwfPerksWire, Instant)>,
     pending_swf_perks_from: Option<(String, String, usize, u64)>,
@@ -125,6 +127,7 @@ impl SwfSyncTracker {
         self.was_connected = false;
         self.last_conn_gen = 0;
         self.known_member_ids.clear();
+        self.known_member_in_match.clear();
         self.was_confirmed_lobby = false;
         // Preserve `saw_match_hud_this_match` across same-match reconnects (NEW-08b);
         // only match boundaries and Lobby transitions clear match-HUD evidence!
@@ -168,7 +171,9 @@ impl SwfSyncTracker {
     }
 
     fn arm_sync_retry(&mut self, reason: &'static str, s: &SharedRuntime) {
-        let need_map = s.cfg.swf_sync_map && s.cfg.map.enabled && !s.match_state.map_read_for_match;
+        let need_map = s.cfg.swf_sync_map
+            && s.wants_map_acquisition()
+            && !s.match_state.map_read_for_match;
         let need_hex = s.cfg.swf_sync_hex && s.cfg.pablo_hex_tracker && !s.hex.is_active();
         let need_perks = s.cfg.swf_sync_perks && s.cfg.tp_enabled && !s.tp.has_match_perks();
         if !need_map && !need_hex && !need_perks {
@@ -315,9 +320,11 @@ impl SwfSyncTracker {
         from_nick: &str,
         data: SwfMapWire,
         from_snapshot: bool,
+        advanced_gen: bool,
     ) -> bool {
         let diag_on = s.cfg.diag_log_enabled;
         let epoch = s.match_state.epoch;
+        let mini_overlay_on = s.cfg.map.enabled;
         let matched = s
             .map_catalog
             .match_swf_map(
@@ -348,10 +355,11 @@ impl SwfSyncTracker {
             let in_lobby_auto_hidden = s.match_state.is_confirmed_lobby()
                 && !s.match_state.has_strong_match_hud()
                 && s.cfg.map_auto_hidden;
-            let allow_auto_unhide = !in_lobby_auto_hidden || data.from_intro;
+            let allow_auto_unhide = mini_overlay_on && (!in_lobby_auto_hidden || data.from_intro);
             // Never force-unhide a map the user explicitly hid manually (`Ctrl+H`)
             // if the incoming update is for the exact same map!
-            let should_unhide = s.cfg.map_hidden
+            let should_unhide = mini_overlay_on
+                && s.cfg.map_hidden
                 && s.cfg.map_auto_show_on_detect
                 && allow_auto_unhide
                 && (s.cfg.map_auto_hidden || !same_map);
@@ -359,6 +367,10 @@ impl SwfSyncTracker {
             // matches on the exact same map still wipe Match 1's stale Hex/DS/Perks/Pablo!
             let confirmed_intro =
                 self.maybe_confirm_missed_endgame_intro(s, from_snapshot, data.from_intro);
+            if advanced_gen || confirmed_intro {
+                s.map_pins.clear_all();
+                s.pending_pin_removes.clear();
+            }
             if !same_loaded || should_unhide {
                 if should_unhide {
                     s.cfg.map_hidden = false;
@@ -377,12 +389,18 @@ impl SwfSyncTracker {
                     "SWF ({from_nick}): {}",
                     entry.display_title_for(s.cfg.ui_lang)
                 );
-                let ov_title = entry.overlay_title_for(s.cfg.ui_lang);
-                s.swf.last_event_note = format!("{from_nick} → {ov_title}");
+                if mini_overlay_on {
+                    let ov_title = entry.overlay_title_for(s.cfg.ui_lang);
+                    s.swf.last_event_note = format!("{from_nick} → {ov_title}");
+                }
                 s.swf.record_diag(
                     SwfDiagDir::Rx,
                     "map",
-                    format!("Map [{}] ({from_nick}) → applied", entry.name_en),
+                    format!(
+                        "Map [{}] ({from_nick}) → applied{}",
+                        entry.name_en,
+                        if mini_overlay_on { "" } else { " (tactical only)" }
+                    ),
                 );
                 s.diag_log.record_swf(diag_on, epoch, "rx", "map", "applied", 1);
                 if !same_loaded {
@@ -401,7 +419,7 @@ impl SwfSyncTracker {
                     "map",
                     format!("Map [{}] ({from_nick}) → already loaded", entry.name_en),
                 );
-                if confirmed_intro {
+                if confirmed_intro || advanced_gen {
                     s.overlays_dirty = true;
                     true
                 } else {
@@ -410,6 +428,10 @@ impl SwfSyncTracker {
             }
         } else if let Some(unavail) = data.unavailable_name {
             self.maybe_confirm_missed_endgame_intro(s, from_snapshot, data.from_intro);
+            if advanced_gen {
+                s.map_pins.clear_all();
+                s.pending_pin_removes.clear();
+            }
             s.match_state.map_read_for_match = true;
             s.match_state.map_observed_at = Some(Instant::now());
             s.map_from_startup = false;
@@ -418,7 +440,9 @@ impl SwfSyncTracker {
             self.last_pub_unavail_map = Some(fold(&unavail));
             self.last_checked_unavail_map = Some(unavail.clone());
             s.show_map_unavailable(&unavail);
-            s.swf.last_event_note = format!("{from_nick} → {unavail}");
+            if mini_overlay_on {
+                s.swf.last_event_note = format!("{from_nick} → {unavail}");
+            }
             s.swf.record_diag(
                 SwfDiagDir::Rx,
                 "map",
@@ -608,7 +632,7 @@ impl SwfSyncTracker {
             let dbd_fg_recent = !unfocused_too_long;
             // Time-sensitive Map Intro (~10–18s) requires immediate foreground availability so
             // Economy Mode guests never delegate Map Intro to an Alt-Tabbed teammate.
-            let can_scan_map = s.cfg.map.enabled
+            let can_scan_map = s.wants_map_acquisition()
                 && s.cfg.map_auto_detect
                 && s.cfg.swf_sync_map
                 && !s.cfg.swf_economy_mode
@@ -657,7 +681,43 @@ impl SwfSyncTracker {
                 self.reset_connection();
                 let mut s = shared.write_or_recover();
                 s.hex.clear_remote_hexes();
+                if s.swf.is_connecting_or_reconnecting() {
+                    // Preserve local pins, pending delete retries, and room generation across a
+                    // transient reconnect in the SAME room; only clear remote pins until resync.
+                    s.map_pins.clear_remote();
+                } else {
+                    // Findings #6 & #7: Clear live room pins on disconnect so they never leak to a new room!
+                    s.map_pins.clear_all();
+                    s.pending_pin_removes.clear();
+                    s.swf_room_map_gen = 0;
+                    self.seen_room_map_gen = 0;
+                }
                 s.overlays_dirty = true;
+            } else if self.last_session_id != 0 {
+                let left_after_reconnect = {
+                    let s = shared.read_or_recover();
+                    !s.swf.is_connecting_or_reconnecting()
+                        && (s.swf.session_id() != self.last_session_id
+                            || !s.pending_pin_removes.is_empty()
+                            || s.swf_room_map_gen != 0)
+                };
+                if left_after_reconnect {
+                    let mut s = shared.write_or_recover();
+                    s.map_pins.clear_all();
+                    s.pending_pin_removes.clear();
+                    s.swf_room_map_gen = 0;
+                    s.overlays_dirty = true;
+                    self.seen_room_map_gen = 0;
+                    self.published_intro_epoch = None;
+                    self.reconnected_this_match = false;
+                    self.pending_hex_clear = false;
+                    self.pending_chase_clear = false;
+                    self.new_match_before_map = false;
+                    self.last_room_map_rx_at = None;
+                    self.last_remote_intro_rx_at = None;
+                    self.pending_intro_snapshot_cleanup = false;
+                    self.last_session_id = 0;
+                }
             }
             return;
         }
@@ -685,6 +745,13 @@ impl SwfSyncTracker {
             self.reset_connection();
             let mut s = shared.write_or_recover();
             s.hex.clear_remote_hexes();
+            if session_changed {
+                s.map_pins.clear_all();
+                s.pending_pin_removes.clear();
+                s.swf_room_map_gen = 0;
+            } else {
+                s.map_pins.clear_remote();
+            }
             s.overlays_dirty = true;
         }
 
@@ -709,17 +776,21 @@ impl SwfSyncTracker {
                     && self.saw_match_hud_this_match
                     && !s.match_state.is_confirmed_lobby());
             self.prev_recv_enabled = (
-                s.cfg.swf_sync_map && s.cfg.map.enabled,
+                s.cfg.swf_sync_map && s.wants_map_acquisition(),
                 s.cfg.swf_sync_hex && s.cfg.pablo_hex_tracker,
                 s.cfg.swf_sync_perks && s.cfg.tp_enabled,
             );
-            self.known_member_ids = s
-                .swf
-                .snapshot()
-                .members
+            self.prev_sync_pins = s.cfg.swf_sync_pins;
+            let snap_members = s.swf.snapshot().members;
+            self.known_member_ids = snap_members
+                .iter()
+                .filter(|m| !m.is_local)
+                .map(|m| m.peer_id.clone())
+                .collect();
+            self.known_member_in_match = snap_members
                 .into_iter()
                 .filter(|m| !m.is_local)
-                .map(|m| m.peer_id)
+                .map(|m| (m.peer_id, m.in_match))
                 .collect();
             if self.was_confirmed_lobby {
                 s.swf.release_lobby_snapshot();
@@ -749,9 +820,20 @@ impl SwfSyncTracker {
                 if !self.was_confirmed_lobby {
                     self.maybe_send_sync_req(&s.swf, "reconnect");
                     self.arm_sync_retry("reconnect_retry", &s);
+                    if s.cfg.swf_sync_pins && s.loaded_map.is_some() {
+                        // Worker/Host cleared our pins while offline; republish surviving
+                        // local pins (especially permanent pins) after flushing any pending removes!
+                        s.pending_pin_republish = true;
+                    }
                 }
             } else {
+                // Finding #7: On joining a brand-new room session, purge any pre-existing offline
+                // or previous-room pins so they can NEVER be reassigned or broadcast in SyncReq!
+                s.map_pins.retain_session(session_id);
+                s.pending_pin_removes.clear();
+                s.pending_pin_republish = false;
                 self.seen_room_map_gen = 0;
+                s.swf_room_map_gen = 0;
                 self.new_match_before_map = self.was_confirmed_lobby;
                 self.last_room_map_rx_at = None;
                 self.last_remote_intro_rx_at = None;
@@ -831,30 +913,53 @@ impl SwfSyncTracker {
                 match ev {
                     SwfInboundEvent::PeerLeft { peer_id } => {
                         self.known_member_ids.retain(|id| id != &peer_id);
+                        self.known_member_in_match.remove(&peer_id);
                         self.deferred_remote_hexes.retain(|(id, ..)| id != &peer_id);
                         let mut s = shared.write_or_recover();
-                        if s.hex.remove_remote_peer(&peer_id) {
+                        let changed = s.hex.remove_remote_peer(&peer_id)
+                            | s.map_pins.remove_peer(&peer_id);
+                        let (roster_ids, _) = s.swf_roster_ids_and_legend();
+                        let roster_refs: Vec<&str> = roster_ids.iter().map(String::as_str).collect();
+                        let recolored = s.map_pins.recompute_colors(&roster_refs);
+                        if changed || recolored {
                             s.overlays_dirty = true;
                             needs_ui_repaint = true;
                         }
                     }
                     SwfInboundEvent::MembersChanged => {
                         let mut s = shared.write_or_recover();
-                        let cur_ids: Vec<String> = s
+                        let remote_members: Vec<(String, bool)> = s
                             .swf
                             .snapshot()
                             .members
                             .into_iter()
                             .filter(|m| !m.is_local)
-                            .map(|m| m.peer_id)
+                            .map(|m| (m.peer_id, m.in_match))
                             .collect();
+                        let cur_ids: Vec<String> =
+                            remote_members.iter().map(|(id, _)| id.clone()).collect();
                         for prev_id in &self.known_member_ids {
                             if !cur_ids.iter().any(|c| c == prev_id) {
                                 s.hex.remove_remote_peer(prev_id);
+                                s.map_pins.remove_peer(prev_id);
+                                self.known_member_in_match.remove(prev_id);
                                 self.deferred_remote_hexes.retain(|(id, ..)| id != prev_id);
                             }
                         }
+                        // Finding #10: Clear a remote peer's pins immediately when that peer
+                        // transitions `in_match: true -> false` (returned to Lobby while staying in roster).
+                        for (pid, cur_in_match) in &remote_members {
+                            let was_in_match =
+                                self.known_member_in_match.get(pid).copied().unwrap_or(true);
+                            if was_in_match && !*cur_in_match {
+                                s.map_pins.remove_peer(pid);
+                            }
+                            self.known_member_in_match.insert(pid.clone(), *cur_in_match);
+                        }
                         self.known_member_ids = cur_ids;
+                        let (roster_ids, _) = s.swf_roster_ids_and_legend();
+                        let roster_refs: Vec<&str> = roster_ids.iter().map(String::as_str).collect();
+                        s.map_pins.recompute_colors(&roster_refs);
                         s.overlays_dirty = true;
                         needs_ui_repaint = true;
                     }
@@ -871,10 +976,20 @@ impl SwfSyncTracker {
                         let mut s = shared.write_or_recover();
                         let diag_on = s.cfg.diag_log_enabled;
                         let epoch = s.match_state.epoch;
+                        let prev_gen = self.seen_room_map_gen;
                         let incoming_gen = data.match_gen.max(1);
-                        let advanced_gen = incoming_gen > self.seen_room_map_gen;
+                        let advanced_gen = incoming_gen > prev_gen;
+                        // Initial non-intro map sync (0 -> 1) on the same map must NOT wipe pins
+                        // placed just before the map broadcast; new match intros or gen > 1 always clear!
+                        let clear_pins_for_gen =
+                            advanced_gen && (data.from_intro || prev_gen > 0 || incoming_gen > 1);
                         let now_map_rx = Instant::now();
-                        self.seen_room_map_gen = self.seen_room_map_gen.max(incoming_gen);
+                        self.seen_room_map_gen = prev_gen.max(incoming_gen);
+                        s.swf_room_map_gen = self.seen_room_map_gen;
+                        if clear_pins_for_gen {
+                            s.map_pins.clear_all();
+                            s.pending_pin_removes.clear();
+                        }
                         self.last_room_map_rx_at = Some(now_map_rx);
                         if !from_snapshot && data.from_intro {
                             self.last_remote_intro_rx_at = Some(now_map_rx);
@@ -929,7 +1044,12 @@ impl SwfSyncTracker {
                             s.diag_log
                                 .record_swf(diag_on, epoch, "rx", "map", "skip_overlay_off", 0);
                             needs_ui_repaint = true;
-                            continue;
+                            // Finding #5: When tactical map pins are enabled, still acquire the
+                            // real match map in the background for Alt+M tactical display WITHOUT
+                            // turning on the mini-map HUD overlay!
+                            if !s.cfg.swf_sync_pins {
+                                continue;
+                            }
                         }
                         if from_snapshot
                             && s.match_state.is_confirmed_lobby()
@@ -975,8 +1095,14 @@ impl SwfSyncTracker {
                             );
                             continue;
                         }
-                        let applied =
-                            self.apply_inbound_map(shared, &mut s, &from_nick, data, from_snapshot);
+                        let applied = self.apply_inbound_map(
+                            shared,
+                            &mut s,
+                            &from_nick,
+                            data,
+                            from_snapshot,
+                            clear_pins_for_gen,
+                        );
                         if applied {
                             if !from_snapshot && !s.match_state.is_confirmed_lobby() {
                                 self.note_sync_category_received("map");
@@ -1315,6 +1441,141 @@ impl SwfSyncTracker {
                             needs_ui_repaint = true;
                         }
                     }
+                    SwfInboundEvent::MapPin {
+                        from_peer_id,
+                        from_nick,
+                        pin,
+                        from_snapshot,
+                    } => {
+                        let mut s = shared.write_or_recover();
+                        let diag_on = s.cfg.diag_log_enabled;
+                        let epoch = s.match_state.epoch;
+                        if !s.cfg.swf_sync_pins {
+                            s.swf.note_rx_filtered(
+                                "pin",
+                                format!("Pin [{:?}] ({from_nick}) skipped: SWF pin sync OFF", pin.kind),
+                            );
+                            s.diag_log
+                                .record_swf(diag_on, epoch, "rx", "pin", "skip_sync_off", 0);
+                            continue;
+                        }
+                        // Finding #6: Reject stale previous-match pins by room-scoped `match_gen`
+                        // and canonical `map_id` BEFORE storing or displaying!
+                        if self.seen_room_map_gen > 0 && pin.match_gen < self.seen_room_map_gen {
+                            s.swf.note_rx_filtered(
+                                "pin",
+                                format!(
+                                    "Pin [{:?}] ({from_nick}) skipped: stale match_gen {} < {}",
+                                    pin.kind, pin.match_gen, self.seen_room_map_gen
+                                ),
+                            );
+                            s.diag_log
+                                .record_swf(diag_on, epoch, "rx", "pin", "skip_stale_gen", 0);
+                            continue;
+                        }
+                        if !pin.map_id.is_empty() {
+                            if let Some((local_map_id, _)) = s.loaded_map_pin_context() {
+                                if !local_map_id.is_empty()
+                                    && !crate::swf::pin_map_ids_compatible(
+                                        &local_map_id,
+                                        &pin.map_id,
+                                    )
+                                {
+                                    s.swf.note_rx_filtered(
+                                        "pin",
+                                        format!(
+                                            "Pin [{:?}] ({from_nick}) skipped: map_id mismatch ({} != {local_map_id})",
+                                            pin.kind, pin.map_id
+                                        ),
+                                    );
+                                    s.diag_log.record_swf(
+                                        diag_on,
+                                        epoch,
+                                        "rx",
+                                        "pin",
+                                        "skip_wrong_map",
+                                        0,
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+                        let kind = pin.kind;
+                        let pin_diag_key = pin.diagram_key.clone();
+                        let local_diag_key = s.loaded_diagram_key();
+                        let (roster_ids, _) = s.swf_roster_ids_and_legend();
+                        let roster_refs: Vec<&str> = roster_ids.iter().map(String::as_str).collect();
+                        if s.map_pins.apply_remote_pin(
+                            pin,
+                            &from_peer_id,
+                            &from_nick,
+                            session_id,
+                            Instant::now(),
+                            &roster_refs,
+                        ) {
+                            let diag_compat = crate::swf::diagram_keys_compatible(
+                                &local_diag_key,
+                                &pin_diag_key,
+                            );
+                            s.swf.last_event_note = if diag_compat {
+                                format!("{from_nick} → {}", kind.label(s.cfg.ui_lang))
+                            } else {
+                                format!(
+                                    "{from_nick} → {} ({})",
+                                    kind.label(s.cfg.ui_lang),
+                                    s.cfg
+                                        .ui_lang
+                                        .t("другая схема карты", "different map layout")
+                                )
+                            };
+                            s.swf.record_diag(
+                                SwfDiagDir::Rx,
+                                "pin",
+                                format!(
+                                    "Pin [{kind:?}] ({from_nick}{}) → {}",
+                                    if from_snapshot { ", snap" } else { "" },
+                                    if diag_compat { "applied" } else { "stored (different diagram)" }
+                                ),
+                            );
+                            s.diag_log
+                                .record_swf(diag_on, epoch, "rx", "pin", "applied", 1);
+                            s.overlays_dirty = true;
+                            needs_ui_repaint = true;
+                        }
+                    }
+                    SwfInboundEvent::MapPinRemove {
+                        from_peer_id,
+                        pin_id,
+                    } => {
+                        let mut s = shared.write_or_recover();
+                        if s.map_pins.remove_remote_pin(&from_peer_id, &pin_id) {
+                            s.swf.record_diag(
+                                SwfDiagDir::Rx,
+                                "pin",
+                                format!(
+                                    "Pin remove ({}) → applied",
+                                    if pin_id.is_empty() { "all" } else { pin_id.as_str() }
+                                ),
+                            );
+                            s.overlays_dirty = true;
+                            needs_ui_repaint = true;
+                        }
+                    }
+                    SwfInboundEvent::MapPinsPruneExcept { keep_pins } => {
+                        let mut s = shared.write_or_recover();
+                        if s.map_pins.retain_remote_pins(&keep_pins) {
+                            s.swf.record_diag(
+                                SwfDiagDir::Rx,
+                                "pin",
+                                format!(
+                                    "Pin authoritative prune (keep={}) → updated",
+                                    keep_pins.len()
+                                ),
+                            );
+                            s.overlays_dirty = true;
+                            needs_ui_repaint = true;
+                        }
+                    }
                 }
             }
             if needs_ui_repaint {
@@ -1330,6 +1591,7 @@ impl SwfSyncTracker {
             sync_hex,
             sync_perks,
             sync_chase,
+            sync_pins,
             cur_recv_enabled,
         ) = {
             let s = shared.read_or_recover();
@@ -1340,18 +1602,39 @@ impl SwfSyncTracker {
                 s.cfg.swf_sync_hex,
                 s.cfg.swf_sync_perks,
                 s.cfg.swf_sync_chase,
+                s.cfg.swf_sync_pins,
                 (
-                    s.cfg.swf_sync_map && s.cfg.map.enabled,
+                    s.cfg.swf_sync_map && s.wants_map_acquisition(),
                     s.cfg.swf_sync_hex && s.cfg.pablo_hex_tracker,
                     s.cfg.swf_sync_perks && s.cfg.tp_enabled,
                 ),
             )
         };
 
+        let pins_enabled_edge = sync_pins && !self.prev_sync_pins;
+        let pins_disabled_edge = !sync_pins && self.prev_sync_pins;
+        self.prev_sync_pins = sync_pins;
+        if pins_disabled_edge {
+            let mut sw = shared.write_or_recover();
+            sw.pending_pin_republish = false;
+            if sw.map_pins.clear_remote() {
+                sw.overlays_dirty = true;
+            }
+            if !sw.swf.publish_map_pin_remove(String::new()) {
+                sw.enqueue_pin_remove_retry(String::new());
+            }
+        } else if pins_enabled_edge && !confirmed_lobby {
+            let mut sw = shared.write_or_recover();
+            if sw.loaded_map.is_some() {
+                sw.pending_pin_republish = true;
+            }
+        }
+
         let recv_enabled_edge = !confirmed_lobby
             && ((cur_recv_enabled.0 && !self.prev_recv_enabled.0)
                 || (cur_recv_enabled.1 && !self.prev_recv_enabled.1)
-                || (cur_recv_enabled.2 && !self.prev_recv_enabled.2));
+                || (cur_recv_enabled.2 && !self.prev_recv_enabled.2)
+                || pins_enabled_edge);
         self.prev_recv_enabled = cur_recv_enabled;
 
         // Fires once per match upon first `InMatch` HUD arrival (handles `Lobby -> InMatch`,
@@ -1483,8 +1766,8 @@ impl SwfSyncTracker {
             && !self.reconnected_this_match
             && self.published_intro_epoch != Some(pre_epoch);
         let allow_map_publish = sync_map
-            && s.cfg.map.enabled
-            && (!s.cfg.map_hidden || s.match_state.map_read_for_match)
+            && s.wants_map_acquisition()
+            && (!s.cfg.map_hidden || s.match_state.map_read_for_match || !s.cfg.map.enabled)
             && !s.map_from_startup
             && !s.map_requests.pending;
         let mut published_fresh_intro_this_tick = false;
@@ -1578,8 +1861,8 @@ impl SwfSyncTracker {
         if self.pending_intro_snapshot_cleanup {
             let intro_publish_in_flight = fresh_intro_pending
                 && sync_map
-                && s.cfg.map.enabled
-                && (!s.cfg.map_hidden || s.match_state.map_read_for_match)
+                && s.wants_map_acquisition()
+                && (!s.cfg.map_hidden || s.match_state.map_read_for_match || !s.cfg.map.enabled)
                 && !s.map_from_startup
                 && (s.map_requests.pending || fresh_intro_unsent);
             if !intro_publish_in_flight {
@@ -1620,6 +1903,7 @@ impl SwfSyncTracker {
                     .iter()
                     .any(|(seen, _)| seen == req_id)
             });
+        let mut defer_sync_req_pins = false;
         if should_reply {
             for req_id in sync_requesters {
                 if let Some(entry) = self
@@ -1637,7 +1921,7 @@ impl SwfSyncTracker {
             }
             let mut replied_parts: Vec<&'static str> = Vec::with_capacity(4);
             if sync_map
-                && s.cfg.map.enabled
+                && s.wants_map_acquisition()
                 && s.match_state.map_read_for_match
                 && !s.map_from_startup
                 && !s.map_requests.pending
@@ -1650,6 +1934,7 @@ impl SwfSyncTracker {
                     let map_id = map_identity(&realm, &name_en);
                     // SyncReq replies are always catch-up publications (`from_intro: false`) so
                     // they never trigger missed-endgame cleanup on a teammate in a brief menu pause.
+                    let reply_gen = self.seen_room_map_gen.max(1);
                     if s.swf.publish_map(SwfMapWire {
                         name_en,
                         name_ru: entry.map_or_default(|e| e.name_ru.clone()),
@@ -1658,9 +1943,10 @@ impl SwfSyncTracker {
                         unavailable_name: None,
                         sent_ms: 0,
                         from_intro: false,
-                        match_gen: self.seen_room_map_gen,
+                        match_gen: reply_gen,
                     }) {
                         // Deduplicate with Step 3 so a map is never published twice in the same tick!
+                        self.seen_room_map_gen = self.seen_room_map_gen.max(reply_gen);
                         self.last_pub_map_id = Some(map_id);
                         self.last_pub_unavail_map = None;
                         self.last_checked_map_path = Some(m.file_path.clone());
@@ -1669,6 +1955,7 @@ impl SwfSyncTracker {
                     }
                 } else if let Some(unavail) = s.unavailable_map_name.as_ref() {
                     let key = fold(unavail);
+                    let reply_gen = self.seen_room_map_gen.max(1);
                     if s.swf.publish_map(SwfMapWire {
                         name_en: unavail.clone(),
                         name_ru: String::new(),
@@ -1677,8 +1964,9 @@ impl SwfSyncTracker {
                         unavailable_name: Some(unavail.clone()),
                         sent_ms: 0,
                         from_intro: false,
-                        match_gen: self.seen_room_map_gen,
+                        match_gen: reply_gen,
                     }) {
+                        self.seen_room_map_gen = self.seen_room_map_gen.max(reply_gen);
                         self.last_pub_unavail_map = Some(key);
                         self.last_pub_map_id = None;
                         self.last_checked_unavail_map = Some(unavail.clone());
@@ -1725,6 +2013,25 @@ impl SwfSyncTracker {
                     replied_parts.push("chase");
                 }
             }
+            if s.cfg.swf_sync_pins && s.loaded_map.is_some() {
+                if s.pending_pin_removes.is_empty() {
+                    let local_pid = s.swf.local_peer_id();
+                    let local_pins = s.map_pins.export_local_pins(&local_pid, session_id, now_reply);
+                    let mut sent_any_pin = false;
+                    for pin in local_pins {
+                        if s.swf.publish_map_pin(pin) {
+                            sent_any_pin = true;
+                        }
+                    }
+                    if sent_any_pin {
+                        replied_parts.push("pins");
+                    }
+                } else {
+                    // Never send newer pins ahead of a queued wildcard/pin removal; flush removes
+                    // first in post-write and immediately republish surviving local pins after.
+                    defer_sync_req_pins = true;
+                }
+            }
             if !replied_parts.is_empty() {
                 s.swf.record_diag(
                     SwfDiagDir::Sys,
@@ -1758,7 +2065,7 @@ impl SwfSyncTracker {
                             self.seen_room_map_gen.saturating_add(1)
                         }
                     } else {
-                        self.seen_room_map_gen
+                        self.seen_room_map_gen.max(1)
                     };
                     if already_sent {
                         self.last_checked_map_path = Some(m.file_path.clone());
@@ -1772,6 +2079,7 @@ impl SwfSyncTracker {
                         from_intro: send_from_intro,
                         match_gen: map_gen,
                     }) {
+                        self.seen_room_map_gen = self.seen_room_map_gen.max(map_gen);
                         if send_from_intro {
                             self.published_intro_epoch = Some(pre_epoch);
                             self.seen_room_map_gen = map_gen;
@@ -1805,7 +2113,7 @@ impl SwfSyncTracker {
                                 self.seen_room_map_gen.saturating_add(1)
                             }
                         } else {
-                            self.seen_room_map_gen
+                            self.seen_room_map_gen.max(1)
                         };
                         if !send_from_intro && self.last_pub_unavail_map.as_deref() == Some(key.as_str()) {
                             self.last_checked_unavail_map = Some(unavail.clone());
@@ -1819,6 +2127,7 @@ impl SwfSyncTracker {
                             from_intro: send_from_intro,
                             match_gen: map_gen,
                         }) {
+                            self.seen_room_map_gen = self.seen_room_map_gen.max(map_gen);
                             if send_from_intro {
                                 self.published_intro_epoch = Some(pre_epoch);
                                 self.seen_room_map_gen = map_gen;
@@ -1968,6 +2277,47 @@ impl SwfSyncTracker {
                     None
                 };
                 self.last_chase_heartbeat = None;
+            }
+        }
+
+        // Sync room-scoped `seen_room_map_gen` to `SharedRuntime`, flush queued pin deletions in
+        // strict FIFO order BEFORE republishing any surviving local pins (reconnect / backpressure).
+        let need_post_write = s.swf_room_map_gen != self.seen_room_map_gen
+            || !s.pending_pin_removes.is_empty()
+            || s.pending_pin_republish
+            || defer_sync_req_pins;
+        drop(s);
+        if need_post_write {
+            let mut sw = shared.write_or_recover();
+            sw.swf_room_map_gen = self.seen_room_map_gen;
+            if defer_sync_req_pins {
+                sw.pending_pin_republish = true;
+            }
+            if sw.swf.is_connected() {
+                sw.flush_pending_pin_removes();
+                if sw.pending_pin_republish && sw.pending_pin_removes.is_empty() {
+                    if sw.cfg.swf_sync_pins
+                        && sw.loaded_map.is_some()
+                        && !sw.match_state.is_confirmed_lobby()
+                    {
+                        let local_pid = sw.swf.local_peer_id();
+                        let local_pins =
+                            sw.map_pins
+                                .export_local_pins(&local_pid, session_id, Instant::now());
+                        let mut all_sent = true;
+                        for pin in local_pins {
+                            if !sw.swf.publish_map_pin(pin) {
+                                all_sent = false;
+                                break;
+                            }
+                        }
+                        if all_sent {
+                            sw.pending_pin_republish = false;
+                        }
+                    } else {
+                        sw.pending_pin_republish = false;
+                    }
+                }
             }
         }
     }

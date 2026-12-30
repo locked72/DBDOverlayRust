@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use crate::sync_util::MutexExt;
 
 use super::codec::{
-    connect_tcp_any, now_epoch_ms, sanitize_nick, SwfHexWire, SwfMemberWire, SwfRoomSnapshotWire,
-    SwfWireMsg, MAX_SWF_PEERS, MAX_WIRE_FRAME_BYTES, SWF_PROTOCOL_VERSION,
+    connect_tcp_any, now_epoch_ms, sanitize_nick, SwfHexWire, SwfMapPinWire, SwfMemberWire,
+    SwfRoomSnapshotWire, SwfWireMsg, MAX_SWF_PEERS, MAX_WIRE_FRAME_BYTES, SWF_PROTOCOL_VERSION,
 };
 use super::{SwfConnState, SwfDiagDir, SwfInboundEvent, SwfManagerState, SwfOutboundCmd};
 
@@ -90,6 +90,8 @@ fn is_critical_state_msg(msg: &SwfWireMsg) -> bool {
             | SwfWireMsg::Hex { .. }
             | SwfWireMsg::Perks { .. }
             | SwfWireMsg::Members { .. }
+            | SwfWireMsg::MapPin { .. }
+            | SwfWireMsg::MapPinRemove { .. }
     )
 }
 
@@ -104,6 +106,8 @@ struct DirectHostHub {
     snapshot: SwfRoomSnapshotWire,
     peer_hexes: Vec<(String, Vec<String>)>,
     peer_hex_gens: HashMap<String, u64>,
+    peer_pins: Vec<(SwfMapPinWire, Instant)>,
+    min_pin_gen: u64,
     last_intro_at: Option<Instant>,
 }
 
@@ -164,12 +168,15 @@ impl DirectHostHub {
             .collect()
     }
 
-    fn recovery_snapshot(&self) -> SwfRoomSnapshotWire {
+    fn recovery_snapshot(&mut self) -> SwfRoomSnapshotWire {
+        let map_pins = super::snapshot_peer_pins(&mut self.peer_pins, Instant::now());
         SwfRoomSnapshotWire {
             hex_by_peer: self.peer_hexes.clone(),
             hex_ts_by_peer: Vec::new(),
             hex_gen_by_peer: self.hex_gen_by_peer(),
             authoritative_hex: true,
+            authoritative_pins: true,
+            map_pins,
             ..self.snapshot.clone()
         }
     }
@@ -296,6 +303,8 @@ impl DirectHostHub {
         self.snapshot = SwfRoomSnapshotWire::default();
         self.peer_hexes.clear();
         self.peer_hex_gens.clear();
+        self.peer_pins.clear();
+        self.min_pin_gen = 0;
         self.last_intro_at = None;
     }
 
@@ -307,6 +316,7 @@ impl DirectHostHub {
         };
         self.peer_hexes.clear();
         self.peer_hex_gens.clear();
+        self.peer_pins.clear();
     }
 
     fn retain_peer_hexes_from_gen(&mut self, min_gen: u64) {
@@ -327,6 +337,10 @@ impl DirectHostHub {
     fn clear_snapshot_preserving_hex_from(&mut self, min_gen: u64) {
         self.snapshot.map = None;
         self.snapshot.perks = None;
+        self.peer_pins.clear();
+        if min_gen > 0 {
+            self.min_pin_gen = self.min_pin_gen.max(min_gen);
+        }
         self.last_intro_at = None;
         self.retain_peer_hexes_from_gen(min_gen);
     }
@@ -350,28 +364,52 @@ impl DirectHostHub {
         }
     }
 
-    /// Releases only the host's own Hex contribution on returning to Lobby; wipes the shared room
-    /// snapshot only when no remote teammate is still in-match or holding active Hex/Chase state.
-    fn release_lobby_snapshot(&mut self) {
+    /// Releases only the host's own Hex/Pin contribution on returning to Lobby; wipes the shared
+    /// room snapshot only when no remote teammate is still in-match or holding active Hex/Chase state.
+    /// Returns dropped frame count from notifying connected guests to clear host's pins.
+    fn release_lobby_snapshot(&mut self) -> u64 {
+        let was_in_match = self.host_member.in_match;
         self.host_member.in_match = false;
         let (cm, ch, _) = super::decode_caps_bits(self.host_caps_bits.load(Ordering::Acquire));
         self.host_caps_bits
             .store(super::encode_caps_bits(cm, ch, false), Ordering::Release);
         let host_id = self.host_member.peer_id.clone();
         self.peer_hex_gens.remove(&host_id);
+        let had_pins = super::remove_peer_pin(&mut self.peer_pins, &host_id, "");
         self.snapshot.hex =
             super::remove_peer_hex_snapshot(&mut self.peer_hexes, &host_id, now_epoch_ms());
         self.clear_snapshot_if_all_idle();
+        if was_in_match || had_pins {
+            self.broadcast_except(
+                None,
+                &SwfWireMsg::MapPinRemove {
+                    peer_id: host_id,
+                    pin_id: String::new(),
+                    sent_ms: 0,
+                    auth_sig: String::new(),
+                },
+            )
+        } else {
+            0
+        }
     }
 
-    fn update_snapshot(&mut self, msg: &SwfWireMsg) {
+    fn update_snapshot(&mut self, msg: &SwfWireMsg) -> bool {
         match msg {
             SwfWireMsg::Map { data, .. } => {
+                if self
+                    .snapshot
+                    .map
+                    .as_ref()
+                    .is_some_and(|cur| !super::same_pin_map_wire(cur, data))
+                {
+                    self.peer_pins.clear();
+                }
                 if data.from_intro {
                     let prev_map = self.snapshot.map.as_ref();
                     let same_recent_intro = prev_map.is_some_and(|cur| {
                         cur.from_intro
-                            && super::same_map_wire(cur, data)
+                            && super::same_pin_map_wire(cur, data)
                             && self
                                 .last_intro_at
                                 .is_some_and(|at| at.elapsed() < super::SAME_INTRO_WINDOW)
@@ -381,6 +419,10 @@ impl DirectHostHub {
                         // Preserve pre-map Hexes that belong to this match (`prev_map.is_none()`, or
                         // `entry_gen >= data.match_gen` when a previous match's map stayed cached).
                         self.snapshot.perks = None;
+                        self.peer_pins.clear();
+                        if data.match_gen > 0 {
+                            self.min_pin_gen = self.min_pin_gen.max(data.match_gen);
+                        }
                         if prev_map.is_some() {
                             self.retain_peer_hexes_from_gen(data.match_gen);
                         }
@@ -388,6 +430,34 @@ impl DirectHostHub {
                     }
                 }
                 self.snapshot.map = Some(data.clone());
+                true
+            }
+            SwfWireMsg::MapPin { peer_id, pin } => {
+                if !super::pin_matches_room_context(pin, self.min_pin_gen, self.snapshot.map.as_ref())
+                {
+                    return false;
+                }
+                let nick = if self.host_member.peer_id == *peer_id {
+                    self.host_member.nick.clone()
+                } else {
+                    self.clients
+                        .iter()
+                        .find(|c| c.member.peer_id == *peer_id)
+                        .map(|c| c.member.nick.clone())
+                        .unwrap_or_else(|| pin.nick.clone())
+                };
+                super::upsert_peer_pin(
+                    &mut self.peer_pins,
+                    pin.clone(),
+                    peer_id,
+                    &nick,
+                    Instant::now(),
+                )
+                .is_some()
+            }
+            SwfWireMsg::MapPinRemove { peer_id, pin_id, .. } => {
+                super::remove_peer_pin(&mut self.peer_pins, peer_id, pin_id);
+                true
             }
             SwfWireMsg::Hex { peer_id, data } => {
                 if data.active {
@@ -402,9 +472,16 @@ impl DirectHostHub {
                     &data.names,
                     data.sent_ms,
                 );
+                true
             }
-            SwfWireMsg::Perks { data, .. } => self.snapshot.perks = Some(data.clone()),
-            SwfWireMsg::ClearSnapshot { .. } => self.clear_snapshot(),
+            SwfWireMsg::Perks { data, .. } => {
+                self.snapshot.perks = Some(data.clone());
+                true
+            }
+            SwfWireMsg::ClearSnapshot { .. } => {
+                self.clear_snapshot();
+                true
+            }
             SwfWireMsg::Chase {
                 peer_id,
                 in_chase,
@@ -430,8 +507,9 @@ impl DirectHostHub {
                 if !*in_chase {
                     self.clear_snapshot_if_all_idle();
                 }
+                true
             }
-            _ => {}
+            _ => true,
         }
     }
 }
@@ -480,6 +558,8 @@ impl DirectHostHub {
         snapshot: SwfRoomSnapshotWire::default(),
         peer_hexes: Vec::new(),
         peer_hex_gens: HashMap::new(),
+        peer_pins: Vec::new(),
+        min_pin_gen: 0,
         last_intro_at: None,
     }));
 
@@ -521,7 +601,12 @@ impl DirectHostHub {
                         }
                     }
                     Ok(SwfOutboundCmd::ReleaseLobbySnapshot) => {
-                        hub_out.lock_or_recover().release_lobby_snapshot();
+                        let dropped = hub_out.lock_or_recover().release_lobby_snapshot();
+                        if dropped > 0 && !stop_out.load(Ordering::Acquire) {
+                            let mut st = state_out.lock_or_recover();
+                            st.diag_summary.tx_dropped =
+                                st.diag_summary.tx_dropped.saturating_add(dropped);
+                        }
                     }
                     Ok(SwfOutboundCmd::RequestSync) => {
                         let dropped = {
@@ -545,6 +630,7 @@ impl DirectHostHub {
                     }) => {
                         let (rev, members, dropped) = {
                             let mut h = hub_out.lock_or_recover();
+                            let was_in_match = h.host_member.in_match;
                             h.host_member.can_scan_map = can_scan_map;
                             h.host_member.can_scan_hex = can_scan_hex;
                             h.host_member.in_match = in_match;
@@ -554,8 +640,22 @@ impl DirectHostHub {
                                 super::encode_caps_bits(can_scan_map, can_scan_hex, in_match),
                                 Ordering::Release,
                             );
+                            let mut dropped = 0u64;
+                            if was_in_match && !in_match {
+                                let host_id = h.host_member.peer_id.clone();
+                                super::remove_peer_pin(&mut h.peer_pins, &host_id, "");
+                                dropped += h.broadcast_except(
+                                    None,
+                                    &SwfWireMsg::MapPinRemove {
+                                        peer_id: host_id,
+                                        pin_id: String::new(),
+                                        sent_ms: 0,
+                                        auth_sig: String::new(),
+                                    },
+                                );
+                            }
                             let (rev, m) = h.next_members_wire();
-                            let dropped =
+                            dropped +=
                                 h.broadcast_except(None, &SwfWireMsg::Members { members: m.clone() });
                             (rev, m, dropped)
                         };
@@ -570,7 +670,9 @@ impl DirectHostHub {
                     }
                     Ok(SwfOutboundCmd::Send(msg)) => {
                         let mut h = hub_out.lock_or_recover();
-                        h.update_snapshot(&msg);
+                        if !h.update_snapshot(&msg) {
+                            continue;
+                        }
                         let members_rev = matches!(*msg, SwfWireMsg::Chase { .. })
                             .then(|| h.next_members_wire());
                         let dropped = h.broadcast_except(None, &msg);
@@ -743,6 +845,23 @@ fn handle_direct_host_client(
         } else {
             false
         };
+        let cleared_stale_pins = if had_stale {
+            let had_p = super::remove_peer_pin(&mut h.peer_pins, &peer_id, "");
+            if had_p {
+                dropped += h.broadcast_except(
+                    Some(&peer_id),
+                    &SwfWireMsg::MapPinRemove {
+                        peer_id: peer_id.clone(),
+                        pin_id: String::new(),
+                        sent_ms: 0,
+                        auth_sig: String::new(),
+                    },
+                );
+            }
+            had_p
+        } else {
+            false
+        };
         if 1 + h.clients.len() >= MAX_SWF_PEERS {
             drop(h);
             let _ = write_ndjson_line(
@@ -782,12 +901,14 @@ fn handle_direct_host_client(
             h.clear_snapshot_if_all_idle();
         }
         let (rev, members) = h.next_members_wire();
+        let map_pins = super::snapshot_peer_pins(&mut h.peer_pins, Instant::now());
         let welcome = SwfWireMsg::Welcome {
             room: h.room_code.clone(),
             members: members.clone(),
             snapshot: SwfRoomSnapshotWire {
                 hex_by_peer: h.peer_hexes.clone(),
                 hex_gen_by_peer: h.hex_gen_by_peer(),
+                map_pins,
                 ..h.snapshot.clone()
             },
         };
@@ -817,6 +938,12 @@ fn handle_direct_host_client(
                             match_gen: 0,
                         },
                         from_snapshot: false,
+                    });
+                }
+                if cleared_stale_pins {
+                    st.inbound.push(SwfInboundEvent::MapPinRemove {
+                        from_peer_id: peer_id.clone(),
+                        pin_id: String::new(),
                     });
                 }
                 st.inbound.push(SwfInboundEvent::MembersChanged);
@@ -1011,6 +1138,94 @@ fn handle_direct_host_client(
                         }
                         crate::ui::notify_ui_repaint_if_visible();
                     }
+                    SwfWireMsg::MapPin { mut pin, .. } => {
+                        pin.peer_id = peer_id.clone();
+                        pin.nick = nick.clone();
+                        if pin.sent_ms == 0 {
+                            pin.sent_ms = now_epoch_ms();
+                        }
+                        let accepted = {
+                            let mut h = hub.lock_or_recover();
+                            if !h.is_active_conn(conn_id) {
+                                false
+                            } else {
+                                if super::pin_matches_room_context(
+                                    &pin,
+                                    h.min_pin_gen,
+                                    h.snapshot.map.as_ref(),
+                                ) {
+                                    if let Some(clean_pin) = super::upsert_peer_pin(
+                                        &mut h.peer_pins,
+                                        pin,
+                                        &peer_id,
+                                        &nick,
+                                        Instant::now(),
+                                    ) {
+                                        let wire = SwfWireMsg::MapPin {
+                                            peer_id: peer_id.clone(),
+                                            pin: clean_pin.clone(),
+                                        };
+                                        let dropped = h.broadcast_except(Some(&peer_id), &wire);
+                                        let mut st = state.lock_or_recover();
+                                        st.rx_count = st.rx_count.saturating_add(1);
+                                        if dropped > 0 {
+                                            st.diag_summary.tx_dropped =
+                                                st.diag_summary.tx_dropped.saturating_add(dropped);
+                                        }
+                                        st.inbound.push(SwfInboundEvent::MapPin {
+                                            from_peer_id: peer_id.clone(),
+                                            from_nick: nick.clone(),
+                                            pin: clean_pin,
+                                            from_snapshot: false,
+                                        });
+                                    }
+                                }
+                                true
+                            }
+                        };
+                        if !accepted {
+                            break;
+                        }
+                        crate::ui::notify_ui_repaint_if_visible();
+                    }
+                    SwfWireMsg::MapPinRemove { pin_id, .. } => {
+                        let clean_id: String = pin_id
+                            .trim()
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(48)
+                            .collect();
+                        let wire = SwfWireMsg::MapPinRemove {
+                            peer_id: peer_id.clone(),
+                            pin_id: clean_id.clone(),
+                            sent_ms: 0,
+                            auth_sig: String::new(),
+                        };
+                        let accepted = {
+                            let mut h = hub.lock_or_recover();
+                            if !h.is_active_conn(conn_id) {
+                                false
+                            } else {
+                                super::remove_peer_pin(&mut h.peer_pins, &peer_id, &clean_id);
+                                let dropped = h.broadcast_except(Some(&peer_id), &wire);
+                                let mut st = state.lock_or_recover();
+                                st.rx_count = st.rx_count.saturating_add(1);
+                                if dropped > 0 {
+                                    st.diag_summary.tx_dropped =
+                                        st.diag_summary.tx_dropped.saturating_add(dropped);
+                                }
+                                st.inbound.push(SwfInboundEvent::MapPinRemove {
+                                    from_peer_id: peer_id.clone(),
+                                    pin_id: clean_id,
+                                });
+                                true
+                            }
+                        };
+                        if !accepted {
+                            break;
+                        }
+                        crate::ui::notify_ui_repaint_if_visible();
+                    }
                     SwfWireMsg::Caps {
                         can_scan_map,
                         can_scan_hex,
@@ -1026,17 +1241,29 @@ fn handle_direct_host_client(
                                 c.member.can_scan_map = can_scan_map;
                                 c.member.can_scan_hex = can_scan_hex;
                                 c.member.in_match = in_match;
-                                if was_in_match && !in_match {
+                                let mut dropped = 0u64;
+                                let exited_match = was_in_match && !in_match;
+                                if exited_match {
                                     h.peer_hex_gens.remove(&peer_id);
+                                    super::remove_peer_pin(&mut h.peer_pins, &peer_id, "");
                                     h.snapshot.hex = super::remove_peer_hex_snapshot(
                                         &mut h.peer_hexes,
                                         &peer_id,
                                         now_epoch_ms(),
                                     );
                                     h.clear_snapshot_if_all_idle();
+                                    dropped += h.broadcast_except(
+                                        Some(&peer_id),
+                                        &SwfWireMsg::MapPinRemove {
+                                            peer_id: peer_id.clone(),
+                                            pin_id: String::new(),
+                                            sent_ms: 0,
+                                            auth_sig: String::new(),
+                                        },
+                                    );
                                 }
                                 let (rev, members) = h.next_members_wire();
-                                let dropped = h.broadcast_except(
+                                dropped += h.broadcast_except(
                                     None,
                                     &SwfWireMsg::Members {
                                         members: members.clone(),
@@ -1046,6 +1273,12 @@ fn handle_direct_host_client(
                                 if dropped > 0 {
                                     st.diag_summary.tx_dropped =
                                         st.diag_summary.tx_dropped.saturating_add(dropped);
+                                }
+                                if exited_match {
+                                    st.inbound.push(SwfInboundEvent::MapPinRemove {
+                                        from_peer_id: peer_id.clone(),
+                                        pin_id: String::new(),
+                                    });
                                 }
                                 if st.set_members_from_wire_rev(rev, members).is_some() {
                                     st.inbound.push(SwfInboundEvent::MembersChanged);
@@ -1158,6 +1391,7 @@ fn remove_direct_host_client(
         } else {
             if let Some(ref pid) = departed_id {
                 h.peer_hex_gens.remove(pid);
+                super::remove_peer_pin(&mut h.peer_pins, pid, "");
                 h.snapshot.hex =
                     super::remove_peer_hex_snapshot(&mut h.peer_hexes, pid, now_epoch_ms());
             }
@@ -1461,6 +1695,40 @@ pub(super) fn spawn_direct_client(
                                 drop(st);
                                 crate::ui::notify_ui_repaint_if_visible();
                             }
+                            SwfWireMsg::MapPin { peer_id: from, mut pin } => {
+                                if from != peer_id {
+                                    pin.peer_id = from.clone();
+                                    if super::codec::sanitize_map_pin(&mut pin) {
+                                        let mut st = state.lock_or_recover();
+                                        st.rx_count = st.rx_count.saturating_add(1);
+                                        let from_nick = if !pin.nick.trim().is_empty() {
+                                            pin.nick.clone()
+                                        } else {
+                                            st.nick_for(&from)
+                                        };
+                                        st.inbound.push(SwfInboundEvent::MapPin {
+                                            from_peer_id: from,
+                                            from_nick,
+                                            pin,
+                                            from_snapshot: false,
+                                        });
+                                        drop(st);
+                                        crate::ui::notify_ui_repaint_if_visible();
+                                    }
+                                }
+                            }
+                            SwfWireMsg::MapPinRemove { peer_id: from, pin_id, .. } => {
+                                if from != peer_id {
+                                    let mut st = state.lock_or_recover();
+                                    st.rx_count = st.rx_count.saturating_add(1);
+                                    st.inbound.push(SwfInboundEvent::MapPinRemove {
+                                        from_peer_id: from,
+                                        pin_id,
+                                    });
+                                    drop(st);
+                                    crate::ui::notify_ui_repaint_if_visible();
+                                }
+                            }
                             SwfWireMsg::Ping { ts_ms } => {
                                 let _ = write_ndjson_line(&mut writer, &SwfWireMsg::Pong { ts_ms });
                             }
@@ -1598,6 +1866,8 @@ pub(super) fn verify_hub_backpressure_convergence() {
         snapshot: SwfRoomSnapshotWire::default(),
         peer_hexes: Vec::new(),
         peer_hex_gens: HashMap::new(),
+        peer_pins: Vec::new(),
+        min_pin_gen: 0,
         last_intro_at: None,
     };
 
@@ -1756,7 +2026,107 @@ pub(super) fn verify_hub_backpressure_convergence() {
         "R02: HexPruneExcept must clear stale remote owner even when absent from receiver roster"
     );
 
-    // 4. R05: Replaced connection ID fails `is_active_conn(old_id)` immediately.
-    assert!(hub.is_active_conn(3));
+    // 4. Finding #9: Guest misses the FINAL MapPinRemove while its queue is full, leaving
+    //    `peer_pins` empty. Periodic `flush_resync_clients()` MUST push `authoritative_pins: true`
+    //    so guest emits `MapPinsPruneExcept { keep_pins: [] }` and removes the stale remote pin!
+    let (tx4, rx4) = mpsc::sync_channel::<SwfWireMsg>(3);
+    let fc4 = Arc::new(AtomicBool::new(false));
+    hub.clients[0] = DirectClientSlot {
+        conn_id: 4,
+        member: mk_member("guest4", false),
+        chase_updated_at: Instant::now(),
+        tx: tx4,
+        needs_resync: false,
+        consecutive_crit_drops: 0,
+        force_close: Arc::clone(&fc4),
+    };
+    hub.clear_snapshot();
+    let pin_msg = SwfWireMsg::MapPin {
+        peer_id: "host".into(),
+        pin: SwfMapPinWire {
+            id: "host-bp-1".into(),
+            peer_id: "host".into(),
+            nick: "host".into(),
+            kind: super::SwfMapPinKind::Killer,
+            x: 0.4,
+            y: 0.6,
+            ttl_sec: 30,
+            age_ms: 0,
+            sent_ms: 100,
+            match_gen: 1,
+            map_id: String::new(),
+            diagram_key: String::new(),
+            auth_sig: String::new(),
+        },
+    };
+    assert!(hub.update_snapshot(&pin_msg));
+    assert_eq!(hub.broadcast_except(None, &pin_msg), 0);
+    let _ = rx4.try_recv().unwrap();
+    for _ in 0..3 {
+        assert_eq!(hub.broadcast_except(None, &ping), 0);
+    }
+    let del_msg = SwfWireMsg::MapPinRemove {
+        peer_id: "host".into(),
+        pin_id: "host-bp-1".into(),
+        sent_ms: 0,
+        auth_sig: String::new(),
+    };
+    assert!(hub.update_snapshot(&del_msg));
+    assert!(hub.peer_pins.is_empty());
+    assert_eq!(hub.broadcast_except(None, &del_msg), 1);
+    assert!(hub.clients[0].needs_resync);
+    for _ in 0..3 {
+        let _ = rx4.try_recv().unwrap();
+    }
+    assert_eq!(hub.flush_resync_clients(), 0);
+    let mut pin_rec_snap = None;
+    while let Ok(msg) = rx4.try_recv() {
+        if let SwfWireMsg::Snapshot { snapshot, .. } = msg {
+            pin_rec_snap = Some(snapshot);
+        }
+    }
+    let pin_snap = pin_rec_snap.expect("Finding #9: flush_resync_clients must push authoritative pin Snapshot");
+    assert!(pin_snap.authoritative_pins && pin_snap.map_pins.is_empty());
+    let mut guest4_st = SwfManagerState::disconnected();
+    guest4_st.peer_id = "guest4".into();
+    guest4_st.push_welcome_snapshot(pin_snap);
+    let keep_pins = guest4_st
+        .inbound
+        .iter()
+        .find_map(|ev| match ev {
+            SwfInboundEvent::MapPinsPruneExcept { keep_pins } => Some(keep_pins.clone()),
+            _ => None,
+        })
+        .expect("Finding #9: authoritative pin recovery snapshot must emit MapPinsPruneExcept");
+    assert!(keep_pins.is_empty());
+    let mut pin_store = super::MapPinStore::new();
+    let now = Instant::now();
+    assert!(pin_store.apply_remote_pin(
+        SwfMapPinWire {
+            id: "host-bp-1".into(),
+            peer_id: "host".into(),
+            nick: "host".into(),
+            kind: super::SwfMapPinKind::Killer,
+            x: 0.4,
+            y: 0.6,
+            ttl_sec: 30,
+            age_ms: 0,
+            sent_ms: 100,
+            match_gen: 1,
+            map_id: String::new(),
+            diagram_key: String::new(),
+            auth_sig: String::new(),
+        },
+        "host",
+        "host",
+        1,
+        now,
+        &["host", "guest4"],
+    ));
+    assert!(pin_store.retain_remote_pins(&keep_pins));
+    assert_eq!(pin_store.active_count(now), 0);
+
+    // 5. R05: Replaced connection ID fails `is_active_conn(old_id)` immediately.
+    assert!(hub.is_active_conn(4));
     assert!(!hub.is_active_conn(1));
 }

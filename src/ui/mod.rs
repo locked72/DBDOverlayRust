@@ -39,9 +39,12 @@ use crate::ds_tracker::{DsTracker, HudGlyphDetector, SurvivorHudStatus};
 use crate::hex_tracker::{hex_notice_region, hex_overlay_position, hex_strip_width, usable_hex_strip, HexDetector, HexSignal, HexTracker};
 use crate::input::{
     is_alt_down, is_any_modifier_other_than_ctrl_down, is_ctrl_down, is_ctrl_z_only_down,
-    is_lmb_down, poll_tab_state, HotkeyPoller, KeyCombo,
+    is_escape_down, is_lmb_down, is_rmb_down, poll_tab_state, HotkeyPoller, KeyCombo,
 };
-use crate::map_overlay::{is_endgame_ocr, render_map_overlay_ex, LoadedMapImage, MapCatalog, MapEntry};
+use crate::map_overlay::{
+    composite_map_overlay_pins, is_endgame_ocr, render_map_base_overlay, LoadedMapImage,
+    MapCatalog, MapEntry, TacticalMapAction, TacticalMapHost, TacticalMapState,
+};
 #[cfg(test)]
 use crate::map_overlay::render_map_overlay;
 use crate::memes::{ChaseDetector, ChaseEvent, ChaseTimerState};
@@ -100,13 +103,13 @@ pub(in crate::ui) use overlays::{
     push_map_overlay, push_swf_party_only, push_timer_only, OverlayRenderCaches,
 };
 #[cfg(test)]
-pub(in crate::ui) use overlays::timer_position;
+pub(in crate::ui) use overlays::{build_map_overlay_at, timer_position};
 pub(in crate::ui) use pages::{catalog_thumbnail, TutorialAnchors, TutorialState};
 #[cfg(test)]
 pub(in crate::ui) use pages::{reorder_priority_item, TutorialStage, TUTORIAL_STEP_COUNT};
 pub(in crate::ui) use runtime::{
     refresh_map_index, reload_portrait_async, request_map, select_map_creator, BulkDownloadState,
-    MapRenderKey, SharedRuntime,
+    MapBaseRenderKey, MapRenderKey, SharedRuntime,
 };
 #[cfg(test)]
 pub(in crate::ui) use runtime::MapRequests;

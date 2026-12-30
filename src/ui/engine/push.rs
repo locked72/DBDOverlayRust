@@ -123,6 +123,14 @@ impl EngineState {
                 .map(|u| u.saturating_duration_since(now_tick).as_secs().saturating_add(1));
             let diag_test_changed = cur_diag_test_sec != self.prev_diag_test_sec;
             self.prev_diag_test_sec = cur_diag_test_sec;
+            let cur_map_pins_sig = if s.cfg.swf_map_ping_show_mini {
+                let local_diag = s.loaded_diagram_key();
+                s.map_pins.render_signature(now_tick, &local_diag)
+            } else {
+                0
+            };
+            let map_pins_changed = cur_map_pins_sig != self.last_map_pins_sig;
+            self.last_map_pins_sig = cur_map_pins_sig;
             let swf_in_chase_now =
                 (s.cfg.swf_party.enabled || s.layout_studio_mode) && s.swf.any_in_chase();
             let swf_chase_edge = swf_in_chase_now != self.prev_swf_in_chase;
@@ -137,12 +145,13 @@ impl EngineState {
                 ds_active_now && self.last_ds_push.elapsed() >= Duration::from_millis(125),
                 (!s.cfg.only_when_dbd_active || tick.dbd_fg_for_overlays || s.any_edit_mode())
                     && (s.layout_studio_mode || (s.cfg.map.enabled && (!s.cfg.map_hidden || s.cfg.edit_mode)))
-                    && s.loaded_map
-                        .as_ref()
-                        .zip(self.overlay_caches.map_render_cache.as_ref())
-                        .is_some_and(|(map, (_, last_frame, _))| {
-                            *last_frame != map.picture.playback(now_tick).0
-                        }),
+                    && (map_pins_changed
+                        || s.loaded_map
+                            .as_ref()
+                            .zip(self.overlay_caches.map_render_cache.as_ref())
+                            .is_some_and(|(map, (_, last_frame, _))| {
+                                *last_frame != map.picture.playback(now_tick).0
+                            })),
                 swf_chase_edge
                     || (swf_in_chase_now && self.last_swf_party_push.elapsed() >= Duration::from_secs(1)),
                 diag_test_changed,
@@ -369,8 +378,8 @@ impl EngineState {
 
         let async_in_flight =
             self.hud_async_inflight.is_some() || self.capturer.has_tab_async_pending();
-        let target_ms = if async_in_flight {
-            // Harvest non-blocking DXGI staging readbacks in <= 8ms with 0ms GPU stall!
+        let target_ms = if async_in_flight || self.tactical_map.is_open() {
+            // Harvest non-blocking DXGI staging readbacks & keep interactive tactical map fallback < 8ms!
             8
         } else if tick.dbd_fg || tick.bw_running || active_tick || full_dirty {
             16

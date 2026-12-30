@@ -305,6 +305,19 @@ pub(in crate::ui) const FEATURE_CATALOG: &[FeatureEntry] = &[
         quick_access: false,
     },
     FeatureEntry {
+        id: "swf_map_pins",
+        title_ru: "SWF Интерактивные метки на карте",
+        title_en: "SWF Interactive Map Pins",
+        subtitle_ru: "Тактическая карта по бинду, 7 типов меток, временные/постоянные метки, сброс при открытии и синхронизация",
+        subtitle_en: "Tactical map on hotkey, 7 pin types, temporary/permanent pins, clear on open & party sync",
+        category_ru: "SWF Пати",
+        category_en: "SWF Party",
+        keywords: "метки пинги интерактивная карта тактическая карта убийца здесь генератор треугольник генераторов 3-ген паллета тотем опасная зона иду сюда удержание переключение прозрачность размер время исчезновения временная навсегда до очистки постоянная автозакрытие закрывать после метки сброс при открытии очистить свои предпросмотр pins pings tactical map killer generator three gen 3-gen 3gen pallet totem danger zone going here hold toggle opacity size ttl temporary permanent auto close clear on open clear mine preview",
+        icon: NavIcon::Map,
+        target: FeatureTarget::Navigate { tab: Tab::Swf, section: Some("swf_map_pins") },
+        quick_access: true,
+    },
+    FeatureEntry {
         id: "timer_1v1",
         title_ru: "1v1 Таймер погони",
         title_en: "1v1 Chase Timer",
@@ -583,6 +596,7 @@ fn hotkey_action_feature_id(action_id: &str) -> &'static str {
         "bw_start_pause" | "bw_stop" | "bw_preview" => "bloodweb",
         "map_toggle" | "map_rotate" | "map_detect_now" => "map_display",
         "map_next_creator" => "map_creators",
+        "swf_map_ping" => "swf_map_pins",
         "ds_toggle" | "ds_test" => "ds",
         "tp_toggle" => "teammate_perks",
         "t_toggle"
@@ -609,6 +623,7 @@ fn feature_enabled_in_config(entry_id: &str, cfg: &Config) -> bool {
         "streak" => cfg.streak.enabled,
         "crosshair" => cfg.crosshair.enabled,
         "swf_room" | "swf_overlay" => cfg.swf_party.enabled,
+        "swf_map_pins" => cfg.swf_sync_pins,
         _ => false,
     }
 }
@@ -2428,5 +2443,29 @@ mod tests {
             mouse_partial.iter().any(|r| r.entry.id == "crosshair"),
             "partial 'Mouse' query must match canonical Mouse4 alias stored as 'X1'"
         );
+
+        // SWF Interactive Map Pins: discoverable via RU/EN keywords and default/rebound hotkeys.
+        let mut pin_cfg = Config::default();
+        for (q, lang) in [
+            ("метки", UiLang::Ru),
+            ("треугольник генераторов", UiLang::Ru),
+            ("навсегда", UiLang::Ru),
+            ("сброс при открытии", UiLang::Ru),
+            ("tactical map", UiLang::En),
+            ("3-gen", UiLang::En),
+            ("permanent", UiLang::En),
+            ("auto close", UiLang::En),
+        ] {
+            let res = search_features_with_config(q, lang, &pin_cfg);
+            assert!(
+                res.iter().any(|r| r.entry.id == "swf_map_pins"),
+                "query {q:?} ({lang:?}) must surface swf_map_pins"
+            );
+        }
+        let alt_m = search_features_with_config("Alt+M", UiLang::Ru, &pin_cfg);
+        assert_eq!(alt_m.first().map(|r| r.entry.id), Some("swf_map_pins"));
+        pin_cfg.hotkeys.insert("swf_map_ping".into(), "Mouse5".into());
+        let m5 = search_features_with_config("Mouse5", UiLang::En, &pin_cfg);
+        assert_eq!(m5.first().map(|r| r.entry.id), Some("swf_map_pins"));
     }
 }

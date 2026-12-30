@@ -702,3 +702,126 @@ fn map_overlay_renders_without_title_bar_in_all_themes_and_styles() {
     let (empty_pm, _, _) = render_map_overlay(&cfg, None, game, 0);
     assert_eq!((empty_pm.width(), empty_pm.height()), (320, 320));
 }
+
+#[test]
+fn mini_map_overlay_renders_pins_across_all_rotations_and_respects_toggle() {
+    use crate::swf::{canonical_to_rotated, ActivePinView, SwfMapPinKind};
+
+    let loaded = LoadedMapImage {
+        file_path: "hens-midwich.webp".into(),
+        md5: None,
+        creator: "Hens333".into(),
+        title: "Midwich Elementary School".into(),
+        picture: decode_map(include_bytes!(
+            "../../tests/fixtures/map-ocr/hens-midwich.webp"
+        ))
+        .unwrap(),
+    };
+    let game = Some(crate::capture::WindowRect {
+        hwnd: 0,
+        pid: 0,
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    });
+    let pin = ActivePinView {
+        id: "p1".into(),
+        peer_id: "alice".into(),
+        nick: "Alice".into(),
+        kind: SwfMapPinKind::Killer,
+        x: 0.20,
+        y: 0.25,
+        is_local: true,
+        is_permanent: false,
+        color_rgb: [56, 189, 248],
+        remaining_frac: 0.85,
+        fade_alpha: 1.0,
+    };
+    let perm_pin = ActivePinView {
+        id: "p2".into(),
+        peer_id: "bob".into(),
+        nick: "Bob".into(),
+        kind: SwfMapPinKind::Totem,
+        x: 0.72,
+        y: 0.68,
+        is_local: false,
+        is_permanent: true,
+        color_rgb: [251, 191, 36],
+        remaining_frac: 1.0,
+        fade_alpha: 1.0,
+    };
+    // Verify refined smaller badge radii on both mini-map and tactical map
+    let mini_r = super::pins_render::pin_badge_radius((0.0, 0.0, 280.0, 280.0), true);
+    let tac_r = super::pins_render::pin_badge_radius((0.0, 0.0, 720.0, 720.0), false);
+    assert!(mini_r >= 6.0 && mini_r <= 9.0, "expected compact mini pin radius 6..=9, got {mini_r}");
+    assert!(tac_r >= 9.5 && tac_r <= 13.5, "expected compact tactical pin radius 9.5..=13.5, got {tac_r}");
+
+    for rot in [0, 90, 180, 270] {
+        let mut cfg = Config::default();
+        cfg.map_rotation = rot;
+        cfg.swf_map_ping_show_mini = true;
+        let (base, _, _) = render_map_overlay_with_pins(&cfg, Some(&loaded), game, 0, false, false, &[]);
+        let (with_pin, _, _) = render_map_overlay_with_pins(
+            &cfg,
+            Some(&loaded),
+            game,
+            0,
+            false,
+            false,
+            std::slice::from_ref(&pin),
+        );
+        assert_eq!((base.width(), base.height()), (with_pin.width(), with_pin.height()));
+        assert_ne!(
+            base.data(),
+            with_pin.data(),
+            "mini-overlay must visibly render active pins at rotation {rot}°"
+        );
+
+        // Verify the rendered pixel delta lands around the rotated coordinate (ru, rv)
+        let (ru, rv) = canonical_to_rotated(pin.x, pin.y, rot);
+        let cx = (ru * base.width() as f32).round() as usize;
+        let cy = (rv * base.height() as f32).round() as usize;
+        let mut local_diff_pixels = 0usize;
+        for dy in -14_i32..=14 {
+            for dx in -14_i32..=14 {
+                let px = (cx as i32 + dx).clamp(0, base.width() as i32 - 1) as usize;
+                let py = (cy as i32 + dy).clamp(0, base.height() as i32 - 1) as usize;
+                let idx = (py * base.width() as usize + px) * 4;
+                if base.data()[idx..idx + 4] != with_pin.data()[idx..idx + 4] {
+                    local_diff_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            local_diff_pixels > 40,
+            "expected pin artwork near rotated ({cx},{cy}) at {rot}°, found {local_diff_pixels} changed px"
+        );
+
+        // Permanent pin renders cleanly with distinct ring without crashing or fading
+        cfg.swf_map_ping_show_mini = true;
+        let (with_perm, _, _) = render_map_overlay_with_pins(
+            &cfg,
+            Some(&loaded),
+            game,
+            0,
+            false,
+            false,
+            std::slice::from_ref(&perm_pin),
+        );
+        assert_ne!(base.data(), with_perm.data());
+
+        // Disabling `swf_map_ping_show_mini` suppresses pin drawing completely
+        cfg.swf_map_ping_show_mini = false;
+        let (hidden, _, _) = render_map_overlay_with_pins(
+            &cfg,
+            Some(&loaded),
+            game,
+            0,
+            false,
+            false,
+            std::slice::from_ref(&pin),
+        );
+        assert_eq!(base.data(), hidden.data());
+    }
+}

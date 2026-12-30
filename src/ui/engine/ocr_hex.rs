@@ -179,7 +179,7 @@ impl EngineState {
                 if ctx.auto_ocr
                     && !ctx.force_ocr
                     && !roi_from_tab(&frame)
-                    && ((s.cfg.map.enabled && s.cfg.map_auto_detect) || s.needs_intro_cleanup_probe())
+                    && ((s.wants_map_acquisition() && s.cfg.map_auto_detect) || s.needs_intro_cleanup_probe())
                     && s.map_requests.generation == selection
                     && s.vision_revision == epoch.1
                     && s.cfg.map_ocr_lang_mode == mode
@@ -263,7 +263,7 @@ impl EngineState {
                 let captured_at = roi.captured_at;
                 if ctx.force_ocr == s.force_ocr_now
                     && s.cfg.map_ocr_lang_mode == ctx.ocr_lang_mode
-                    && (ctx.force_ocr || (s.cfg.map.enabled && s.cfg.map_auto_detect) || s.needs_intro_cleanup_probe())
+                    && (ctx.force_ocr || (s.wants_map_acquisition() && s.cfg.map_auto_detect) || s.needs_intro_cleanup_probe())
                 {
                     match queue_map_ocr(
                         &self.ocr_tx,

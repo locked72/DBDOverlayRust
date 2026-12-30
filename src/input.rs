@@ -493,6 +493,10 @@ pub fn is_lmb_down() -> bool {
     is_vk_down(VK_LBUTTON.0 as i32)
 }
 
+pub fn is_rmb_down() -> bool {
+    is_vk_down(0x02)
+}
+
 pub fn is_ctrl_down() -> bool {
     is_vk_down(VK_CONTROL.0 as i32)
 }
@@ -508,6 +512,10 @@ pub fn is_any_modifier_other_than_ctrl_down() -> bool {
 /// True when Ctrl+Z (physical VK `0x5A`, works on both EN and RU layouts) is held without Alt/Shift.
 pub fn is_ctrl_z_only_down() -> bool {
     is_ctrl_down() && is_vk_down(b'Z' as i32) && !is_any_modifier_other_than_ctrl_down()
+}
+
+pub fn is_escape_down() -> bool {
+    is_vk_down(0x1B)
 }
 
 #[allow(dead_code)]
@@ -640,22 +648,49 @@ impl HotkeyPoller {
         let a_down = is_down(VK_MENU.0 as i32);
         let s_down = is_down(VK_SHIFT.0 as i32);
         let has_mod = combo.ctrl || combo.alt || combo.shift;
+        let conflicting_chord = self.parsed.iter().any(|(other_id, other)| {
+            other_id != id
+                && other.vk == combo.vk
+                && (other.ctrl || other.alt || other.shift)
+                && c_down == other.ctrl
+                && a_down == other.alt
+                && s_down == other.shift
+        });
         if has_mod {
-            c_down == combo.ctrl && a_down == combo.alt && s_down == combo.shift
+            let exact = c_down == combo.ctrl && a_down == combo.alt && s_down == combo.shift;
+            if exact {
+                return true;
+            }
+            // Allow gameplay Shift (sprint) while holding an Alt+key tactical map bind (e.g. Alt+M)
+            // when no explicit Shift+Alt+key chord conflicts.
+            id == "swf_map_ping"
+                && combo.alt
+                && !combo.ctrl
+                && !combo.shift
+                && a_down
+                && !c_down
+                && !conflicting_chord
         } else {
             if self.suppressed_vks.contains(&combo.vk) {
                 return false;
             }
-            let conflicting_chord = self.parsed.iter().any(|(other_id, other)| {
-                other_id != id
-                    && other.vk == combo.vk
-                    && (other.ctrl || other.alt || other.shift)
-                    && c_down == other.ctrl
-                    && a_down == other.alt
-                    && s_down == other.shift
-            });
+            if id == "swf_map_ping" && a_down {
+                return false;
+            }
             !conflicting_chord
         }
+    }
+
+    /// Returns `true` while the physical base VK of binding `id` is currently down
+    /// (independent of modifiers), so Hold-mode dismissal latches until a true physical release.
+    pub fn is_binding_base_vk_down(&self, id: &str) -> bool {
+        let Some((_, combo)) = self.parsed.iter().find(|(pid, _)| pid == id) else {
+            return false;
+        };
+        self.vk_cache
+            .iter()
+            .find(|&&(k, _, _)| k == combo.vk)
+            .is_some_and(|&(_, d, _)| d)
     }
 
     #[cfg(test)]
@@ -731,6 +766,29 @@ impl HotkeyPoller {
             } else if id == "bw_stop" && !has_mod {
                 // Emergency STOP (e.g. bare F9) still triggers with unbound modifiers (e.g. Shift+F9 / Alt+F9)!
                 true
+            } else if id == "swf_map_ping" {
+                let exact = c_down == combo.ctrl && a_down == combo.alt && s_down == combo.shift;
+                if exact {
+                    true
+                } else {
+                    let other_chord_matches = self.parsed.iter().any(|(other_id, other)| {
+                        other_id != id
+                            && other.vk == combo.vk
+                            && (other.ctrl || other.alt || other.shift)
+                            && c_down == other.ctrl
+                            && a_down == other.alt
+                            && s_down == other.shift
+                    });
+                    if other_chord_matches {
+                        false
+                    } else if !has_mod {
+                        // Unmodified tactical map key (e.g. M / Mouse4) still works while sprinting (Shift) or crouching (Ctrl).
+                        !a_down
+                    } else {
+                        // Default Alt+M (no Shift) still works while sprinting (Shift).
+                        combo.alt && !combo.ctrl && !combo.shift && a_down && !c_down
+                    }
+                }
             } else {
                 c_down == combo.ctrl && a_down == combo.alt && s_down == combo.shift
             };
@@ -987,6 +1045,48 @@ mod tests {
         assert!(
             !poller.is_binding_held("c_toggle"),
             "explicit Ctrl+F10 chord must suppress bare F10 hold state"
+        );
+    }
+
+    #[test]
+    fn swf_map_ping_hotkey_tolerates_sprint_crouch_in_toggle_and_hold_modes() {
+        let mut poller = HotkeyPoller::new();
+        let bindings = HashMap::from([("swf_map_ping".into(), "Alt+M".into())]);
+        poller.sync_bindings(&bindings);
+
+        let key_m = name_to_vk("M").unwrap();
+        let alt = VK_MENU.0 as i32;
+        let shift = VK_SHIFT.0 as i32;
+        let ctrl = VK_CONTROL.0 as i32;
+
+        // Warmup poll
+        assert!(poller.poll_with(|_| false).is_empty());
+
+        // Pressing Alt+M while holding Shift (sprinting in DBD!) must trigger Toggle AND report held for Hold mode!
+        let fired = poller.poll_with(|vk| vk == alt || vk == key_m || vk == shift);
+        assert_eq!(fired, vec!["swf_map_ping".to_string()]);
+        assert!(poller.is_binding_held("swf_map_ping"));
+
+        // Releasing M immediately stops Hold state even while Shift+Alt remain pressed.
+        let _ = poller.poll_with(|vk| vk == alt || vk == shift);
+        assert!(!poller.is_binding_held("swf_map_ping"));
+
+        // Rebinding to bare Mouse4 tolerates both Shift (sprint) and Ctrl (crouch),
+        // while rejecting Alt+Mouse4 consistently with poll_with and tactical_window Hold check.
+        let bindings_m4 = HashMap::from([("swf_map_ping".into(), "Mouse4".into())]);
+        poller.sync_bindings(&bindings_m4);
+        let m4 = name_to_vk("Mouse4").unwrap();
+        assert!(poller.poll_with(|_| false).is_empty());
+        let fired_m4 = poller.poll_with(|vk| vk == m4 || vk == shift || vk == ctrl);
+        assert_eq!(fired_m4, vec!["swf_map_ping".to_string()]);
+        assert!(poller.is_binding_held("swf_map_ping"));
+
+        assert!(poller.poll_with(|_| false).is_empty());
+        let alt_m4 = poller.poll_with(|vk| vk == m4 || vk == alt);
+        assert!(alt_m4.is_empty());
+        assert!(
+            !poller.is_binding_held("swf_map_ping"),
+            "Alt + unmodified swf_map_ping must NOT report held (prevents Hold-mode open/abort loop)"
         );
     }
 }

@@ -414,6 +414,266 @@ pub struct SwfPerkRowWire {
     pub is_obsession: bool,
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn default_pin_ttl_sec() -> u16 {
+    super::pins::DEFAULT_MAP_PIN_TTL_SEC
+}
+
+fn strip_map_variant_suffix(s: &str) -> &str {
+    let mut t = s.trim();
+    if let Some(idx) = t.find(" - ") {
+        t = t[..idx].trim();
+    }
+    if let Some(idx) = t.find('(') {
+        t = t[..idx].trim();
+    }
+    loop {
+        let mut stripped = false;
+        for suf in [" III", " II", " IV", " V", " I", " 1", " 2", " 3", " EU", " NA"] {
+            if let Some(st) = t.strip_suffix(suf) {
+                t = st.trim();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    t
+}
+
+fn fold_latin_diacritic(ch: char) -> char {
+    match ch {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => 'a',
+        'è' | 'é' | 'ê' | 'ë' | 'È' | 'É' | 'Ê' | 'Ë' => 'e',
+        'ì' | 'í' | 'î' | 'ï' | 'Ì' | 'Í' | 'Î' | 'Ï' => 'i',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' => 'o',
+        'ù' | 'ú' | 'û' | 'ü' | 'Ù' | 'Ú' | 'Û' | 'Ü' => 'u',
+        'ç' | 'Ç' => 'c',
+        'ñ' | 'Ñ' => 'n',
+        _ => ch,
+    }
+}
+
+fn norm_map_token(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = true;
+    for raw_ch in s.chars() {
+        // Ignore apostrophes so `Trickster's` == `Tricksters`, `Wreckers'` == `Wreckers`, `Léry's` == `Lerys`.
+        if matches!(raw_ch, '\'' | '\u{2019}') {
+            continue;
+        }
+        let ch = fold_latin_diacritic(raw_ch);
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn norm_realm_token(s: &str) -> String {
+    let tok = norm_map_token(strip_map_variant_suffix(s));
+    let trimmed = tok.strip_prefix("the ").unwrap_or(&tok);
+    match trimmed {
+        // KaiserAleex / SamoelColt store Crotus Prenn Asylum maps under folder `Disturbed Ward`.
+        "disturbed ward" => "crotus prenn asylum".to_string(),
+        "lery s memorial institute" => "lerys memorial institute".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn norm_map_name_token(s: &str, realm_norm: &str) -> String {
+    let tok = norm_map_token(strip_map_variant_suffix(s));
+    let trimmed = tok.strip_prefix("the ").unwrap_or(&tok);
+    let aliased = match trimmed {
+        "rancid abbatoir" => "rancid abattoir",
+        "father cambells chapel" | "father campbell s chapel" | "father cambell s chapel" => {
+            "father campbells chapel"
+        }
+        "undrground complex" => "underground complex",
+        "badham preeschool" => "badham preschool",
+        "midwich" => "midwich elementary school",
+        "lake mine" => "ormond lake mine",
+        "rpd east wing" | "raccoon city east" => "raccoon city police station east wing",
+        "rpd west wing" | "raccoon city west" => "raccoon city police station west wing",
+        "trickster s delusion" => "tricksters delusion",
+        "azarov s resting place" => "azarovs resting place",
+        "mother s dwelling" => "mothers dwelling",
+        "freddy fazbear s pizza" => "freddy fazbears pizza",
+        other => other,
+    };
+    if aliased == "gideon meat plant" && (realm_norm.is_empty() || realm_norm == "gideon meat plant")
+    {
+        return "game".to_string();
+    }
+    if aliased == "crotus prenn asylum"
+        && (realm_norm.is_empty() || realm_norm == "crotus prenn asylum")
+    {
+        return "disturbed ward".to_string();
+    }
+    aliased.to_string()
+}
+
+/// Canonical room-wide map identity (`"realm|base_name"`) ignoring floor/variation suffixes
+/// (`- Upper`, `(2F)`, `II`, `EU`/`NA`), leading `"The "`, apostrophes, Latin accents, and
+/// cross-catalog creator aliases (`RPD East Wing` vs `Raccoon City Police Station East Wing`,
+/// `Midwich` vs `Midwich Elementary School`, `Disturbed Ward` realm folder vs `Crotus Prenn Asylum`),
+/// so all bundled creator catalogs & floor variants share one `map_id` across Rust & Worker.
+pub fn canonical_pin_map_id(realm: &str, name_en: &str) -> String {
+    let r = norm_realm_token(realm);
+    let n = norm_map_name_token(name_en, &r);
+    if r.is_empty() && n.is_empty() {
+        String::new()
+    } else {
+        format!("{r}|{n}")
+    }
+}
+
+/// Compares two canonical `map_id` strings (`"realm|base_name"`), tolerating legacy `"the "`
+/// prefixes, missing realm metadata on one side, catalog realm aliases (`springwood` vs
+/// `springwood preschool`), and combined RPD vs East/West Wing without merging East and West.
+pub fn pin_map_ids_compatible(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_empty() || b.is_empty() {
+        return true;
+    }
+    let split_norm = |id: &str| -> (String, String) {
+        let (raw_r, raw_n) = match id.split_once('|') {
+            Some((r, n)) => (r, n),
+            None => ("", id),
+        };
+        let r = norm_realm_token(raw_r);
+        let n = norm_map_name_token(raw_n, &r);
+        (r, n)
+    };
+    let (ra, na) = split_norm(a);
+    let (rb, nb) = split_norm(b);
+    if !na.is_empty() && !nb.is_empty() {
+        let names_match = na == nb
+            || (na == "raccoon city police station"
+                && nb.starts_with("raccoon city police station "))
+            || (nb == "raccoon city police station"
+                && na.starts_with("raccoon city police station "));
+        if !names_match {
+            return false;
+        }
+        return ra.is_empty()
+            || rb.is_empty()
+            || ra == rb
+            || ra.starts_with(&rb)
+            || rb.starts_with(&ra);
+    }
+    ra == rb && na == nb
+}
+
+pub fn map_wire_id(map: &SwfMapWire) -> String {
+    canonical_pin_map_id(&map.realm, &map.name_en)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwfMapPinWire {
+    pub id: String,
+    #[serde(default)]
+    pub peer_id: String,
+    #[serde(default)]
+    pub nick: String,
+    pub kind: super::pins::SwfMapPinKind,
+    pub x: f32,
+    pub y: f32,
+    #[serde(default = "default_pin_ttl_sec")]
+    pub ttl_sec: u16,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub age_ms: u32,
+    #[serde(default)]
+    pub sent_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub match_gen: u64,
+    /// Canonical match map identity (`realm|base_name`) for stale-map rejection (v1-compatible).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub map_id: String,
+    /// Diagram/floor layout key (catalog `file_path` or custom `md5:...`) so mismatched creator/floor
+    /// diagrams never plot coordinates onto an incompatible image layout (v1-compatible).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub diagram_key: String,
+    /// Per-member ECDSA P-256 authorship signature for Cloud E2EE rooms (omitted on Direct/WS).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub auth_sig: String,
+}
+
+pub fn sanitize_map_pin(pin: &mut SwfMapPinWire) -> bool {
+    if !pin.x.is_finite() || !pin.y.is_finite() {
+        return false;
+    }
+    pin.id = pin
+        .id
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(48)
+        .collect();
+    if pin.id.is_empty() {
+        return false;
+    }
+    pin.peer_id = pin
+        .peer_id
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(32)
+        .collect();
+    if !pin.nick.trim().is_empty() {
+        pin.nick = sanitize_nick(&pin.nick);
+    }
+    pin.map_id = pin
+        .map_id
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(160)
+        .collect::<String>()
+        .to_lowercase();
+    pin.diagram_key = pin
+        .diagram_key
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(260)
+        .collect::<String>()
+        .to_lowercase();
+    pin.auth_sig = pin
+        .auth_sig
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+        .take(128)
+        .collect();
+    pin.x = pin.x.clamp(0.0, 1.0);
+    pin.y = pin.y.clamp(0.0, 1.0);
+    if !super::pins::is_permanent_pin_ttl(pin.ttl_sec) {
+        pin.ttl_sec = pin
+            .ttl_sec
+            .clamp(super::pins::MIN_MAP_PIN_TTL_SEC, super::pins::MAX_MAP_PIN_TTL_SEC);
+        if u64::from(pin.age_ms) >= u64::from(pin.ttl_sec) * 1000 {
+            return false;
+        }
+    }
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwfPerksWire {
     pub rows: Vec<SwfPerkRowWire>,
@@ -421,7 +681,7 @@ pub struct SwfPerksWire {
     pub sent_ms: u64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SwfRoomSnapshotWire {
     #[serde(default)]
     pub map: Option<SwfMapWire>,
@@ -442,6 +702,13 @@ pub struct SwfRoomSnapshotWire {
     pub authoritative_hex: bool,
     #[serde(default)]
     pub perks: Option<SwfPerksWire>,
+    /// Active interactive map pins for late join / reconnect sync (omitted when empty for v1 compatibility).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub map_pins: Vec<SwfMapPinWire>,
+    /// When `true` (DirectHost backpressure recovery snapshot), `map_pins` is the complete
+    /// authoritative set of active pins — receivers must prune any remote pin absent here.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub authoritative_pins: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -488,6 +755,19 @@ pub enum SwfWireMsg {
         #[serde(default)]
         last_sec: Option<f64>,
     },
+    MapPin {
+        peer_id: String,
+        pin: SwfMapPinWire,
+    },
+    MapPinRemove {
+        peer_id: String,
+        #[serde(default)]
+        pin_id: String,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        sent_ms: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        auth_sig: String,
+    },
     Ping {
         ts_ms: u64,
     },
@@ -506,9 +786,19 @@ pub enum SwfWireMsg {
         member: SwfMemberWire,
         #[serde(default)]
         want_reply: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_pk: Option<String>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        auth_epoch: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        auth_sig: String,
     },
     Leave {
         peer_id: String,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        auth_epoch: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        auth_sig: String,
     },
     Snapshot {
         peer_id: String,
@@ -938,4 +1228,244 @@ pub fn open_room_payload_with_nonce(key: &[u8; 32], sealed: &[u8]) -> Option<([u
 #[cfg(test)]
 pub fn open_room_payload(key: &[u8; 32], sealed: &[u8]) -> Option<Vec<u8>> {
     open_room_payload_with_nonce(key, sealed).map(|(_, pt)| pt)
+}
+
+// ── Per-member Ephemeral ECDSA P-256 Auth for Cloud E2EE Rooms (Windows CNG, zero extra crates) ──
+
+const BCRYPT_ECDSA_PUBLIC_P256_MAGIC: u32 = 0x3153_4345; // "ECS1"
+const BCRYPT_ECDSA_P256_PUB_BLOB_LEN: usize = 8 + 64;
+const BCRYPT_ECDSA_P256_SIG_LEN: usize = 64;
+
+pub(super) fn validate_ecdsa_p256_public_key_b64(pk_b64: &str) -> Option<Vec<u8>> {
+    let clean = pk_b64.trim();
+    if clean.len() > 140 {
+        return None;
+    }
+    let bytes = base64_decode(clean)?;
+    if bytes.len() != BCRYPT_ECDSA_P256_PUB_BLOB_LEN {
+        return None;
+    }
+    let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let cb_key = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if magic != BCRYPT_ECDSA_PUBLIC_P256_MAGIC || cb_key != 32 {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Canonical signing payload for a Cloud interactive map pin (excludes mutable `age_ms` so
+/// Snapshot leaders can relay original author-signed pins with updated `age_ms` without being
+/// able to forge or modify coordinates, kind, owner, TTL, generation, map, or diagram).
+pub(super) fn cloud_pin_sign_payload(topic: &str, pin: &SwfMapPinWire) -> Vec<u8> {
+    let x_u = (pin.x.clamp(0.0, 1.0) * 1_000_000.0).round() as u32;
+    let y_u = (pin.y.clamp(0.0, 1.0) * 1_000_000.0).round() as u32;
+    format!(
+        "pin|v1|{topic}|{}|{}|{}|{x_u}|{y_u}|{}|{}|{}|{}|{}",
+        pin.peer_id,
+        pin.id,
+        pin.kind.index(),
+        pin.ttl_sec,
+        pin.match_gen,
+        pin.map_id,
+        pin.diagram_key,
+        pin.sent_ms
+    )
+    .into_bytes()
+}
+
+pub(super) fn cloud_pin_remove_sign_payload(
+    topic: &str,
+    peer_id: &str,
+    pin_id: &str,
+    sent_ms: u64,
+) -> Vec<u8> {
+    format!("pin_rm|v1|{topic}|{peer_id}|{pin_id}|{sent_ms}").into_bytes()
+}
+
+pub(super) fn cloud_hello_sign_payload(
+    topic: &str,
+    peer_id: &str,
+    in_match: bool,
+    want_reply: bool,
+    auth_epoch: u64,
+    auth_pk: &str,
+) -> Vec<u8> {
+    format!(
+        "hello|v1|{topic}|{peer_id}|{}|{}|{auth_epoch}|{auth_pk}",
+        u8::from(in_match),
+        u8::from(want_reply)
+    )
+    .into_bytes()
+}
+
+pub(super) fn cloud_leave_sign_payload(
+    topic: &str,
+    peer_id: &str,
+    auth_epoch: u64,
+    auth_pk: &str,
+) -> Vec<u8> {
+    format!("leave|v1|{topic}|{peer_id}|{auth_epoch}|{auth_pk}").into_bytes()
+}
+
+#[cfg(windows)]
+pub(super) struct CloudPinKeypair {
+    alg: windows::Win32::Security::Cryptography::BCRYPT_ALG_HANDLE,
+    key: windows::Win32::Security::Cryptography::BCRYPT_KEY_HANDLE,
+    pub_b64: String,
+}
+
+#[cfg(windows)]
+impl CloudPinKeypair {
+    pub(super) fn generate() -> Option<Self> {
+        use windows::core::PCWSTR;
+        use windows::Win32::Security::Cryptography::{
+            BCryptCloseAlgorithmProvider, BCryptDestroyKey, BCryptExportKey,
+            BCryptFinalizeKeyPair, BCryptGenerateKeyPair, BCryptOpenAlgorithmProvider,
+            BCRYPT_ALG_HANDLE, BCRYPT_ECCPUBLIC_BLOB, BCRYPT_ECDSA_P256_ALGORITHM,
+            BCRYPT_KEY_HANDLE, BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS,
+        };
+        unsafe {
+            let mut alg = BCRYPT_ALG_HANDLE::default();
+            if BCryptOpenAlgorithmProvider(
+                &mut alg,
+                BCRYPT_ECDSA_P256_ALGORITHM,
+                PCWSTR::null(),
+                BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0),
+            )
+            .is_err()
+            {
+                return None;
+            }
+            let mut key = BCRYPT_KEY_HANDLE::default();
+            if BCryptGenerateKeyPair(alg, &mut key, 256, 0).is_err() {
+                let _ = BCryptCloseAlgorithmProvider(alg, 0);
+                return None;
+            }
+            if BCryptFinalizeKeyPair(key, 0).is_err() {
+                let _ = BCryptDestroyKey(key);
+                let _ = BCryptCloseAlgorithmProvider(alg, 0);
+                return None;
+            }
+            let mut blob = [0u8; BCRYPT_ECDSA_P256_PUB_BLOB_LEN];
+            let mut out_len = 0u32;
+            if BCryptExportKey(
+                key,
+                None,
+                BCRYPT_ECCPUBLIC_BLOB,
+                Some(&mut blob),
+                &mut out_len,
+                0,
+            )
+            .is_err()
+                || out_len as usize != BCRYPT_ECDSA_P256_PUB_BLOB_LEN
+            {
+                let _ = BCryptDestroyKey(key);
+                let _ = BCryptCloseAlgorithmProvider(alg, 0);
+                return None;
+            }
+            Some(Self {
+                alg,
+                key,
+                pub_b64: base64_encode(&blob),
+            })
+        }
+    }
+
+    pub(super) fn public_key_b64(&self) -> &str {
+        &self.pub_b64
+    }
+
+    pub(super) fn sign(&self, msg: &[u8]) -> Option<String> {
+        use windows::Win32::Security::Cryptography::{BCryptSignHash, BCRYPT_FLAGS};
+        let hash = sha256(msg);
+        let mut sig = [0u8; BCRYPT_ECDSA_P256_SIG_LEN];
+        let mut out_len = 0u32;
+        unsafe {
+            if BCryptSignHash(
+                self.key,
+                None,
+                &hash,
+                Some(&mut sig),
+                &mut out_len,
+                BCRYPT_FLAGS(0),
+            )
+            .is_err()
+                || out_len as usize != BCRYPT_ECDSA_P256_SIG_LEN
+            {
+                return None;
+            }
+        }
+        Some(base64_encode(&sig))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for CloudPinKeypair {
+    fn drop(&mut self) {
+        use windows::Win32::Security::Cryptography::{
+            BCryptCloseAlgorithmProvider, BCryptDestroyKey,
+        };
+        unsafe {
+            let _ = BCryptDestroyKey(self.key);
+            let _ = BCryptCloseAlgorithmProvider(self.alg, 0);
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn verify_ecdsa_p256_sig(public_key_b64: &str, msg: &[u8], sig_b64: &str) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Security::Cryptography::{
+        BCryptCloseAlgorithmProvider, BCryptDestroyKey, BCryptImportKeyPair,
+        BCryptOpenAlgorithmProvider, BCryptVerifySignature, BCRYPT_ALG_HANDLE,
+        BCRYPT_ECCPUBLIC_BLOB, BCRYPT_ECDSA_P256_ALGORITHM, BCRYPT_FLAGS, BCRYPT_KEY_HANDLE,
+        BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS,
+    };
+    let Some(pub_blob) = validate_ecdsa_p256_public_key_b64(public_key_b64) else {
+        return false;
+    };
+    let sig_clean = sig_b64.trim();
+    if sig_clean.is_empty() || sig_clean.len() > 128 {
+        return false;
+    }
+    let Some(sig_bytes) = base64_decode(sig_clean) else {
+        return false;
+    };
+    if sig_bytes.len() != BCRYPT_ECDSA_P256_SIG_LEN {
+        return false;
+    }
+    let hash = sha256(msg);
+    unsafe {
+        let mut alg = BCRYPT_ALG_HANDLE::default();
+        if BCryptOpenAlgorithmProvider(
+            &mut alg,
+            BCRYPT_ECDSA_P256_ALGORITHM,
+            PCWSTR::null(),
+            BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0),
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let mut key = BCRYPT_KEY_HANDLE::default();
+        let ok = if BCryptImportKeyPair(
+            alg,
+            None,
+            BCRYPT_ECCPUBLIC_BLOB,
+            &mut key,
+            &pub_blob,
+            0,
+        )
+        .is_ok()
+        {
+            let verified =
+                BCryptVerifySignature(key, None, &hash, &sig_bytes, BCRYPT_FLAGS(0)).is_ok();
+            let _ = BCryptDestroyKey(key);
+            verified
+        } else {
+            false
+        };
+        let _ = BCryptCloseAlgorithmProvider(alg, 0);
+        ok
+    }
 }

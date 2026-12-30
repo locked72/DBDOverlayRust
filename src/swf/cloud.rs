@@ -11,9 +11,12 @@ use native_tls::{TlsConnector, TlsStream};
 use crate::sync_util::MutexExt;
 
 use super::codec::{
-    connect_tcp_any, now_epoch_ms, open_room_payload_with_nonce, room_cipher_key, room_topic_id,
-    sanitize_nick, seal_room_payload, SwfHexWire, SwfMemberWire, SwfRoomSnapshotWire, SwfWireMsg,
-    MAX_SWF_PEERS, MAX_WIRE_FRAME_BYTES,
+    cloud_hello_sign_payload, cloud_leave_sign_payload, cloud_pin_remove_sign_payload,
+    cloud_pin_sign_payload, connect_tcp_any, now_epoch_ms, open_room_payload_with_nonce,
+    room_cipher_key, room_topic_id, sanitize_nick, seal_room_payload,
+    validate_ecdsa_p256_public_key_b64, verify_ecdsa_p256_sig, CloudPinKeypair, SwfHexWire,
+    SwfMapPinWire, SwfMemberWire, SwfRoomSnapshotWire, SwfWireMsg, MAX_SWF_PEERS,
+    MAX_WIRE_FRAME_BYTES,
 };
 use super::direct::sleep_stoppable;
 use super::{SwfConnState, SwfDiagDir, SwfInboundEvent, SwfManagerState, SwfOutboundCmd};
@@ -384,10 +387,21 @@ pub(super) fn spawn_cloud_room(
         let nick_clean = sanitize_nick(&nick);
 
         let (mut can_scan_map, mut can_scan_hex, mut in_match) = init_caps;
+        let local_pin_kp = CloudPinKeypair::generate();
+        let mut local_pin_clock_ms = 0u64;
+        let mut local_auth_epoch = 0u64;
+        // Preserve delete tombstones & monotonic watermarks across transient Cloud reconnects
+        // inside the same room so deleted permanent pins cannot be resurrected and surviving
+        // permanent pins republished after a blip (`sent_ms > watermark`) are never tombstoned.
+        let mut pin_delete_tombstones: HashMap<(String, String), Instant> = HashMap::new();
+        let mut pin_clear_all_tombstones: HashMap<String, (Instant, u64)> = HashMap::new();
+        let mut peer_last_pin_rm_ms: HashMap<String, u64> = HashMap::new();
+        let mut peer_max_pin_sent_ms: HashMap<String, u64> = HashMap::new();
 
         let mut backoff_ms = 1000u64;
         let mut derived_for_code: Option<(String, String, [u8; 32])> = None;
         while !stop.load(Ordering::Acquire) {
+            local_auth_epoch = local_auth_epoch.saturating_add(1);
             // Fresh per-connection state guarantees stale offline chase/hex/snapshot state
             // is never re-advertised on reconnect `Hello` heartbeats.
             let mut local_snapshot = SwfRoomSnapshotWire::default();
@@ -395,6 +409,10 @@ pub(super) fn spawn_cloud_room(
             let mut peer_hex_ts: HashMap<String, u64> = HashMap::new();
             let mut peer_hex_gen: HashMap<String, u64> = HashMap::new();
             let mut peer_hex_freshness: HashMap<String, (u64, bool)> = HashMap::new();
+            let mut peer_pins: Vec<(SwfMapPinWire, Instant)> = Vec::new();
+            let mut peer_auth_keys: HashMap<String, String> = HashMap::new();
+            let mut peer_auth_epochs: HashMap<String, u64> = HashMap::new();
+            let mut pending_snap_pins: Vec<(SwfMapPinWire, Instant)> = Vec::new();
             let mut live_map_freshness: HashMap<String, u64> = HashMap::new();
             let mut live_perks_freshness: HashMap<String, u64> = HashMap::new();
             let mut last_intro_ms = 0u64;
@@ -434,8 +452,26 @@ pub(super) fn spawn_cloud_room(
             let room_topic = format!("dbd-swf/v1/{topic_id}");
             let client_id = format!("dbdswf-{peer_id}-{:04x}", now_epoch_ms() & 0xFFFF);
 
+            let leave_auth_sig = local_pin_kp
+                .as_ref()
+                .and_then(|kp| {
+                    let payload = cloud_leave_sign_payload(
+                        &room_topic,
+                        &peer_id,
+                        local_auth_epoch,
+                        kp.public_key_b64(),
+                    );
+                    kp.sign(&payload)
+                })
+                .unwrap_or_default();
             let leave_wire = SwfWireMsg::Leave {
                 peer_id: peer_id.clone(),
+                auth_epoch: if leave_auth_sig.is_empty() {
+                    0
+                } else {
+                    local_auth_epoch
+                },
+                auth_sig: leave_auth_sig,
             };
             let leave_sealed = serde_json::to_vec(&leave_wire)
                 .map(|raw| seal_room_payload(&key, &raw))
@@ -645,19 +681,53 @@ pub(super) fn spawn_cloud_room(
                 st.inbound.push(SwfInboundEvent::MembersChanged);
             };
 
+            let make_self_hello =
+                |in_chase: bool,
+                 elapsed_ms: u64,
+                 chase_at: Instant,
+                 last_sec: Option<f64>,
+                 cmap: bool,
+                 chex: bool,
+                 im: bool,
+                 want_reply: bool| {
+                    let member = make_self_member(
+                        in_chase, elapsed_ms, chase_at, last_sec, cmap, chex, im,
+                    );
+                    let (auth_pk, auth_epoch, auth_sig) = if let Some(ref kp) = local_pin_kp {
+                        let pk = kp.public_key_b64().to_string();
+                        let payload = cloud_hello_sign_payload(
+                            &room_topic,
+                            &member.peer_id,
+                            member.in_match,
+                            want_reply,
+                            local_auth_epoch,
+                            &pk,
+                        );
+                        let sig = kp.sign(&payload).unwrap_or_default();
+                        (Some(pk), local_auth_epoch, sig)
+                    } else {
+                        (None, 0, String::new())
+                    };
+                    SwfWireMsg::Hello {
+                        member,
+                        want_reply,
+                        auth_pk,
+                        auth_epoch,
+                        auth_sig,
+                    }
+                };
+
             // Announce presence and ask existing peers to reply immediately (1-RTT roster sync!).
-            let hello = SwfWireMsg::Hello {
-                member: make_self_member(
-                    local_in_chase,
-                    local_chase_ms,
-                    local_chase_updated_at,
-                    local_last_chase,
-                    can_scan_map,
-                    can_scan_hex,
-                    in_match,
-                ),
-                want_reply: true,
-            };
+            let hello = make_self_hello(
+                local_in_chase,
+                local_chase_ms,
+                local_chase_updated_at,
+                local_last_chase,
+                can_scan_map,
+                can_scan_hex,
+                in_match,
+                true,
+            );
             if publish_msg(&mut mqtt, &hello).is_err() {
                 mqtt.disconnect_clean(&room_topic, &leave_sealed);
                 sleep_stoppable(&stop, backoff_ms);
@@ -804,6 +874,77 @@ pub(super) fn spawn_cloud_room(
                     }
                 };
 
+            // Keep delete tombstones alive across full matches (permanent pins have no short TTL;
+            // maps are bounded to 128/16 entries and wiped on match/lobby/disconnect).
+            let pin_tombstone_ttl = Duration::from_secs(3600);
+            let record_pin_tombstone =
+                |del_map: &mut HashMap<(String, String), Instant>,
+                 clear_map: &mut HashMap<String, (Instant, u64)>,
+                 owner: &str,
+                 pin_id: &str,
+                 clear_sent_ms: u64,
+                 now: Instant| {
+                    if owner.is_empty() {
+                        return;
+                    }
+                    del_map.retain(|_, at| now.saturating_duration_since(*at) < pin_tombstone_ttl);
+                    clear_map.retain(|_, (at, _)| {
+                        now.saturating_duration_since(*at) < pin_tombstone_ttl
+                    });
+                    if pin_id.trim().is_empty() {
+                        if clear_map.len() >= 16 && !clear_map.contains_key(owner) {
+                            if let Some(oldest) = clear_map
+                                .iter()
+                                .min_by_key(|(_, (at, _))| *at)
+                                .map(|(k, _)| k.clone())
+                            {
+                                clear_map.remove(&oldest);
+                            }
+                        }
+                        let prev_ms = clear_map.get(owner).map_or(0, |&(_, ms)| ms);
+                        clear_map.insert(owner.to_string(), (now, prev_ms.max(clear_sent_ms)));
+                    } else {
+                        let key = (owner.to_string(), pin_id.trim().to_string());
+                        if del_map.len() >= 128 && !del_map.contains_key(&key) {
+                            if let Some(oldest) = del_map
+                                .iter()
+                                .min_by_key(|(_, at)| *at)
+                                .map(|(k, _)| k.clone())
+                            {
+                                del_map.remove(&oldest);
+                            }
+                        }
+                        del_map.insert(key, now);
+                    }
+                };
+            let is_pin_tombstoned =
+                |del_map: &HashMap<(String, String), Instant>,
+                 clear_map: &HashMap<String, (Instant, u64)>,
+                 owner: &str,
+                 pin_id: &str,
+                 pin_sent_ms: u64,
+                 created_at: Instant,
+                 now: Instant|
+                 -> bool {
+                    if let Some(&at) = del_map.get(&(owner.to_string(), pin_id.to_string())) {
+                        if now.saturating_duration_since(at) < pin_tombstone_ttl {
+                            return true;
+                        }
+                    }
+                    if let Some(&(clear_at, clear_sent_ms)) = clear_map.get(owner) {
+                        if now.saturating_duration_since(clear_at) < pin_tombstone_ttl {
+                            if clear_sent_ms > 0 && pin_sent_ms > 0 {
+                                if pin_sent_ms <= clear_sent_ms {
+                                    return true;
+                                }
+                            } else if created_at <= clear_at {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                };
+
             while !stop.load(Ordering::Acquire) {
                 // 1. Drain outbound publishes & control commands from Engine/UI.
                 let mut send_failed = false;
@@ -834,6 +975,7 @@ pub(super) fn spawn_cloud_room(
                                 hex: kept_hex,
                                 ..SwfRoomSnapshotWire::default()
                             };
+                            peer_pins.clear();
                             if !keep_map {
                                 live_map_freshness.clear();
                                 last_intro_ms = 0;
@@ -845,6 +987,7 @@ pub(super) fn spawn_cloud_room(
                             live_perks_freshness.clear();
                         }
                         SwfOutboundCmd::ReleaseLobbySnapshot => {
+                            let was_in_match = in_match;
                             in_match = false;
                             if let Some((m, _, _)) = roster.get_mut(&peer_id) {
                                 m.in_match = false;
@@ -856,10 +999,44 @@ pub(super) fn spawn_cloud_room(
                             );
                             peer_hex_ts.remove(&peer_id);
                             peer_hex_gen.remove(&peer_id);
+                            let had_pins = super::remove_peer_pin(&mut peer_pins, &peer_id, "");
+                            let rm_ts = now_epoch_ms().max(local_pin_clock_ms.saturating_add(1));
+                            local_pin_clock_ms = rm_ts;
+                            record_pin_tombstone(
+                                &mut pin_delete_tombstones,
+                                &mut pin_clear_all_tombstones,
+                                &peer_id,
+                                "",
+                                rm_ts,
+                                Instant::now(),
+                            );
                             peer_hex_freshness
                                 .entry(peer_id.clone())
                                 .and_modify(|e| e.1 = false)
                                 .or_insert((0, false));
+                            if was_in_match || had_pins {
+                                let auth_sig = local_pin_kp
+                                    .as_ref()
+                                    .and_then(|kp| {
+                                        kp.sign(&cloud_pin_remove_sign_payload(
+                                            &room_topic,
+                                            &peer_id,
+                                            "",
+                                            rm_ts,
+                                        ))
+                                    })
+                                    .unwrap_or_default();
+                                let rem = SwfWireMsg::MapPinRemove {
+                                    peer_id: peer_id.clone(),
+                                    pin_id: String::new(),
+                                    sent_ms: rm_ts,
+                                    auth_sig,
+                                };
+                                if publish_msg(&mut mqtt, &rem).is_err() {
+                                    send_failed = true;
+                                    break;
+                                }
+                            }
                             if !is_any_member_active(&roster, &peer_hexes, in_match, local_in_chase)
                             {
                                 local_snapshot = SwfRoomSnapshotWire::default();
@@ -867,6 +1044,10 @@ pub(super) fn spawn_cloud_room(
                                 peer_hex_ts.clear();
                                 peer_hex_gen.clear();
                                 peer_hex_freshness.clear();
+                                peer_pins.clear();
+                                pin_delete_tombstones.clear();
+                                pin_clear_all_tombstones.clear();
+                                peer_max_pin_sent_ms.clear();
                                 live_map_freshness.clear();
                                 live_perks_freshness.clear();
                                 last_intro_ms = 0;
@@ -892,6 +1073,7 @@ pub(super) fn spawn_cloud_room(
                             in_match: im,
                         } => {
                             if can_scan_map != cm || can_scan_hex != ch || in_match != im {
+                                let was_in_match = in_match;
                                 can_scan_map = cm;
                                 can_scan_hex = ch;
                                 in_match = im;
@@ -901,18 +1083,51 @@ pub(super) fn spawn_cloud_room(
                                     m.in_match = im;
                                     *at = Instant::now();
                                 }
-                                let hb = SwfWireMsg::Hello {
-                                    member: make_self_member(
-                                        local_in_chase,
-                                        local_chase_ms,
-                                        local_chase_updated_at,
-                                        local_last_chase,
-                                        can_scan_map,
-                                        can_scan_hex,
-                                        in_match,
-                                    ),
-                                    want_reply: false,
-                                };
+                                if was_in_match && !im {
+                                    super::remove_peer_pin(&mut peer_pins, &peer_id, "");
+                                    let rm_ts =
+                                        now_epoch_ms().max(local_pin_clock_ms.saturating_add(1));
+                                    local_pin_clock_ms = rm_ts;
+                                    record_pin_tombstone(
+                                        &mut pin_delete_tombstones,
+                                        &mut pin_clear_all_tombstones,
+                                        &peer_id,
+                                        "",
+                                        rm_ts,
+                                        Instant::now(),
+                                    );
+                                    let rm_sig = local_pin_kp
+                                        .as_ref()
+                                        .and_then(|kp| {
+                                            kp.sign(&cloud_pin_remove_sign_payload(
+                                                &room_topic,
+                                                &peer_id,
+                                                "",
+                                                rm_ts,
+                                            ))
+                                        })
+                                        .unwrap_or_default();
+                                    let rem = SwfWireMsg::MapPinRemove {
+                                        peer_id: peer_id.clone(),
+                                        pin_id: String::new(),
+                                        sent_ms: rm_ts,
+                                        auth_sig: rm_sig,
+                                    };
+                                    if publish_msg(&mut mqtt, &rem).is_err() {
+                                        send_failed = true;
+                                        break;
+                                    }
+                                }
+                                let hb = make_self_hello(
+                                    local_in_chase,
+                                    local_chase_ms,
+                                    local_chase_updated_at,
+                                    local_last_chase,
+                                    can_scan_map,
+                                    can_scan_hex,
+                                    in_match,
+                                    false,
+                                );
                                 if publish_msg(&mut mqtt, &hb).is_err() {
                                     send_failed = true;
                                     break;
@@ -946,11 +1161,18 @@ pub(super) fn spawn_cloud_room(
                                             || (data.sent_ms > 0 && data.sent_ms >= cur.sent_ms)
                                     });
                                     if replace {
+                                        if local_snapshot
+                                            .map
+                                            .as_ref()
+                                            .is_some_and(|cur| !super::same_pin_map_wire(cur, data))
+                                        {
+                                            peer_pins.clear();
+                                        }
                                         if data.from_intro {
                                             let prev_map = local_snapshot.map.as_ref();
                                             let same_recent_intro = prev_map.is_some_and(|cur| {
                                                 cur.from_intro
-                                                    && super::same_map_wire(cur, data)
+                                                    && super::same_pin_map_wire(cur, data)
                                                     && last_intro_at.is_some_and(|at| {
                                                         at.elapsed() < super::SAME_INTRO_WINDOW
                                                     })
@@ -958,6 +1180,7 @@ pub(super) fn spawn_cloud_room(
                                             if !same_recent_intro {
                                                 local_snapshot.perks = None;
                                                 live_perks_freshness.clear();
+                                                peer_pins.clear();
                                                 if prev_map.is_some() {
                                                     local_snapshot.hex = retain_peer_hexes_from_gen(
                                                         &mut peer_hexes,
@@ -1075,6 +1298,10 @@ pub(super) fn spawn_cloud_room(
                                         peer_hex_ts.clear();
                                         peer_hex_gen.clear();
                                         peer_hex_freshness.clear();
+                                        peer_pins.clear();
+                                        pin_delete_tombstones.clear();
+                                        pin_clear_all_tombstones.clear();
+                                        peer_max_pin_sent_ms.clear();
                                         live_map_freshness.clear();
                                         live_perks_freshness.clear();
                                         last_intro_ms = 0;
@@ -1083,6 +1310,82 @@ pub(super) fn spawn_cloud_room(
                                         intro_filter_gen = 0;
                                         last_intro_at = None;
                                     }
+                                }
+                                SwfWireMsg::MapPin { pin, .. } => {
+                                    let pin_gen_floor = last_intro_gen.max(intro_filter_gen);
+                                    if !super::pin_matches_room_context(
+                                        pin,
+                                        pin_gen_floor,
+                                        local_snapshot.map.as_ref(),
+                                    ) {
+                                        continue;
+                                    }
+                                    pin.peer_id = peer_id.clone();
+                                    pin.nick = nick_clean.clone();
+                                    let ts = pin
+                                        .sent_ms
+                                        .max(now_epoch_ms())
+                                        .max(last_intro_ms)
+                                        .max(local_pin_clock_ms.saturating_add(1));
+                                    pin.sent_ms = ts;
+                                    local_pin_clock_ms = ts;
+                                    if !super::codec::sanitize_map_pin(pin) {
+                                        continue;
+                                    }
+                                    if let Some(ref kp) = local_pin_kp {
+                                        let payload = cloud_pin_sign_payload(&room_topic, pin);
+                                        let Some(sig) = kp.sign(&payload) else {
+                                            continue;
+                                        };
+                                        pin.auth_sig = sig;
+                                    }
+                                    let _ = super::upsert_peer_pin(
+                                        &mut peer_pins,
+                                        pin.clone(),
+                                        &peer_id,
+                                        &nick_clean,
+                                        Instant::now(),
+                                    );
+                                }
+                                SwfWireMsg::MapPinRemove {
+                                    pin_id,
+                                    sent_ms,
+                                    auth_sig,
+                                    ..
+                                } => {
+                                    let clean_id: String = pin_id
+                                        .trim()
+                                        .chars()
+                                        .filter(|c| !c.is_control())
+                                        .take(48)
+                                        .collect();
+                                    *pin_id = clean_id.clone();
+                                    let ts = (*sent_ms)
+                                        .max(now_epoch_ms())
+                                        .max(local_pin_clock_ms.saturating_add(1));
+                                    *sent_ms = ts;
+                                    local_pin_clock_ms = ts;
+                                    if let Some(ref kp) = local_pin_kp {
+                                        let payload = cloud_pin_remove_sign_payload(
+                                            &room_topic,
+                                            &peer_id,
+                                            &clean_id,
+                                            ts,
+                                        );
+                                        let Some(sig) = kp.sign(&payload) else {
+                                            continue;
+                                        };
+                                        *auth_sig = sig;
+                                    }
+                                    super::remove_peer_pin(&mut peer_pins, &peer_id, &clean_id);
+                                    record_pin_tombstone(
+                                        &mut pin_delete_tombstones,
+                                        &mut pin_clear_all_tombstones,
+                                        &peer_id,
+                                        &clean_id,
+                                        ts,
+                                        Instant::now(),
+                                    );
                                 }
                                 _ => {}
                             }
@@ -1117,35 +1420,31 @@ pub(super) fn spawn_cloud_room(
                     && connected_at.elapsed() >= Duration::from_millis(2500)
                 {
                     solo_retry_sent = true;
-                    let retry_hello = SwfWireMsg::Hello {
-                        member: make_self_member(
-                            local_in_chase,
-                            local_chase_ms,
-                            local_chase_updated_at,
-                            local_last_chase,
-                            can_scan_map,
-                            can_scan_hex,
-                            in_match,
-                        ),
-                        want_reply: true,
-                    };
+                    let retry_hello = make_self_hello(
+                        local_in_chase,
+                        local_chase_ms,
+                        local_chase_updated_at,
+                        local_last_chase,
+                        can_scan_map,
+                        can_scan_hex,
+                        in_match,
+                        true,
+                    );
                     if publish_msg(&mut mqtt, &retry_hello).is_err() {
                         break;
                     }
                 }
                 if last_hello_hb.elapsed() >= Duration::from_secs(15) {
-                    let hb = SwfWireMsg::Hello {
-                        member: make_self_member(
-                            local_in_chase,
-                            local_chase_ms,
-                            local_chase_updated_at,
-                            local_last_chase,
-                            can_scan_map,
-                            can_scan_hex,
-                            in_match,
-                        ),
-                        want_reply: false,
-                    };
+                    let hb = make_self_hello(
+                        local_in_chase,
+                        local_chase_ms,
+                        local_chase_updated_at,
+                        local_last_chase,
+                        can_scan_map,
+                        can_scan_hex,
+                        in_match,
+                        false,
+                    );
                     if publish_msg(&mut mqtt, &hb).is_err() {
                         break;
                     }
@@ -1158,6 +1457,10 @@ pub(super) fn spawn_cloud_room(
                         peer_hexes.retain(|(id, _)| id.is_empty() || roster.contains_key(id));
                         peer_hex_ts.retain(|id, _| id.is_empty() || roster.contains_key(id));
                         peer_hex_gen.retain(|id, _| id.is_empty() || roster.contains_key(id));
+                        peer_pins.retain(|(p, _)| roster.contains_key(&p.peer_id));
+                        peer_auth_keys.retain(|id, _| roster.contains_key(id));
+                        peer_auth_epochs.retain(|id, _| roster.contains_key(id));
+                        peer_last_pin_rm_ms.retain(|id, _| roster.contains_key(id));
                         prune_freshness_maps(
                             &roster,
                             &mut peer_hex_freshness,
@@ -1172,6 +1475,10 @@ pub(super) fn spawn_cloud_room(
                             peer_hex_ts.clear();
                             peer_hex_gen.clear();
                             peer_hex_freshness.clear();
+                            peer_pins.clear();
+                            pin_delete_tombstones.clear();
+                            pin_clear_all_tombstones.clear();
+                            peer_max_pin_sent_ms.clear();
                             live_map_freshness.clear();
                             live_perks_freshness.clear();
                             last_intro_ms = 0;
@@ -1216,9 +1523,13 @@ pub(super) fn spawn_cloud_room(
                             continue;
                         };
                         match msg {
-                            SwfWireMsg::Hello { member, want_reply }
-                                if member.peer_id != peer_id =>
-                            {
+                            SwfWireMsg::Hello {
+                                member,
+                                want_reply,
+                                auth_pk,
+                                auth_epoch,
+                                auth_sig,
+                            } if member.peer_id != peer_id => {
                                 let before_stale = roster.len();
                                 roster.retain(|id, (_, seen, _)| {
                                     id == &peer_id
@@ -1231,6 +1542,10 @@ pub(super) fn spawn_cloud_room(
                                         .retain(|id, _| id.is_empty() || roster.contains_key(id));
                                     peer_hex_gen
                                         .retain(|id, _| id.is_empty() || roster.contains_key(id));
+                                    peer_pins.retain(|(p, _)| roster.contains_key(&p.peer_id));
+                                    peer_auth_keys.retain(|id, _| roster.contains_key(id));
+                                    peer_auth_epochs.retain(|id, _| roster.contains_key(id));
+                                    peer_last_pin_rm_ms.retain(|id, _| roster.contains_key(id));
                                     local_snapshot.hex = super::recompute_peer_hex_snapshot(
                                         &peer_hexes,
                                         now_epoch_ms(),
@@ -1257,18 +1572,16 @@ pub(super) fn spawn_cloud_room(
                                         break;
                                     }
                                     if want_reply {
-                                        let reply = SwfWireMsg::Hello {
-                                            member: make_self_member(
-                                                local_in_chase,
-                                                local_chase_ms,
-                                                local_chase_updated_at,
-                                                local_last_chase,
-                                                can_scan_map,
-                                                can_scan_hex,
-                                                in_match,
-                                            ),
-                                            want_reply: false,
-                                        };
+                                        let reply = make_self_hello(
+                                            local_in_chase,
+                                            local_chase_ms,
+                                            local_chase_updated_at,
+                                            local_last_chase,
+                                            can_scan_map,
+                                            can_scan_hex,
+                                            in_match,
+                                            false,
+                                        );
                                         let _ = publish_msg(&mut mqtt, &reply);
                                     }
                                     continue;
@@ -1276,6 +1589,62 @@ pub(super) fn spawn_cloud_room(
                                 let now = Instant::now();
                                 let peer_for_snap = member.peer_id.clone();
                                 let peer_nick = member.nick.clone();
+                                // TOFU-pin per-member ECDSA P-256 public key on first signed Hello
+                                // and verify Hello authorship so room peers cannot hijack keys or
+                                // forge Lobby-exit pin clears for another teammate!
+                                let mut hello_pin_auth_ok = true;
+                                if let Some(pinned_pk) = peer_auth_keys.get(&peer_for_snap) {
+                                    let seen_epoch =
+                                        peer_auth_epochs.get(&peer_for_snap).copied().unwrap_or(0);
+                                    let same_pk =
+                                        auth_pk.as_deref().is_some_and(|pk| pk == pinned_pk);
+                                    let epoch_ok = auth_epoch >= seen_epoch;
+                                    let sig_ok = same_pk
+                                        && epoch_ok
+                                        && verify_ecdsa_p256_sig(
+                                            pinned_pk,
+                                            &cloud_hello_sign_payload(
+                                                &room_topic,
+                                                &peer_for_snap,
+                                                member.in_match,
+                                                want_reply,
+                                                auth_epoch,
+                                                pinned_pk,
+                                            ),
+                                            &auth_sig,
+                                        );
+                                    if !sig_ok
+                                        && (auth_pk.is_some()
+                                            || !auth_sig.is_empty()
+                                            || auth_epoch > 0)
+                                    {
+                                        // Explicitly forged key/signature/stale epoch -> drop entire Hello!
+                                        continue;
+                                    }
+                                    if sig_ok {
+                                        peer_auth_epochs
+                                            .insert(peer_for_snap.clone(), auth_epoch.max(seen_epoch));
+                                    }
+                                    hello_pin_auth_ok = sig_ok;
+                                } else if let Some(ref pk) = auth_pk {
+                                    if validate_ecdsa_p256_public_key_b64(pk).is_some()
+                                        && verify_ecdsa_p256_sig(
+                                            pk,
+                                            &cloud_hello_sign_payload(
+                                                &room_topic,
+                                                &peer_for_snap,
+                                                member.in_match,
+                                                want_reply,
+                                                auth_epoch,
+                                                pk,
+                                            ),
+                                            &auth_sig,
+                                        )
+                                    {
+                                        peer_auth_keys.insert(peer_for_snap.clone(), pk.clone());
+                                        peer_auth_epochs.insert(peer_for_snap.clone(), auth_epoch);
+                                    }
+                                }
                                 // If an existing peer reconnects (`want_reply: true`) with the same
                                 // `peer_id` after a silent drop (< MEMBER_STALE_SECS) without `Leave`,
                                 // clear its stale Hex slot BEFORE sending any welcome snapshot so a
@@ -1298,7 +1667,7 @@ pub(super) fn spawn_cloud_room(
                                     let mut st = state.lock_or_recover();
                                     st.inbound.push(SwfInboundEvent::Hex {
                                         from_peer_id: peer_for_snap.clone(),
-                                        from_nick: peer_nick,
+                                        from_nick: peer_nick.clone(),
                                         data: SwfHexWire {
                                             active: false,
                                             names: Vec::new(),
@@ -1307,6 +1676,38 @@ pub(super) fn spawn_cloud_room(
                                         },
                                         from_snapshot: false,
                                     });
+                                }
+                                let clear_watermark = peer_max_pin_sent_ms
+                                    .get(&peer_for_snap)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    .max(
+                                        peer_pins
+                                            .iter()
+                                            .filter(|(p, _)| p.peer_id == peer_for_snap)
+                                            .map(|(p, _)| p.sent_ms)
+                                            .max()
+                                            .unwrap_or(0),
+                                    );
+                                let cleared_stale_pins = hello_pin_auth_ok
+                                    && want_reply
+                                    && super::remove_peer_pin(&mut peer_pins, &peer_for_snap, "");
+                                if cleared_stale_pins {
+                                    record_pin_tombstone(
+                                        &mut pin_delete_tombstones,
+                                        &mut pin_clear_all_tombstones,
+                                        &peer_for_snap,
+                                        "",
+                                        clear_watermark,
+                                        now,
+                                    );
+                                    state
+                                        .lock_or_recover()
+                                        .inbound
+                                        .push(SwfInboundEvent::MapPinRemove {
+                                            from_peer_id: peer_for_snap.clone(),
+                                            pin_id: String::new(),
+                                        });
                                 }
                                 let prev_in_match = roster
                                     .get(&member.peer_id)
@@ -1319,8 +1720,13 @@ pub(super) fn spawn_cloud_room(
                                     })
                                     .map(|(_, _, cat)| *cat)
                                     .unwrap_or(now);
-                                let peer_exited_match = prev_in_match && !member.in_match;
-                                roster.insert(member.peer_id.clone(), (member, now, prev_chase_at));
+                                let mut next_member = member;
+                                if !hello_pin_auth_ok && prev_in_match && !next_member.in_match {
+                                    // Unauthenticated Hello cannot forge a Lobby exit (`in_match: true -> false`).
+                                    next_member.in_match = true;
+                                }
+                                let peer_exited_match = prev_in_match && !next_member.in_match;
+                                roster.insert(next_member.peer_id.clone(), (next_member, now, prev_chase_at));
                                 if peer_exited_match {
                                     local_snapshot.hex = super::remove_peer_hex_snapshot(
                                         &mut peer_hexes,
@@ -1329,6 +1735,36 @@ pub(super) fn spawn_cloud_room(
                                     );
                                     peer_hex_ts.remove(&peer_for_snap);
                                     peer_hex_gen.remove(&peer_for_snap);
+                                    if hello_pin_auth_ok {
+                                        let exit_watermark = peer_max_pin_sent_ms
+                                            .get(&peer_for_snap)
+                                            .copied()
+                                            .unwrap_or(0)
+                                            .max(
+                                                peer_pins
+                                                    .iter()
+                                                    .filter(|(p, _)| p.peer_id == peer_for_snap)
+                                                    .map(|(p, _)| p.sent_ms)
+                                                    .max()
+                                                    .unwrap_or(0),
+                                            );
+                                        super::remove_peer_pin(&mut peer_pins, &peer_for_snap, "");
+                                        record_pin_tombstone(
+                                            &mut pin_delete_tombstones,
+                                            &mut pin_clear_all_tombstones,
+                                            &peer_for_snap,
+                                            "",
+                                            exit_watermark,
+                                            now,
+                                        );
+                                        state
+                                            .lock_or_recover()
+                                            .inbound
+                                            .push(SwfInboundEvent::MapPinRemove {
+                                                from_peer_id: peer_for_snap.clone(),
+                                                pin_id: String::new(),
+                                            });
+                                    }
                                     peer_hex_freshness
                                         .entry(peer_for_snap.clone())
                                         .and_modify(|e| e.1 = false)
@@ -1344,6 +1780,10 @@ pub(super) fn spawn_cloud_room(
                                         peer_hex_ts.clear();
                                         peer_hex_gen.clear();
                                         peer_hex_freshness.clear();
+                                        peer_pins.clear();
+                                        pin_delete_tombstones.clear();
+                                        pin_clear_all_tombstones.clear();
+                                        peer_max_pin_sent_ms.clear();
                                         live_map_freshness.clear();
                                         live_perks_freshness.clear();
                                         last_intro_ms = 0;
@@ -1353,24 +1793,97 @@ pub(super) fn spawn_cloud_room(
                                         last_intro_at = None;
                                     }
                                 }
+                                // Drain any buffered Snapshot pins waiting for this peer's own Hello key!
+                                pending_snap_pins
+                                    .retain(|(_, at)| now.saturating_duration_since(*at) < Duration::from_secs(5));
+                                if let Some(pinned_pk) = peer_auth_keys.get(&peer_for_snap) {
+                                    let snap_pin_gen_floor = last_intro_gen.max(intro_filter_gen);
+                                    let mut ready_pins: Vec<SwfMapPinWire> = Vec::new();
+                                    let mut remaining: Vec<(SwfMapPinWire, Instant)> =
+                                        Vec::with_capacity(pending_snap_pins.len());
+                                    for (mut cand, queued_at) in pending_snap_pins.drain(..) {
+                                        if cand.peer_id != peer_for_snap {
+                                            remaining.push((cand, queued_at));
+                                            continue;
+                                        }
+                                        let extra_ms = now
+                                            .saturating_duration_since(queued_at)
+                                            .as_millis()
+                                            .min(u32::MAX as u128)
+                                            as u32;
+                                        cand.age_ms = cand.age_ms.saturating_add(extra_ms);
+                                        if !super::codec::sanitize_map_pin(&mut cand)
+                                            || !super::pin_matches_room_context(
+                                                &cand,
+                                                snap_pin_gen_floor,
+                                                local_snapshot.map.as_ref(),
+                                            )
+                                            || !verify_ecdsa_p256_sig(
+                                                pinned_pk,
+                                                &cloud_pin_sign_payload(&room_topic, &cand),
+                                                &cand.auth_sig,
+                                            )
+                                        {
+                                            continue;
+                                        }
+                                        let age = Duration::from_millis(u64::from(cand.age_ms));
+                                        let created_at = now.checked_sub(age).unwrap_or(now);
+                                        if is_pin_tombstoned(
+                                            &pin_delete_tombstones,
+                                            &pin_clear_all_tombstones,
+                                            &cand.peer_id,
+                                            &cand.id,
+                                            cand.sent_ms,
+                                            created_at,
+                                            now,
+                                        ) {
+                                            continue;
+                                        }
+                                        if let Some(clean_pin) = super::upsert_peer_pin(
+                                            &mut peer_pins,
+                                            cand,
+                                            &peer_for_snap,
+                                            &peer_nick,
+                                            now,
+                                        ) {
+                                            if clean_pin.sent_ms > 0 {
+                                                peer_max_pin_sent_ms
+                                                    .entry(peer_for_snap.clone())
+                                                    .and_modify(|m| *m = (*m).max(clean_pin.sent_ms))
+                                                    .or_insert(clean_pin.sent_ms);
+                                            }
+                                            ready_pins.push(clean_pin);
+                                        }
+                                    }
+                                    pending_snap_pins = remaining;
+                                    if !ready_pins.is_empty() {
+                                        let mut st = state.lock_or_recover();
+                                        for pin in ready_pins {
+                                            st.inbound.push(SwfInboundEvent::MapPin {
+                                                from_peer_id: peer_for_snap.clone(),
+                                                from_nick: peer_nick.clone(),
+                                                pin,
+                                                from_snapshot: true,
+                                            });
+                                        }
+                                    }
+                                }
                                 push_roster(&roster);
                                 crate::ui::notify_ui_repaint_if_visible();
 
                                 if want_reply
                                     || (is_new && connected_at.elapsed() >= Duration::from_secs(2))
                                 {
-                                    let reply = SwfWireMsg::Hello {
-                                        member: make_self_member(
-                                            local_in_chase,
-                                            local_chase_ms,
-                                            local_chase_updated_at,
-                                            local_last_chase,
-                                            can_scan_map,
-                                            can_scan_hex,
-                                            in_match,
-                                        ),
-                                        want_reply: false,
-                                    };
+                                    let reply = make_self_hello(
+                                        local_in_chase,
+                                        local_chase_ms,
+                                        local_chase_updated_at,
+                                        local_last_chase,
+                                        can_scan_map,
+                                        can_scan_hex,
+                                        in_match,
+                                        false,
+                                    );
                                     let _ = publish_msg(&mut mqtt, &reply);
                                 }
                                 // Host replies with targeted Snapshot; if original host left (or is
@@ -1386,9 +1899,12 @@ pub(super) fn spawn_cloud_room(
                                             .min()
                                             .is_some_and(|k| k == &peer_id));
                                 if want_reply && is_snap_leader {
+                                    let snap_pins =
+                                        super::snapshot_peer_pins(&mut peer_pins, Instant::now());
                                     let has_snap = local_snapshot.map.is_some()
                                         || local_snapshot.hex.as_ref().is_some_and(|h| h.active)
-                                        || local_snapshot.perks.is_some();
+                                        || local_snapshot.perks.is_some()
+                                        || !snap_pins.is_empty();
                                     if has_snap {
                                         let hex_ts_by_peer = peer_hexes
                                             .iter()
@@ -1420,6 +1936,8 @@ pub(super) fn spawn_cloud_room(
                                                     .clone()
                                                     .filter(|h| h.active),
                                                 perks: local_snapshot.perks.clone(),
+                                                map_pins: snap_pins,
+                                                authoritative_pins: false,
                                             },
                                         };
                                         let _ = publish_msg(&mut mqtt, &snap_msg);
@@ -1476,9 +1994,12 @@ pub(super) fn spawn_cloud_room(
                                         continue;
                                     }
                                     let prev_map = local_snapshot.map.as_ref();
+                                    if prev_map.is_some_and(|cur| !super::same_pin_map_wire(cur, map)) {
+                                        peer_pins.clear();
+                                    }
                                     let same_recent_intro = prev_map.is_some_and(|cur| {
                                         cur.from_intro
-                                            && super::same_map_wire(cur, map)
+                                            && super::same_pin_map_wire(cur, map)
                                             && last_intro_at.is_some_and(|at| {
                                                 at.elapsed() < super::SAME_INTRO_WINDOW
                                             })
@@ -1491,6 +2012,7 @@ pub(super) fn spawn_cloud_room(
                                     if is_newer_intro {
                                         local_snapshot.perks = None;
                                         live_perks_freshness.clear();
+                                        peer_pins.clear();
                                         if prev_map.is_some() {
                                             local_snapshot.hex = retain_peer_hexes_from_gen(
                                                 &mut peer_hexes,
@@ -1634,10 +2156,100 @@ pub(super) fn spawn_cloud_room(
                                         deliver_snap.perks = Some(perks.clone());
                                     }
                                 }
+                                let now_snap = Instant::now();
+                                let snap_pin_gen_floor = last_intro_gen.max(intro_filter_gen);
+                                // Finding #11: Require the snapshot sender to be in `roster` AND
+                                // verify EVERY pin's ECDSA P-256 signature against its claimed
+                                // author's pinned `auth_pk` (if the author's Hello hasn't arrived
+                                // yet during a simultaneous 3-4 player join, buffer up to 5s until
+                                // their own signed Hello arrives; never accept unverified pins!).
+                                if roster.contains_key(&from) {
+                                    for pin in snapshot
+                                        .map_pins
+                                        .iter()
+                                        .take(super::pins::MAX_PINS_TOTAL)
+                                    {
+                                        if pin.peer_id.is_empty() || pin.peer_id == peer_id {
+                                            continue;
+                                        }
+                                        let mut cand = pin.clone();
+                                        if !super::codec::sanitize_map_pin(&mut cand) {
+                                            continue;
+                                        }
+                                        if cand.auth_sig.is_empty() {
+                                            continue;
+                                        }
+                                        if !super::pin_matches_room_context(
+                                            &cand,
+                                            snap_pin_gen_floor,
+                                            local_snapshot.map.as_ref(),
+                                        ) {
+                                            continue;
+                                        }
+                                        if cand.match_gen == 0
+                                            && last_intro_ms > 0
+                                            && (cand.sent_ms == 0 || cand.sent_ms < last_intro_ms)
+                                        {
+                                            continue;
+                                        }
+                                        let age = Duration::from_millis(u64::from(cand.age_ms));
+                                        let created_at =
+                                            now_snap.checked_sub(age).unwrap_or(now_snap);
+                                        if is_pin_tombstoned(
+                                            &pin_delete_tombstones,
+                                            &pin_clear_all_tombstones,
+                                            &cand.peer_id,
+                                            &cand.id,
+                                            cand.sent_ms,
+                                            created_at,
+                                            now_snap,
+                                        ) {
+                                            continue;
+                                        }
+                                        let Some((owner_member, _, _)) = roster.get(&cand.peer_id)
+                                        else {
+                                            // Author's own Hello may still be in flight during join;
+                                            // hold briefly and verify once their signed Hello pins auth_pk.
+                                            if pending_snap_pins.len() >= super::pins::MAX_PINS_TOTAL
+                                            {
+                                                pending_snap_pins.remove(0);
+                                            }
+                                            pending_snap_pins.push((cand, now_snap));
+                                            continue;
+                                        };
+                                        let Some(owner_pk) = peer_auth_keys.get(&cand.peer_id)
+                                        else {
+                                            continue;
+                                        };
+                                        if !verify_ecdsa_p256_sig(
+                                            owner_pk,
+                                            &cloud_pin_sign_payload(&room_topic, &cand),
+                                            &cand.auth_sig,
+                                        ) {
+                                            continue;
+                                        }
+                                        if let Some(clean_pin) = super::upsert_peer_pin(
+                                            &mut peer_pins,
+                                            cand,
+                                            &pin.peer_id,
+                                            &owner_member.nick,
+                                            now_snap,
+                                        ) {
+                                            if clean_pin.sent_ms > 0 {
+                                                peer_max_pin_sent_ms
+                                                    .entry(clean_pin.peer_id.clone())
+                                                    .and_modify(|m| *m = (*m).max(clean_pin.sent_ms))
+                                                    .or_insert(clean_pin.sent_ms);
+                                            }
+                                            deliver_snap.map_pins.push(clean_pin);
+                                        }
+                                    }
+                                }
                                 let has_delivery = deliver_snap.map.is_some()
                                     || deliver_snap.hex.is_some()
                                     || !deliver_snap.hex_by_peer.is_empty()
-                                    || deliver_snap.perks.is_some();
+                                    || deliver_snap.perks.is_some()
+                                    || !deliver_snap.map_pins.is_empty();
                                 if has_delivery {
                                     let mut st = state.lock_or_recover();
                                     st.rx_count = st.rx_count.saturating_add(1);
@@ -1657,9 +2269,12 @@ pub(super) fn spawn_cloud_room(
                                             .min()
                                             .is_some_and(|k| k == &peer_id));
                                 if is_snap_leader {
+                                    let snap_pins =
+                                        super::snapshot_peer_pins(&mut peer_pins, Instant::now());
                                     let has_snap = local_snapshot.map.is_some()
                                         || local_snapshot.hex.as_ref().is_some_and(|h| h.active)
-                                        || local_snapshot.perks.is_some();
+                                        || local_snapshot.perks.is_some()
+                                        || !snap_pins.is_empty();
                                     if has_snap {
                                         let hex_ts_by_peer = peer_hexes
                                             .iter()
@@ -1691,6 +2306,8 @@ pub(super) fn spawn_cloud_room(
                                                     .clone()
                                                     .filter(|h| h.active),
                                                 perks: local_snapshot.perks.clone(),
+                                                map_pins: snap_pins,
+                                                authoritative_pins: false,
                                             },
                                         };
                                         let _ = publish_msg(&mut mqtt, &snap_msg);
@@ -1704,7 +2321,31 @@ pub(super) fn spawn_cloud_room(
                                 });
                                 drop(st);
                             }
-                            SwfWireMsg::Leave { peer_id: from } if from != peer_id => {
+                            SwfWireMsg::Leave {
+                                peer_id: from,
+                                auth_epoch,
+                                auth_sig,
+                            } if from != peer_id => {
+                                // Finding #11: A key-pinned peer CANNOT be evicted or stripped of
+                                // its pinned ECDSA key/pins by an unsigned or forged `Leave`!
+                                if let Some(pinned_pk) = peer_auth_keys.get(&from) {
+                                    let seen_epoch =
+                                        peer_auth_epochs.get(&from).copied().unwrap_or(0);
+                                    let leave_ok = auth_epoch >= seen_epoch
+                                        && verify_ecdsa_p256_sig(
+                                            pinned_pk,
+                                            &cloud_leave_sign_payload(
+                                                &room_topic,
+                                                &from,
+                                                auth_epoch,
+                                                pinned_pk,
+                                            ),
+                                            &auth_sig,
+                                        );
+                                    if !leave_ok {
+                                        continue;
+                                    }
+                                }
                                 local_snapshot.hex = super::remove_peer_hex_snapshot(
                                     &mut peer_hexes,
                                     &from,
@@ -1712,6 +2353,31 @@ pub(super) fn spawn_cloud_room(
                                 );
                                 peer_hex_ts.remove(&from);
                                 peer_hex_gen.remove(&from);
+                                let leave_watermark = peer_max_pin_sent_ms
+                                    .get(&from)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    .max(
+                                        peer_pins
+                                            .iter()
+                                            .filter(|(p, _)| p.peer_id == from)
+                                            .map(|(p, _)| p.sent_ms)
+                                            .max()
+                                            .unwrap_or(0),
+                                    );
+                                super::remove_peer_pin(&mut peer_pins, &from, "");
+                                peer_auth_keys.remove(&from);
+                                peer_auth_epochs.remove(&from);
+                                peer_last_pin_rm_ms.remove(&from);
+                                pending_snap_pins.retain(|(p, _)| p.peer_id != from);
+                                record_pin_tombstone(
+                                    &mut pin_delete_tombstones,
+                                    &mut pin_clear_all_tombstones,
+                                    &from,
+                                    "",
+                                    leave_watermark,
+                                    Instant::now(),
+                                );
                                 live_map_freshness.remove(&from);
                                 live_perks_freshness.remove(&from);
                                 peer_hex_freshness
@@ -1738,6 +2404,10 @@ pub(super) fn spawn_cloud_room(
                                     peer_hex_ts.clear();
                                     peer_hex_gen.clear();
                                     peer_hex_freshness.clear();
+                                    peer_pins.clear();
+                                    pin_delete_tombstones.clear();
+                                    pin_clear_all_tombstones.clear();
+                                    peer_max_pin_sent_ms.clear();
                                     live_map_freshness.clear();
                                     live_perks_freshness.clear();
                                     last_intro_ms = 0;
@@ -1771,11 +2441,18 @@ pub(super) fn spawn_cloud_room(
                                 if stale_same_sender || stale_vs_cur || older_than_intro {
                                     continue;
                                 }
+                                if local_snapshot
+                                    .map
+                                    .as_ref()
+                                    .is_some_and(|cur| !super::same_pin_map_wire(cur, &data))
+                                {
+                                    peer_pins.clear();
+                                }
                                 if data.from_intro {
                                     let prev_map = local_snapshot.map.as_ref();
                                     let same_recent_intro = prev_map.is_some_and(|cur| {
                                         cur.from_intro
-                                            && super::same_map_wire(cur, &data)
+                                            && super::same_pin_map_wire(cur, &data)
                                             && last_intro_at.is_some_and(|at| {
                                                 at.elapsed() < super::SAME_INTRO_WINDOW
                                             })
@@ -1783,6 +2460,7 @@ pub(super) fn spawn_cloud_room(
                                     if !same_recent_intro {
                                         local_snapshot.perks = None;
                                         live_perks_freshness.clear();
+                                        peer_pins.clear();
                                         if prev_map.is_some() {
                                             local_snapshot.hex = retain_peer_hexes_from_gen(
                                                 &mut peer_hexes,
@@ -1940,6 +2618,10 @@ pub(super) fn spawn_cloud_room(
                                     peer_hex_ts.clear();
                                     peer_hex_gen.clear();
                                     peer_hex_freshness.clear();
+                                    peer_pins.clear();
+                                    pin_delete_tombstones.clear();
+                                    pin_clear_all_tombstones.clear();
+                                    peer_max_pin_sent_ms.clear();
                                     live_map_freshness.clear();
                                     live_perks_freshness.clear();
                                     last_intro_ms = 0;
@@ -1952,6 +2634,150 @@ pub(super) fn spawn_cloud_room(
                                 st.rx_count = st.rx_count.saturating_add(1);
                                 st.apply_member_chase(&from, in_chase, elapsed_ms, last_sec);
                                 st.inbound.push(SwfInboundEvent::MembersChanged);
+                                drop(st);
+                                crate::ui::notify_ui_repaint_if_visible();
+                            }
+                            SwfWireMsg::MapPin { peer_id: from, mut pin } if from != peer_id => {
+                                // Finding #11: Validate active roster membership AND cryptographic
+                                // ECDSA P-256 signature under the sender's pinned `auth_pk`!
+                                let Some((member, _, _)) = roster.get(&from) else {
+                                    continue;
+                                };
+                                let Some(sender_pk) = peer_auth_keys.get(&from) else {
+                                    continue;
+                                };
+                                if !pin.peer_id.is_empty() && pin.peer_id != from {
+                                    continue;
+                                }
+                                pin.peer_id = from.clone();
+                                if !super::codec::sanitize_map_pin(&mut pin) {
+                                    continue;
+                                }
+                                if !verify_ecdsa_p256_sig(
+                                    sender_pk,
+                                    &cloud_pin_sign_payload(&room_topic, &pin),
+                                    &pin.auth_sig,
+                                ) {
+                                    continue;
+                                }
+                                let pin_gen_floor = last_intro_gen.max(intro_filter_gen);
+                                if !super::pin_matches_room_context(
+                                    &pin,
+                                    pin_gen_floor,
+                                    local_snapshot.map.as_ref(),
+                                ) {
+                                    continue;
+                                }
+                                if pin.match_gen == 0
+                                    && last_intro_ms > 0
+                                    && (pin.sent_ms == 0 || pin.sent_ms < last_intro_ms)
+                                {
+                                    continue;
+                                }
+                                let now_pin = Instant::now();
+                                let age = Duration::from_millis(u64::from(pin.age_ms));
+                                let created_at = now_pin.checked_sub(age).unwrap_or(now_pin);
+                                if is_pin_tombstoned(
+                                    &pin_delete_tombstones,
+                                    &pin_clear_all_tombstones,
+                                    &from,
+                                    &pin.id,
+                                    pin.sent_ms,
+                                    created_at,
+                                    now_pin,
+                                ) {
+                                    continue;
+                                }
+                                let nick = member.nick.clone();
+                                if let Some(clean_pin) = super::upsert_peer_pin(
+                                    &mut peer_pins,
+                                    pin,
+                                    &from,
+                                    &nick,
+                                    now_pin,
+                                ) {
+                                    if clean_pin.sent_ms > 0 {
+                                        peer_max_pin_sent_ms
+                                            .entry(from.clone())
+                                            .and_modify(|m| *m = (*m).max(clean_pin.sent_ms))
+                                            .or_insert(clean_pin.sent_ms);
+                                    }
+                                    let mut st = state.lock_or_recover();
+                                    st.rx_count = st.rx_count.saturating_add(1);
+                                    let from_nick = nick;
+                                    st.inbound.push(SwfInboundEvent::MapPin {
+                                        from_peer_id: from,
+                                        from_nick,
+                                        pin: clean_pin,
+                                        from_snapshot: false,
+                                    });
+                                    drop(st);
+                                    crate::ui::notify_ui_repaint_if_visible();
+                                }
+                            }
+                            SwfWireMsg::MapPinRemove {
+                                peer_id: from,
+                                pin_id,
+                                sent_ms,
+                                auth_sig,
+                            } if from != peer_id => {
+                                // Finding #11: Require active roster membership, valid ECDSA P-256
+                                // signature under `from`'s pinned key, and monotonic `sent_ms`!
+                                if !roster.contains_key(&from) {
+                                    continue;
+                                }
+                                let Some(sender_pk) = peer_auth_keys.get(&from) else {
+                                    continue;
+                                };
+                                let clean_id: String = pin_id
+                                    .trim()
+                                    .chars()
+                                    .filter(|c| !c.is_control())
+                                    .take(48)
+                                    .collect();
+                                let prev_rm_ms = peer_last_pin_rm_ms.get(&from).copied().unwrap_or(0);
+                                if sent_ms == 0 || sent_ms <= prev_rm_ms {
+                                    continue;
+                                }
+                                if !verify_ecdsa_p256_sig(
+                                    sender_pk,
+                                    &cloud_pin_remove_sign_payload(
+                                        &room_topic,
+                                        &from,
+                                        &clean_id,
+                                        sent_ms,
+                                    ),
+                                    &auth_sig,
+                                ) {
+                                    continue;
+                                }
+                                if !clean_id.is_empty()
+                                    && peer_pins
+                                        .iter()
+                                        .any(|(p, _)| p.id == clean_id && p.peer_id != from)
+                                {
+                                    continue;
+                                }
+                                peer_last_pin_rm_ms.insert(from.clone(), sent_ms);
+                                peer_max_pin_sent_ms
+                                    .entry(from.clone())
+                                    .and_modify(|m| *m = (*m).max(sent_ms))
+                                    .or_insert(sent_ms);
+                                super::remove_peer_pin(&mut peer_pins, &from, &clean_id);
+                                record_pin_tombstone(
+                                    &mut pin_delete_tombstones,
+                                    &mut pin_clear_all_tombstones,
+                                    &from,
+                                    &clean_id,
+                                    sent_ms,
+                                    Instant::now(),
+                                );
+                                let mut st = state.lock_or_recover();
+                                st.rx_count = st.rx_count.saturating_add(1);
+                                st.inbound.push(SwfInboundEvent::MapPinRemove {
+                                    from_peer_id: from,
+                                    pin_id: clean_id,
+                                });
                                 drop(st);
                                 crate::ui::notify_ui_repaint_if_visible();
                             }

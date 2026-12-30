@@ -5,6 +5,8 @@ use crate::ui::runtime::{
 };
 
 type ScreenRect = (i32, i32, i32, i32);
+type MapBaseFrameCacheEntry = (crate::map_overlay::MiniMapBaseFrame, Vec<crate::glass_scene::Surface>);
+type MapBaseCacheEntry = (MapBaseRenderKey, Vec<Option<MapBaseFrameCacheEntry>>);
 type MapFrameCacheEntry = (Arc<tiny_skia::Pixmap>, i32, i32, Vec<crate::glass_scene::Surface>);
 type MapCacheEntry = (MapRenderKey, usize, Vec<Option<MapFrameCacheEntry>>);
 type PabloBackdropCacheEntry = (PabloBackdropKey, tiny_skia::Pixmap, Vec<crate::glass_scene::Surface>);
@@ -25,7 +27,10 @@ type DsPushResult = (Option<Vec<ScreenRect>>, u8);
 #[derive(Default)]
 pub(in crate::ui) struct OverlayRenderCaches {
     pub(in crate::ui) ds_rects_cache_key: Option<(u8, i32, i32, u32, u32, i32, bool)>,
+    pub(in crate::ui) map_base_cache: Option<MapBaseCacheEntry>,
     pub(in crate::ui) map_render_cache: Option<MapCacheEntry>,
+    #[cfg(test)]
+    pub(in crate::ui) map_base_rebuilds: u64,
     pub(in crate::ui) pablo_backdrop_cache: Option<PabloBackdropCacheEntry>,
     pub(in crate::ui) pablo_render_cache: Option<PabloRenderCacheEntry>,
     pub(in crate::ui) timer_render_cache: Option<TimerCacheEntry>,
@@ -42,6 +47,7 @@ impl OverlayRenderCaches {
     /// Windowed↔Fullscreen transitions, and manual restarts always re-evaluate physical monitor placement.
     pub(in crate::ui) fn clear_all(&mut self) {
         self.ds_rects_cache_key = None;
+        self.map_base_cache = None;
         self.map_render_cache = None;
         self.pablo_backdrop_cache = None;
         self.pablo_render_cache = None;
@@ -895,14 +901,31 @@ pub(in crate::ui) fn build_map_overlay(
     allow_vis: bool,
     active_game: Option<WindowRect>,
 ) -> (OverlayUpdate, Option<ScreenRect>) {
+    build_map_overlay_at(s, caches, allow_vis, active_game, Instant::now())
+}
+
+pub(in crate::ui) fn build_map_overlay_at(
+    s: &SharedRuntime,
+    caches: &mut OverlayRenderCaches,
+    allow_vis: bool,
+    active_game: Option<WindowRect>,
+    now: Instant,
+) -> (OverlayUpdate, Option<ScreenRect>) {
     let studio = s.layout_studio_mode;
     let edit = s.any_edit_mode();
     let optical = s.optical_active();
     let excl = s.cfg.exclude_from_capture;
     let map_active = s.cfg.map.enabled && !s.cfg.map_hidden;
     if allow_vis && (studio || (s.cfg.map.enabled && (!s.cfg.map_hidden || s.cfg.edit_mode))) {
-        let frame = s.loaded_map.as_ref().map_or(0, |map| map.picture.playback(Instant::now()).0);
-        let key = MapRenderKey {
+        let frame = s.loaded_map.as_ref().map_or(0, |map| map.picture.playback(now).0);
+        let show_pins_mini = s.cfg.swf_map_ping_show_mini;
+        let local_diag = s.loaded_diagram_key();
+        let pins_sig = if show_pins_mini {
+            s.map_pins.render_signature(now, &local_diag)
+        } else {
+            0
+        };
+        let base_key = MapBaseRenderKey {
             theme: s.cfg.ui_theme,
             lang: s.cfg.ui_lang,
             optical,
@@ -918,17 +941,72 @@ pub(in crate::ui) fn build_map_overlay(
             transparent_style: s.cfg.map_transparent_style,
             editing: edit,
         };
+        let key = MapRenderKey {
+            base: base_key.clone(),
+            show_pins_mini,
+            pins_sig,
+        };
         const MAX_ANIM_CACHE_FRAMES: usize = 32;
+        if caches.map_base_cache.as_ref().is_none_or(|(cached, _)| *cached != base_key) {
+            caches.map_base_cache = Some((base_key, Vec::new()));
+        }
         if caches.map_render_cache.as_ref().is_none_or(|(cached, _, _)| *cached != key) {
             caches.map_render_cache = Some((key, frame, Vec::new()));
         }
-        let (_, last_frame, slots) = caches.map_render_cache.as_mut().expect("map cache initialized");
-        *last_frame = frame;
-        let render_frame = || {
+        // Fast path: full rendered frame (including current pin tick) is already cached.
+        let need_composite = {
+            let (_, last_frame, slots) = caches.map_render_cache.as_mut().expect("map cache initialized");
+            *last_frame = frame;
+            !(frame < MAX_ANIM_CACHE_FRAMES && slots.get(frame).is_some_and(Option::is_some))
+        };
+        let mut owned_uncached: Option<MapFrameCacheEntry> = None;
+        if need_composite {
             let rt0 = crate::perf_diag::start();
-            let ((mut pixmap, x, y), surfaces) = crate::glass_scene::collect_optical(optical, || {
-                render_map_overlay_ex(&s.cfg, s.loaded_map.as_ref(), active_game, frame, edit, true)
-            });
+            // 1. Reuse cached resized/rotated/cutout base mini-map across pin countdown ticks!
+            let owned_base: Option<MapBaseFrameCacheEntry>;
+            let build_base = || {
+                let (base_frame, surfaces) = crate::glass_scene::collect_optical(optical, || {
+                    render_map_base_overlay(
+                        &s.cfg,
+                        s.loaded_map.as_ref(),
+                        active_game,
+                        frame,
+                        edit,
+                        true,
+                    )
+                });
+                (base_frame, surfaces)
+            };
+            let base_entry: &MapBaseFrameCacheEntry = if frame < MAX_ANIM_CACHE_FRAMES {
+                let (_, base_slots) = caches.map_base_cache.as_mut().expect("base cache initialized");
+                if base_slots.len() <= frame {
+                    base_slots.resize_with(frame + 1, || None);
+                }
+                if base_slots[frame].is_none() {
+                    #[cfg(test)]
+                    {
+                        caches.map_base_rebuilds = caches.map_base_rebuilds.saturating_add(1);
+                    }
+                    base_slots[frame] = Some(build_base());
+                }
+                base_slots[frame].as_ref().expect("just cached map base")
+            } else {
+                #[cfg(test)]
+                {
+                    caches.map_base_rebuilds = caches.map_base_rebuilds.saturating_add(1);
+                }
+                owned_base = Some(build_base());
+                owned_base.as_ref().expect("owned map base")
+            };
+
+            // 2. Fast composite: clone cached base pixels & draw active pins only (0 resize/rotate/cutout!).
+            let (active_pins, incompat_count) = if show_pins_mini && pins_sig != 0 {
+                s.map_pins.active_pins_for_diagram(now, &local_diag)
+            } else {
+                (Vec::new(), 0)
+            };
+            let mut pixmap =
+                composite_map_overlay_pins(&base_entry.0, &s.cfg, &active_pins, incompat_count);
             if studio {
                 pixmap = crate::overlay::decorate_layout_studio(
                     pixmap,
@@ -938,21 +1016,29 @@ pub(in crate::ui) fn build_map_overlay(
                     s.cfg.ui_lang,
                 );
             }
+            let entry = (
+                Arc::new(pixmap),
+                base_entry.0.x,
+                base_entry.0.y,
+                base_entry.1.clone(),
+            );
             crate::perf_diag::record(crate::perf_diag::PerfMetric::Render, rt0);
-            (Arc::new(pixmap), x, y, surfaces)
-        };
-        let owned_uncached;
-        let (pm, x, y, surfaces): &MapFrameCacheEntry = if frame < MAX_ANIM_CACHE_FRAMES {
-            if slots.len() <= frame {
-                slots.resize_with(frame + 1, || None);
+            if frame < MAX_ANIM_CACHE_FRAMES {
+                let (_, _, slots) = caches.map_render_cache.as_mut().expect("map cache initialized");
+                if slots.len() <= frame {
+                    slots.resize_with(frame + 1, || None);
+                }
+                slots[frame] = Some(entry);
+            } else {
+                owned_uncached = Some(entry);
             }
-            if slots[frame].is_none() {
-                slots[frame] = Some(render_frame());
-            }
-            slots[frame].as_ref().expect("just cached map frame")
+        }
+
+        let (pm, x, y, surfaces): &MapFrameCacheEntry = if let Some(ref owned) = owned_uncached {
+            owned
         } else {
-            owned_uncached = render_frame();
-            &owned_uncached
+            let (_, _, slots) = caches.map_render_cache.as_ref().expect("map cache initialized");
+            slots[frame].as_ref().expect("cached map frame")
         };
         let rect = (!excl).then_some((*x, *y, pm.width() as i32, pm.height() as i32));
         (
@@ -970,6 +1056,7 @@ pub(in crate::ui) fn build_map_overlay(
             rect,
         )
     } else {
+        caches.map_base_cache = None;
         caches.map_render_cache = None;
         (
             OverlayUpdate {

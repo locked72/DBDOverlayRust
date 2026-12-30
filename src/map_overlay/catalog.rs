@@ -784,7 +784,11 @@ impl MapCatalog {
             .filter(|e| e.creator == new_creator)
             .filter(|e| compact(strip_suffix(&e.name_en)) == target_key
                 || (!cur.name_ru.is_empty() && e.name_ru == cur.name_ru && e.realm_ru == cur.realm_ru))
-            .min_by_key(|e| (e.name_en != cur.name_en, levenshtein(&e.name_en, &cur.name_en)))
+            .min_by_key(|e| (
+                e.name_en != cur.name_en,
+                e.is_floor_variant != cur.is_floor_variant,
+                levenshtein(&e.name_en, &cur.name_en),
+            ))
     }
 
     fn find_translation(&self, realm: &str, file_stem: &str) -> Option<&NameTranslation> {

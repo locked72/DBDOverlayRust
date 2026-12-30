@@ -5,6 +5,17 @@ const MAX_PEERS = 4;
 const MAX_MSG_BYTES = 96 * 1024;
 const PROTOCOL_VERSION = 1;
 const CHASE_STALE_MS = 45_000;
+const MAX_PINS_PER_PEER = 6;
+const MAX_PINS_TOTAL = 24;
+const ALLOWED_PIN_KINDS = new Set([
+  "killer",
+  "generator",
+  "three_gen",
+  "pallet",
+  "totem",
+  "danger",
+  "going_here",
+]);
 const UTF8_ENCODER = new TextEncoder();
 
 function sanitizeCode(raw) {
@@ -76,6 +87,167 @@ function sanitizeMapData(raw) {
   };
 }
 
+function stripMapVariantSuffix(s) {
+  let t = String(s || "").trim();
+  const dash = t.indexOf(" - ");
+  if (dash >= 0) t = t.slice(0, dash).trim();
+  const paren = t.indexOf("(");
+  if (paren >= 0) t = t.slice(0, paren).trim();
+  let stripped = true;
+  while (stripped) {
+    stripped = false;
+    for (const suf of [" III", " II", " IV", " V", " I", " 1", " 2", " 3", " EU", " NA"]) {
+      if (t.endsWith(suf)) {
+        t = t.slice(0, -suf.length).trim();
+        stripped = true;
+        break;
+      }
+    }
+  }
+  return t;
+}
+
+function normMapToken(s) {
+  return String(s || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/['\u2019]/g, "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
+function normRealmToken(s) {
+  const tok = normMapToken(stripMapVariantSuffix(s));
+  const trimmed = tok.startsWith("the ") ? tok.slice(4) : tok;
+  if (trimmed === "disturbed ward") return "crotus prenn asylum";
+  if (trimmed === "lery s memorial institute") return "lerys memorial institute";
+  return trimmed;
+}
+
+const MAP_NAME_ALIASES = {
+  "rancid abbatoir": "rancid abattoir",
+  "father cambells chapel": "father campbells chapel",
+  "father campbell s chapel": "father campbells chapel",
+  "father cambell s chapel": "father campbells chapel",
+  "undrground complex": "underground complex",
+  "badham preeschool": "badham preschool",
+  "midwich": "midwich elementary school",
+  "lake mine": "ormond lake mine",
+  "rpd east wing": "raccoon city police station east wing",
+  "raccoon city east": "raccoon city police station east wing",
+  "rpd west wing": "raccoon city police station west wing",
+  "raccoon city west": "raccoon city police station west wing",
+  "trickster s delusion": "tricksters delusion",
+  "azarov s resting place": "azarovs resting place",
+  "mother s dwelling": "mothers dwelling",
+  "freddy fazbear s pizza": "freddy fazbears pizza",
+};
+
+function normMapNameToken(s, realmNorm = "") {
+  const tok = normMapToken(stripMapVariantSuffix(s));
+  const trimmed = tok.startsWith("the ") ? tok.slice(4) : tok;
+  const aliased = MAP_NAME_ALIASES[trimmed] || trimmed;
+  if (aliased === "gideon meat plant" && (!realmNorm || realmNorm === "gideon meat plant")) {
+    return "game";
+  }
+  if (aliased === "crotus prenn asylum" && (!realmNorm || realmNorm === "crotus prenn asylum")) {
+    return "disturbed ward";
+  }
+  return aliased;
+}
+
+function mapIdFromWire(m) {
+  if (!m || typeof m !== "object") return "";
+  const r = normRealmToken(m.realm);
+  const n = normMapNameToken(m.name_en, r);
+  return r || n ? `${r}|${n}` : "";
+}
+
+function pinMapIdsCompatible(a, b) {
+  const sa = String(a || "").trim();
+  const sb = String(b || "").trim();
+  if (!sa || !sb) return true;
+  const splitNorm = (id) => {
+    const idx = id.indexOf("|");
+    const rawR = idx >= 0 ? id.slice(0, idx) : "";
+    const rawN = idx >= 0 ? id.slice(idx + 1) : id;
+    const r = normRealmToken(rawR);
+    return [r, normMapNameToken(rawN, r)];
+  };
+  const [ra, na] = splitNorm(sa);
+  const [rb, nb] = splitNorm(sb);
+  if (na && nb) {
+    const namesMatch =
+      na === nb ||
+      (na === "raccoon city police station" && nb.startsWith("raccoon city police station ")) ||
+      (nb === "raccoon city police station" && na.startsWith("raccoon city police station "));
+    if (!namesMatch) return false;
+    return !ra || !rb || ra === rb || ra.startsWith(rb) || rb.startsWith(ra);
+  }
+  return ra === rb && na === nb;
+}
+
+function sanitizeMapPin(raw, peerId, nick) {
+  if (!raw || typeof raw !== "object") return null;
+  if (typeof raw.kind !== "string" || !ALLOWED_PIN_KINDS.has(raw.kind)) return null;
+  if (typeof raw.x !== "number" || typeof raw.y !== "number") return null;
+  if (!Number.isFinite(raw.x) || !Number.isFinite(raw.y)) return null;
+  if (typeof raw.id !== "string") return null;
+  const x = raw.x;
+  const y = raw.y;
+  const id = sliceUtf8Safe(raw.id.replace(/[\x00-\x1f\x7f]/g, "").trim(), 48);
+  if (!id) return null;
+  const ttlRaw =
+    typeof raw.ttl_sec === "number" && Number.isFinite(raw.ttl_sec)
+      ? Math.round(raw.ttl_sec)
+      : 15;
+  const ttl_sec = raw.ttl_sec === 0 ? 0 : Math.min(120, Math.max(5, ttlRaw));
+  const age_ms =
+    typeof raw.age_ms === "number" && Number.isFinite(raw.age_ms) && raw.age_ms >= 0
+      ? Math.min(0xffffffff, Math.round(raw.age_ms))
+      : 0;
+  if (ttl_sec > 0 && age_ms >= ttl_sec * 1000) return null;
+  const sent_ms =
+    Number.isSafeInteger(raw.sent_ms) && raw.sent_ms >= 0 ? raw.sent_ms : 0;
+  const match_gen =
+    Number.isSafeInteger(raw.match_gen) && raw.match_gen >= 0 ? raw.match_gen : 0;
+  const map_id =
+    typeof raw.map_id === "string"
+      ? sliceUtf8Safe(raw.map_id.replace(/[\x00-\x1f\x7f]/g, "").trim(), 160).toLowerCase()
+      : "";
+  const diagram_key =
+    typeof raw.diagram_key === "string"
+      ? sliceUtf8Safe(raw.diagram_key.replace(/[\x00-\x1f\x7f]/g, "").trim(), 260).toLowerCase()
+      : "";
+  const out = {
+    id,
+    peer_id: peerId,
+    nick,
+    kind: raw.kind,
+    x: Math.min(1, Math.max(0, x)),
+    y: Math.min(1, Math.max(0, y)),
+    ttl_sec,
+    age_ms,
+    sent_ms,
+    match_gen,
+  };
+  if (map_id) out.map_id = map_id;
+  if (diagram_key) out.diagram_key = diagram_key;
+  return out;
+}
+
+function prunePinsList(list, now) {
+  if (!Array.isArray(list) || list.length === 0) return [];
+  return list.filter((entry) => {
+    if (!entry || !entry.pin) return false;
+    if (Number(entry.pin.ttl_sec) === 0) return true;
+    const ttlMs = Math.min(120, Math.max(5, Number(entry.pin.ttl_sec || 15))) * 1000;
+    const age = Math.max(0, now - Number(entry.received_ms || now));
+    return age < ttlMs;
+  });
+}
+
 function sanitizePerksData(raw) {
   if (!raw || typeof raw !== "object" || !Array.isArray(raw.rows)) {
     return null;
@@ -136,16 +308,20 @@ export class SwfRoom {
     this.env = env;
     this.snapshot = { map: null, hex: null, perks: null };
     this._lastIntroAt = 0;
+    this._minPinGen = 0;
     const hasStorage = !!ctx?.storage;
     this._loadedMap = !hasStorage;
     this._loadedPerks = !hasStorage;
     this._loadedIntroAt = !hasStorage;
+    this._loadedMinPinGen = !hasStorage;
     this._mapPersistSeq = 0;
     this._mapPersistDirty = false;
     this._perksPersistSeq = 0;
     this._perksPersistDirty = false;
     this._introPersistSeq = 0;
     this._introPersistDirty = false;
+    this._minPinGenPersistSeq = 0;
+    this._minPinGenPersistDirty = false;
     this._storageChain = Promise.resolve();
   }
 
@@ -179,36 +355,58 @@ export class SwfRoom {
         }
       } catch (_) {}
     }
+    if (!this._loadedMinPinGen) {
+      try {
+        const savedMinGen = await this.ctx.storage.get("snapshot_min_pin_gen");
+        this._loadedMinPinGen = true;
+        if (!this._minPinGenPersistDirty) {
+          this._minPinGen =
+            Number.isSafeInteger(savedMinGen) && savedMinGen > 0 ? savedMinGen : 0;
+        }
+      } catch (_) {}
+    }
     if (this._mapPersistDirty) this._persistField("map");
     if (this._perksPersistDirty) this._persistField("perks");
     if (this._introPersistDirty) this._persistField("intro");
+    if (this._minPinGenPersistDirty) this._persistField("min_pin_gen");
   }
 
   _persistField(field) {
     if (!this.ctx?.storage) return;
     const isMap = field === "map";
     const isIntro = field === "intro";
+    const isMinPinGen = field === "min_pin_gen";
     const key = isMap
       ? "snapshot_map"
       : isIntro
         ? "snapshot_intro_at"
-        : "snapshot_perks";
+        : isMinPinGen
+          ? "snapshot_min_pin_gen"
+          : "snapshot_perks";
     const value = isMap
       ? this.snapshot.map
       : isIntro
         ? this._lastIntroAt > 0
           ? this._lastIntroAt
           : null
-        : this.snapshot.perks;
+        : isMinPinGen
+          ? this._minPinGen > 0
+            ? this._minPinGen
+            : null
+          : this.snapshot.perks;
     const seq = isMap
       ? ++this._mapPersistSeq
       : isIntro
         ? ++this._introPersistSeq
-        : ++this._perksPersistSeq;
+        : isMinPinGen
+          ? ++this._minPinGenPersistSeq
+          : ++this._perksPersistSeq;
     if (isMap) {
       this._mapPersistDirty = true;
     } else if (isIntro) {
       this._introPersistDirty = true;
+    } else if (isMinPinGen) {
+      this._minPinGenPersistDirty = true;
     } else {
       this._perksPersistDirty = true;
     }
@@ -219,7 +417,9 @@ export class SwfRoom {
       .then(() => {
         if (isMap && this._mapPersistSeq === seq) this._mapPersistDirty = false;
         if (isIntro && this._introPersistSeq === seq) this._introPersistDirty = false;
-        if (!isMap && !isIntro && this._perksPersistSeq === seq) this._perksPersistDirty = false;
+        if (isMinPinGen && this._minPinGenPersistSeq === seq) this._minPinGenPersistDirty = false;
+        if (!isMap && !isIntro && !isMinPinGen && this._perksPersistSeq === seq)
+          this._perksPersistDirty = false;
       })
       .catch(() => {});
   }
@@ -227,12 +427,21 @@ export class SwfRoom {
   _clearSnapshotAll() {
     this.snapshot = { map: null, hex: null, perks: null };
     this._lastIntroAt = 0;
+    this._minPinGen = 0;
     this._loadedMap = true;
     this._loadedPerks = true;
     this._loadedIntroAt = true;
+    this._loadedMinPinGen = true;
+    for (const entry of this._joinedSockets()) {
+      if (Array.isArray(entry.att.pins) && entry.att.pins.length > 0) {
+        entry.att.pins = [];
+        entry.ws.serializeAttachment(entry.att);
+      }
+    }
     this._persistField("map");
     this._persistField("perks");
     this._persistField("intro");
+    this._persistField("min_pin_gen");
   }
 
   _clearSnapshotIfAllIdle() {
@@ -262,6 +471,7 @@ export class SwfRoom {
       peer_id: "",
       nick: "",
       is_host: false,
+      pins: [],
       in_chase: false,
       chase_elapsed_ms: 0,
       chase_updated_ms: 0,
@@ -285,14 +495,23 @@ export class SwfRoom {
     return out;
   }
 
-  // Store Hex on socket attachments so ownership survives hibernation and
+  // Store Hex and Map Pins on socket attachments so ownership survives hibernation and
   // a leave automatically removes exactly one contribution.
   _welcomeSnapshot() {
+    const now = Date.now();
     const hex_by_peer = [];
     const hex_gen_by_peer = [];
+    const map_pins = [];
     const merged = new Set();
     let sent_ms = 0;
     for (const { att } of this._joinedSockets()) {
+      if (Array.isArray(att.pins) && att.pins.length > 0) {
+        for (const entry of prunePinsList(att.pins, now)) {
+          if (map_pins.length >= MAX_PINS_TOTAL) break;
+          const age_ms = Math.min(0xffffffff, Math.max(0, now - Number(entry.received_ms || now)));
+          map_pins.push({ ...entry.pin, age_ms });
+        }
+      }
       if (!att.hex?.active) continue;
       hex_by_peer.push([att.peer_id, att.hex.names]);
       if (att.hex.match_gen > 0) {
@@ -304,7 +523,11 @@ export class SwfRoom {
       sent_ms = Math.max(sent_ms, att.hex.sent_ms);
     }
     const hex = hex_by_peer.length ? { active: true, names: [...merged], sent_ms } : null;
-    return { ...this.snapshot, hex, hex_by_peer, hex_gen_by_peer };
+    const out = { ...this.snapshot, hex, hex_by_peer, hex_gen_by_peer };
+    if (map_pins.length > 0) {
+      out.map_pins = map_pins;
+    }
+    return out;
   }
 
   _membersList() {
@@ -444,6 +667,8 @@ export class SwfRoom {
         this._clearSnapshotAll();
       }
       const hadStaleHex = current.length > 0 && !!previous?.hex?.active;
+      const hadStalePins =
+        current.length > 0 && Array.isArray(previous?.pins) && previous.pins.length > 0;
       const nextAtt = {
         room: att.room,
         joined: true,
@@ -451,6 +676,7 @@ export class SwfRoom {
         nick,
         is_host: !current.some((e) => e.att.is_host),
         hex: null,
+        pins: [],
         in_chase: false,
         chase_elapsed_ms: 0,
         chase_updated_ms: Date.now(),
@@ -481,6 +707,16 @@ export class SwfRoom {
           ws
         );
       }
+      if (hadStalePins) {
+        this._broadcast(
+          {
+            type: "map_pin_remove",
+            peer_id: peerId,
+            pin_id: "",
+          },
+          ws
+        );
+      }
       // Recompute roster AFTER any `_broadcast` above so dead-socket evictions cannot regress!
       this._broadcast({ type: "members", members: this._membersList() }, ws);
       return;
@@ -491,13 +727,32 @@ export class SwfRoom {
     if (msg.type === "map" && msg.data && typeof msg.data === "object") {
       const cleanMap = sanitizeMapData(msg.data);
       if (!cleanMap) return;
+      const prevMapBefore = this.snapshot.map;
+      const prevMapId = mapIdFromWire(prevMapBefore);
+      const nextMapId = mapIdFromWire(cleanMap);
+      const mapIdentityChanged =
+        !!prevMapBefore &&
+        (prevMapId && nextMapId
+          ? !pinMapIdsCompatible(prevMapId, nextMapId)
+          : prevMapBefore.name_en.toLowerCase() !== cleanMap.name_en.toLowerCase() ||
+            (prevMapBefore.realm || "").toLowerCase() !== (cleanMap.realm || "").toLowerCase());
+      if (mapIdentityChanged && !cleanMap.from_intro) {
+        for (const entry of this._joinedSockets()) {
+          if (Array.isArray(entry.att.pins) && entry.att.pins.length > 0) {
+            entry.att.pins = [];
+            entry.ws.serializeAttachment(entry.att);
+          }
+        }
+      }
       if (cleanMap.from_intro) {
         const prevMap = this.snapshot.map;
         const sameRecentIntro =
           !!prevMap &&
           prevMap.from_intro === true &&
-          prevMap.name_en.toLowerCase() === cleanMap.name_en.toLowerCase() &&
-          (prevMap.realm || "").toLowerCase() === (cleanMap.realm || "").toLowerCase() &&
+          (prevMapId && nextMapId
+            ? pinMapIdsCompatible(prevMapId, nextMapId)
+            : prevMap.name_en.toLowerCase() === cleanMap.name_en.toLowerCase() &&
+              (prevMap.realm || "").toLowerCase() === (cleanMap.realm || "").toLowerCase()) &&
           Date.now() - (this._lastIntroAt || 0) < 25_000;
         if (!sameRecentIntro) {
           // Atomically clear stale previous-match Perks BEFORE installing the new Map.
@@ -506,15 +761,30 @@ export class SwfRoom {
           if (prevMap) {
             const minGen = cleanMap.match_gen || 0;
             for (const entry of this._joinedSockets()) {
+              let changedAtt = false;
               if (entry.att.hex) {
                 const keep = minGen > 0 && (entry.att.hex.match_gen || 0) >= minGen;
                 if (!keep) {
                   entry.att.hex = null;
-                  entry.ws.serializeAttachment(entry.att);
+                  changedAtt = true;
                 }
+              }
+              if (Array.isArray(entry.att.pins) && entry.att.pins.length > 0) {
+                entry.att.pins = [];
+                changedAtt = true;
+              }
+              if (changedAtt) {
+                entry.ws.serializeAttachment(entry.att);
               }
             }
             this.snapshot.hex = null;
+          } else {
+            for (const entry of this._joinedSockets()) {
+              if (Array.isArray(entry.att.pins) && entry.att.pins.length > 0) {
+                entry.att.pins = [];
+                entry.ws.serializeAttachment(entry.att);
+              }
+            }
           }
           this.snapshot.perks = null;
           this._loadedPerks = true;
@@ -522,6 +792,11 @@ export class SwfRoom {
           this._lastIntroAt = Date.now();
           this._loadedIntroAt = true;
           this._persistField("intro");
+          if (cleanMap.match_gen > 0) {
+            this._minPinGen = Math.max(this._minPinGen || 0, cleanMap.match_gen);
+            this._loadedMinPinGen = true;
+            this._persistField("min_pin_gen");
+          }
         }
       }
       this.snapshot.map = cleanMap;
@@ -556,22 +831,57 @@ export class SwfRoom {
       this._broadcast({ type: "perks", peer_id: att.peer_id, data: cleanPerks }, ws);
     } else if (msg.type === "sync_req") {
       const snap = this._welcomeSnapshot();
-      const hasSnap = !!(snap.map || snap.hex || snap.perks || (snap.hex_by_peer && snap.hex_by_peer.length));
-      if (hasSnap) {
-        this._send(ws, {
-          type: "snapshot",
-          peer_id: "relay",
-          target_peer_id: att.peer_id,
-          snapshot: snap,
-        });
-      }
+      this._send(ws, {
+        type: "snapshot",
+        peer_id: "relay",
+        target_peer_id: att.peer_id,
+        snapshot: { ...snap, authoritative_pins: true },
+      });
       this._broadcast({ type: "sync_req", peer_id: att.peer_id }, ws);
+    } else if (msg.type === "map_pin" && msg.pin && typeof msg.pin === "object") {
+      const cleanPin = sanitizeMapPin(msg.pin, att.peer_id, att.nick);
+      if (!cleanPin) return;
+      // Reject stale previous-match pins (older match_gen or mismatched map_id) before caching/broadcast.
+      const minGen = this._minPinGen || 0;
+      if (minGen > 0 && cleanPin.match_gen < minGen) {
+        return;
+      }
+      if (cleanPin.map_id && this.snapshot.map) {
+        const curMapId = mapIdFromWire(this.snapshot.map);
+        if (curMapId && !pinMapIdsCompatible(curMapId, cleanPin.map_id)) {
+          return;
+        }
+      }
+      const now = Date.now();
+      const received_ms = Math.max(0, now - cleanPin.age_ms);
+      const pins = prunePinsList(att.pins, now).filter((e) => e.pin.id !== cleanPin.id);
+      while (pins.length >= MAX_PINS_PER_PEER) {
+        pins.shift();
+      }
+      pins.push({ pin: cleanPin, received_ms });
+      att.pins = pins;
+      ws.serializeAttachment(att);
+      this._broadcast({ type: "map_pin", peer_id: att.peer_id, pin: cleanPin }, ws);
+    } else if (msg.type === "map_pin_remove") {
+      const rawPinId = typeof msg.pin_id === "string" ? msg.pin_id : "";
+      const cleanId = sliceUtf8Safe(rawPinId.replace(/[\x00-\x1f\x7f]/g, "").trim(), 48);
+      if (Array.isArray(att.pins) && att.pins.length > 0) {
+        att.pins = cleanId ? att.pins.filter((e) => e.pin?.id !== cleanId) : [];
+        ws.serializeAttachment(att);
+      }
+      this._broadcast({ type: "map_pin_remove", peer_id: att.peer_id, pin_id: cleanId }, ws);
     } else if (msg.type === "clear_snapshot") {
       if (msg.lobby_only) {
+        const wasInMatch = att.in_match !== false;
+        const hadPins = Array.isArray(att.pins) && att.pins.length > 0;
         att.in_match = false;
         att.hex = null;
+        att.pins = [];
         ws.serializeAttachment(att);
         this._clearSnapshotIfAllIdle();
+        if (wasInMatch || hadPins) {
+          this._broadcast({ type: "map_pin_remove", peer_id: att.peer_id, pin_id: "" }, ws);
+        }
       } else if (att.is_host) {
         const keepHexFromGen =
           !msg.keep_map &&
@@ -580,13 +890,21 @@ export class SwfRoom {
             ? msg.keep_hex_from_gen
             : 0;
         for (const entry of this._joinedSockets()) {
+          let changedAtt = false;
           if (entry.att.hex) {
             const keep =
               keepHexFromGen > 0 && (entry.att.hex.match_gen || 0) >= keepHexFromGen;
             if (!keep) {
               entry.att.hex = null;
-              entry.ws.serializeAttachment(entry.att);
+              changedAtt = true;
             }
+          }
+          if (Array.isArray(entry.att.pins) && entry.att.pins.length > 0) {
+            entry.att.pins = [];
+            changedAtt = true;
+          }
+          if (changedAtt) {
+            entry.ws.serializeAttachment(entry.att);
           }
         }
         if (msg.keep_map) {
@@ -596,6 +914,11 @@ export class SwfRoom {
           this._persistField("perks");
         } else {
           this._clearSnapshotAll();
+          if (keepHexFromGen > 0) {
+            this._minPinGen = keepHexFromGen;
+            this._loadedMinPinGen = true;
+            this._persistField("min_pin_gen");
+          }
         }
       }
     } else if (msg.type === "caps") {
@@ -605,10 +928,12 @@ export class SwfRoom {
       att.in_match = msg.in_match !== false;
       if (wasInMatch && !att.in_match) {
         att.hex = null;
+        att.pins = [];
       }
       ws.serializeAttachment(att);
       if (wasInMatch && !att.in_match) {
         this._clearSnapshotIfAllIdle();
+        this._broadcast({ type: "map_pin_remove", peer_id: att.peer_id, pin_id: "" }, ws);
       }
       this._broadcast({ type: "members", members: this._membersList() });
     } else if (msg.type === "chase") {

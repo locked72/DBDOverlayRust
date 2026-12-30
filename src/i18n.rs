@@ -27,6 +27,7 @@ pub fn hotkey_title(id: &str, lang: UiLang) -> &'static str {
         "map_rotate" => "Map: Rotate 90°",
         "map_detect_now" => "Map: Detect Name From Screen (OCR)",
         "map_next_creator" => "Map: Switch Map Creator",
+        "swf_map_ping" => "SWF Map: Interactive Map Pins",
         "ds_toggle" => "Decisive Strike (60s): Show / Hide",
         "ds_test" => "Decisive Strike (60s): Demo Test / Reset",
         "tp_toggle" => "Teammate Perks: Show / Hide",

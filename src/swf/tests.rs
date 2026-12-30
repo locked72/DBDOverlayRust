@@ -1388,6 +1388,9 @@ fn cloud_reconnect_with_same_peer_id_clears_stale_hex_and_snapshot() {
                 in_match: true,
             },
             want_reply: true,
+            auth_pk: None,
+            auth_epoch: 0,
+            auth_sig: String::new(),
         };
         let plain = serde_json::to_vec(&hello).unwrap();
         let sealed = seal_room_payload(&key, &plain);
@@ -1731,6 +1734,8 @@ fn swf_sync_req_peer_left_guest_clear_guard_and_reconnect_gen() {
                 hex_gen_by_peer: Vec::new(),
                             authoritative_hex: false,
                             perks: None,
+                            map_pins: Vec::new(),
+                            authoritative_pins: false,
                         },
                     },
                 );
@@ -1922,6 +1927,8 @@ fn swf_review_cloud_failover_guard_snapshot_non_clobber_and_direct_peer_left() {
                 hex_gen_by_peer: Vec::new(),
                 authoritative_hex: false,
                 perks: None,
+                map_pins: Vec::new(),
+                            authoritative_pins: false,
             },
         };
         let sealed = codec::seal_room_payload(&key, &serde_json::to_vec(&lagging_snap).unwrap());
@@ -2256,6 +2263,8 @@ fn swf_r2_direct_roster_rev_snapshot_ordering_backpressure_cloud_failover_and_st
                     }],
                     sent_ms: 0,
                 }),
+                map_pins: Vec::new(),
+                            authoritative_pins: false,
             },
         };
         let sealed = codec::seal_room_payload(&key, &serde_json::to_vec(&undated_snap).unwrap());
@@ -2600,6 +2609,8 @@ fn swf_r3_p1_in_match_presence_cloud_tombstones_and_direct_replaced_conn() {
                 hex_gen_by_peer: Vec::new(),
                 authoritative_hex: false,
                 perks: None,
+                map_pins: Vec::new(),
+                            authoritative_pins: false,
             },
         };
         let sealed_snap =
@@ -2622,6 +2633,8 @@ fn swf_r3_p1_in_match_presence_cloud_tombstones_and_direct_replaced_conn() {
                 hex_gen_by_peer: Vec::new(),
                 authoritative_hex: false,
                 perks: None,
+                map_pins: Vec::new(),
+                            authoritative_pins: false,
             },
         };
         let sealed_m1_hex =
@@ -2650,6 +2663,8 @@ fn swf_r3_p1_in_match_presence_cloud_tombstones_and_direct_replaced_conn() {
                 hex_gen_by_peer: Vec::new(),
                 authoritative_hex: false,
                 perks: None,
+                map_pins: Vec::new(),
+                            authoritative_pins: false,
             },
         };
         let sealed_legacy =
@@ -2674,6 +2689,8 @@ fn swf_r3_p1_in_match_presence_cloud_tombstones_and_direct_replaced_conn() {
                 hex_gen_by_peer: Vec::new(),
                 authoritative_hex: false,
                 perks: None,
+                map_pins: Vec::new(),
+                            authoritative_pins: false,
             },
         };
         let sealed_agg =
@@ -2711,6 +2728,8 @@ fn swf_r3_p1_in_match_presence_cloud_tombstones_and_direct_replaced_conn() {
                     }],
                     sent_ms: 4001,
                 }),
+                map_pins: Vec::new(),
+                            authoritative_pins: false,
             },
         };
         let sealed_m1 =
@@ -2735,6 +2754,8 @@ fn swf_r3_p1_in_match_presence_cloud_tombstones_and_direct_replaced_conn() {
                 hex_gen_by_peer: Vec::new(),
                 authoritative_hex: false,
                 perks: None,
+                map_pins: Vec::new(),
+                            authoritative_pins: false,
             },
         };
         let sealed_anon =
@@ -3293,6 +3314,9 @@ fn hex_before_intro_map_is_preserved_for_late_joiners_in_direct_and_cloud() {
                 in_match: true,
             },
             want_reply: false,
+            auth_pk: None,
+            auth_epoch: 0,
+            auth_sig: String::new(),
         };
         raw.publish(&topic, &codec::seal_room_payload(&key, &serde_json::to_vec(&bob_hello).unwrap())).unwrap();
         let pre_map_hex = SwfWireMsg::Hex {
@@ -3866,4 +3890,1756 @@ fn swf_party_render_signature_tracks_host_mode_last_chase_stale_and_idle_stabili
     b.members[0].nick = "a".into();
     b.members[1].nick = "bc".into();
     assert_ne!(a.render_signature(t0, false), b.render_signature(t0, false));
+}
+
+#[test]
+fn swf_map_pins_sync_across_direct_cloud_and_ws_relay_and_keep_v1_compat() {
+    // 1. Protocol v1 backward compatibility: legacy snapshot JSON without `map_pins` deserializes,
+    //    and empty `map_pins` is omitted when serializing.
+    let legacy_snap_json = r#"{"map":null,"hex":null,"perks":null}"#;
+    let parsed: SwfRoomSnapshotWire = serde_json::from_str(legacy_snap_json).unwrap();
+    assert!(parsed.map_pins.is_empty());
+    let serialized = serde_json::to_string(&parsed).unwrap();
+    assert!(
+        !serialized.contains("map_pins"),
+        "empty map_pins must be omitted for v1 backward compatibility: {serialized}"
+    );
+
+    // 2. Direct TCP loopback: all 7 pin types sync, ownership enforced on remove, late joiner
+    //    gets active pins in Welcome snapshot, disconnect drops peer's pins, from_intro clears all.
+    {
+        let mut host = SwfManager::new();
+        host.start_direct_host("127.0.0.1", "127.0.0.1", 0, "Alice".into(), Some("PINS01".into()))
+            .unwrap();
+        let port = host.snapshot().host_port;
+
+        let mut bob = SwfManager::new();
+        bob.join_direct("127.0.0.1".into(), port, "PINS01".into(), "Bob".into());
+        assert!(wait_until(Duration::from_secs(3), || {
+            host.snapshot().members.len() == 2 && bob.is_connected()
+        }));
+
+        // Host publishes all 7 marker types; Bob must receive all 7.
+        for (i, kind) in SwfMapPinKind::ALL.iter().enumerate() {
+            let pin = SwfMapPinWire {
+                id: format!("a-{i}"),
+                peer_id: host.local_peer_id(),
+                nick: "Alice".into(),
+                kind: *kind,
+                x: 0.1 + i as f32 * 0.1,
+                y: 0.2 + i as f32 * 0.08,
+                ttl_sec: 30,
+                age_ms: 0,
+                sent_ms: 1000 + i as u64,
+                match_gen: 1,
+                map_id: String::new(),
+                diagram_key: String::new(),
+                auth_sig: String::new(),
+            };
+            assert!(host.publish_map_pin(pin));
+        }
+        let mut seen_kinds = Vec::new();
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                for ev in bob.poll_inbound() {
+                    if let SwfInboundEvent::MapPin { pin, .. } = ev {
+                        seen_kinds.push(pin.kind);
+                    }
+                }
+                seen_kinds.len() >= SwfMapPinKind::ALL.len()
+            }),
+            "Bob must receive all 7 pin types, got {seen_kinds:?}"
+        );
+        for kind in SwfMapPinKind::ALL {
+            assert!(seen_kinds.contains(&kind), "missing pin kind {kind:?}");
+        }
+
+        // Bob places a pin; Alice receives it.
+        assert!(bob.publish_map_pin(SwfMapPinWire {
+            id: "b-1".into(),
+            peer_id: bob.local_peer_id(),
+            nick: "Bob".into(),
+            kind: SwfMapPinKind::ThreeGen,
+            x: 0.42,
+            y: 0.77,
+            ttl_sec: 25,
+            age_ms: 0,
+            sent_ms: 2000,
+            match_gen: 1,
+            map_id: String::new(),
+            diagram_key: String::new(),
+            auth_sig: String::new(),
+        }));
+        assert!(wait_until(Duration::from_secs(3), || {
+            host.poll_inbound().iter().any(|ev| {
+                matches!(ev, SwfInboundEvent::MapPin { pin, .. } if pin.id == "b-1" && pin.kind == SwfMapPinKind::ThreeGen)
+            })
+        }));
+
+        // Late joiner Carol receives active pins in Welcome snapshot (capped at MAX_PINS_PER_PEER=6 for Alice + 1 for Bob = 7).
+        let mut carol = SwfManager::new();
+        carol.join_direct("127.0.0.1".into(), port, "PINS01".into(), "Carol".into());
+        assert!(wait_until(Duration::from_secs(3), || carol.is_connected()));
+        let mut carol_snap_pins = Vec::new();
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                for ev in carol.poll_inbound() {
+                    if let SwfInboundEvent::MapPin { pin, from_snapshot: true, .. } = ev {
+                        carol_snap_pins.push(pin);
+                    }
+                }
+                carol_snap_pins.iter().any(|p| p.id == "b-1")
+                    && carol_snap_pins.iter().any(|p| p.id == "a-6")
+            }),
+            "Carol must receive active pins from Welcome snapshot, got {carol_snap_pins:?}"
+        );
+
+        // Bob removes own pin -> Alice & Carol receive MapPinRemove.
+        assert!(bob.publish_map_pin_remove("b-1".into()));
+        assert!(wait_until(Duration::from_secs(3), || {
+            host.poll_inbound().iter().any(|ev| {
+                matches!(ev, SwfInboundEvent::MapPinRemove { pin_id, .. } if pin_id == "b-1")
+            })
+        }));
+
+        // New match intro map clears all stored pins for subsequent late joiner Dave.
+        assert!(host.publish_map(SwfMapWire {
+            name_en: "Coal Tower".into(),
+            name_ru: String::new(),
+            realm: "MacMillan Estate".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 3000,
+            from_intro: true,
+            match_gen: 2,
+        }));
+        thread::sleep(Duration::from_millis(80));
+        let mut dave = SwfManager::new();
+        dave.join_direct("127.0.0.1".into(), port, "PINS01".into(), "Dave".into());
+        assert!(wait_until(Duration::from_secs(3), || dave.is_connected()));
+        let mut dave_saw_map = false;
+        let mut dave_saw_pin = false;
+        assert!(wait_until(Duration::from_secs(3), || {
+            for ev in dave.poll_inbound() {
+                match ev {
+                    SwfInboundEvent::Map { data, from_snapshot: true, .. } if data.name_en == "Coal Tower" => {
+                        dave_saw_map = true;
+                    }
+                    SwfInboundEvent::MapPin { .. } => dave_saw_pin = true,
+                    _ => {}
+                }
+            }
+            dave_saw_map
+        }));
+        assert!(!dave_saw_pin, "from_intro map must clear previous-match pins from snapshot");
+
+        dave.leave();
+        carol.leave();
+        bob.leave();
+        host.leave();
+    }
+
+    // 3. Cloud E2EE MQTT loopback: live MapPin + MapPinRemove + late-join Snapshot replay.
+    with_loopback_broker(|port| {
+        let mut alice = SwfManager::new();
+        let mut bob = SwfManager::new();
+        alice.join_cloud_endpoint("127.0.0.1", port, false, "PINCLD".into(), "Alice".into(), true);
+        bob.join_cloud_endpoint("127.0.0.1", port, false, "PINCLD".into(), "Bob".into(), false);
+        assert!(wait_until(Duration::from_secs(4), || {
+            alice.is_connected() && bob.is_connected() && alice.snapshot().members.len() == 2
+        }));
+
+        assert!(alice.publish_map_pin(SwfMapPinWire {
+            id: "c-1".into(),
+            peer_id: alice.local_peer_id(),
+            nick: "Alice".into(),
+            kind: SwfMapPinKind::Killer,
+            x: 0.33,
+            y: 0.66,
+            ttl_sec: 30,
+            age_ms: 0,
+            sent_ms: 1000,
+            match_gen: 1,
+            map_id: String::new(),
+            diagram_key: String::new(),
+            auth_sig: String::new(),
+        }));
+        assert!(alice.publish_map_pin(SwfMapPinWire {
+            id: "c-2".into(),
+            peer_id: alice.local_peer_id(),
+            nick: "Alice".into(),
+            kind: SwfMapPinKind::Pallet,
+            x: 0.72,
+            y: 0.25,
+            ttl_sec: 30,
+            age_ms: 0,
+            sent_ms: 1100,
+            match_gen: 1,
+            map_id: String::new(),
+            diagram_key: String::new(),
+            auth_sig: String::new(),
+        }));
+        let mut bob_ids = Vec::new();
+        assert!(wait_until(Duration::from_secs(3), || {
+            for ev in bob.poll_inbound() {
+                if let SwfInboundEvent::MapPin { pin, .. } = ev {
+                    bob_ids.push(pin.id);
+                }
+            }
+            bob_ids.contains(&"c-1".to_string()) && bob_ids.contains(&"c-2".to_string())
+        }));
+
+        // Alice deletes c-1 before Carol joins; Carol must get ONLY c-2 in Snapshot!
+        assert!(alice.publish_map_pin_remove("c-1".into()));
+        assert!(wait_until(Duration::from_secs(3), || {
+            bob.poll_inbound().iter().any(|ev| {
+                matches!(ev, SwfInboundEvent::MapPinRemove { pin_id, .. } if pin_id == "c-1")
+            })
+        }));
+
+        let mut carol = SwfManager::new();
+        carol.join_cloud_endpoint("127.0.0.1", port, false, "PINCLD".into(), "Carol".into(), false);
+        assert!(wait_until(Duration::from_secs(4), || carol.is_connected()));
+        let mut c_got_c2 = false;
+        let mut c_got_c1 = false;
+        assert!(wait_until(Duration::from_secs(3), || {
+            for ev in carol.poll_inbound() {
+                if let SwfInboundEvent::MapPin { pin, from_snapshot: true, .. } = ev {
+                    if pin.id == "c-2" {
+                        c_got_c2 = true;
+                    }
+                    if pin.id == "c-1" {
+                        c_got_c1 = true;
+                    }
+                }
+            }
+            c_got_c2
+        }));
+        assert!(!c_got_c1, "removed pin c-1 must NOT appear in Cloud late-join snapshot");
+
+        carol.leave();
+        bob.leave();
+        alice.leave();
+    });
+
+    // 4. WebSocket Relay loopback: Welcome snapshot pins + live inbound/outbound MapPin & MapPinRemove.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(4)));
+            let mut req = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = sock.read(&mut buf).unwrap();
+                req.extend_from_slice(&buf[..n]);
+                if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let req_str = std::str::from_utf8(&req).unwrap();
+            let key = req_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim().eq_ignore_ascii_case("sec-websocket-key").then(|| v.trim())
+                })
+                .unwrap();
+            let accept = ws_accept_key(key);
+            sock.write_all(
+                format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+
+            let read_frame = |s: &mut std::net::TcpStream| -> Option<SwfWireMsg> {
+                let mut hdr = [0u8; 2];
+                s.read_exact(&mut hdr).ok()?;
+                let mut len = (hdr[1] & 0x7F) as usize;
+                if len == 126 {
+                    let mut ext = [0u8; 2];
+                    s.read_exact(&mut ext).ok()?;
+                    len = u16::from_be_bytes(ext) as usize;
+                }
+                let mut mask = [0u8; 4];
+                s.read_exact(&mut mask).ok()?;
+                let mut payload = vec![0u8; len];
+                s.read_exact(&mut payload).ok()?;
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= mask[i & 3];
+                }
+                serde_json::from_slice(&payload).ok()
+            };
+            let send_msg = |s: &mut std::net::TcpStream, msg: &SwfWireMsg| {
+                let payload = serde_json::to_vec(msg).unwrap();
+                let mut frame = Vec::with_capacity(payload.len() + 4);
+                frame.push(0x81);
+                if payload.len() < 126 {
+                    frame.push(payload.len() as u8);
+                } else {
+                    frame.push(126);
+                    frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                }
+                frame.extend_from_slice(&payload);
+                let _ = s.write_all(&frame);
+            };
+
+            let client_pid = match read_frame(&mut sock).unwrap() {
+                SwfWireMsg::Join { peer_id, .. } => peer_id,
+                other => panic!("expected Join, got {other:?}"),
+            };
+            send_msg(
+                &mut sock,
+                &SwfWireMsg::Welcome {
+                    room: "WSPIN1".into(),
+                    members: vec![
+                        SwfMemberWire {
+                            peer_id: client_pid,
+                            nick: "Tester".into(),
+                            is_host: false,
+                            in_chase: false,
+                            chase_elapsed_ms: 0,
+                            last_chase_sec: None,
+                            can_scan_map: true,
+                            can_scan_hex: true,
+                            in_match: true,
+                        },
+                        SwfMemberWire {
+                            peer_id: "rem-ws".into(),
+                            nick: "Buddy".into(),
+                            is_host: true,
+                            in_chase: false,
+                            chase_elapsed_ms: 0,
+                            last_chase_sec: None,
+                            can_scan_map: true,
+                            can_scan_hex: true,
+                            in_match: true,
+                        },
+                    ],
+                    snapshot: SwfRoomSnapshotWire {
+                        map_pins: vec![SwfMapPinWire {
+                            id: "ws-snap-1".into(),
+                            peer_id: "rem-ws".into(),
+                            nick: "Buddy".into(),
+                            kind: SwfMapPinKind::Totem,
+                            x: 0.25,
+                            y: 0.75,
+                            ttl_sec: 20,
+                            age_ms: 1500,
+                            sent_ms: 500,
+                            match_gen: 1,
+                            map_id: String::new(),
+                            diagram_key: String::new(),
+                            auth_sig: String::new(),
+                        }],
+                        ..SwfRoomSnapshotWire::default()
+                    },
+                },
+            );
+            send_msg(
+                &mut sock,
+                &SwfWireMsg::MapPinRemove {
+                    peer_id: "rem-ws".into(),
+                    pin_id: "ws-snap-1".into(),
+                    sent_ms: 0,
+                    auth_sig: String::new(),
+                },
+            );
+
+            let (mut saw_out_pin, mut saw_out_rem) = (false, false);
+            for _ in 0..8 {
+                let Some(m) = read_frame(&mut sock) else { break };
+                match m {
+                    SwfWireMsg::MapPin { pin, .. } if pin.id == "loc-ws-1" && pin.kind == SwfMapPinKind::GoingHere => {
+                        saw_out_pin = true;
+                    }
+                    SwfWireMsg::MapPinRemove { pin_id, .. } if pin_id == "loc-ws-1" => {
+                        saw_out_rem = true;
+                    }
+                    _ => {}
+                }
+                if saw_out_pin && saw_out_rem {
+                    break;
+                }
+            }
+            assert!(saw_out_pin, "WS server must receive outbound MapPin");
+            assert!(saw_out_rem, "WS server must receive outbound MapPinRemove");
+        });
+
+        let mut ws = SwfManager::new();
+        ws.join_relay(
+            format!("ws://127.0.0.1:{port}"),
+            "WSPIN1".into(),
+            "Tester".into(),
+        )
+        .unwrap();
+        assert!(wait_until(Duration::from_secs(3), || ws.is_connected()));
+        let (mut got_snap_pin, mut got_rem) = (false, false);
+        assert!(wait_until(Duration::from_secs(3), || {
+            for ev in ws.poll_inbound() {
+                match ev {
+                    SwfInboundEvent::MapPin { pin, from_snapshot: true, .. }
+                        if pin.id == "ws-snap-1" && pin.kind == SwfMapPinKind::Totem =>
+                    {
+                        got_snap_pin = true;
+                    }
+                    SwfInboundEvent::MapPinRemove { pin_id, .. } if pin_id == "ws-snap-1" => {
+                        got_rem = true;
+                    }
+                    _ => {}
+                }
+            }
+            got_snap_pin && got_rem
+        }));
+
+        assert!(ws.publish_map_pin(SwfMapPinWire {
+            id: "loc-ws-1".into(),
+            peer_id: ws.local_peer_id(),
+            nick: "Tester".into(),
+            kind: SwfMapPinKind::GoingHere,
+            x: 0.6,
+            y: 0.4,
+            ttl_sec: 15,
+            age_ms: 0,
+            sent_ms: 1234,
+            match_gen: 1,
+            map_id: String::new(),
+            diagram_key: String::new(),
+            auth_sig: String::new(),
+        }));
+        assert!(ws.publish_map_pin_remove("loc-ws-1".into()));
+        server.join().unwrap();
+        ws.leave();
+    }
+}
+
+#[test]
+fn swf_map_pins_preserve_age_ms_reject_expired_and_clear_on_manual_map_switch() {
+    // 1. Direct TCP: aged sync_req re-publish preserves age_ms, expired age_ms is rejected,
+    //    and manual non-intro map switch (Coal Tower -> Midwich) clears stale pins for late joiners.
+    {
+        let mut host = SwfManager::new();
+        host.start_direct_host("127.0.0.1", "127.0.0.1", 0, "Alice".into(), Some("AGE001".into()))
+            .unwrap();
+        let port = host.snapshot().host_port;
+
+        let mut bob = SwfManager::new();
+        bob.join_direct("127.0.0.1".into(), port, "AGE001".into(), "Bob".into());
+        assert!(wait_until(Duration::from_secs(3), || {
+            host.snapshot().members.len() == 2 && bob.is_connected()
+        }));
+
+        // Install Coal Tower manually (from_intro = false)
+        assert!(host.publish_map(SwfMapWire {
+            name_en: "Coal Tower".into(),
+            name_ru: String::new(),
+            realm: "MacMillan Estate".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 1000,
+            from_intro: false,
+            match_gen: 1,
+        }));
+
+        // Expired pin (age_ms >= ttl_sec * 1000) is rejected before sending
+        assert!(!bob.publish_map_pin(SwfMapPinWire {
+            id: "expired-1".into(),
+            peer_id: bob.local_peer_id(),
+            nick: "Bob".into(),
+            kind: SwfMapPinKind::Totem,
+            x: 0.5,
+            y: 0.5,
+            ttl_sec: 15,
+            age_ms: 15_500,
+            sent_ms: 1050,
+            match_gen: 1,
+            map_id: String::new(),
+            diagram_key: String::new(),
+            auth_sig: String::new(),
+        }));
+
+        // Aged pin (age_ms = 6_000 on 20s TTL) must preserve age_ms on host AND late joiner Carol!
+        assert!(bob.publish_map_pin(SwfMapPinWire {
+            id: "aged-b".into(),
+            peer_id: bob.local_peer_id(),
+            nick: "Bob".into(),
+            kind: SwfMapPinKind::Generator,
+            x: 0.3,
+            y: 0.4,
+            ttl_sec: 20,
+            age_ms: 6_000,
+            sent_ms: 1100,
+            match_gen: 1,
+            map_id: String::new(),
+            diagram_key: String::new(),
+            auth_sig: String::new(),
+        }));
+        let mut host_age = None;
+        assert!(wait_until(Duration::from_secs(3), || {
+            for ev in host.poll_inbound() {
+                if let SwfInboundEvent::MapPin { pin, .. } = ev {
+                    if pin.id == "aged-b" {
+                        host_age = Some(pin.age_ms);
+                    }
+                }
+            }
+            host_age.is_some()
+        }));
+        assert!(
+            host_age.unwrap() >= 6_000,
+            "Direct host must preserve sender age_ms instead of resetting to 0 (got {host_age:?})"
+        );
+
+        let mut carol = SwfManager::new();
+        carol.join_direct("127.0.0.1".into(), port, "AGE001".into(), "Carol".into());
+        assert!(wait_until(Duration::from_secs(3), || carol.is_connected()));
+        let mut carol_age = None;
+        assert!(wait_until(Duration::from_secs(3), || {
+            for ev in carol.poll_inbound() {
+                if let SwfInboundEvent::MapPin { pin, from_snapshot: true, .. } = ev {
+                    if pin.id == "aged-b" {
+                        carol_age = Some(pin.age_ms);
+                    }
+                }
+            }
+            carol_age.is_some()
+        }));
+        assert!(
+            carol_age.unwrap() >= 6_000,
+            "Late joiner Welcome snapshot must preserve age_ms >= 6000ms (got {carol_age:?})"
+        );
+
+        // Switching manually (from_intro = false) to a different map clears stale Coal Tower pins!
+        assert!(host.publish_map(SwfMapWire {
+            name_en: "Midwich Elementary School".into(),
+            name_ru: String::new(),
+            realm: "Silent Hill".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 2000,
+            from_intro: false,
+            match_gen: 1,
+        }));
+        thread::sleep(Duration::from_millis(80));
+        let mut dave = SwfManager::new();
+        dave.join_direct("127.0.0.1".into(), port, "AGE001".into(), "Dave".into());
+        assert!(wait_until(Duration::from_secs(3), || dave.is_connected()));
+        let mut dave_saw_midwich = false;
+        let mut dave_saw_pin = false;
+        assert!(wait_until(Duration::from_secs(3), || {
+            for ev in dave.poll_inbound() {
+                match ev {
+                    SwfInboundEvent::Map { data, from_snapshot: true, .. }
+                        if data.name_en == "Midwich Elementary School" =>
+                    {
+                        dave_saw_midwich = true;
+                    }
+                    SwfInboundEvent::MapPin { .. } => dave_saw_pin = true,
+                    _ => {}
+                }
+            }
+            dave_saw_midwich
+        }));
+        assert!(
+            !dave_saw_pin,
+            "Manual map switch (from_intro=false) must clear previous-map pins for late joiners"
+        );
+
+        dave.leave();
+        carol.leave();
+        bob.leave();
+        host.leave();
+    }
+
+    // 2. Cloud E2EE MQTT loopback: aged pin preserves age_ms & manual map switch clears snapshot pins.
+    with_loopback_broker(|port| {
+        let mut alice = SwfManager::new();
+        let mut bob = SwfManager::new();
+        alice.join_cloud_endpoint("127.0.0.1", port, false, "AGECLD".into(), "Alice".into(), true);
+        bob.join_cloud_endpoint("127.0.0.1", port, false, "AGECLD".into(), "Bob".into(), false);
+        assert!(wait_until(Duration::from_secs(4), || {
+            alice.is_connected() && bob.is_connected() && alice.snapshot().members.len() == 2
+        }));
+
+        assert!(alice.publish_map(SwfMapWire {
+            name_en: "Coal Tower".into(),
+            name_ru: String::new(),
+            realm: "MacMillan Estate".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 1000,
+            from_intro: false,
+            match_gen: 1,
+        }));
+        assert!(alice.publish_map_pin(SwfMapPinWire {
+            id: "cld-aged".into(),
+            peer_id: alice.local_peer_id(),
+            nick: "Alice".into(),
+            kind: SwfMapPinKind::Pallet,
+            x: 0.2,
+            y: 0.8,
+            ttl_sec: 25,
+            age_ms: 7_500,
+            sent_ms: 1200,
+            match_gen: 1,
+            map_id: String::new(),
+            diagram_key: String::new(),
+            auth_sig: String::new(),
+        }));
+        let mut bob_age = None;
+        assert!(wait_until(Duration::from_secs(3), || {
+            for ev in bob.poll_inbound() {
+                if let SwfInboundEvent::MapPin { pin, .. } = ev {
+                    if pin.id == "cld-aged" {
+                        bob_age = Some(pin.age_ms);
+                    }
+                }
+            }
+            bob_age.is_some()
+        }));
+        assert!(
+            bob_age.unwrap() >= 7_500,
+            "Cloud E2EE live pin must preserve age_ms >= 7500ms (got {bob_age:?})"
+        );
+
+        // Manual non-intro map switch to Midwich clears Coal Tower pins before Carol joins.
+        assert!(alice.publish_map(SwfMapWire {
+            name_en: "Midwich Elementary School".into(),
+            name_ru: String::new(),
+            realm: "Silent Hill".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 2500,
+            from_intro: false,
+            match_gen: 1,
+        }));
+        thread::sleep(Duration::from_millis(120));
+
+        let mut carol = SwfManager::new();
+        carol.join_cloud_endpoint("127.0.0.1", port, false, "AGECLD".into(), "Carol".into(), false);
+        assert!(wait_until(Duration::from_secs(4), || carol.is_connected()));
+        let mut carol_saw_midwich = false;
+        let mut carol_saw_pin = false;
+        assert!(wait_until(Duration::from_secs(3), || {
+            for ev in carol.poll_inbound() {
+                match ev {
+                    SwfInboundEvent::Map { data, from_snapshot: true, .. }
+                        if data.name_en == "Midwich Elementary School" =>
+                    {
+                        carol_saw_midwich = true;
+                    }
+                    SwfInboundEvent::MapPin { .. } => carol_saw_pin = true,
+                    _ => {}
+                }
+            }
+            carol_saw_midwich
+        }));
+        assert!(
+            !carol_saw_pin,
+            "Cloud manual map switch must clear previous-map pins from snapshot"
+        );
+
+        carol.leave();
+        bob.leave();
+        alice.leave();
+    });
+}
+
+#[test]
+fn swf_map_pins_audit_stale_gen_lobby_exit_cloud_ownership_and_tombstones() {
+    // 1. DirectHost: Finding #6 (delayed gen-1 pin rejected after gen-2 from_intro) &
+    //    Finding #10 (Lobby exit `in_match: true -> false` clears remote pins on existing clients).
+    {
+        let mut host = SwfManager::new();
+        host.start_direct_host("127.0.0.1", "127.0.0.1", 0, "Alice".into(), Some("AUD001".into()))
+            .unwrap();
+        let port = host.snapshot().host_port;
+
+        let mut bob = SwfManager::new();
+        bob.join_direct("127.0.0.1".into(), port, "AUD001".into(), "Bob".into());
+        assert!(wait_until(Duration::from_secs(3), || {
+            host.snapshot().members.len() == 2 && bob.is_connected()
+        }));
+
+        // Advance room to gen=2 via from_intro Map.
+        assert!(host.publish_map(SwfMapWire {
+            name_en: "Coal Tower".into(),
+            name_ru: String::new(),
+            realm: "MacMillan Estate".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 5000,
+            from_intro: true,
+            match_gen: 2,
+        }));
+        assert!(wait_until(Duration::from_secs(3), || {
+            bob.poll_inbound().iter().any(|ev| {
+                matches!(ev, SwfInboundEvent::Map { data, .. } if data.match_gen == 2)
+            })
+        }));
+
+        // Bob sends a delayed gen=1 pin -> DirectHost MUST reject it (neither host nor late joiner sees it).
+        assert!(bob.publish_map_pin(SwfMapPinWire {
+            id: "stale-gen1".into(),
+            peer_id: bob.local_peer_id(),
+            nick: "Bob".into(),
+            kind: SwfMapPinKind::Killer,
+            x: 0.5,
+            y: 0.5,
+            ttl_sec: 30,
+            age_ms: 0,
+            sent_ms: 5100,
+            match_gen: 1,
+            map_id: "macmillan estate|coal tower".into(),
+            diagram_key: String::new(),
+            auth_sig: String::new(),
+        }));
+        // Bob sends a valid gen=2 pin -> DirectHost accepts & delivers it!
+        assert!(bob.publish_map_pin(SwfMapPinWire {
+            id: "fresh-gen2".into(),
+            peer_id: bob.local_peer_id(),
+            nick: "Bob".into(),
+            kind: SwfMapPinKind::Generator,
+            x: 0.4,
+            y: 0.6,
+            ttl_sec: 30,
+            age_ms: 0,
+            sent_ms: 5200,
+            match_gen: 2,
+            map_id: "macmillan estate|coal tower".into(),
+            diagram_key: String::new(),
+            auth_sig: String::new(),
+        }));
+        let mut saw_fresh = false;
+        let mut saw_stale = false;
+        assert!(wait_until(Duration::from_secs(3), || {
+            for ev in host.poll_inbound() {
+                if let SwfInboundEvent::MapPin { pin, .. } = ev {
+                    if pin.id == "stale-gen1" {
+                        saw_stale = true;
+                    }
+                    if pin.id == "fresh-gen2" {
+                        saw_fresh = true;
+                    }
+                }
+            }
+            saw_fresh
+        }));
+        assert!(!saw_stale, "Finding #6: DirectHost must reject stale gen=1 pin after gen=2 intro");
+
+        // Finding #10: Bob returns to Lobby (`in_match: false`) while staying connected in roster ->
+        // Host MUST immediately receive MapPinRemove clearing Bob's pins!
+        let bob_pid = bob.local_peer_id();
+        bob.set_local_presence(true, false, false);
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                host.poll_inbound().iter().any(|ev| {
+                    matches!(ev, SwfInboundEvent::MapPinRemove { from_peer_id, pin_id } if from_peer_id == &bob_pid && pin_id.is_empty())
+                })
+            }),
+            "Finding #10: DirectHost must emit MapPinRemove when guest returns to Lobby"
+        );
+
+        bob.leave();
+        host.leave();
+    }
+
+    // 2. Cloud E2EE MQTT: Findings #6 (stale gen), #9 (deletion tombstones block delayed snapshot
+    //    resurrection), #10 (Lobby exit clears remote pins), and #11 (roster/owner verification).
+    with_loopback_broker(|port| {
+        let mut alice = SwfManager::new();
+        let mut bob = SwfManager::new();
+        alice.set_local_presence(true, true, true);
+        bob.set_local_presence(true, true, true);
+        alice.join_cloud_endpoint("127.0.0.1", port, false, "AUDCLD".into(), "Alice".into(), true);
+        bob.join_cloud_endpoint("127.0.0.1", port, false, "AUDCLD".into(), "Bob".into(), false);
+        assert!(wait_until(Duration::from_secs(4), || {
+            alice.is_connected()
+                && bob.is_connected()
+                && alice.snapshot().members.len() == 2
+                && bob.snapshot().members.len() == 2
+        }));
+        let alice_id = alice.local_peer_id();
+        let bob_id = bob.local_peer_id();
+        let key = codec::room_cipher_key("AUDCLD");
+        let topic = format!("dbd-swf/v1/{}", codec::room_topic_id("AUDCLD"));
+        let mut raw =
+            cloud::MqttClient::connect("127.0.0.1", port, false, "aud-inject", &topic, &[])
+                .unwrap();
+        let inject = |client: &mut cloud::MqttClient, msg: &SwfWireMsg| {
+            let sealed = codec::seal_room_payload(&key, &serde_json::to_vec(msg).unwrap());
+            client.publish(&topic, &sealed).unwrap();
+        };
+
+        // Advance match to gen=2 via from_intro Map.
+        assert!(alice.publish_map(SwfMapWire {
+            name_en: "Coal Tower".into(),
+            name_ru: String::new(),
+            realm: "MacMillan Estate".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 10_000,
+            from_intro: true,
+            match_gen: 2,
+        }));
+        assert!(wait_until(Duration::from_secs(3), || {
+            bob.poll_inbound().iter().any(|ev| {
+                matches!(ev, SwfInboundEvent::Map { data, .. } if data.match_gen == 2)
+            })
+        }));
+
+        // Finding #11: Inject MapPin from unknown peer NOT in roster -> MUST be rejected!
+        inject(
+            &mut raw,
+            &SwfWireMsg::MapPin {
+                peer_id: "ghost-peer".into(),
+                pin: SwfMapPinWire {
+                    id: "ghost-1".into(),
+                    peer_id: "ghost-peer".into(),
+                    nick: "Impostor".into(),
+                    kind: SwfMapPinKind::Killer,
+                    x: 0.5,
+                    y: 0.5,
+                    ttl_sec: 30,
+                    age_ms: 0,
+                    sent_ms: 10_100,
+                    match_gen: 2,
+                    map_id: String::new(),
+                    diagram_key: String::new(),
+                    auth_sig: String::new(),
+                },
+            },
+        );
+        // Finding #11: Inject MapPin with mismatched owner (`peer_id = alice_id`, `pin.peer_id = bob_id`) -> rejected!
+        inject(
+            &mut raw,
+            &SwfWireMsg::MapPin {
+                peer_id: alice_id.clone(),
+                pin: SwfMapPinWire {
+                    id: "forged-1".into(),
+                    peer_id: bob_id.clone(),
+                    nick: "Bob".into(),
+                    kind: SwfMapPinKind::Killer,
+                    x: 0.5,
+                    y: 0.5,
+                    ttl_sec: 30,
+                    age_ms: 0,
+                    sent_ms: 10_150,
+                    match_gen: 2,
+                    map_id: String::new(),
+                    diagram_key: String::new(),
+                    auth_sig: String::new(),
+                },
+            },
+        );
+        // Finding #11 (Cryptographic Impersonation): Another room member possessing the shared
+        // room E2EE key spoofs `peer_id = alice_id` AND `pin.peer_id = alice_id` WITHOUT Alice's
+        // ECDSA P-256 private key -> MUST be rejected!
+        inject(
+            &mut raw,
+            &SwfWireMsg::MapPin {
+                peer_id: alice_id.clone(),
+                pin: SwfMapPinWire {
+                    id: "spoof-alice-sig".into(),
+                    peer_id: alice_id.clone(),
+                    nick: "Alice".into(),
+                    kind: SwfMapPinKind::Danger,
+                    x: 0.5,
+                    y: 0.5,
+                    ttl_sec: 30,
+                    age_ms: 0,
+                    sent_ms: 10_175,
+                    match_gen: 2,
+                    map_id: "macmillan estate|coal tower".into(),
+                    diagram_key: String::new(),
+                    auth_sig: codec::base64_encode(&[0x42u8; 64]),
+                },
+            },
+        );
+        // Finding #6: Inject stale gen=1 pin from real roster member Alice -> MUST be rejected!
+        assert!(alice.publish_map_pin(SwfMapPinWire {
+            id: "stale-cld-1".into(),
+            peer_id: alice_id.clone(),
+            nick: "Alice".into(),
+            kind: SwfMapPinKind::Totem,
+            x: 0.2,
+            y: 0.2,
+            ttl_sec: 30,
+            age_ms: 0,
+            sent_ms: 10_200,
+            match_gen: 1,
+            map_id: String::new(),
+            diagram_key: String::new(),
+            auth_sig: String::new(),
+        }));
+
+        // Legitimate signed gen=2 pin from Alice -> MUST arrive on Bob!
+        assert!(alice.publish_map_pin(SwfMapPinWire {
+            id: "alice-live-1".into(),
+            peer_id: alice_id.clone(),
+            nick: "Alice".into(),
+            kind: SwfMapPinKind::Pallet,
+            x: 0.3,
+            y: 0.7,
+            ttl_sec: 30,
+            age_ms: 0,
+            sent_ms: 10_300,
+            match_gen: 2,
+            map_id: "macmillan estate|coal tower".into(),
+            diagram_key: String::new(),
+            auth_sig: String::new(),
+        }));
+        let mut saw_live = None;
+        let mut saw_bad = false;
+        assert!(wait_until(Duration::from_secs(3), || {
+            for ev in bob.poll_inbound() {
+                if let SwfInboundEvent::MapPin { pin, .. } = ev {
+                    if matches!(
+                        pin.id.as_str(),
+                        "ghost-1" | "forged-1" | "spoof-alice-sig" | "stale-cld-1"
+                    ) {
+                        saw_bad = true;
+                    }
+                    if pin.id == "alice-live-1" {
+                        saw_live = Some(pin);
+                    }
+                }
+            }
+            saw_live.is_some()
+        }));
+        let alice_signed_pin = saw_live.unwrap();
+        assert!(!alice_signed_pin.auth_sig.is_empty(), "Cloud pin must carry ECDSA authorship signature");
+        assert!(
+            !saw_bad,
+            "Findings #6 & #11: Cloud must reject ghost peer, forged owner, spoofed Alice sig, and stale gen=1 pins"
+        );
+
+        // Finding #11: Both unknown peer AND same-room impersonator spoofing Alice's peer_id
+        // trying to delete `alice-live-1` (or forging unsigned Lobby Hello) MUST be rejected!
+        inject(
+            &mut raw,
+            &SwfWireMsg::MapPinRemove {
+                peer_id: "ghost-peer".into(),
+                pin_id: "alice-live-1".into(),
+                sent_ms: 999_999_999_999,
+                auth_sig: String::new(),
+            },
+        );
+        inject(
+            &mut raw,
+            &SwfWireMsg::MapPinRemove {
+                peer_id: alice_id.clone(),
+                pin_id: "alice-live-1".into(),
+                sent_ms: 999_999_999_999,
+                auth_sig: codec::base64_encode(&[0x11u8; 64]),
+            },
+        );
+        inject(
+            &mut raw,
+            &SwfWireMsg::Hello {
+                member: SwfMemberWire {
+                    peer_id: alice_id.clone(),
+                    nick: "Alice".into(),
+                    is_host: true,
+                    in_chase: false,
+                    chase_elapsed_ms: 0,
+                    last_chase_sec: None,
+                    can_scan_map: true,
+                    can_scan_hex: true,
+                    in_match: false,
+                },
+                want_reply: false,
+                auth_pk: None,
+                auth_epoch: 0,
+                auth_sig: String::new(),
+            },
+        );
+        // Alice legitimately deletes `alice-live-1` -> Bob receives MapPinRemove and records tombstone.
+        assert!(alice.publish_map_pin_remove("alice-live-1".into()));
+        let mut saw_bad_del = false;
+        let mut saw_alice_del = false;
+        assert!(wait_until(Duration::from_secs(3), || {
+            for ev in bob.poll_inbound() {
+                if let SwfInboundEvent::MapPinRemove { from_peer_id, pin_id } = ev {
+                    if from_peer_id == "ghost-peer"
+                        || (from_peer_id == alice_id && pin_id.is_empty())
+                    {
+                        saw_bad_del = true;
+                    }
+                    if from_peer_id == alice_id && pin_id == "alice-live-1" {
+                        saw_alice_del = true;
+                    }
+                }
+            }
+            saw_alice_del
+        }));
+        assert!(
+            !saw_bad_del,
+            "Finding #11: Cloud must reject non-roster delete, forged-sig delete, and unsigned Lobby Hello pin clear"
+        );
+
+        // Finding #9 & #11: Delayed Snapshot containing:
+        //   (a) Alice's REAL signed `alice-live-1` (must be blocked by deletion tombstone!),
+        //   (b) A forged unsigned/bad-sig pin claiming `peer_id = alice_id` (must be blocked by ECDSA!),
+        //   (c) A tampered copy of Alice's signed pin with modified `x` coord (must be blocked by ECDSA!),
+        //   (d) A non-roster owner `"ghost-snap"` (must be blocked by roster + ECDSA!).
+        let mut tampered_alice = alice_signed_pin.clone();
+        tampered_alice.id = "alice-tampered".into();
+        tampered_alice.x = 0.99;
+        inject(
+            &mut raw,
+            &SwfWireMsg::Snapshot {
+                peer_id: alice_id.clone(),
+                target_peer_id: Some(bob_id.clone()),
+                snapshot: SwfRoomSnapshotWire {
+                    map: None,
+                    hex: None,
+                    hex_by_peer: Vec::new(),
+                    hex_ts_by_peer: Vec::new(),
+                    hex_gen_by_peer: Vec::new(),
+                    authoritative_hex: false,
+                    perks: None,
+                    map_pins: vec![
+                        alice_signed_pin.clone(),
+                        tampered_alice,
+                        SwfMapPinWire {
+                            id: "forged-snap-alice".into(),
+                            peer_id: alice_id.clone(),
+                            nick: "Alice".into(),
+                            kind: SwfMapPinKind::Killer,
+                            x: 0.1,
+                            y: 0.1,
+                            ttl_sec: 30,
+                            age_ms: 100,
+                            sent_ms: 10_400,
+                            match_gen: 2,
+                            map_id: "macmillan estate|coal tower".into(),
+                            diagram_key: String::new(),
+                            auth_sig: codec::base64_encode(&[0x99u8; 64]),
+                        },
+                        SwfMapPinWire {
+                            id: "ghost-snap-1".into(),
+                            peer_id: "ghost-snap".into(),
+                            nick: "Ghost".into(),
+                            kind: SwfMapPinKind::Danger,
+                            x: 0.8,
+                            y: 0.8,
+                            ttl_sec: 30,
+                            age_ms: 100,
+                            sent_ms: 10_350,
+                            match_gen: 2,
+                            map_id: "macmillan estate|coal tower".into(),
+                            diagram_key: String::new(),
+                            auth_sig: codec::base64_encode(&[0x77u8; 64]),
+                        },
+                    ],
+                    authoritative_pins: false,
+                },
+            },
+        );
+        // Send a brand-new live pin `alice-live-2` as a fence so we know Bob processed the Snapshot above!
+        assert!(alice.publish_map_pin(SwfMapPinWire {
+            id: "alice-live-2".into(),
+            peer_id: alice_id.clone(),
+            nick: "Alice".into(),
+            kind: SwfMapPinKind::GoingHere,
+            x: 0.6,
+            y: 0.4,
+            ttl_sec: 30,
+            age_ms: 0,
+            sent_ms: 10_500,
+            match_gen: 2,
+            map_id: "macmillan estate|coal tower".into(),
+            diagram_key: String::new(),
+            auth_sig: String::new(),
+        }));
+        let mut saw_live2 = None;
+        let mut saw_resurrected_or_ghost = false;
+        assert!(wait_until(Duration::from_secs(3), || {
+            for ev in bob.poll_inbound() {
+                if let SwfInboundEvent::MapPin { pin, .. } = ev {
+                    if matches!(
+                        pin.id.as_str(),
+                        "alice-live-1" | "alice-tampered" | "forged-snap-alice" | "ghost-snap-1"
+                    ) {
+                        saw_resurrected_or_ghost = true;
+                    }
+                    if pin.id == "alice-live-2" {
+                        saw_live2 = Some(pin);
+                    }
+                }
+            }
+            saw_live2.is_some()
+        }));
+        let alice_live2 = saw_live2.unwrap();
+        assert!(
+            !saw_resurrected_or_ghost,
+            "Findings #9 & #11: Cloud tombstone & ECDSA must block resurrected, tampered, forged, and non-roster snapshot pins"
+        );
+
+        // Finding #9 (clear-all tombstone under snapshot transit delay): Alice clears all pins,
+        // then a delayed Snapshot with small `age_ms=10` (so `now - age_ms > clear_at`) replays
+        // Alice's real signed `alice-live-2` -> MUST STILL be blocked by `clear_sent_ms` tombstone!
+        assert!(alice.publish_map_pin_remove(String::new()));
+        assert!(wait_until(Duration::from_secs(3), || {
+            bob.poll_inbound().iter().any(|ev| {
+                matches!(ev, SwfInboundEvent::MapPinRemove { from_peer_id, pin_id } if from_peer_id == &alice_id && pin_id.is_empty())
+            })
+        }));
+        thread::sleep(Duration::from_millis(30));
+        let mut delayed_live2 = alice_live2.clone();
+        delayed_live2.age_ms = 5;
+        inject(
+            &mut raw,
+            &SwfWireMsg::Snapshot {
+                peer_id: alice_id.clone(),
+                target_peer_id: Some(bob_id.clone()),
+                snapshot: SwfRoomSnapshotWire {
+                    map_pins: vec![delayed_live2],
+                    ..SwfRoomSnapshotWire::default()
+                },
+            },
+        );
+        // Post-clear fresh pin `alice-live-3` MUST succeed (monotonic local clock > clear_sent_ms)
+        // and acts as a fence verifying Bob did NOT resurrect `alice-live-2`!
+        assert!(alice.publish_map_pin(SwfMapPinWire {
+            id: "alice-live-3".into(),
+            peer_id: alice_id.clone(),
+            nick: "Alice".into(),
+            kind: SwfMapPinKind::Generator,
+            x: 0.4,
+            y: 0.4,
+            ttl_sec: 30,
+            age_ms: 0,
+            sent_ms: 0,
+            match_gen: 2,
+            map_id: "macmillan estate|coal tower".into(),
+            diagram_key: String::new(),
+            auth_sig: String::new(),
+        }));
+        let mut saw_live3 = false;
+        let mut saw_live2_resurrect = false;
+        assert!(wait_until(Duration::from_secs(3), || {
+            for ev in bob.poll_inbound() {
+                if let SwfInboundEvent::MapPin { pin, .. } = ev {
+                    if pin.id == "alice-live-2" {
+                        saw_live2_resurrect = true;
+                    }
+                    if pin.id == "alice-live-3" {
+                        saw_live3 = true;
+                    }
+                }
+            }
+            saw_live3
+        }));
+        assert!(
+            !saw_live2_resurrect,
+            "Finding #9: Cloud clear-all tombstone must block transit-delayed snapshot resurrection via sent_ms"
+        );
+
+        // Finding #11 (Forged Leave -> key-hijack attack): Same-room attacker injects unsigned
+        // `Leave { peer_id: alice_id }`, then tries to TOFU-pin an attacker ECDSA keypair for
+        // `alice_id` and publish a pin signed by that attacker key -> MUST ALL BE REJECTED!
+        let evil_kp = codec::CloudPinKeypair::generate().unwrap();
+        let evil_pk = evil_kp.public_key_b64().to_string();
+        let evil_leave_sig = evil_kp
+            .sign(&codec::cloud_leave_sign_payload(&topic, &alice_id, 99, &evil_pk))
+            .unwrap();
+        // Unsigned Leave AND attacker-signed Leave MUST both be rejected while Alice's real key is pinned!
+        inject(
+            &mut raw,
+            &SwfWireMsg::Leave {
+                peer_id: alice_id.clone(),
+                auth_epoch: 0,
+                auth_sig: String::new(),
+            },
+        );
+        inject(
+            &mut raw,
+            &SwfWireMsg::Leave {
+                peer_id: alice_id.clone(),
+                auth_epoch: 99,
+                auth_sig: evil_leave_sig,
+            },
+        );
+        let evil_hello_sig = evil_kp
+            .sign(&codec::cloud_hello_sign_payload(
+                &topic, &alice_id, true, false, 99, &evil_pk,
+            ))
+            .unwrap();
+        inject(
+            &mut raw,
+            &SwfWireMsg::Hello {
+                member: SwfMemberWire {
+                    peer_id: alice_id.clone(),
+                    nick: "AliceHijacked".into(),
+                    is_host: true,
+                    in_chase: false,
+                    chase_elapsed_ms: 0,
+                    last_chase_sec: None,
+                    can_scan_map: true,
+                    can_scan_hex: true,
+                    in_match: true,
+                },
+                want_reply: false,
+                auth_pk: Some(evil_pk.clone()),
+                auth_epoch: 99,
+                auth_sig: evil_hello_sig,
+            },
+        );
+        let mut hijack_pin = SwfMapPinWire {
+            id: "evil-hijack-pin".into(),
+            peer_id: alice_id.clone(),
+            nick: "Alice".into(),
+            kind: SwfMapPinKind::Danger,
+            x: 0.9,
+            y: 0.9,
+            ttl_sec: 30,
+            age_ms: 0,
+            sent_ms: codec::now_epoch_ms() + 1000,
+            match_gen: 2,
+            map_id: "macmillan estate|coal tower".into(),
+            diagram_key: String::new(),
+            auth_sig: String::new(),
+        };
+        hijack_pin.auth_sig = evil_kp
+            .sign(&codec::cloud_pin_sign_payload(&topic, &hijack_pin))
+            .unwrap();
+        inject(
+            &mut raw,
+            &SwfWireMsg::MapPin {
+                peer_id: alice_id.clone(),
+                pin: hijack_pin,
+            },
+        );
+
+        // Finding #11 (3-player out-of-order Snapshot-before-Hello): Peer C's validly signed pin
+        // arrives inside Alice's Snapshot BEFORE Peer C's own signed Hello arrives -> MUST buffer
+        // in `pending_snap_pins` without emitting, then release cleanly once C's signed Hello lands!
+        let carol_id = "carol-ooo".to_string();
+        let carol_kp = codec::CloudPinKeypair::generate().unwrap();
+        let carol_pk = carol_kp.public_key_b64().to_string();
+        let mut carol_pin = SwfMapPinWire {
+            id: "carol-buffered-1".into(),
+            peer_id: carol_id.clone(),
+            nick: "Carol".into(),
+            kind: SwfMapPinKind::Totem,
+            x: 0.25,
+            y: 0.75,
+            ttl_sec: 30,
+            age_ms: 200,
+            sent_ms: codec::now_epoch_ms(),
+            match_gen: 2,
+            map_id: "macmillan estate|coal tower".into(),
+            diagram_key: String::new(),
+            auth_sig: String::new(),
+        };
+        carol_pin.auth_sig = carol_kp
+            .sign(&codec::cloud_pin_sign_payload(&topic, &carol_pin))
+            .unwrap();
+        inject(
+            &mut raw,
+            &SwfWireMsg::Snapshot {
+                peer_id: alice_id.clone(),
+                target_peer_id: Some(bob_id.clone()),
+                snapshot: SwfRoomSnapshotWire {
+                    map_pins: vec![carol_pin],
+                    ..SwfRoomSnapshotWire::default()
+                },
+            },
+        );
+        // Fence pin from real Alice verifies Bob processed the hijack attempts AND Carol's buffered snapshot.
+        assert!(alice.publish_map_pin(SwfMapPinWire {
+            id: "alice-live-4".into(),
+            peer_id: alice_id.clone(),
+            nick: "Alice".into(),
+            kind: SwfMapPinKind::Pallet,
+            x: 0.5,
+            y: 0.5,
+            ttl_sec: 30,
+            age_ms: 0,
+            sent_ms: 0,
+            match_gen: 2,
+            map_id: "macmillan estate|coal tower".into(),
+            diagram_key: String::new(),
+            auth_sig: String::new(),
+        }));
+        let mut saw_live4 = false;
+        let mut saw_hijack_or_early_carol = false;
+        assert!(wait_until(Duration::from_secs(3), || {
+            for ev in bob.poll_inbound() {
+                match ev {
+                    SwfInboundEvent::PeerLeft { peer_id } if peer_id == alice_id => {
+                        saw_hijack_or_early_carol = true;
+                    }
+                    SwfInboundEvent::MapPin { pin, .. } => {
+                        if matches!(pin.id.as_str(), "evil-hijack-pin" | "carol-buffered-1") {
+                            saw_hijack_or_early_carol = true;
+                        }
+                        if pin.id == "alice-live-4" {
+                            saw_live4 = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            saw_live4
+        }));
+        assert!(
+            !saw_hijack_or_early_carol,
+            "Forged Leave/key-hijack must be rejected and Carol's Snapshot pin must NOT emit before Carol's signed Hello"
+        );
+        assert!(
+            bob.snapshot()
+                .members
+                .iter()
+                .any(|m| m.peer_id == alice_id && m.nick == "Alice"),
+            "Forged Leave + Hello must NOT evict Alice or overwrite her nick"
+        );
+
+        // Now deliver Carol's signed Hello -> Bob verifies and emits `carol-buffered-1` from `pending_snap_pins`!
+        let carol_hello_sig = carol_kp
+            .sign(&codec::cloud_hello_sign_payload(
+                &topic, &carol_id, true, false, 1, &carol_pk,
+            ))
+            .unwrap();
+        inject(
+            &mut raw,
+            &SwfWireMsg::Hello {
+                member: SwfMemberWire {
+                    peer_id: carol_id.clone(),
+                    nick: "Carol".into(),
+                    is_host: false,
+                    in_chase: false,
+                    chase_elapsed_ms: 0,
+                    last_chase_sec: None,
+                    can_scan_map: true,
+                    can_scan_hex: true,
+                    in_match: true,
+                },
+                want_reply: false,
+                auth_pk: Some(carol_pk.clone()),
+                auth_epoch: 1,
+                auth_sig: carol_hello_sig,
+            },
+        );
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                bob.poll_inbound().iter().any(|ev| {
+                    matches!(
+                        ev,
+                        SwfInboundEvent::MapPin { from_peer_id, from_nick, pin, from_snapshot: true }
+                            if from_peer_id == &carol_id && from_nick == "Carol" && pin.id == "carol-buffered-1"
+                    )
+                })
+            }),
+            "Buffered Snapshot pin from Carol must release once Carol's signed Hello arrives"
+        );
+
+        // Cloud reconnect permanent-pin republish regression:
+        // Carol places a permanent pin (`sent_ms = t1`), then briefly disconnects and reconnects
+        // (`Hello { want_reply: true, auth_epoch: 2 }`). Bob clears Carol's stale pins and blocks
+        // any stale Snapshot replay (`sent_ms <= t1`), YET MUST accept Carol's live republished
+        // permanent pin (`age_ms = 60_000`, `sent_ms = t1 + 60_000`) instead of tombstoning it!
+        let carol_t1 = codec::now_epoch_ms().max(20_000);
+        let mut carol_perm = SwfMapPinWire {
+            id: "carol-perm-repub".into(),
+            peer_id: carol_id.clone(),
+            nick: "Carol".into(),
+            kind: SwfMapPinKind::ThreeGen,
+            x: 0.42,
+            y: 0.58,
+            ttl_sec: PERMANENT_MAP_PIN_TTL_SEC,
+            age_ms: 0,
+            sent_ms: carol_t1,
+            match_gen: 2,
+            map_id: "macmillan estate|coal tower".into(),
+            diagram_key: String::new(),
+            auth_sig: String::new(),
+        };
+        carol_perm.auth_sig = carol_kp
+            .sign(&codec::cloud_pin_sign_payload(&topic, &carol_perm))
+            .unwrap();
+        inject(
+            &mut raw,
+            &SwfWireMsg::MapPin {
+                peer_id: carol_id.clone(),
+                pin: carol_perm.clone(),
+            },
+        );
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                bob.poll_inbound().iter().any(|ev| {
+                    matches!(
+                        ev,
+                        SwfInboundEvent::MapPin { from_peer_id, pin, .. }
+                            if from_peer_id == &carol_id && pin.id == "carol-perm-repub"
+                    )
+                })
+            }),
+            "Bob must receive Carol's initial permanent pin"
+        );
+        let carol_reconn_sig = carol_kp
+            .sign(&codec::cloud_hello_sign_payload(
+                &topic, &carol_id, true, true, 2, &carol_pk,
+            ))
+            .unwrap();
+        inject(
+            &mut raw,
+            &SwfWireMsg::Hello {
+                member: SwfMemberWire {
+                    peer_id: carol_id.clone(),
+                    nick: "Carol".into(),
+                    is_host: false,
+                    in_chase: false,
+                    chase_elapsed_ms: 0,
+                    last_chase_sec: None,
+                    can_scan_map: true,
+                    can_scan_hex: true,
+                    in_match: true,
+                },
+                want_reply: true,
+                auth_pk: Some(carol_pk),
+                auth_epoch: 2,
+                auth_sig: carol_reconn_sig,
+            },
+        );
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                bob.poll_inbound().iter().any(|ev| {
+                    matches!(
+                        ev,
+                        SwfInboundEvent::MapPinRemove { from_peer_id, pin_id }
+                            if from_peer_id == &carol_id && pin_id.is_empty()
+                    )
+                })
+            }),
+            "Bob must clear Carol's pre-reconnect pins on Carol's reconnect Hello"
+        );
+        // Stale Snapshot replay of pre-reconnect `sent_ms = carol_t1` must be blocked, while
+        // Carol's live republished permanent pin (`age_ms = 60_000`, `sent_ms = carol_t1 + 60_000`)
+        // MUST be accepted!
+        let mut carol_stale_snap = carol_perm.clone();
+        carol_stale_snap.age_ms = 500;
+        inject(
+            &mut raw,
+            &SwfWireMsg::Snapshot {
+                peer_id: alice_id.clone(),
+                target_peer_id: Some(bob_id.clone()),
+                snapshot: SwfRoomSnapshotWire {
+                    map_pins: vec![carol_stale_snap],
+                    ..SwfRoomSnapshotWire::default()
+                },
+            },
+        );
+        let mut carol_perm_repub = carol_perm;
+        carol_perm_repub.age_ms = 60_000;
+        carol_perm_repub.sent_ms = carol_t1 + 60_000;
+        carol_perm_repub.auth_sig = carol_kp
+            .sign(&codec::cloud_pin_sign_payload(&topic, &carol_perm_repub))
+            .unwrap();
+        inject(
+            &mut raw,
+            &SwfWireMsg::MapPin {
+                peer_id: carol_id.clone(),
+                pin: carol_perm_repub,
+            },
+        );
+        let mut saw_stale_snap = false;
+        let mut saw_live_repub = false;
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                for ev in bob.poll_inbound() {
+                    if let SwfInboundEvent::MapPin {
+                        from_peer_id,
+                        pin,
+                        from_snapshot,
+                        ..
+                    } = ev
+                    {
+                        if from_peer_id == carol_id && pin.id == "carol-perm-repub" {
+                            if from_snapshot {
+                                saw_stale_snap = true;
+                            } else if pin.sent_ms == carol_t1 + 60_000 {
+                                saw_live_repub = true;
+                            }
+                        }
+                    }
+                }
+                saw_live_repub
+            }),
+            "Bob MUST accept Carol's live republished permanent pin (age_ms=60s) after reconnect"
+        );
+        assert!(
+            !saw_stale_snap,
+            "Bob must still block stale pre-reconnect Snapshot replay of Carol's pin"
+        );
+
+        // Permanent pin (`ttl_sec: 0`) over Cloud E2EE: ECDSA signed, delivered with ttl_sec==0,
+        // survives a same-map floor switch (`Coal Tower - Upper` -> `Coal Tower - Lower`),
+        // and cleanly clears when Alice transitions to Lobby (`in_match: false`)!
+        assert!(alice.publish_map_pin(SwfMapPinWire {
+            id: "alice-perm-1".into(),
+            peer_id: alice_id.clone(),
+            nick: "Alice".into(),
+            kind: SwfMapPinKind::Totem,
+            x: 0.33,
+            y: 0.66,
+            ttl_sec: PERMANENT_MAP_PIN_TTL_SEC,
+            age_ms: 0,
+            sent_ms: 0,
+            match_gen: 2,
+            map_id: "macmillan estate|coal tower".into(),
+            diagram_key: String::new(),
+            auth_sig: String::new(),
+        }));
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                bob.poll_inbound().iter().any(|ev| {
+                    matches!(
+                        ev,
+                        SwfInboundEvent::MapPin { from_peer_id, pin, .. }
+                            if from_peer_id == &alice_id
+                                && pin.id == "alice-perm-1"
+                                && pin.ttl_sec == PERMANENT_MAP_PIN_TTL_SEC
+                    )
+                })
+            }),
+            "Cloud E2EE must sign, transmit, and verify permanent pins with ttl_sec=0"
+        );
+
+        // Switching map variant/floor of the SAME canonical map must NOT wipe Cloud `peer_pins`!
+        assert!(alice.publish_map(SwfMapWire {
+            name_en: "Coal Tower - Lower".into(),
+            name_ru: String::new(),
+            realm: "MacMillan Estate".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 0,
+            from_intro: false,
+            match_gen: 2,
+        }));
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                bob.poll_inbound().iter().any(|ev| {
+                    matches!(ev, SwfInboundEvent::Map { data, .. } if data.name_en == "Coal Tower - Lower")
+                })
+            }),
+            "Bob must receive same-map floor switch update"
+        );
+        // Bob requests a SyncReq snapshot -> Alice (host/leader) MUST still include `alice-perm-1`!
+        assert!(bob.request_room_sync("floor_switch_check"));
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                bob.poll_inbound().iter().any(|ev| {
+                    matches!(
+                        ev,
+                        SwfInboundEvent::MapPin { from_peer_id, pin, from_snapshot: true, .. }
+                            if from_peer_id == &alice_id
+                                && pin.id == "alice-perm-1"
+                                && pin.ttl_sec == PERMANENT_MAP_PIN_TTL_SEC
+                    )
+                })
+            }),
+            "Cloud same-map floor/variant switch must preserve active room pins in snapshot"
+        );
+
+        // Finding #10: Alice legitimately transitions to Lobby (`in_match: false`, signed Hello!) ->
+        // Bob immediately receives MapPinRemove!
+        alice.set_local_presence(true, false, false);
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                bob.poll_inbound().iter().any(|ev| {
+                    matches!(ev, SwfInboundEvent::MapPinRemove { from_peer_id, pin_id } if from_peer_id == &alice_id && pin_id.is_empty())
+                })
+            }),
+            "Finding #10: Cloud peer returning to Lobby must clear their pins on existing connected clients"
+        );
+
+        bob.leave();
+        alice.leave();
+    });
+
+    // Direct TCP: switching floors on the SAME canonical map (`The Game - Upper` -> `The Game - Lower`)
+    // preserves room pins for late joiners, while switching to a DIFFERENT map clears them!
+    {
+        let mut host = SwfManager::new();
+        host.start_direct_host("127.0.0.1", "127.0.0.1", 0, "Host".into(), Some("FLR001".into()))
+            .unwrap();
+        let port = host.snapshot().host_port;
+        assert!(host.publish_map(SwfMapWire {
+            name_en: "The Game - Upper".into(),
+            name_ru: String::new(),
+            realm: "Gideon Meat Plant".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 1000,
+            from_intro: true,
+            match_gen: 1,
+        }));
+        assert!(host.publish_map_pin(SwfMapPinWire {
+            id: "direct-floor-perm".into(),
+            peer_id: host.local_peer_id(),
+            nick: "Host".into(),
+            kind: SwfMapPinKind::ThreeGen,
+            x: 0.4,
+            y: 0.6,
+            ttl_sec: PERMANENT_MAP_PIN_TTL_SEC,
+            age_ms: 0,
+            sent_ms: 1100,
+            match_gen: 1,
+            map_id: "gideon meat plant|the game".into(),
+            diagram_key: String::new(),
+            auth_sig: String::new(),
+        }));
+        assert!(host.publish_map(SwfMapWire {
+            name_en: "The Game - Lower".into(),
+            name_ru: String::new(),
+            realm: "Gideon Meat Plant".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 1200,
+            from_intro: false,
+            match_gen: 1,
+        }));
+        // Join a late guest and confirm `direct-floor-perm` survived the floor switch!
+        let mut guest = SwfManager::new();
+        guest.join_direct("127.0.0.1".into(), port, "FLR001".into(), "Guest".into());
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                guest.poll_inbound().iter().any(|ev| {
+                    matches!(
+                        ev,
+                        SwfInboundEvent::MapPin { pin, from_snapshot: true, .. }
+                            if pin.id == "direct-floor-perm" && pin.ttl_sec == PERMANENT_MAP_PIN_TTL_SEC
+                    )
+                })
+            }),
+            "Direct TCP floor switch on same canonical map must preserve room pins for late joiners"
+        );
+        // Also verify cross-catalog duplicate `from_intro` (`The MacMillan Estate` vs `MacMillan Estate`)
+        // within 25s does NOT wipe existing match pins!
+        assert!(host.publish_map(SwfMapWire {
+            name_en: "Coal Tower".into(),
+            name_ru: String::new(),
+            realm: "The MacMillan Estate".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 2000,
+            from_intro: true,
+            match_gen: 2,
+        }));
+        assert!(host.publish_map_pin(SwfMapPinWire {
+            id: "direct-intro-survive".into(),
+            peer_id: host.local_peer_id(),
+            nick: "Host".into(),
+            kind: SwfMapPinKind::Totem,
+            x: 0.25,
+            y: 0.75,
+            ttl_sec: PERMANENT_MAP_PIN_TTL_SEC,
+            age_ms: 0,
+            sent_ms: 2050,
+            match_gen: 2,
+            map_id: "macmillan estate|coal tower".into(),
+            diagram_key: String::new(),
+            auth_sig: String::new(),
+        }));
+        assert!(guest.publish_map(SwfMapWire {
+            name_en: "Coal Tower".into(),
+            name_ru: String::new(),
+            realm: "MacMillan Estate".into(),
+            file_path: String::new(),
+            unavailable_name: None,
+            sent_ms: 2100,
+            from_intro: true,
+            match_gen: 2,
+        }));
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                host.poll_inbound().iter().any(|ev| {
+                    matches!(ev, SwfInboundEvent::Map { data, .. } if data.realm == "MacMillan Estate")
+                })
+            }),
+            "Host must receive guest's cross-catalog duplicate intro"
+        );
+        let mut late = SwfManager::new();
+        late.join_direct("127.0.0.1".into(), port, "FLR001".into(), "Late".into());
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                late.poll_inbound().iter().any(|ev| {
+                    matches!(
+                        ev,
+                        SwfInboundEvent::MapPin { pin, from_snapshot: true, .. }
+                            if pin.id == "direct-intro-survive"
+                    )
+                })
+            }),
+            "Cross-catalog duplicate intro (The MacMillan Estate vs MacMillan Estate) must NOT wipe pins"
+        );
+        late.leave();
+        guest.leave();
+        host.leave();
+    }
+
+    // Realm & map canonicalization across ALL bundled creator catalogs (`images.json` + `hens_callouts.json`):
+    {
+        let hens_classic = codec::canonical_pin_map_id("The MacMillan Estate", "Coal Tower");
+        let hens_dark = codec::canonical_pin_map_id("MacMillan Estate", "Coal Tower");
+        let mac_var = codec::canonical_pin_map_id("Macmillan Estate I", "Coal Tower II");
+        assert_eq!(hens_classic, "macmillan estate|coal tower");
+        assert_eq!(hens_classic, hens_dark);
+        assert_eq!(hens_classic, mac_var);
+        assert_eq!(
+            codec::canonical_pin_map_id("Léry's Memorial Institute", "Treatment Theatre"),
+            codec::canonical_pin_map_id("Lery's Memorial Institute", "Treatment Theatre")
+        );
+        for (a, b) in [
+            (("The MacMillan Estate", "Coal Tower"), ("MacMillan Estate", "Coal Tower")),
+            (("Raccoon City", "RPD East Wing"), ("Raccoon City", "Raccoon City Police Station East Wing")),
+            (("Raccoon City", "RPD East Wing"), ("Raccoon City", "Raccoon City East (Upper Floor)")),
+            (("Raccoon City", "RPD West Wing"), ("Raccoon City", "Raccoon City West (Lower Floor)")),
+            (("Silent Hill", "Midwich Elementary School"), ("Silent Hill", "Midwich (Lower Floor)")),
+            (("Crotus Prenn Asylum", "Disturbed Ward"), ("Disturbed Ward", "Disturbed Ward")),
+            (("Crotus Prenn Asylum", "Father Campbell's Chapel"), ("Disturbed Ward", "Father Cambell's Chapel")),
+            (("Sleepless District", "Trickster's Delusion"), ("Sleepless District", "Tricksters Delusion")),
+            (("Backwater Swamp", "The Pale Rose"), ("Backwater Swamp", "Pale Rose - Istari")),
+            (("Red Forest", "The Temple of Purgation"), ("Red Forest", "Temple of Purgation")),
+            (("The Decimated Borgo", "The Shattered Square"), ("Decimated Borgo", "Shattered Square - Istari")),
+            (("Hawkins National Laboratory", "The Underground Complex"), ("Hawkins National Laboratory", "Underground Complex - Istari")),
+            (("Hawkins National Laboratory", "The Underground Complex"), ("Hawkins National Laboratory", "The Undrground Complex")),
+            (("Ormond", "Ormond Lake Mine"), ("Ormond", "Lake Mine")),
+            (("Grave of Glenvale", "Dead Dawg Saloon"), ("Grave of Glenvale", "Dead Dawg Saloon EU - Istari")),
+            (("Gideon Meat Plant", "The Game"), ("Gideon Meat Plant", "Gideon Meat Plant")),
+            (("Springwood", "Badham Preeschool"), ("Springwood Preschool", "Badham Preschool")),
+            (("Coldwind Farm", "Rancid Abbatoir"), ("Coldwind Farm", "Rancid Abattoir")),
+        ] {
+            let ca = codec::canonical_pin_map_id(a.0, a.1);
+            let cb = codec::canonical_pin_map_id(b.0, b.1);
+            assert!(
+                codec::pin_map_ids_compatible(&ca, &cb),
+                "expected compatible cross-catalog map IDs for {a:?} ({ca}) vs {b:?} ({cb})"
+            );
+        }
+        assert!(codec::pin_map_ids_compatible(
+            "|coal tower",
+            "macmillan estate|coal tower"
+        ));
+        // Distinct maps MUST remain incompatible (including RPD East vs West Wing & Disturbed Ward vs Chapel!)
+        for (a, b) in [
+            (("Raccoon City", "RPD East Wing"), ("Raccoon City", "RPD West Wing")),
+            (("Crotus Prenn Asylum", "Disturbed Ward"), ("Crotus Prenn Asylum", "Father Campbell's Chapel")),
+            (("Ormond", "Ormond Lake Mine"), ("Ormond", "Mount Ormond Resort")),
+            (("MacMillan Estate", "Coal Tower"), ("Silent Hill", "Midwich Elementary School")),
+        ] {
+            let ca = codec::canonical_pin_map_id(a.0, a.1);
+            let cb = codec::canonical_pin_map_id(b.0, b.1);
+            assert!(
+                !codec::pin_map_ids_compatible(&ca, &cb),
+                "distinct DBD maps must remain incompatible: {a:?} ({ca}) vs {b:?} ({cb})"
+            );
+        }
+    }
 }

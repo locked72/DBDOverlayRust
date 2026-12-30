@@ -31,8 +31,8 @@ pub(in crate::ui) struct MapRequests {
     pub(in crate::ui) pending: bool,
 }
 
-#[derive(PartialEq, Eq)]
-pub(in crate::ui) struct MapRenderKey {
+#[derive(Clone, PartialEq, Eq)]
+pub(in crate::ui) struct MapBaseRenderKey {
     pub(in crate::ui) theme: UiTheme,
     pub(in crate::ui) lang: UiLang,
     pub(in crate::ui) optical: bool,
@@ -47,6 +47,13 @@ pub(in crate::ui) struct MapRenderKey {
     pub(in crate::ui) rotation: i32,
     pub(in crate::ui) transparent_style: bool,
     pub(in crate::ui) editing: bool,
+}
+
+#[derive(PartialEq, Eq)]
+pub(in crate::ui) struct MapRenderKey {
+    pub(in crate::ui) base: MapBaseRenderKey,
+    pub(in crate::ui) show_pins_mini: bool,
+    pub(in crate::ui) pins_sig: u64,
 }
 
 #[derive(PartialEq, Eq)]
@@ -463,6 +470,16 @@ pub struct SharedRuntime {
     pub(in crate::ui) manual_ocr_at: Option<Instant>,
     pub match_state: MatchState,
     pub swf: crate::swf::SwfManager,
+    pub map_pins: crate::swf::MapPinStore,
+    pub preview_map_pins: crate::swf::MapPinStore,
+    pub(in crate::ui) swf_room_map_gen: u64,
+    pub(in crate::ui) pending_pin_removes: Vec<String>,
+    pub(in crate::ui) pending_pin_republish: bool,
+    pub tactical_pin_kind: crate::swf::SwfMapPinKind,
+    pub(in crate::ui) tactical_map_open: bool,
+    pub(in crate::ui) tactical_map_open_preview: bool,
+    pub(in crate::ui) tactical_map_request_open: Option<bool>,
+    pub(in crate::ui) tactical_map_request_close: bool,
     pub hotkey_editing: bool,
     pub tutorial_open: bool,
     pub ui_search_open: bool,
@@ -554,6 +571,16 @@ impl SharedRuntime {
             manual_ocr_at: None,
             match_state: MatchState::new(hidden_by_endgame_at),
             swf: crate::swf::SwfManager::new(),
+            map_pins: crate::swf::MapPinStore::new(),
+            preview_map_pins: crate::swf::MapPinStore::new(),
+            swf_room_map_gen: 0,
+            pending_pin_removes: Vec::new(),
+            pending_pin_republish: false,
+            tactical_pin_kind: crate::swf::SwfMapPinKind::Killer,
+            tactical_map_open: false,
+            tactical_map_open_preview: false,
+            tactical_map_request_open: None,
+            tactical_map_request_close: false,
             hotkey_editing: false,
             tutorial_open: false,
             ui_search_open: false,
@@ -579,6 +606,366 @@ impl SharedRuntime {
             overlays_dirty: true,
             tp_dirty: false,
         }
+    }
+
+    pub(in crate::ui) fn wants_map_acquisition(&self) -> bool {
+        self.cfg.map.enabled || (self.cfg.swf_sync_pins && self.swf.is_connected())
+    }
+
+    pub(in crate::ui) fn loaded_diagram_key(&self) -> String {
+        self.loaded_map
+            .as_ref()
+            .map_or_else(String::new, crate::map_overlay::diagram_key_for_loaded_map)
+    }
+
+    pub(in crate::ui) fn loaded_map_pin_context(&self) -> Option<(String, String)> {
+        let m = self.loaded_map.as_ref()?;
+        let entry = self.map_catalog.by_file_path(&m.file_path);
+        let name_en = entry.map_or(m.title.as_str(), |e| e.name_en.as_str());
+        let realm = entry.map_or("", |e| e.realm.as_str());
+        let map_id = crate::swf::canonical_pin_map_id(realm, name_en);
+        let diagram_key = crate::map_overlay::diagram_key_for_loaded_map(m);
+        Some((map_id, diagram_key))
+    }
+
+    pub(in crate::ui) fn enqueue_pin_remove_retry(&mut self, pin_id: String) {
+        if pin_id.is_empty() {
+            self.pending_pin_removes.clear();
+            self.pending_pin_removes.push(String::new());
+            return;
+        }
+        if self.pending_pin_removes.iter().any(|p| p.is_empty() || p == &pin_id) {
+            return;
+        }
+        if self.pending_pin_removes.len() >= 32 {
+            self.pending_pin_removes.remove(0);
+        }
+        self.pending_pin_removes.push(pin_id);
+    }
+
+    pub(in crate::ui) fn swf_roster_ids_and_legend(&self) -> (Vec<String>, Vec<(String, [u8; 3])>) {
+        let snap = self.swf.snapshot();
+        if (snap.is_connected() || snap.state == crate::swf::SwfConnState::Reconnecting)
+            && !snap.members.is_empty()
+        {
+            let ids: Vec<String> = snap.members.iter().map(|m| m.peer_id.clone()).collect();
+            let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+            let legend = snap
+                .members
+                .iter()
+                .map(|m| {
+                    (
+                        m.nick.clone(),
+                        crate::swf::player_color_for_peer(&m.peer_id, &refs),
+                    )
+                })
+                .collect();
+            (ids, legend)
+        } else {
+            let nick = crate::swf::sanitize_nick(&self.cfg.swf_nick);
+            (
+                Vec::new(),
+                vec![(nick, crate::swf::player_color_for_peer("", &[]))],
+            )
+        }
+    }
+
+    pub(in crate::ui) fn flush_pending_pin_removes(&mut self) {
+        if !self.swf.is_connected() {
+            return;
+        }
+        while let Some(next_id) = self.pending_pin_removes.first().cloned() {
+            if self.swf.publish_map_pin_remove(next_id) {
+                self.pending_pin_removes.remove(0);
+            } else {
+                break;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn place_local_map_pin(
+        &mut self,
+        kind: crate::swf::SwfMapPinKind,
+        x: f32,
+        y: f32,
+        now: Instant,
+    ) {
+        let from_preview = self.tactical_map_open_preview;
+        self.place_local_map_pin_for(kind, x, y, now, from_preview);
+    }
+
+    pub(in crate::ui) fn place_local_map_pin_for(
+        &mut self,
+        kind: crate::swf::SwfMapPinKind,
+        x: f32,
+        y: f32,
+        now: Instant,
+        from_preview: bool,
+    ) {
+        self.tactical_pin_kind = kind;
+        let nick = crate::swf::sanitize_nick(&self.cfg.swf_nick);
+        let ttl_sec = if self.cfg.swf_map_ping_permanent {
+            crate::swf::PERMANENT_MAP_PIN_TTL_SEC
+        } else {
+            self.cfg.swf_map_ping_ttl_sec.clamp(
+                i32::from(crate::swf::MIN_MAP_PIN_TTL_SEC),
+                i32::from(crate::swf::MAX_MAP_PIN_TTL_SEC),
+            ) as u16
+        };
+        // Findings #5 & #7: Preview sessions and fictitious placeholder grids (no real loaded map)
+        // MUST stay strictly isolated in `preview_map_pins` and NEVER enter live SWF sync!
+        let live_map_ctx = if from_preview {
+            None
+        } else {
+            self.loaded_map_pin_context()
+        };
+        let Some((map_id, diagram_key)) = live_map_ctx else {
+            let _ = self.preview_map_pins.add_local_pin(
+                crate::swf::LOCAL_PREVIEW_PEER_ID,
+                &nick,
+                kind,
+                x,
+                y,
+                ttl_sec,
+                0,
+                0,
+                "",
+                "",
+                now,
+                &[],
+            );
+            return;
+        };
+        let (roster_ids, _) = self.swf_roster_ids_and_legend();
+        let roster_refs: Vec<&str> = roster_ids.iter().map(String::as_str).collect();
+        let connected = self.swf.is_connected();
+        let reconnecting = !connected && self.swf.is_reconnecting();
+        let in_room_session = connected || reconnecting;
+        let local_pid = if in_room_session {
+            self.swf.local_peer_id()
+        } else {
+            String::new()
+        };
+        let session_id = if in_room_session {
+            self.swf.session_id()
+        } else {
+            0
+        };
+        let pin_gen = if in_room_session {
+            self.swf_room_map_gen.max(1)
+        } else {
+            0
+        };
+        let (_, wire) = self.map_pins.add_local_pin(
+            &local_pid,
+            &nick,
+            kind,
+            x,
+            y,
+            ttl_sec,
+            session_id,
+            pin_gen,
+            &map_id,
+            &diagram_key,
+            now,
+            &roster_refs,
+        );
+        if self.cfg.swf_sync_pins {
+            if connected {
+                // Drain any queued removals (especially a wildcard clear-all) BEFORE publishing
+                // this newer pin so delayed removals never erase newer placements remotely.
+                self.flush_pending_pin_removes();
+                if self.pending_pin_removes.iter().any(String::is_empty)
+                    || !self.swf.publish_map_pin(wire)
+                {
+                    self.pending_pin_republish = true;
+                }
+            } else if reconnecting {
+                self.pending_pin_republish = true;
+            }
+        }
+        self.overlays_dirty = true;
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn remove_local_map_pin(&mut self, pin_id: &str) -> bool {
+        let from_preview = self.tactical_map_open_preview;
+        self.remove_local_map_pin_for(pin_id, from_preview)
+    }
+
+    pub(in crate::ui) fn remove_local_map_pin_for(
+        &mut self,
+        pin_id: &str,
+        from_preview: bool,
+    ) -> bool {
+        if from_preview {
+            return self.preview_map_pins.remove_local_pin(pin_id).is_some();
+        }
+        if self.loaded_map.is_none() && self.preview_map_pins.remove_local_pin(pin_id).is_some() {
+            return true;
+        }
+        if let Some(removed_id) = self.map_pins.remove_local_pin(pin_id) {
+            if self.cfg.swf_sync_pins
+                && (self.swf.is_connected() || self.swf.is_connecting_or_reconnecting())
+                && (!self.swf.is_connected() || !self.swf.publish_map_pin_remove(removed_id.clone()))
+            {
+                self.enqueue_pin_remove_retry(removed_id);
+            }
+            self.overlays_dirty = true;
+            true
+        } else {
+            self.preview_map_pins.remove_local_pin(pin_id).is_some()
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn clear_local_map_pins_for_tactical(&mut self) -> bool {
+        let from_preview = self.tactical_map_open_preview;
+        self.clear_local_map_pins_for_tactical_ctx(from_preview)
+    }
+
+    pub(in crate::ui) fn clear_local_map_pins_for_tactical_ctx(
+        &mut self,
+        from_preview: bool,
+    ) -> bool {
+        if from_preview || self.loaded_map.is_none() {
+            return self.preview_map_pins.clear_local_pins();
+        }
+        let cleared_live = self.map_pins.clear_local_pins();
+        if cleared_live {
+            if self.cfg.swf_sync_pins
+                && (self.swf.is_connected() || self.swf.is_connecting_or_reconnecting())
+                && (!self.swf.is_connected() || !self.swf.publish_map_pin_remove(String::new()))
+            {
+                self.enqueue_pin_remove_retry(String::new());
+            }
+            self.overlays_dirty = true;
+        }
+        cleared_live
+    }
+
+    pub(in crate::ui) fn clear_local_map_pins(&mut self) -> bool {
+        let cleared_preview = self.preview_map_pins.clear_local_pins();
+        let cleared_live = self.map_pins.clear_local_pins();
+        if cleared_live {
+            if self.cfg.swf_sync_pins
+                && (self.swf.is_connected() || self.swf.is_connecting_or_reconnecting())
+                && (!self.swf.is_connected() || !self.swf.publish_map_pin_remove(String::new()))
+            {
+                self.enqueue_pin_remove_retry(String::new());
+            }
+            self.overlays_dirty = true;
+        }
+        cleared_preview || cleared_live
+    }
+
+    pub(in crate::ui) fn build_tactical_map_state(
+        &self,
+        now: Instant,
+        game: Option<WindowRect>,
+        opened_over_dbd: bool,
+        opened_from_preview: bool,
+    ) -> TacticalMapState {
+        let active_game = self.hud_window(game);
+        let menu_raw = crate::glass_scene::menu_hwnd().map_or(0, |h| h.0 as isize);
+        let target_bounds = if active_game.is_some() {
+            game_bounds(active_game)
+        } else {
+            crosshair_target_bounds(None, menu_raw)
+        };
+        let map_frame = self
+            .loaded_map
+            .as_ref()
+            .map_or(0, |m| m.picture.playback(now).0);
+        let map_title = self
+            .loaded_map
+            .as_ref()
+            .map(|m| {
+                self.map_catalog
+                    .by_file_path(&m.file_path)
+                    .map(|e| e.overlay_title_for(self.cfg.ui_lang))
+                    .unwrap_or_else(|| m.title.clone())
+            })
+            .unwrap_or_else(|| {
+                if opened_from_preview {
+                    self.cfg
+                        .ui_lang
+                        .t("Предпросмотр карты", "Map Preview")
+                        .to_string()
+                } else {
+                    self.cfg
+                        .ui_lang
+                        .t("Карта не выбрана", "No Map Loaded")
+                        .to_string()
+                }
+            });
+        let hotkey_label = self
+            .cfg
+            .hotkey("swf_map_ping")
+            .unwrap_or("")
+            .to_string();
+        let hotkey_combo = if hotkey_label.is_empty() {
+            None
+        } else {
+            KeyCombo::parse(&hotkey_label)
+        };
+        let (_, party_legend) = self.swf_roster_ids_and_legend();
+        let use_preview_store = opened_from_preview || self.loaded_map.is_none();
+        let (pins, incompatible_pin_count, own_pin_count) = if use_preview_store {
+            (
+                self.preview_map_pins.active_pins(now),
+                0,
+                self.preview_map_pins.own_active_count(now),
+            )
+        } else {
+            let local_diag = self.loaded_diagram_key();
+            let (views, incompat) = self.map_pins.active_pins_for_diagram(now, &local_diag);
+            (views, incompat, self.map_pins.own_active_count(now))
+        };
+
+        TacticalMapState {
+            theme: self.cfg.ui_theme,
+            lang: self.cfg.ui_lang,
+            map_title,
+            map_image: self.loaded_map.clone(),
+            map_frame,
+            rotation: self.cfg.map_rotation,
+            transparent_style: self.cfg.map_transparent_style,
+            height_pct: self.cfg.swf_map_ping_height_pct,
+            opacity_pct: self.cfg.swf_map_ping_opacity,
+            hold_mode: self.cfg.swf_map_ping_hold_mode,
+            pin_ttl_sec: self.cfg.swf_map_ping_ttl_sec.clamp(
+                i32::from(crate::swf::MIN_MAP_PIN_TTL_SEC),
+                i32::from(crate::swf::MAX_MAP_PIN_TTL_SEC),
+            ) as u16,
+            pin_permanent: self.cfg.swf_map_ping_permanent,
+            close_on_place: self.cfg.swf_map_ping_close_on_place,
+            clear_on_open: self.cfg.swf_map_ping_clear_on_open,
+            opened_from_preview,
+            hotkey_label,
+            hotkey_combo,
+            selected_kind: self.tactical_pin_kind,
+            pins,
+            own_pin_count,
+            incompatible_pin_count,
+            party_legend,
+            target_bounds,
+            opened_over_dbd,
+            exclude_from_capture: self.cfg.exclude_from_capture,
+        }
+    }
+
+    pub(in crate::ui) fn prepare_tactical_map_open(
+        &mut self,
+        now: Instant,
+        game: Option<WindowRect>,
+        opened_over_dbd: bool,
+        opened_from_preview: bool,
+    ) -> TacticalMapState {
+        self.tactical_map_open = true;
+        self.tactical_map_open_preview = opened_from_preview;
+        self.build_tactical_map_state(now, game, opened_over_dbd, opened_from_preview)
     }
 
     pub(in crate::ui) fn request_overlay_recovery(&mut self) {
@@ -950,6 +1337,8 @@ impl SharedRuntime {
             self.tp.clear_perks_for_new_match_intro(tr.preserved_live_hud);
         }
         self.ds.clear();
+        self.overlays_dirty |= self.map_pins.clear_all();
+        self.pending_pin_removes.clear();
         self.timer.cancel_auto_round_on_match_end();
         self.stop_pablo_detection();
         self.schedule_pablo_post_match_clear(at);
@@ -988,7 +1377,8 @@ impl SharedRuntime {
             || self.timer.state == OneVOneState::Armed
             || self.chase_detector.in_chase
             || pablo_pending
-            || self.hex.is_active();
+            || self.hex.is_active()
+            || self.map_pins.active_count(at) > 0;
         match self.match_state.enter_lobby(at, reason, has_artifacts) {
             LobbyTransition::AlreadyInLobby => false,
             LobbyTransition::EnteredQuietly => {
@@ -999,6 +1389,8 @@ impl SharedRuntime {
                 self.map_from_intro = false;
                 self.unavailable_map_name = None;
                 self.last_tab_capture_failed = false;
+                self.overlays_dirty |= self.map_pins.clear_all();
+                self.pending_pin_removes.clear();
                 false
             }
             LobbyTransition::CleanedUp { persist_map_hide } => {
@@ -1019,6 +1411,8 @@ impl SharedRuntime {
                 self.hex_revision = self.hex_revision.wrapping_add(1);
                 self.tp.clear_if_match_ended();
                 self.ds.clear_if_match_ended();
+                self.overlays_dirty |= self.map_pins.clear_all();
+                self.pending_pin_removes.clear();
                 self.timer.cancel_auto_round_on_match_end();
                 self.stop_pablo_detection();
                 self.schedule_pablo_post_match_clear(ended_at);
@@ -1468,6 +1862,25 @@ pub(in crate::ui) fn request_map(shared: &Arc<RwLock<SharedRuntime>>, s: &mut Sh
     s.map_from_startup = false;
     s.map_from_intro = false;
     s.unavailable_map_name = None;
+    let target_map_id = crate::swf::canonical_pin_map_id(&entry.realm, &entry.name_en);
+    let changing_map_identity = s.loaded_map.as_ref().is_some_and(|loaded| {
+        let old_e = s.map_catalog.by_file_path(&loaded.file_path);
+        let old_name = old_e.map_or(loaded.title.as_str(), |e| e.name_en.as_str());
+        let old_realm = old_e.map_or("", |e| e.realm.as_str());
+        !crate::swf::pin_map_ids_compatible(
+            &crate::swf::canonical_pin_map_id(old_realm, old_name),
+            &target_map_id,
+        )
+    });
+    if changing_map_identity {
+        s.map_pins.clear_all();
+        s.pending_pin_removes.clear();
+    } else {
+        let (_, removed_local) = s.map_pins.retain_compatible_map(&target_map_id);
+        if removed_local {
+            s.pending_pin_removes.clear();
+        }
+    }
     if s.loaded_map.as_ref().is_some_and(|loaded| loaded.file_path != entry.file_path) {
         s.loaded_map = None;
     }

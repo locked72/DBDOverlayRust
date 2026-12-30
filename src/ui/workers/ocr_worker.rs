@@ -255,7 +255,7 @@ where
                     crate::perf_diag::record(crate::perf_diag::PerfMetric::Ocr, ocr_t0);
                     let (pref, allowed, primary) = {
                         let mut s = shared.write_or_recover();
-                        let wants_map = s.cfg.map.enabled && s.cfg.map_auto_detect;
+                        let wants_map = s.wants_map_acquisition() && s.cfg.map_auto_detect;
                         if generation_before != s.map_requests.generation {
                             // Re-arm manual Ctrl+F8 if a map load/selection bumped generation mid-OCR
                             // instead of silently dropping the user's manual detection request!
@@ -303,7 +303,7 @@ where
                         Vec::new()
                     };
                     let mut s = shared.write_or_recover();
-                    let wants_map = s.cfg.map.enabled && s.cfg.map_auto_detect;
+                    let wants_map = s.wants_map_acquisition() && s.cfg.map_auto_detect;
                     let cleanup_only = !force_ocr && !wants_map;
                     if generation_before != s.map_requests.generation {
                         s.force_ocr_now |= force_ocr;
@@ -339,7 +339,7 @@ where
                         let next_after_end = s.match_state.hidden_by_endgame_at.is_some_and(|ended| frame.captured_at >= ended)
                             || s.cfg.map_auto_hidden;
                         let unhide_same = (force_ocr && (!s.cfg.map.enabled || s.cfg.map_hidden))
-                            || (s.cfg.map_hidden && s.cfg.map_auto_show_on_detect && next_after_end);
+                            || (s.cfg.map.enabled && s.cfg.map_hidden && s.cfg.map_auto_show_on_detect && next_after_end);
                         if !force_ocr && s.is_new_match_intro(frame.captured_at) {
                             s.confirm_new_map_intro(frame.captured_at);
                         }
@@ -348,8 +348,11 @@ where
                         s.map_from_startup = false;
                         if is_new {
                             s.match_state.hidden_by_endgame_at = None;
-                            if s.cfg.map_auto_show_on_detect || force_ocr {
+                            if force_ocr {
                                 s.cfg.map.enabled = true;
+                                s.cfg.map_hidden = false;
+                                s.cfg.map_auto_hidden = false;
+                            } else if s.cfg.map.enabled && s.cfg.map_auto_show_on_detect {
                                 s.cfg.map_hidden = false;
                                 s.cfg.map_auto_hidden = false;
                             }
@@ -359,7 +362,9 @@ where
                             s.save_config();
                         } else if unhide_same {
                             s.match_state.hidden_by_endgame_at = None;
-                            s.cfg.map.enabled = true;
+                            if force_ocr {
+                                s.cfg.map.enabled = true;
+                            }
                             s.cfg.map_hidden = false;
                             s.cfg.map_auto_hidden = false;
                             s.map_from_intro = !force_ocr;

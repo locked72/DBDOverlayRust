@@ -173,7 +173,7 @@ enum TabMapOutcome {
 
 fn tab_map_job_still_valid(shared: &Arc<RwLock<SharedRuntime>>, job: &TabJob) -> bool {
     let s = shared.read_or_recover();
-    s.cfg.map.enabled
+    s.wants_map_acquisition()
         && s.cfg.map_detect_on_tab
         && s.match_state.accepts_tab_epoch(job.revision.match_epoch, job.frame.captured_at)
         && s.vision_revision == job.revision.vision_revision
@@ -211,7 +211,7 @@ fn apply_tab_map_outcome(
     lines: &[String],
 ) -> TabMapOutcome {
     let mut s = shared.write_or_recover();
-    if !s.cfg.map.enabled || !s.cfg.map_detect_on_tab
+    if !s.wants_map_acquisition() || !s.cfg.map_detect_on_tab
         || !s.match_state.accepts_tab_epoch(job.revision.match_epoch, job.frame.captured_at)
         || s.vision_revision != job.revision.vision_revision
         || job.map_generation != Some(s.map_requests.generation)
@@ -236,7 +236,8 @@ fn apply_tab_map_outcome(
         s.map_from_startup = false;
         return TabMapOutcome::Applied;
     }
-    let should_unhide = s.cfg.map_auto_show_on_detect
+    let should_unhide = s.cfg.map.enabled
+        && s.cfg.map_auto_show_on_detect
         && (!already_selected || s.match_state.hidden_by_endgame_at.is_some() || s.cfg.map_auto_hidden);
     let mut cfg_unhidden = false;
     if should_unhide {
@@ -376,7 +377,7 @@ impl TabWorker {
                             // Teammate Perks / Tab Map never allocate 12-15 MB RAM or init COM/WinRT at boot!
                             let (want_tp, want_tab_map) = {
                                 let s = shared_bg.read_or_recover();
-                                (s.cfg.tp_enabled, s.cfg.map.enabled && s.cfg.map_detect_on_tab)
+                                (s.cfg.tp_enabled, s.wants_map_acquisition() && s.cfg.map_detect_on_tab)
                             };
                             if want_tp {
                                 crate::perk_artwork::prewarm();

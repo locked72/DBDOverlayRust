@@ -1,6 +1,8 @@
 mod catalog;
 mod ocr;
+mod pins_render;
 mod render;
+mod tactical_window;
 
 #[cfg(test)]
 mod tests;
@@ -20,8 +22,12 @@ pub use ocr::{
 #[cfg(test)]
 pub(self) use ocr::split_tab_realm_and_title;
 pub(crate) use render::apply_transparent_cutout;
-pub use render::{render_map_overlay_ex, LoadedMapImage};
+pub use render::{
+    composite_map_overlay_pins, diagram_key_for_loaded_map, render_map_base_overlay,
+    LoadedMapImage, MiniMapBaseFrame,
+};
 #[cfg(test)]
-pub use render::render_map_overlay;
+pub use render::{render_map_overlay, render_map_overlay_ex, render_map_overlay_with_pins};
 #[cfg(test)]
 pub(crate) use render::{decode_map, MapPicture};
+pub use tactical_window::{TacticalMapAction, TacticalMapHost, TacticalMapState};

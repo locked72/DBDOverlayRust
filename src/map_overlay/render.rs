@@ -143,6 +143,29 @@ pub struct LoadedMapImage {
     pub picture: MapPicture,
 }
 
+/// Stable diagram/floor identifier for a loaded map image so teammates using identical diagrams
+/// match across rotations and resolutions while differing creator/floor layouts never misplot pins.
+pub fn diagram_key_for_loaded_map(loaded: &LoadedMapImage) -> String {
+    let fp = loaded.file_path.trim();
+    if fp.starts_with("custom/") {
+        if let Some(ref md5) = loaded.md5 {
+            let trimmed = md5.trim();
+            if !trimmed.is_empty() {
+                return format!("md5:{}", trimmed.to_ascii_lowercase());
+            }
+        }
+    }
+    fp.to_ascii_lowercase()
+}
+
+/// Cached resized/rotated/cutout mini-map base frame (independent of active SWF pins).
+pub struct MiniMapBaseFrame {
+    pub pixmap: Pixmap,
+    pub x: i32,
+    pub y: i32,
+    pub pin_rect: (f32, f32, f32, f32),
+}
+
 /// Strips an opaque outer canvas/backdrop connected to the image edges so callout maps float
 /// cleanly in Transparent cutout mode without affecting interior tiles, walls, or text.
 pub(crate) fn apply_transparent_cutout(img: &mut RgbaImage) {
@@ -253,6 +276,7 @@ pub fn render_map_overlay(cfg: &Config, loaded: Option<&LoadedMapImage>, game: O
 
 /// Renders the Map Callout overlay with explicit edit-mode (`edit_mode || layout_studio_mode`)
 /// and placement-recording flags so UI previews/tests never pollute live Diagnostics records.
+#[cfg(test)]
 pub fn render_map_overlay_ex(
     cfg: &Config,
     loaded: Option<&LoadedMapImage>,
@@ -261,6 +285,37 @@ pub fn render_map_overlay_ex(
     allow_outside_game: bool,
     record_placement: bool,
 ) -> (Pixmap, i32, i32) {
+    render_map_overlay_with_pins(cfg, loaded, game, frame, allow_outside_game, record_placement, &[])
+}
+
+/// Renders the Map Callout overlay with active SWF interactive pins transformed cleanly for
+/// `cfg.map_rotation` and the exact map image rectangle.
+#[cfg(test)]
+pub fn render_map_overlay_with_pins(
+    cfg: &Config,
+    loaded: Option<&LoadedMapImage>,
+    game: Option<crate::capture::WindowRect>,
+    frame: usize,
+    allow_outside_game: bool,
+    record_placement: bool,
+    pins: &[crate::swf::ActivePinView],
+) -> (Pixmap, i32, i32) {
+    let base = render_map_base_overlay(cfg, loaded, game, frame, allow_outside_game, record_placement);
+    let pm = composite_map_overlay_pins(&base, cfg, pins, 0);
+    (pm, base.x, base.y)
+}
+
+/// Builds ONLY the base resized/rotated/cutout mini-map `Pixmap` and resolved screen position
+/// (without pins or edit-mode frame) so pin countdown ticks reuse this cached base with zero
+/// software image resize/rotate/cutout rebuilds.
+pub fn render_map_base_overlay(
+    cfg: &Config,
+    loaded: Option<&LoadedMapImage>,
+    game: Option<crate::capture::WindowRect>,
+    frame: usize,
+    allow_outside_game: bool,
+    record_placement: bool,
+) -> MiniMapBaseFrame {
     let (gx, gy, sw, sh) = crate::capture::game_bounds(game);
     let (fit_w, fit_h) = (sw.max(16) as u32, sh.max(16) as u32);
     let scale = (cfg.map.scale as f32 / 100.0).clamp(0.4, 2.0).min(fit_w as f32 / 220.0);
@@ -302,10 +357,12 @@ pub fn render_map_overlay_ex(
     let mut pm = Pixmap::new(w.max(16), h.max(16)).unwrap();
     let fb = fonts();
 
+    let mut pin_rect = (0.0_f32, 0.0_f32, w as f32, rh as f32);
     if let Some(ref img) = rot_img_opt {
         let ox = ((w - img.width()) / 2) as usize;
         let iw = img.width() as usize;
         let ih = img.height() as usize;
+        pin_rect = (ox as f32, 0.0, iw as f32, ih as f32);
         let src_raw = img.as_raw();
         let dst = pm.data_mut();
         for y in 0..ih {
@@ -347,10 +404,6 @@ pub fn render_map_overlay_ex(
             TextAlign::Center,
             false,
         );
-    }
-
-    if cfg.edit_mode {
-        stroke_round_rect(&mut pm, 1.0, 1.0, w as f32 - 2.0, h as f32 - 2.0, 6.0, 2.0, [245, 158, 11, 255]);
     }
 
     let right = gx + (sw - w as i32).max(0);
@@ -402,6 +455,52 @@ pub fn render_map_overlay_ex(
         }
     };
 
-    (pm, ox, oy)
+    MiniMapBaseFrame {
+        pixmap: pm,
+        x: ox,
+        y: oy,
+        pin_rect,
+    }
+}
+
+/// Fast pin compositor on top of a cached `MiniMapBaseFrame` (clones cached base pixels only,
+/// zero image resize/rotate/cutout!).
+pub fn composite_map_overlay_pins(
+    base: &MiniMapBaseFrame,
+    cfg: &Config,
+    pins: &[crate::swf::ActivePinView],
+    incompatible_pin_count: usize,
+) -> Pixmap {
+    let mut pm = base.pixmap.clone();
+    if cfg.swf_map_ping_show_mini {
+        if !pins.is_empty() {
+            super::pins_render::draw_map_pins(
+                &mut pm,
+                base.pin_rect,
+                cfg.map_rotation,
+                pins,
+                true,
+                None,
+                cfg.ui_lang,
+                1.0,
+            );
+        }
+        if incompatible_pin_count > 0 {
+            super::pins_render::draw_diagram_mismatch_badge(
+                &mut pm,
+                base.pin_rect,
+                incompatible_pin_count,
+                true,
+                cfg.ui_lang,
+                1.0,
+            );
+        }
+    }
+    if cfg.edit_mode {
+        let w = pm.width() as f32;
+        let h = pm.height() as f32;
+        stroke_round_rect(&mut pm, 1.0, 1.0, w - 2.0, h - 2.0, 6.0, 2.0, [245, 158, 11, 255]);
+    }
+    pm
 }
 

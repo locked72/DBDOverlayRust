@@ -117,6 +117,12 @@ pub(super) struct TickInput {
 pub(super) struct EngineState {
     // External handles & background workers
     pub(super) host: OverlayHost,
+    pub(super) tactical_map: TacticalMapHost,
+    pub(super) tactical_suppress_reopen: bool,
+    pub(super) tactical_suppress_mouse_until_up: bool,
+    pub(super) prev_tactical_esc: bool,
+    pub(super) last_tactical_render_sig: u64,
+    pub(super) last_map_pins_sig: u64,
     pub(super) shared: Arc<RwLock<SharedRuntime>>,
     pub(super) bw_catalog: Arc<IconCatalog>,
     pub(super) bw_detector: Arc<BloodwebDetector>,
@@ -292,6 +298,12 @@ impl EngineState {
         let past = now - Duration::from_secs(5);
         Self {
             host,
+            tactical_map: TacticalMapHost::spawn(),
+            tactical_suppress_reopen: false,
+            tactical_suppress_mouse_until_up: false,
+            prev_tactical_esc: false,
+            last_tactical_render_sig: 0,
+            last_map_pins_sig: 0,
             shared,
             bw_catalog,
             bw_detector,
