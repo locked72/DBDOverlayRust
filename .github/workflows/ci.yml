@@ -49,3 +49,19 @@ jobs:
           }
           $item = Get-Item $exe
           Write-Host ("Built {0} ({1:N2} MB)" -f $item.Name, ($item.Length / 1MB))
+
+  cloudflare-worker-tests:
+    name: Cloudflare Worker SWF Relay Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "lts/*"
+
+      - name: Run Cloudflare Worker unit tests
+        run: node --test relay/cloudflare-worker/room.test.mjs
