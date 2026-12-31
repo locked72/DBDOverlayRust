@@ -12,6 +12,17 @@ mod swf_sync;
 #[cfg(test)]
 pub(in crate::ui) use bg_workers::{HexOcrBackend, HexWorkerState};
 #[cfg(test)]
+pub(in crate::ui) use hud::{
+    should_block_auto_chase_start, should_veto_menu_esc_bar, step_hud_match_observation,
+    step_visual_lobby_bars, step_visual_perks_hide, HudMatchAction,
+};
+#[cfg(test)]
+pub(in crate::ui) use input::{
+    evaluate_tactical_open_target, should_allow_esc_scoreboard_capture,
+    should_cancel_tab_on_revision_change, should_restore_perks_after_tab,
+    should_suppress_tactical_hold_reopen, step_tactical_hold_reopen_latch, TacticalOpenTarget,
+};
+#[cfg(test)]
 pub(in crate::ui) use swf_sync::SwfSyncTracker;
 
 /// Fast (<10µs) dense strided signature + horizontal bright-band histogram for deduplicating
@@ -120,8 +131,11 @@ pub(super) struct EngineState {
     pub(super) tactical_map: TacticalMapHost,
     pub(super) tactical_suppress_reopen: bool,
     pub(super) tactical_suppress_mouse_until_up: bool,
+    pub(super) tactical_deferred_over_dbd_since: Option<Instant>,
     pub(super) prev_tactical_esc: bool,
     pub(super) last_tactical_render_sig: u64,
+    pub(super) last_tactical_prewarm_sig: u64,
+    pub(super) last_published_tactical_hwnd: isize,
     pub(super) last_map_pins_sig: u64,
     pub(super) shared: Arc<RwLock<SharedRuntime>>,
     pub(super) bw_catalog: Arc<IconCatalog>,
@@ -142,6 +156,7 @@ pub(super) struct EngineState {
     pub(super) cached_hotkeys: HashMap<String, String>,
     pub(super) cached_hotkeys_sig: u64,
     pub(super) last_alt_down_at: Option<Instant>,
+    pub(super) prev_alt_recent: bool,
     pub(super) last_cross_inputs: Option<(Option<WindowRect>, isize, u64)>,
     pub(super) seen_display_change_gen: u64,
     pub(super) seen_recorded_placements_seq: u64,
@@ -169,6 +184,7 @@ pub(super) struct EngineState {
     pub(super) prev_cross_bounds: (i32, i32, i32, i32),
     pub(super) unfocused_since: Option<Instant>,
     pub(super) post_unfocus_dxgi_verify_at: Option<Instant>,
+    pub(super) post_unfocus_dxgi_retries: u8,
     pub(super) dxgi_polls_since_return: u32,
     pub(super) no_capture_needed_since: Option<Instant>,
     pub(super) last_optical_status: String,
@@ -181,6 +197,7 @@ pub(super) struct EngineState {
     pub(super) auto_start_gate: AutoStartGate,
     pub(super) last_tab_held: Option<Instant>,
     pub(super) tab_hides_perks: bool,
+    pub(super) post_tab_hud_verified: bool,
     pub(super) tab_capture: TabCapture,
     pub(super) tab_async_token_seq: u64,
     pub(super) tab_async_meta: Vec<PendingTabJobMeta>,
@@ -205,6 +222,7 @@ pub(super) struct EngineState {
     pub(super) hud_async_inflight: Option<(GameViewport, Instant, AsyncHudMode)>,
     pub(super) fast_retry_used: bool,
     pub(super) prev_menu_esc_bar: bool,
+    pub(super) menu_esc_bar_streak: u8,
     pub(super) lobby_bar_streak: u8,
     pub(super) continue_bar_streak: u8,
     pub(super) seen_ocr_reload_gen: u64,
@@ -246,8 +264,7 @@ pub(super) struct EngineState {
     pub(super) last_timer_push: Instant,
     pub(super) last_chase_timer_push: Instant,
     pub(super) last_ds_push: Instant,
-    pub(super) last_swf_party_push: Instant,
-    pub(super) prev_swf_in_chase: bool,
+    pub(super) last_swf_party_sig: u64,
     pub(super) last_perf_flush: Instant,
     wait_timer: push::HighResWaitTimer,
     swf_sync: swf_sync::SwfSyncTracker,
@@ -301,8 +318,11 @@ impl EngineState {
             tactical_map: TacticalMapHost::spawn(),
             tactical_suppress_reopen: false,
             tactical_suppress_mouse_until_up: false,
+            tactical_deferred_over_dbd_since: None,
             prev_tactical_esc: false,
             last_tactical_render_sig: 0,
+            last_tactical_prewarm_sig: 0,
+            last_published_tactical_hwnd: 0,
             last_map_pins_sig: 0,
             shared,
             bw_catalog,
@@ -321,6 +341,7 @@ impl EngineState {
             cached_hotkeys: HashMap::new(),
             cached_hotkeys_sig: 0,
             last_alt_down_at: None,
+            prev_alt_recent: false,
             last_cross_inputs: None,
             seen_display_change_gen,
             seen_recorded_placements_seq: crate::overlay::placement::recorded_placements_seq(),
@@ -348,6 +369,7 @@ impl EngineState {
             prev_cross_bounds: (0, 0, 0, 0),
             unfocused_since: None,
             post_unfocus_dxgi_verify_at: None,
+            post_unfocus_dxgi_retries: 0,
             dxgi_polls_since_return: 0,
             no_capture_needed_since: None,
             last_optical_status: String::new(),
@@ -360,6 +382,7 @@ impl EngineState {
             auto_start_gate: AutoStartGate::default(),
             last_tab_held: None,
             tab_hides_perks: false,
+            post_tab_hud_verified: true,
             tab_capture: TabCapture::default(),
             tab_async_token_seq: 0,
             tab_async_meta: Vec::with_capacity(2),
@@ -380,6 +403,7 @@ impl EngineState {
             hud_async_inflight: None,
             fast_retry_used: false,
             prev_menu_esc_bar: false,
+            menu_esc_bar_streak: 0,
             lobby_bar_streak: 0,
             continue_bar_streak: 0,
             seen_ocr_reload_gen: 0,
@@ -417,8 +441,7 @@ impl EngineState {
             last_timer_push: past,
             last_chase_timer_push: past,
             last_ds_push: past,
-            last_swf_party_push: past,
-            prev_swf_in_chase: false,
+            last_swf_party_sig: 0,
             last_perf_flush: now,
             wait_timer: push::HighResWaitTimer::new(),
             swf_sync: swf_sync::SwfSyncTracker::default(),

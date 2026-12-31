@@ -401,7 +401,7 @@ pub(super) fn draw_pablo_live_preview(
     } else {
         Some(lang.t("образец", "sample"))
     };
-    render_preview_stage(ui, palette, lang, 94.0, hint, |p, rect| {
+    render_preview_stage(ui, palette, lang, 108.0, hint, |p, rect| {
         let inner = rect.shrink2(Vec2::new(14.0, 8.0));
         if let Some(ref htex) = hex_tex {
             let split_x = inner.left() + inner.width() * 0.58;
@@ -478,7 +478,7 @@ pub(super) fn draw_timer_live_preview(
         }
     });
     let hint = (!use_live).then(|| lang.t("образец", "sample"));
-    render_preview_stage(ui, palette, lang, 78.0, hint, |p, rect| {
+    render_preview_stage(ui, palette, lang, 94.0, hint, |p, rect| {
         draw_tex_fitted(p, &tex, rect.shrink2(Vec2::new(14.0, 8.0)));
     });
 }
@@ -698,7 +698,7 @@ pub(super) fn draw_streak_live_preview(
         let (pm, _, _) = render_streak_overlay(&preview_cfg, s.loaded_portrait.as_ref(), Some(game));
         pm
     });
-    let stage_h = if s.cfg.streak_compact { 66.0 } else { 112.0 };
+    let stage_h = if s.cfg.streak_compact { 74.0 } else { 146.0 };
     render_preview_stage(ui, palette, lang, stage_h, None, |p, rect| {
         draw_tex_fitted(p, &tex, rect.shrink2(Vec2::new(14.0, 8.0)));
     });

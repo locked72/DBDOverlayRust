@@ -586,7 +586,7 @@ impl HexTracker {
             return None;
         }
         let max_rows = if theme.is_quiet() {
-            (max_height.saturating_sub(12) / 25) as usize
+            (max_height.saturating_sub(12) / 30) as usize
         } else {
             (max_height.saturating_sub(42) / 26) as usize
         };
@@ -601,7 +601,8 @@ impl HexTracker {
                 .collect()
         };
         let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
-        render_hex_overlay(&refs, !unrecognized, theme, lang, font_style, max_width.min(328))
+        let width_cap = if theme.is_quiet() { 368 } else { 328 };
+        render_hex_overlay(&refs, !unrecognized, theme, lang, font_style, max_width.min(width_cap))
     }
 
     /// Renders either the active hex list or a realistic sample preview for Edit / Free Layout mode.
@@ -645,7 +646,8 @@ impl HexTracker {
         } else {
             ["Погибель (Ruin)", "Не-смерть (Undying)", "Благоволение крови"]
         };
-        render_hex_overlay(&sample, true, theme, lang, font_style, max_width.min(328))
+        let width_cap = if theme.is_quiet() { 368 } else { 328 };
+        render_hex_overlay(&sample, true, theme, lang, font_style, max_width.min(width_cap))
     }
 }
 

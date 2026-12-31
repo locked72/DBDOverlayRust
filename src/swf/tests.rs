@@ -5643,3 +5643,232 @@ fn swf_map_pins_audit_stale_gen_lobby_exit_cloud_ownership_and_tombstones() {
         }
     }
 }
+
+#[test]
+fn manager_render_signature_matches_snapshot_and_tracks_live_and_last_chase() {
+    with_loopback_broker(|port| {
+        let mut alice = SwfManager::new();
+        let mut bob = SwfManager::new();
+        alice.join_cloud_endpoint("127.0.0.1", port, false, "CHG501".into(), "Professional".into(), true);
+        bob.join_cloud_endpoint("127.0.0.1", port, false, "CHG501".into(), "упал".into(), false);
+
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                alice.is_connected()
+                    && bob.is_connected()
+                    && alice.snapshot().members.len() == 2
+                    && bob.snapshot().members.len() == 2
+            }),
+            "both peers must connect and sync roster immediately"
+        );
+
+        let now0 = Instant::now();
+        assert_eq!(
+            alice.render_signature(now0, false),
+            alice.snapshot().render_signature(now0, false),
+            "zero-alloc SwfManager::render_signature must match SwfStatusSnapshot::render_signature bit-for-bit"
+        );
+        let sig_idle = alice.render_signature(now0, false);
+
+        // 1. Local chase starts -> signature MUST change immediately without waiting for any other overlay dirty flag!
+        assert!(alice.publish_chase(true, 0, None));
+        let now1 = Instant::now();
+        let sig_live_0 = alice.render_signature(now1, false);
+        assert_ne!(sig_live_0, sig_idle, "local chase start must change SWF party render signature immediately");
+        assert_eq!(sig_live_0, alice.snapshot().render_signature(now1, false));
+        // Advancing by 1.2s changes the displayed live second -> signature ticks cleanly!
+        let sig_live_1 = alice.render_signature(now1 + Duration::from_millis(1200), false);
+        assert_ne!(sig_live_1, sig_live_0, "1s live chase advance must invalidate SWF party render signature");
+
+        // Teammate receives live chase promptly.
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                bob.snapshot().members.iter().any(|m| !m.is_local && m.in_chase)
+            }),
+            "teammate must see live chase over Cloud transport"
+        );
+
+        // 2. Local chase finishes with `last_sec = 40.0` AND teammate finishes with `last_sec = 12.0`:
+        assert!(alice.publish_chase(false, 0, Some(40.0)));
+        assert!(bob.publish_chase(false, 0, Some(12.0)));
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                let snap = alice.snapshot();
+                snap.members.iter().any(|m| m.is_local && !m.in_chase && m.last_chase_sec == Some(40.0))
+                    && snap.members.iter().any(|m| !m.is_local && !m.in_chase && m.last_chase_sec == Some(12.0))
+            }),
+            "both local and remote last_chase_sec must be visible in the same match"
+        );
+        let now2 = Instant::now();
+        let sig_after_end = alice.render_signature(now2, false);
+        assert_ne!(sig_after_end, sig_idle, "last_chase_sec must differ from idle signature");
+
+        // 3. Clearing local chase history (`last_sec = None`) while idle (`any_in_chase() == false`)
+        //    MUST STILL change `render_signature` so stale `посл. 0:40` clears immediately!
+        assert!(alice.publish_chase(false, 0, None));
+        let sig_cleared = alice.render_signature(Instant::now(), false);
+        assert_ne!(
+            sig_cleared, sig_after_end,
+            "clearing local last_chase_sec while idle must change render_signature immediately"
+        );
+
+        bob.leave();
+        alice.leave();
+    });
+}
+
+#[test]
+fn astra_findings_12_and_13_stale_roster_local_chase_and_remote_45s_timeout() {
+    let mk = |peer_id: &str, nick: &str, in_chase: bool, chase_elapsed_ms: u64, last_chase_sec: Option<f64>| {
+        SwfMemberWire {
+            peer_id: peer_id.to_string(),
+            nick: nick.to_string(),
+            is_host: peer_id == "me",
+            in_chase,
+            chase_elapsed_ms,
+            last_chase_sec,
+            can_scan_map: true,
+            can_scan_hex: true,
+            in_match: true,
+        }
+    };
+
+    let t0 = Instant::now();
+    let mut st = SwfManagerState::disconnected();
+    st.peer_id = "me".to_string();
+    let _ = st.mark_connected();
+    st.set_members_from_welcome_at(
+        vec![mk("me", "Me", false, 0, None), mk("ally", "Ally", false, 0, None)],
+        t0,
+    );
+
+    // Finding #12: Local player starts chase, then queues Caps + Chase(false) together.
+    // Relay echoes pre-stop Members (`me.in_chase = true`) back to sender while excluding sender
+    // from the Chase(false) broadcast. Client MUST preserve locally authoritative stopped state!
+    st.apply_member_chase_at("me", true, 0, None, t0 + Duration::from_secs(1));
+    let t_stop = t0 + Duration::from_secs(15);
+    st.apply_member_chase_at("me", false, 0, Some(14.0), t_stop);
+    st.set_members_from_wire_at(
+        vec![
+            mk("me", "Me", true, 14_000, None),
+            mk("ally", "Ally", false, 0, None),
+        ],
+        t_stop + Duration::from_millis(50),
+    );
+    let me = st.members.iter().find(|m| m.peer_id == "me").unwrap();
+    assert!(
+        !me.in_chase && !me.is_active_chase(t_stop + Duration::from_secs(1)),
+        "stale pre-stop Members roster must NEVER resurrect a stopped local chase"
+    );
+    assert_eq!(me.last_chase_sec, Some(14.0));
+
+    // Fresh reconnect (`Welcome`) MUST explicitly reset the local override!
+    let t_reconn = t0 + Duration::from_secs(20);
+    let _ = st.mark_connected();
+    st.set_members_from_welcome_at(
+        vec![mk("me", "Me", false, 0, None), mk("ally", "Ally", false, 0, None)],
+        t_reconn,
+    );
+    let me_reconn = st.members.iter().find(|m| m.peer_id == "me").unwrap();
+    assert!(!me_reconn.in_chase && me_reconn.last_chase_sec.is_none());
+
+    // Finding #13: Remote peer starts chase at t_start, then stops sending heartbeats.
+    // Another member toggles caps at +44s -> server sends Members with extrapolated elapsed=44_000.
+    // Client MUST preserve real chase-message freshness (`t_start`) so timeout STILL fires at 45s!
+    let t_start = t0 + Duration::from_secs(30);
+    st.apply_member_chase_at("ally", true, 0, None, t_start);
+    let t_44 = t_start + Duration::from_secs(44);
+    st.set_members_from_wire_at(
+        vec![
+            mk("me", "Me", false, 0, None),
+            mk("ally", "Ally", true, 44_000, None),
+        ],
+        t_44,
+    );
+    let ally = st.members.iter().find(|m| m.peer_id == "ally").unwrap();
+    assert_eq!(
+        ally.chase_updated_at, t_start,
+        "extrapolated Members roster snapshot must NOT refresh remote chase_updated_at"
+    );
+    assert!(
+        (ally.live_chase_sec(t_44) - 44.0).abs() < 0.05,
+        "preserved chase_elapsed_ms + chase_updated_at must display accurate 44.0s without jump"
+    );
+    assert!(ally.is_active_chase(t_44));
+    assert!(
+        !ally.is_active_chase(t_start + Duration::from_secs(46)),
+        "remote chase without heartbeats MUST still expire past 45s despite +44s roster update"
+    );
+
+    // Round 2 #13: Even a DELAYED roster generated at +44s and delivered at +47s (3s lag,
+    // behind prev_live_ms by >2s) must NEVER reset chase_updated_at or resurrect an expired chase!
+    let t_47 = t_start + Duration::from_secs(47);
+    st.set_members_from_wire_at(
+        vec![
+            mk("me", "Me", false, 0, None),
+            mk("ally", "Ally", true, 44_000, None),
+        ],
+        t_47,
+    );
+    let ally_delayed = st.members.iter().find(|m| m.peer_id == "ally").unwrap();
+    assert_eq!(
+        ally_delayed.chase_updated_at, t_start,
+        "delayed +44s roster arriving at +47s must NOT refresh chase_updated_at"
+    );
+    assert!(
+        !ally_delayed.is_active_chase(t_47),
+        "delayed roster arriving after 45s must NOT resurrect an expired remote chase"
+    );
+
+    // A genuine new remote `Chase` heartbeat DOES refresh `chase_updated_at` cleanly!
+    let t_hb = t_start + Duration::from_secs(15);
+    st.apply_member_chase_at("ally", true, 15_000, None, t_hb);
+    let ally_hb = st.members.iter().find(|m| m.peer_id == "ally").unwrap();
+    assert_eq!(ally_hb.chase_updated_at, t_hb);
+    assert!(ally_hb.is_active_chase(t_start + Duration::from_secs(46)));
+    assert!(!ally_hb.is_active_chase(t_hb + REMOTE_CHASE_STALE + Duration::from_secs(1)));
+
+    // Round 2 NEW P1: Direct Host receiving real guest `Chase` heartbeats over live TCP MUST
+    // refresh the guest's `chase_updated_at` on the host's own SwfManagerState so a >45s guest
+    // chase never expires while heartbeats keep arriving!
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let mut host = SwfManager::new();
+    let _ = host
+        .start_direct_host("127.0.0.1", "127.0.0.1", port, "Host".into(), Some("HB4501".into()))
+        .expect("start direct host");
+    let mut guest = SwfManager::new();
+    guest.join_direct("127.0.0.1".into(), port, "HB4501".into(), "Guest".into());
+    assert!(wait_until(Duration::from_secs(3), || {
+        host.snapshot().members.len() == 2 && guest.is_connected()
+    }));
+    guest.publish_chase(true, 1_000, None);
+    assert!(wait_until(Duration::from_secs(2), || {
+        host.snapshot()
+            .members
+            .iter()
+            .any(|m| !m.is_local && m.in_chase)
+    }));
+    let t_host_first = host
+        .snapshot()
+        .members
+        .iter()
+        .find(|m| !m.is_local)
+        .unwrap()
+        .chase_updated_at;
+    thread::sleep(Duration::from_millis(40));
+    guest.publish_chase(true, 11_000, None);
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            host.snapshot()
+                .members
+                .iter()
+                .find(|m| !m.is_local)
+                .is_some_and(|m| m.chase_updated_at > t_host_first && m.chase_elapsed_ms >= 11_000)
+        }),
+        "Direct Host MUST refresh guest chase_updated_at on real guest Chase heartbeats"
+    );
+    guest.shutdown_graceful(Duration::from_millis(200));
+    host.shutdown_graceful(Duration::from_millis(200));
+}

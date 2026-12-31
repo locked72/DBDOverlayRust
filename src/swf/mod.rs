@@ -179,44 +179,64 @@ pub struct SwfStatusSnapshot {
     pub failover_used: bool,
 }
 
+fn compute_swf_render_signature(
+    state: SwfConnState,
+    mode: SwfMode,
+    room_code: &str,
+    rtt_ms: Option<u32>,
+    members: &[SwfMemberView],
+    now: Instant,
+    preview: bool,
+) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64
+        ^ ((state as u64) << 8)
+        ^ ((mode as u64) << 16)
+        ^ (u64::from(preview) << 1);
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(room_code.len() as u64);
+    for &b in room_code.as_bytes() {
+        mix(u64::from(b));
+    }
+    mix(rtt_ms.map_or(u64::MAX, u64::from));
+    mix(members.len() as u64);
+    for m in members {
+        let active_chase = m.is_active_chase(now);
+        mix(m.nick.len() as u64);
+        for &b in m.nick.as_bytes() {
+            mix(u64::from(b));
+        }
+        if active_chase {
+            mix(2);
+            mix(m.live_chase_sec(now).max(0.0).floor() as u64);
+        } else if let Some(last) = m.last_chase_sec {
+            mix(1);
+            mix(last.max(0.0).floor() as u64);
+        } else {
+            mix(0);
+        }
+        mix((u64::from(m.is_local) << 1) | u64::from(m.is_host));
+    }
+    h
+}
+
 impl SwfStatusSnapshot {
     pub fn is_connected(&self) -> bool {
         self.state == SwfConnState::Connected
     }
 
     pub fn render_signature(&self, now: Instant, preview: bool) -> u64 {
-        let mut h = 0xcbf2_9ce4_8422_2325u64
-            ^ ((self.state as u64) << 8)
-            ^ ((self.mode as u64) << 16)
-            ^ (u64::from(preview) << 1);
-        let mut mix = |v: u64| {
-            h ^= v;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        };
-        mix(self.room_code.len() as u64);
-        for &b in self.room_code.as_bytes() {
-            mix(u64::from(b));
-        }
-        mix(self.rtt_ms.map_or(u64::MAX, u64::from));
-        mix(self.members.len() as u64);
-        for m in &self.members {
-            let active_chase = m.is_active_chase(now);
-            mix(m.nick.len() as u64);
-            for &b in m.nick.as_bytes() {
-                mix(u64::from(b));
-            }
-            if active_chase {
-                mix(2);
-                mix(m.live_chase_sec(now).max(0.0).floor() as u64);
-            } else if let Some(last) = m.last_chase_sec {
-                mix(1);
-                mix(last.max(0.0).floor() as u64);
-            } else {
-                mix(0);
-            }
-            mix((u64::from(m.is_local) << 1) | u64::from(m.is_host));
-        }
-        h
+        compute_swf_render_signature(
+            self.state,
+            self.mode,
+            &self.room_code,
+            self.rtt_ms,
+            &self.members,
+            now,
+            preview,
+        )
     }
 }
 
@@ -284,6 +304,7 @@ pub(super) struct SwfManagerState {
     pub(super) rtt_ms: Option<u32>,
     pub(super) error: Option<String>,
     pub(super) members: Vec<SwfMemberView>,
+    pub(super) local_chase_override: Option<(bool, u64, Instant, Option<f64>)>,
     pub(super) last_roster_rev: u64,
     pub(super) inbound: Vec<SwfInboundEvent>,
     pub(super) tx_count: u64,
@@ -308,6 +329,7 @@ impl SwfManagerState {
             rtt_ms: None,
             error: None,
             members: Vec::new(),
+            local_chase_override: None,
             last_roster_rev: 0,
             inbound: Vec::new(),
             tx_count: 0,
@@ -347,6 +369,7 @@ impl SwfManagerState {
         }
         self.state = SwfConnState::Connected;
         self.error = None;
+        self.local_chase_override = None;
         is_reconnect
     }
 
@@ -364,35 +387,104 @@ impl SwfManagerState {
         Some(self.set_members_from_wire(wire))
     }
 
+    /// Applies an authoritative `Welcome` roster on a fresh connection / reconnect, explicitly
+    /// clearing any prior locally-authoritative chase override so stale pre-disconnect chase state
+    /// resets cleanly before `SwfSyncTracker` republishes any currently live chase.
+    pub(super) fn set_members_from_welcome(&mut self, wire: Vec<SwfMemberWire>) -> Vec<String> {
+        self.set_members_from_welcome_at(wire, Instant::now())
+    }
+
+    pub(super) fn set_members_from_welcome_at(
+        &mut self,
+        wire: Vec<SwfMemberWire>,
+        now: Instant,
+    ) -> Vec<String> {
+        self.local_chase_override = None;
+        self.set_members_from_wire_inner(wire, now, true)
+    }
+
     /// Replaces `self.members` from wire data and returns non-local `peer_id`s that disappeared
     /// from the roster so callers can emit ordered `SwfInboundEvent::PeerLeft` events.
     pub(super) fn set_members_from_wire(&mut self, wire: Vec<SwfMemberWire>) -> Vec<String> {
-        let now = Instant::now();
+        self.set_members_from_wire_at(wire, Instant::now())
+    }
+
+    pub(super) fn set_members_from_wire_at(
+        &mut self,
+        wire: Vec<SwfMemberWire>,
+        now: Instant,
+    ) -> Vec<String> {
+        self.set_members_from_wire_inner(wire, now, false)
+    }
+
+    fn set_members_from_wire_inner(
+        &mut self,
+        wire: Vec<SwfMemberWire>,
+        now: Instant,
+        is_welcome: bool,
+    ) -> Vec<String> {
         let local_id = self.peer_id.clone();
         let prev_members = std::mem::take(&mut self.members);
+        let local_override = (!is_welcome).then_some(self.local_chase_override).flatten();
         self.members = wire
             .into_iter()
             .map(|m| {
-                // Preserve existing `chase_updated_at` when `(in_chase, chase_elapsed_ms)` is
-                // unchanged so `Members` / `Hello` heartbeats never jump a live chase timer backwards!
-                let chase_updated_at = prev_members
-                    .iter()
-                    .find(|p| {
-                        p.peer_id == m.peer_id
-                            && p.in_chase == m.in_chase
-                            && p.chase_elapsed_ms == m.chase_elapsed_ms
-                    })
-                    .map(|p| p.chase_updated_at)
-                    .unwrap_or(now);
+                let is_local = !local_id.is_empty() && m.peer_id == local_id;
+                let prev = prev_members.iter().find(|p| p.peer_id == m.peer_id);
+                // Finding #12: preserve locally authoritative chase fields across ordinary roster
+                // updates (`Members` triggered by `Caps` queued ahead of a local `Chase` stop)
+                // so a pre-stop roster echo can never resurrect a stopped local chase indefinitely.
+                let (in_chase, chase_elapsed_ms, chase_updated_at, last_chase_sec) =
+                    if is_local {
+                        if let Some((lc_in, lc_ms, lc_at, lc_last)) = local_override {
+                            (lc_in, lc_ms, lc_at, lc_last)
+                        } else if !is_welcome {
+                            if let Some(p) = prev {
+                                (
+                                    p.in_chase,
+                                    p.chase_elapsed_ms,
+                                    p.chase_updated_at,
+                                    p.last_chase_sec,
+                                )
+                            } else {
+                                (m.in_chase, m.chase_elapsed_ms, now, m.last_chase_sec)
+                            }
+                        } else {
+                            (m.in_chase, m.chase_elapsed_ms, now, m.last_chase_sec)
+                        }
+                    } else if !is_welcome {
+                        // Finding #13: roster snapshots extrapolate `chase_elapsed_ms` from the
+                        // server's last chase timestamp without receiving any new heartbeat from
+                        // that peer. Never refresh `chase_updated_at` on `true -> true` roster
+                        // merges (even delayed rosters) so only real `Chase` messages/heartbeats
+                        // via `apply_member_chase_at` (or fresh `Welcome`) can refresh freshness!
+                        match prev {
+                            Some(p) if p.in_chase && m.in_chase => (
+                                true,
+                                p.chase_elapsed_ms,
+                                p.chase_updated_at,
+                                m.last_chase_sec.or(p.last_chase_sec),
+                            ),
+                            Some(p) if !p.in_chase && !m.in_chase => (
+                                false,
+                                m.chase_elapsed_ms,
+                                p.chase_updated_at,
+                                m.last_chase_sec,
+                            ),
+                            _ => (m.in_chase, m.chase_elapsed_ms, now, m.last_chase_sec),
+                        }
+                    } else {
+                        (m.in_chase, m.chase_elapsed_ms, now, m.last_chase_sec)
+                    };
                 SwfMemberView {
-                    is_local: m.peer_id == local_id,
+                    is_local,
                     peer_id: m.peer_id,
                     nick: m.nick,
                     is_host: m.is_host,
-                    in_chase: m.in_chase,
-                    chase_elapsed_ms: m.chase_elapsed_ms,
+                    in_chase,
+                    chase_elapsed_ms,
                     chase_updated_at,
-                    last_chase_sec: m.last_chase_sec,
+                    last_chase_sec,
                     can_scan_map: m.can_scan_map,
                     can_scan_hex: m.can_scan_hex,
                     in_match: m.in_match,
@@ -415,7 +507,18 @@ impl SwfManagerState {
         elapsed_ms: u64,
         last_sec: Option<f64>,
     ) {
-        let now = Instant::now();
+        self.apply_member_chase_at(peer_id, in_chase, elapsed_ms, last_sec, Instant::now());
+    }
+
+    pub(super) fn apply_member_chase_at(
+        &mut self,
+        peer_id: &str,
+        in_chase: bool,
+        elapsed_ms: u64,
+        last_sec: Option<f64>,
+        now: Instant,
+    ) {
+        let mut resolved_last_sec = last_sec;
         if let Some(m) = self.members.iter_mut().find(|m| m.peer_id == peer_id) {
             m.in_chase = in_chase;
             m.chase_elapsed_ms = elapsed_ms;
@@ -423,6 +526,10 @@ impl SwfManagerState {
             if !in_chase || last_sec.is_some() {
                 m.last_chase_sec = last_sec;
             }
+            resolved_last_sec = m.last_chase_sec;
+        }
+        if !self.peer_id.is_empty() && peer_id == self.peer_id {
+            self.local_chase_override = Some((in_chase, elapsed_ms, now, resolved_last_sec));
         }
     }
 
@@ -1000,6 +1107,21 @@ impl SwfManager {
         let now = Instant::now();
         let st = self.state.lock_or_recover();
         st.state == SwfConnState::Connected && st.members.iter().any(|m| m.is_active_chase(now))
+    }
+
+    /// Zero-allocation signature matching `SwfStatusSnapshot::render_signature`, used by the
+    /// engine loop to refresh the SWF Party overlay immediately on ANY chase/last-chase/roster change.
+    pub fn render_signature(&self, now: Instant, preview: bool) -> u64 {
+        let st = self.state.lock_or_recover();
+        compute_swf_render_signature(
+            st.state,
+            st.mode,
+            &st.room_code,
+            st.rtt_ms,
+            &st.members,
+            now,
+            preview,
+        )
     }
 
     pub fn local_capabilities(&self) -> (bool, bool) {

@@ -517,7 +517,7 @@ impl HudGlyphDetector {
         hud_scale_pct: i32,
         excluded_rects: &[(i32, i32, i32, i32)],
     ) -> ([SurvivorHudStatus; 4], [f32; 4], bool, bool) {
-        let (statuses, scores, _occluded, hud_visible, strong_in_match_hud, _, _) =
+        let (statuses, scores, _occluded, hud_visible, strong_in_match_hud, _, _, _) =
             self.scan_frame_metrics(frame, hud_scale_pct, excluded_rects, [false; 4]);
         (statuses, scores, hud_visible, strong_in_match_hud)
     }
@@ -530,11 +530,12 @@ impl HudGlyphDetector {
         excluded_rects: &[(i32, i32, i32, i32)],
         prev_hooked: [bool; 4],
     ) -> ([SurvivorHudStatus; 4], [f32; 4], [bool; 4], bool, bool) {
-        let (statuses, scores, occluded, hud_visible, strong_in_match_hud, _, _) =
+        let (statuses, scores, occluded, hud_visible, strong_in_match_hud, _, _, _) =
             self.scan_frame_metrics(frame, hud_scale_pct, excluded_rects, prev_hooked);
         (statuses, scores, occluded, hud_visible, strong_in_match_hud)
     }
 
+    #[allow(dead_code)]
     pub fn scan_frame_with_portraits_masked_ex(
         &self,
         frame: &Frame,
@@ -542,9 +543,43 @@ impl HudGlyphDetector {
         excluded_rects: &[(i32, i32, i32, i32)],
         prev_hooked: [bool; 4],
     ) -> ([SurvivorHudStatus; 4], [f32; 4], [bool; 4], bool, bool, u8) {
-        let (statuses, scores, occluded, hud_visible, strong_in_match_hud, _, portrait_slots) =
+        let (statuses, scores, occluded, hud_visible, strong_in_match_hud, _, portrait_slots, _) =
             self.scan_frame_metrics(frame, hud_scale_pct, excluded_rects, prev_hooked);
         (statuses, scores, occluded, hud_visible, strong_in_match_hud, portrait_slots)
+    }
+
+    /// Full HUD scan returning `(statuses, scores, slot_occluded, hud_visible, strong_hud,
+    /// portrait_slots, hud_occluded_inconclusive)`.
+    /// `hud_occluded_inconclusive` is `true` when gameplay HUD could not be confirmed (`!hud_visible`)
+    /// while our own capture-included overlays (`excluded_rects`) materially obscured >= 2 survivor
+    /// HUD slots (portrait core or >= 25% of nickname strip), preventing self-occlusion blink loops.
+    #[allow(clippy::type_complexity)]
+    pub fn scan_frame_with_occlusion_masked_ex(
+        &self,
+        frame: &Frame,
+        hud_scale_pct: i32,
+        excluded_rects: &[(i32, i32, i32, i32)],
+        prev_hooked: [bool; 4],
+    ) -> ([SurvivorHudStatus; 4], [f32; 4], [bool; 4], bool, bool, u8, bool) {
+        let (
+            statuses,
+            scores,
+            occluded,
+            hud_visible,
+            strong_in_match_hud,
+            _,
+            portrait_slots,
+            hud_occluded_inconclusive,
+        ) = self.scan_frame_metrics(frame, hud_scale_pct, excluded_rects, prev_hooked);
+        (
+            statuses,
+            scores,
+            occluded,
+            hud_visible,
+            strong_in_match_hud,
+            portrait_slots,
+            hud_occluded_inconclusive,
+        )
     }
 
     /// Ultra-lightweight (<0.1ms) single-slot glyph classification for intermediate 60ms Pablo chase
@@ -858,18 +893,19 @@ impl HudGlyphDetector {
             && (bright_names >= 1 || gray_names >= 1 || edge_names >= 2 || occluded_name_strips >= 2)
     }
 
+    #[allow(clippy::type_complexity)]
     pub(super) fn scan_frame_metrics(
         &self,
         frame: &Frame,
         hud_scale_pct: i32,
         excluded_rects: &[(i32, i32, i32, i32)],
         prev_hooked: [bool; 4],
-    ) -> ([SurvivorHudStatus; 4], [f32; 4], [bool; 4], bool, bool, u8, u8) {
+    ) -> ([SurvivorHudStatus; 4], [f32; 4], [bool; 4], bool, bool, u8, u8, bool) {
         let mut statuses = [SurvivorHudStatus::Other; 4];
         let mut scores = [0.0f32; 4];
         let mut slot_occluded = [false; 4];
         if !frame.is_valid() {
-            return (statuses, scores, slot_occluded, false, false, 0, 0);
+            return (statuses, scores, slot_occluded, false, false, 0, 0, false);
         }
         let is_excluded = |fx: i32, fy: i32| -> bool {
             excluded_rects
@@ -893,6 +929,7 @@ impl HudGlyphDetector {
         let mut stroke_names = 0u8;
         let mut edge_names = 0u8;
         let mut occluded_name_strips = 0u8;
+        let mut occluded_hud_slots = 0u8;
         let mut portrait_slots = 0u8;
         let v_step = (3.0 * h_scale).round().clamp(2.0, 5.0) as u32;
         for slot in 0..4 {
@@ -1036,6 +1073,7 @@ impl HudGlyphDetector {
             let nh = (26.0 * h_scale).round().max(8.0) as i32;
             let ny0 = ny - nh / 2;
             let strip = frame.crop(nx0, ny0, nw, nh);
+            let mut strip_meaningfully_occluded = false;
             if strip.is_valid() {
                 let strip_x0 = strip.origin_x - frame.origin_x;
                 let strip_y0 = strip.origin_y - frame.origin_y;
@@ -1124,8 +1162,14 @@ impl HudGlyphDetector {
                         }
                     }
                 }
+                if has_strip_occ && total.saturating_sub(unmasked_px) * 4 >= total {
+                    strip_meaningfully_occluded = true;
+                }
                 if unmasked_px * 4 < total {
                     occluded_name_strips += 1;
+                    if slot_occluded[slot] || strip_meaningfully_occluded {
+                        occluded_hud_slots += 1;
+                    }
                     continue;
                 }
                 let denom = unmasked_px as f32;
@@ -1151,6 +1195,9 @@ impl HudGlyphDetector {
                     stroke_names += 1;
                 }
             }
+            if slot_occluded[slot] || strip_meaningfully_occluded {
+                occluded_hud_slots += 1;
+            }
         }
 
         let any_glyph = statuses.iter().any(|&s| s != SurvivorHudStatus::Other);
@@ -1167,7 +1214,17 @@ impl HudGlyphDetector {
             || (portrait_slots >= 3 && edge_names >= 2 && (bright_names >= 2 || gray_names >= 2 || stroke_names >= 2))
             || ((portrait_slots >= 2 || occluded_name_strips >= 2) && edge_names >= 3 && stroke_names >= 2)
             || (occluded_name_strips >= 3 && portrait_slots >= 4);
-        (statuses, scores, slot_occluded, hud_visible, strong_in_match_hud, edge_names, portrait_slots)
+        let hud_occluded_inconclusive = !hud_visible && occluded_hud_slots >= 2;
+        (
+            statuses,
+            scores,
+            slot_occluded,
+            hud_visible,
+            strong_in_match_hud,
+            edge_names,
+            portrait_slots,
+            hud_occluded_inconclusive,
+        )
     }
 
     /// Auto-calibrates the live DBD HUD scale (`70..=100%`) when the user's configured
@@ -1197,7 +1254,7 @@ impl HudGlyphDetector {
         // If preferred scale only has partial overlap (e.g. configured at 75% while live HUD is 100%,
         // where 75%'s nickname strip x=133 clips 100%'s bottom portraits), allow recovery ONLY when
         // an alternate scale beats preferred by a decisive margin across >= 3 confirmed slots!
-        let (pref_st, pref_sc, _, _, pref_strong, pref_edges, pref_portraits) =
+        let (pref_st, pref_sc, _, _, pref_strong, pref_edges, pref_portraits, _) =
             self.scan_frame_metrics(frame, preferred_scale, excluded_rects, [false; 4]);
         let pref_glyphs = pref_st.iter().filter(|&&s| s != SurvivorHudStatus::Other).count();
         if pref_strong && (pref_glyphs >= 1 || (pref_edges == 4 && pref_portraits == 4)) {
@@ -1218,7 +1275,7 @@ impl HudGlyphDetector {
             if (scale - preferred_scale).abs() <= 2 {
                 continue;
             }
-            let (st, sc, occ, vis, strong, edge_names, portrait_slots) =
+            let (st, sc, occ, vis, strong, edge_names, portrait_slots, _) =
                 self.scan_frame_metrics(frame, scale, excluded_rects, [false; 4]);
             if !vis || !strong {
                 continue;

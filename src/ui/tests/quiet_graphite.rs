@@ -574,7 +574,7 @@ fn quiet_graphite_all_desktop_pages_and_tutorial_render_cleanly_at_860_and_1200_
             .filter_map(|cs| match &cs.shape {
                 egui::Shape::Mesh(m) if m.texture_id != egui::TextureId::Managed(0) => {
                     raster.textures.get(&m.texture_id).and_then(|(w, h, px)| {
-                        (*w == 320 && (*h == 46 || *h == 66))
+                        (*w == 428 && (*h == 64 || *h == 88))
                             .then(|| px.iter().map(|p| u64::from(p[3])).sum::<u64>())
                     })
                 }
@@ -711,8 +711,17 @@ fn quiet_graphite_all_eight_hud_overlays_behavior_edge_cases_and_midwich_ormond_
     let mut cfg_1v1_compact = cfg.clone();
     cfg_1v1_compact.timer_style = 1;
     let pm_1v1_compact = render_timer_overlay(&cfg_1v1_compact, &sample_1v1);
-    assert!(pm_1v1_std.height() <= 60, "Quiet 1v1 standard must stay compact frameless (got {}px)", pm_1v1_std.height());
-    assert!(pm_1v1_compact.height() < pm_1v1_std.height(), "Digital Banner must be more compact than standard");
+    assert!(
+        pm_1v1_std.height() >= 70 && pm_1v1_std.height() <= 82,
+        "Quiet 1v1 standard must be comfortably readable and frameless (got {}px)",
+        pm_1v1_std.height()
+    );
+    assert!(
+        pm_1v1_compact.height() >= 52 && pm_1v1_compact.height() < pm_1v1_std.height(),
+        "Digital Banner must stay readable and more compact than standard (got {}px vs {}px)",
+        pm_1v1_compact.height(),
+        pm_1v1_std.height()
+    );
     assert!(pm_1v1_compact.width() < pm_1v1_std.width());
     // Edge case: extremely long player names must not panic or overflow pixmap
     let mut cfg_long_names = cfg_1v1_std.clone();
@@ -835,7 +844,11 @@ fn quiet_graphite_all_eight_hud_overlays_behavior_edge_cases_and_midwich_ormond_
     // Even with cfg.streak_theme == 3 (Solo Q), Quiet Graphite renders its clean layout (never cyberpunk Solo Q!)
     let (pm_streak_full, st_x, st_y) = render_streak_overlay(&cfg, portrait.as_ref(), game_1280);
     assert_eq!(cfg.streak_theme, 3);
-    assert!(pm_streak_full.height() <= 100);
+    assert!(
+        pm_streak_full.height() >= 120 && pm_streak_full.height() <= 140,
+        "Quiet Winstreak full must be comfortably readable (got {}px)",
+        pm_streak_full.height()
+    );
     // Switching use_square_font=true must produce visibly different digits than default Google Sans Bold
     let mut cfg_sq = cfg.clone();
     cfg_sq.use_square_font = true;
@@ -845,7 +858,12 @@ fn quiet_graphite_all_eight_hud_overlays_behavior_edge_cases_and_midwich_ormond_
     let mut cfg_st_compact = cfg.clone();
     cfg_st_compact.streak_compact = true;
     let (pm_streak_compact, _, _) = render_streak_overlay(&cfg_st_compact, portrait.as_ref(), game_1280);
-    assert!(pm_streak_compact.height() <= 42 && pm_streak_compact.width() < pm_streak_full.width());
+    assert!(
+        pm_streak_compact.height() >= 46 && pm_streak_compact.height() <= 56 && pm_streak_compact.width() < pm_streak_full.width(),
+        "Quiet Winstreak compact must be readable and narrower than full (got {}x{})",
+        pm_streak_compact.width(),
+        pm_streak_compact.height()
+    );
 
     // ── 7. Map Callouts & Teammate Perks ──
     let loaded_map = LoadedMapImage {
@@ -889,6 +907,11 @@ fn quiet_graphite_all_eight_hud_overlays_behavior_edge_cases_and_midwich_ormond_
     pablo_sample.history.push(ChaseResult { total_sec: 18.0, breakdown: None });
     let mut pm_pablo_active = render_chase_timer_backdrop_ex(&cfg, &pablo_sample, true);
     draw_chase_timer_digits_ex(&mut pm_pablo_active, &cfg, true, true, "0:24.82", true);
+    assert!(
+        pm_pablo_active.height() >= 82 && pm_pablo_active.height() <= 96,
+        "Quiet Pablo with subline must be comfortably readable (got {}px)",
+        pm_pablo_active.height()
+    );
     let pm_pablo_dim = render_chase_timer_overlay(&cfg, &pablo_sample);
 
     let compose_hud_scene = |mut bg: image::RgbaImage, lang: UiLang| -> image::RgbaImage {
@@ -935,27 +958,27 @@ fn quiet_graphite_all_eight_hud_overlays_behavior_edge_cases_and_midwich_ormond_
 
     // Build a split-backdrop close-up sheet (left: dark Midwich, right: pure #FFFFFF Ormond snow)
     // showing all overlay variants cleanly side-by-side!
-    let mut split = image::RgbaImage::new(1120, 490);
+    let mut split = image::RgbaImage::new(1400, 620);
     for (x, y, px) in split.enumerate_pixels_mut() {
         let _ = y;
-        *px = if x < 560 {
+        *px = if x < 700 {
             image::Rgba([18, 21, 22, 255])
         } else {
             image::Rgba([255, 255, 255, 255])
         };
     }
     // Left column (Midwich) & Right column (pure #FFFFFF Ormond snow)
-    for ox in [24i32, 584i32] {
-        composite_pixmap_over_rgba(&mut split, &pm_pablo_active, ox, 16);
-        composite_pixmap_over_rgba(&mut split, &pm_pablo_dim, ox + 220, 16);
-        composite_pixmap_over_rgba(&mut split, &pm_1v1_std, ox, 98);
-        composite_pixmap_over_rgba(&mut split, &pm_1v1_compact, ox, 166);
-        composite_pixmap_over_rgba(&mut split, &pm_streak_full, ox, 222);
-        composite_pixmap_over_rgba(&mut split, &pm_streak_compact, ox + 310, 248);
-        composite_pixmap_over_rgba(&mut split, &pm_ds_d, ox, 326);
-        composite_pixmap_over_rgba(&mut split, &pm_ds_c, ox + 96, 326);
-        composite_pixmap_over_rgba(&mut split, &pm_hex_ru, ox + 300, 326);
-        composite_pixmap_over_rgba(&mut split, &pm_swf_q, ox + 300, 404);
+    for ox in [24i32, 724i32] {
+        composite_pixmap_over_rgba(&mut split, &pm_pablo_active, ox - 36, 14);
+        composite_pixmap_over_rgba(&mut split, &pm_pablo_dim, ox + 290, 14);
+        composite_pixmap_over_rgba(&mut split, &pm_1v1_std, ox, 114);
+        composite_pixmap_over_rgba(&mut split, &pm_1v1_compact, ox, 200);
+        composite_pixmap_over_rgba(&mut split, &pm_streak_full, ox, 270);
+        composite_pixmap_over_rgba(&mut split, &pm_streak_compact, ox + 448, 304);
+        composite_pixmap_over_rgba(&mut split, &pm_ds_d, ox, 412);
+        composite_pixmap_over_rgba(&mut split, &pm_ds_c, ox + 98, 412);
+        composite_pixmap_over_rgba(&mut split, &pm_hex_ru, ox + 356, 412);
+        composite_pixmap_over_rgba(&mut split, &pm_swf_q, ox + 356, 536);
     }
     let _ = (ds_dx, ds_dy, st_x, st_y);
     split.save(qa_dir.join("hud_variants_split.png")).unwrap();
@@ -999,7 +1022,7 @@ fn quiet_graphite_all_eight_hud_overlays_behavior_edge_cases_and_midwich_ormond_
     let mut cfg_empty_p2 = cfg_1v1_std.clone();
     cfg_empty_p2.player2 = String::new();
     let pm_empty_p2_ul = render_timer_overlay(&cfg_empty_p2, &logic_p2);
-    // Find rightmost bright underline pixel at y=41..42 vs rightmost text pixel at y=12..34
+    // Find rightmost bright underline pixel at y=55..62 vs rightmost text pixel at y=16..50
     let rightmost_bright_x = |pm: &Pixmap, y_range: std::ops::Range<u32>| -> u32 {
         let mut max_x = 0u32;
         for y in y_range {
@@ -1013,8 +1036,8 @@ fn quiet_graphite_all_eight_hud_overlays_behavior_edge_cases_and_midwich_ormond_
         }
         max_x
     };
-    let digit_right = rightmost_bright_x(&pm_empty_p2_ul, 12..36);
-    let ul_right = rightmost_bright_x(&pm_empty_p2_ul, 40..44);
+    let digit_right = rightmost_bright_x(&pm_empty_p2_ul, 14..50);
+    let ul_right = rightmost_bright_x(&pm_empty_p2_ul, 55..62);
     assert!(
         ul_right <= digit_right + 3,
         "Empty P2 name active underline must not overhang past digits (ul_right={ul_right}, digit_right={digit_right})"
@@ -1093,22 +1116,71 @@ fn quiet_graphite_all_eight_hud_overlays_behavior_edge_cases_and_midwich_ormond_
     );
 
     // Export visual QA sheet for Layout Studio decorated overlays + 1v1/Winstreak edge cases on Midwich & Ormond
-    let mut edge_sheet = image::RgbaImage::new(1120, 480);
+    let mut edge_sheet = image::RgbaImage::new(1480, 620);
     for (x, _, px) in edge_sheet.enumerate_pixels_mut() {
-        *px = if x < 560 {
+        *px = if x < 740 {
             image::Rgba([18, 21, 22, 255])
         } else {
             image::Rgba([255, 255, 255, 255])
         };
     }
-    for ox in [20i32, 580i32] {
-        composite_pixmap_over_rgba(&mut edge_sheet, &studio_pablo, ox, 16);
-        composite_pixmap_over_rgba(&mut edge_sheet, &studio_swf, ox + 340, 16);
-        composite_pixmap_over_rgba(&mut edge_sheet, &studio_1v1, ox, 114);
-        composite_pixmap_over_rgba(&mut edge_sheet, &studio_1v1_c, ox, 200);
-        composite_pixmap_over_rgba(&mut edge_sheet, &pm_1v1_p2_noms, ox, 276);
-        composite_pixmap_over_rgba(&mut edge_sheet, &pm_streak_wr_comp, ox, 342);
-        composite_pixmap_over_rgba(&mut edge_sheet, &studio_st_c, ox + 370, 356);
+    for ox in [20i32, 760i32] {
+        composite_pixmap_over_rgba(&mut edge_sheet, &studio_pablo, ox, 14);
+        composite_pixmap_over_rgba(&mut edge_sheet, &studio_swf, ox + 450, 24);
+        composite_pixmap_over_rgba(&mut edge_sheet, &studio_1v1, ox, 136);
+        composite_pixmap_over_rgba(&mut edge_sheet, &studio_1v1_c, ox, 248);
+        composite_pixmap_over_rgba(&mut edge_sheet, &pm_1v1_p2_noms, ox, 344);
+        composite_pixmap_over_rgba(&mut edge_sheet, &pm_streak_wr_comp, ox, 434);
+        composite_pixmap_over_rgba(&mut edge_sheet, &studio_st_c, ox + 510, 464);
     }
     edge_sheet.save(qa_dir.join("hud_layout_studio_and_edges.png")).unwrap();
+}
+
+#[test]
+fn quiet_graphite_1v1_timer_overlay_update_fits_1024x768_at_180_scale() {
+    let mut cfg = Config {
+        ui_theme: UiTheme::QuietGraphite,
+        timer_style: 0,
+        timer_show_ms: true,
+        player1: "PlayerOne".into(),
+        player2: "VeryLongSecondPlayerName".into(),
+        ..Default::default()
+    };
+    cfg.timer.enabled = true;
+    cfg.timer.scale = 180;
+    cfg.timer.x = -1;
+    cfg.timer.y = -1;
+
+    let app = make_test_app(cfg, Tab::Timer1v1);
+    {
+        let mut s = app.shared.write_or_recover();
+        s.timer = OneVOneLogic::sample_preview(72.45, [2, 1]);
+        s.timer.survivor = 1;
+        s.timer.state = OneVOneState::Running;
+    }
+
+    let game_1024 = WindowRect {
+        hwnd: 1,
+        pid: 1,
+        x: 0,
+        y: 0,
+        width: 1024,
+        height: 768,
+    };
+    let mut caches = OverlayRenderCaches::default();
+    let s = app.shared.read_or_recover();
+    let upd = crate::ui::overlays::timer_overlay_update(&s, &mut caches, Some(game_1024));
+    let pm = upd.pixmap.expect("1v1 timer pixmap");
+    assert!(
+        pm.width() <= 1024,
+        "Quiet Graphite 1v1 timer on 1024x768 at 180% must fit within 1024px, got {}px",
+        pm.width()
+    );
+    assert!(
+        upd.x >= 0 && upd.x + pm.width() as i32 <= 1024,
+        "1v1 timer placement must stay strictly inside [0, 1024] (x={}, w={})",
+        upd.x,
+        pm.width()
+    );
+    assert_eq!(s.cfg.timer.scale, 180, "saved user scale must remain untouched");
 }

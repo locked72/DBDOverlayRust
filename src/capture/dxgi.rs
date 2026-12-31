@@ -197,6 +197,10 @@ pub struct ScreenCapturer {
     pub(super) client_needs_gdi: bool,
     pub(super) last_dxgi_retry: Instant,
     pub(super) dxgi_defer_until: Option<Instant>,
+    pub(super) post_focus_awaiting_present_since: Option<Instant>,
+    pub(super) zero_timeout_stall_since: Option<Instant>,
+    pub(super) zero_timeout_probe_count: u32,
+    pub(super) tab_recovery_reset_occurred: bool,
     pub(super) dxgi_init_failures: u32,
     pub(super) dxgi_access_lost_streak: u32,
     pub using_dxgi: bool,
@@ -213,6 +217,9 @@ impl ScreenCapturer {
     const WATCHDOG_TIMEOUT_COUNT: u32 = 12;
     const WATCHDOG_STALL_AGE: Duration = Duration::from_millis(2500);
     const WATCHDOG_COOLDOWN: Duration = Duration::from_secs(4);
+    pub(super) const TAB_ZERO_TIMEOUT_MIN_PROBES: u32 = 6;
+    pub(super) const TAB_ZERO_TIMEOUT_RECOVERY_AGE: Duration = Duration::from_millis(900);
+    pub(super) const POST_FOCUS_AWAITING_PRESENT_WINDOW: Duration = Duration::from_millis(2500);
 
     pub fn new() -> Self {
         Self {
@@ -250,10 +257,25 @@ impl ScreenCapturer {
             client_needs_gdi: false,
             last_dxgi_retry: Instant::now() - Duration::from_secs(10),
             dxgi_defer_until: None,
+            post_focus_awaiting_present_since: None,
+            zero_timeout_stall_since: None,
+            zero_timeout_probe_count: 0,
+            tab_recovery_reset_occurred: false,
             dxgi_init_failures: 0,
             dxgi_access_lost_streak: 0,
             using_dxgi: false,
         }
+    }
+
+    #[inline]
+    fn note_live_present(&mut self, now: Instant) {
+        self.last_live_present_at = Some(now);
+        self.post_focus_awaiting_present_since = None;
+        self.zero_timeout_stall_since = None;
+        self.zero_timeout_probe_count = 0;
+        self.consecutive_timeouts = 0;
+        self.watchdog_resets = 0;
+        self.dupl_init_grace_probes = 0;
     }
 
     fn release_acquired_frame(&mut self) -> Result<(), windows::core::HRESULT> {
@@ -283,6 +305,8 @@ impl ScreenCapturer {
         self.gpu_shadow_verified_at = None;
         self.gpu_shadow_seq = 0;
         self.consecutive_timeouts = 0;
+        self.zero_timeout_stall_since = None;
+        self.zero_timeout_probe_count = 0;
         self.bounds_mismatch_streak = 0;
         self.hud_async_pending = None;
         self.tab_async_ring = Default::default();
@@ -318,21 +342,82 @@ impl ScreenCapturer {
         self.dxgi_defer_until = Some(Instant::now() + delay);
     }
 
+    /// Marks that DXGI is recovering after returning focus and has not yet delivered its first
+    /// live desktop present, keeping `is_in_transient_dxgi_retry()` true even after `dupl` init
+    /// succeeds until a real live present lands (or the bounded recovery window expires).
+    pub fn mark_post_focus_recovery(&mut self) {
+        self.post_focus_awaiting_present_since = Some(Instant::now());
+    }
+
+    pub fn clear_post_focus_recovery(&mut self) {
+        self.post_focus_awaiting_present_since = None;
+    }
+
+    pub fn take_tab_recovery_reset(&mut self) -> bool {
+        std::mem::take(&mut self.tab_recovery_reset_occurred)
+    }
+
     pub fn note_watchdog_reset(&mut self) {
         self.watchdog_resets = self.watchdog_resets.saturating_add(1);
     }
 
-    /// True during brief post-Alt+Tab / mode-switch transient DXGI recovery so callers skip
-    /// falling back to all-black GDI `BitBlt` while DXGI is still re-attaching (< ~1.25s).
-    pub fn is_in_transient_dxgi_retry(&self) -> bool {
-        if self.client_needs_gdi || self.dupl.is_some() {
+    pub(super) fn is_in_transient_dxgi_retry_at(&self, now: Instant, has_dupl: bool) -> bool {
+        if self.client_needs_gdi {
             return false;
         }
-        if self.dxgi_defer_until.is_some_and(|until| Instant::now() < until) {
+        if has_dupl {
+            return self.post_focus_awaiting_present_since.is_some_and(|since| {
+                now.saturating_duration_since(since) < Self::POST_FOCUS_AWAITING_PRESENT_WINDOW
+                    && !self.has_live_present_since(since)
+            });
+        }
+        if self.dxgi_defer_until.is_some_and(|until| now < until) {
             return true;
         }
         (self.dxgi_init_failures > 0 && self.dxgi_init_failures <= 3)
             || (self.dxgi_access_lost_streak > 0 && self.dxgi_access_lost_streak <= 2)
+    }
+
+    /// True during brief post-Alt+Tab / mode-switch transient DXGI recovery (including after `dupl`
+    /// init succeeds while still awaiting the first live desktop present) so TabCapture stays
+    /// alive across verification resets and callers skip all-black GDI `BitBlt` fallback.
+    pub fn is_in_transient_dxgi_retry(&self) -> bool {
+        self.is_in_transient_dxgi_retry_at(Instant::now(), self.dupl.is_some())
+    }
+
+    pub(super) fn note_zero_timeout_tab_miss_at(&mut self, now: Instant, has_dupl: bool) -> bool {
+        if !has_dupl {
+            self.zero_timeout_stall_since = None;
+            self.zero_timeout_probe_count = 0;
+            return false;
+        }
+        let since = *self.zero_timeout_stall_since.get_or_insert(now);
+        self.zero_timeout_probe_count = self.zero_timeout_probe_count.saturating_add(1);
+        self.zero_timeout_probe_count >= Self::TAB_ZERO_TIMEOUT_MIN_PROBES
+            && now.saturating_duration_since(since) >= Self::TAB_ZERO_TIMEOUT_RECOVERY_AGE
+            && self
+                .last_live_present_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= Self::TAB_ZERO_TIMEOUT_RECOVERY_AGE)
+            && now.saturating_duration_since(self.last_watchdog_reset) >= Self::WATCHDOG_COOLDOWN
+    }
+
+    fn maybe_recover_zero_timeout_tab_stall(&mut self) -> bool {
+        let now = Instant::now();
+        if !self.note_zero_timeout_tab_miss_at(now, self.dupl.is_some()) {
+            return false;
+        }
+        let probes = self.zero_timeout_probe_count;
+        self.last_watchdog_reset = now;
+        self.watchdog_resets = self.watchdog_resets.saturating_add(1);
+        crate::log_step(&format!(
+            "DXGI zero-timeout Tab watchdog: resetting wedged duplication session after {} probes (attempt #{})",
+            probes, self.watchdog_resets
+        ));
+        self.reset_dxgi();
+        self.post_focus_awaiting_present_since = Some(now);
+        let _ = self.init_dxgi();
+        self.tab_recovery_reset_occurred = true;
+        true
     }
 
     pub fn clear_pool(&mut self) {
@@ -508,16 +593,33 @@ impl ScreenCapturer {
         self.last_dxgi_retry = Instant::now();
     }
 
+    #[inline]
+    pub(super) fn should_prefer_legacy_dupl(&self) -> bool {
+        // Alternate to legacy `IDXGIOutput1::DuplicateOutput` starting on the VERY FIRST watchdog
+        // reset (`watchdog_resets >= 1 && odd`) to immediately escape GPU-driver bugs where
+        // `DuplicateOutput1` silently wedges after DX12 Alt-Tab!
+        self.watchdog_resets >= 1 && (self.watchdog_resets % 2 == 1)
+    }
+
+    #[inline]
+    pub(super) fn should_count_hud_timeout(&self, timeout_ms: u32) -> bool {
+        // Count active/grace timeouts (`timeout_ms != 1`), AND also count cold `1ms` probes once
+        // `!frame_acquired` with zero live presents for >= 1s (otherwise `dupl_init_grace_probes`
+        // hits 0 at `consecutive_timeouts == 3`, `hud_acquire_timeout_ms()` returns `1`, and the
+        // wedged-DXGI watchdog deadlocks permanently after Alt-Tab!).
+        timeout_ms != 1
+            || (!self.frame_acquired
+                && self
+                    .last_live_present_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(1)))
+    }
+
     unsafe fn create_duplication_for_output(
         &self,
         device: &ID3D11Device,
         output: &windows::Win32::Graphics::Dxgi::IDXGIOutput,
     ) -> Result<IDXGIOutputDuplication, windows::core::Error> {
-        // Prefer IDXGIOutput5::DuplicateOutput1 requesting BGRA8 explicitly so Windows HDR /
-        // 10-bit pipelines deliver clean 8-bit SDR BGRA. On odd repeated watchdog recovery attempts
-        // (`watchdog_resets >= 2 && odd`), alternate to legacy `IDXGIOutput1::DuplicateOutput`
-        // to escape GPU-driver bugs where `DuplicateOutput1` silently wedges after DX12 Alt-Tab!
-        let prefer_legacy = self.watchdog_resets >= 2 && (self.watchdog_resets % 2 == 1);
+        let prefer_legacy = self.should_prefer_legacy_dupl();
         if !prefer_legacy {
             if let Ok(output5) = output.cast::<IDXGIOutput5>() {
                 let formats = [
@@ -961,10 +1063,7 @@ impl ScreenCapturer {
                 match unsafe { self.acquire_dxgi_texture_with_info(0) } {
                     Ok(Ok((tex, _info))) => unsafe {
                         let now = Instant::now();
-                        self.last_live_present_at = Some(now);
-                        self.consecutive_timeouts = 0;
-                        self.watchdog_resets = 0;
-                        self.dupl_init_grace_probes = 0;
+                        self.note_live_present(now);
                         self.present_seq = self.present_seq.wrapping_add(1).max(1);
                         self.last_frame = None;
                         self.gpu_shadow_verified_at = None;
@@ -1110,10 +1209,7 @@ impl ScreenCapturer {
             Ok(Ok((tex, info))) => unsafe {
                 let missing = windows::Win32::Foundation::E_FAIL;
                 let now = Instant::now();
-                self.last_live_present_at = Some(now);
-                self.consecutive_timeouts = 0;
-                self.watchdog_resets = 0;
-                self.dupl_init_grace_probes = 0;
+                self.note_live_present(now);
 
                 // Reject a pre-Tab GPU present whose QPC timestamp strictly predates `VK_TAB` press!
                 if let Some(min_qpc) = min_present_qpc {
@@ -1194,6 +1290,7 @@ impl ScreenCapturer {
                 AsyncEnqueueResult::Enqueued
             },
             Ok(Err(_)) => {
+                let _ = self.maybe_recover_zero_timeout_tab_stall();
                 crate::perf_diag::record(crate::perf_diag::PerfMetric::TabCapture, t0);
                 AsyncEnqueueResult::NoNewFrame
             }
@@ -1363,10 +1460,7 @@ impl ScreenCapturer {
             Ok(Ok((tex, _info))) => unsafe {
                 let missing = windows::Win32::Foundation::E_FAIL;
                 let now = Instant::now();
-                self.last_live_present_at = Some(now);
-                self.consecutive_timeouts = 0;
-                self.watchdog_resets = 0;
-                self.dupl_init_grace_probes = 0;
+                self.note_live_present(now);
 
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 tex.GetDesc(&mut desc);
@@ -1442,9 +1536,7 @@ impl ScreenCapturer {
                 AsyncEnqueueResult::Enqueued
             },
             Ok(Err(_)) => {
-                // Keep the watchdog's previous eligibility (active or startup
-                // probes only). One-millisecond idle probes never count.
-                if timeout_ms != 1 {
+                if self.should_count_hud_timeout(timeout_ms) {
                     self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
                 }
                 self.dupl_init_grace_probes = self.dupl_init_grace_probes.saturating_sub(1);
@@ -1854,10 +1946,7 @@ impl ScreenCapturer {
                 let now = Instant::now();
                 self.gpu_shadow_at = Some(now);
                 self.gpu_shadow_verified_at = Some(now);
-                self.last_live_present_at = Some(now);
-                self.consecutive_timeouts = 0;
-                self.watchdog_resets = 0;
-                self.dupl_init_grace_probes = 0;
+                self.note_live_present(now);
                 self.present_seq = self.present_seq.wrapping_add(1).max(1);
                 self.gpu_shadow_seq = self.present_seq;
                 self.last_frame = None;

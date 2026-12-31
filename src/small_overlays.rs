@@ -632,30 +632,30 @@ fn render_quiet_streak_overlay(
     let out_col = [8, 8, 10, 238];
 
     if cfg.streak_compact {
-        // Ultra-compact 1-line frameless pill: `42 · PB 57 · 92%`
+        // Readable 1-line frameless pill: `42 · PB 57 · 92%`
         let cur_txt = cfg.streak_current.to_string();
         let mid_txt = format!(" · PB {} · ", cfg.streak_best);
         let rate_txt = format!("{wr_pct}%");
-        let cur_w = measure_text(digit_font, &cur_txt, 20.0);
-        let mid_w = measure_text(&fb.ui_regular, &mid_txt, 12.5);
-        let rate_w = measure_text(&fb.ui_bold, &rate_txt, 13.0);
+        let cur_w = measure_text(digit_font, &cur_txt, 28.0);
+        let mid_w = measure_text(&fb.ui_regular, &mid_txt, 17.0);
+        let rate_w = measure_text(&fb.ui_bold, &rate_txt, 18.0);
         let content_w = cur_w + mid_w + rate_w;
-        let pad_x = 18.0_f32;
-        let base_w = (content_w + pad_x * 2.0).ceil().max(112.0);
-        let base_h = 38.0_f32;
+        let pad_x = 22.0_f32;
+        let base_w = (content_w + pad_x * 2.0).ceil().max(156.0);
+        let base_h = 50.0_f32;
         scale = scale.min(fit_w as f32 / base_w).min(fit_h as f32 / base_h);
         let w = ((base_w * scale).ceil() as u32).max(16).min(fit_w as u32);
         let h = ((base_h * scale).ceil() as u32).max(16).min(fit_h as u32);
         let mut pm = Pixmap::new(w, h).unwrap();
         let s = |v: f32| v * scale;
 
-        fill_soft_scrim_pill(&mut pm, s(2.0), s(2.0), s(base_w - 4.0), s(base_h - 4.0), s(14.0), 156);
+        fill_soft_scrim_pill(&mut pm, s(2.0), s(2.0), s(base_w - 4.0), s(base_h - 4.0), s(18.0), 172);
         let mut cx = s((base_w - content_w) * 0.5);
-        draw_text_outlined(&mut pm, digit_font, &cur_txt, cx, s(8.0), s(cur_w + 4.0), s(20.0), [237, 239, 242, 255], out_col, TextAlign::Left);
+        draw_text_outlined(&mut pm, digit_font, &cur_txt, cx, s(10.0), s(cur_w + 5.0), s(28.0), [240, 242, 245, 255], out_col, TextAlign::Left);
         cx += s(cur_w);
-        draw_text_outlined(&mut pm, &fb.ui_regular, &mid_txt, cx, s(13.0), s(mid_w + 4.0), s(12.5), [194, 199, 208, 245], out_col, TextAlign::Left);
+        draw_text_outlined(&mut pm, &fb.ui_regular, &mid_txt, cx, s(17.5), s(mid_w + 5.0), s(17.0), [204, 210, 220, 248], out_col, TextAlign::Left);
         cx += s(mid_w);
-        draw_text_outlined(&mut pm, &fb.ui_bold, &rate_txt, cx, s(12.5), s(rate_w + 6.0), s(13.0), [78, 196, 139, 255], out_col, TextAlign::Left);
+        draw_text_outlined(&mut pm, &fb.ui_bold, &rate_txt, cx, s(16.5), s(rate_w + 6.0), s(18.0), [84, 206, 146, 255], out_col, TextAlign::Left);
 
         if cfg.edit_mode {
             stroke_round_rect(&mut pm, s(1.0), s(1.0), s(base_w - 2.0), s(base_h - 2.0), s(10.0), s(1.8), [224, 172, 82, 235]);
@@ -675,38 +675,38 @@ fn render_quiet_streak_overlay(
     // Frameless Portrait + Tabular Metrics layout (clean monochrome + calm jade session %)
     let show_wr = cfg.streak_world_record > 0;
     let col_count = if show_wr { 4usize } else { 3usize };
-    let col_w = if show_wr { 56.0_f32 } else { 62.0_f32 };
-    let col_gap = 8.0_f32;
+    let col_w = if show_wr { 76.0_f32 } else { 88.0_f32 };
+    let col_gap = 12.0_f32;
     let metrics_w = col_count as f32 * col_w + (col_count as f32 - 1.0) * col_gap;
-    let pad_x = 16.0_f32;
-    let portrait_w = if portrait.is_some() { 70.0_f32 } else { 0.0_f32 };
-    let portrait_gap = if portrait.is_some() { 10.0_f32 } else { 0.0_f32 };
+    let pad_x = 20.0_f32;
+    let portrait_w = if portrait.is_some() { 96.0_f32 } else { 0.0_f32 };
+    let portrait_gap = if portrait.is_some() { 14.0_f32 } else { 0.0_f32 };
     let base_w = (pad_x * 2.0 + portrait_w + portrait_gap + metrics_w).ceil();
-    let base_h = 94.0_f32;
+    let base_h = 128.0_f32;
     scale = scale.min(fit_w as f32 / base_w).min(fit_h as f32 / base_h);
     let w = ((base_w * scale).ceil() as u32).max(16).min(fit_w as u32);
     let h = ((base_h * scale).ceil() as u32).max(16).min(fit_h as u32);
     let mut pm = Pixmap::new(w, h).unwrap();
     let s = |v: f32| v * scale;
 
-    fill_soft_scrim_pill(&mut pm, s(2.0), s(2.0), s(base_w - 4.0), s(base_h - 4.0), s(22.0), 144);
+    fill_soft_scrim_pill(&mut pm, s(2.0), s(2.0), s(base_w - 4.0), s(base_h - 4.0), s(26.0), 168);
 
     if let Some(portrait) = portrait {
-        if let Some(region) = Rect::from_xywh(s(pad_x - 2.0), s(10.0), s(portrait_w), s(base_h - 18.0)) {
-            portrait.draw(&mut pm, region, s(4.0));
+        if let Some(region) = Rect::from_xywh(s(pad_x - 2.0), s(11.0), s(portrait_w), s(base_h - 22.0)) {
+            portrait.draw(&mut pm, region, s(5.0));
         }
     }
 
     let rx = pad_x + portrait_w + portrait_gap;
     let char_display = crate::i18n::format_character_name(&cfg.streak_character, cfg.ui_lang);
-    draw_text_outlined(&mut pm, &fb.ui_bold, &cfg.streak_title, s(rx), s(10.0), s(metrics_w), s(13.0), [237, 239, 242, 255], out_col, TextAlign::Left);
-    draw_text_outlined(&mut pm, &fb.ui_regular, char_display, s(rx), s(26.5), s(metrics_w), s(11.2), [190, 196, 206, 242], out_col, TextAlign::Left);
+    draw_text_outlined(&mut pm, &fb.ui_bold, &cfg.streak_title, s(rx), s(15.0), s(metrics_w), s(17.5), [240, 242, 245, 255], out_col, TextAlign::Left);
+    draw_text_outlined(&mut pm, &fb.ui_regular, char_display, s(rx), s(36.5), s(metrics_w), s(14.8), [208, 214, 224, 248], out_col, TextAlign::Left);
 
     let fit_val = |font: &ab_glyph::FontArc, val: &str, max_px: f32| -> f32 {
         let adv = measure_text(font, val, max_px);
-        let budget = (col_w - 2.0).max(18.0);
+        let budget = (col_w - 2.0).max(24.0);
         if adv > budget && adv > 0.0 {
-            (max_px * budget / adv).max(10.5)
+            (max_px * budget / adv).max(13.0)
         } else {
             max_px
         }
@@ -714,19 +714,19 @@ fn render_quiet_streak_overlay(
 
     let lang = cfg.ui_lang;
     let mut entries: Vec<(&str, String, [u8; 4], f32, bool)> = Vec::with_capacity(4);
-    entries.push((lang.t("Серия", "Streak"), cfg.streak_current.to_string(), [237, 239, 242, 255], 22.0, true));
-    entries.push((lang.t("Рекорд", "Best"), cfg.streak_best.to_string(), [216, 220, 226, 255], 19.0, true));
+    entries.push((lang.t("Серия", "Streak"), cfg.streak_current.to_string(), [242, 244, 247, 255], 33.0, true));
+    entries.push((lang.t("Рекорд", "Best"), cfg.streak_best.to_string(), [222, 226, 234, 255], 28.0, true));
     if show_wr {
-        entries.push((lang.t("Мир", "WR"), cfg.streak_world_record.to_string(), [188, 194, 204, 245], 17.5, true));
+        entries.push((lang.t("Мир", "WR"), cfg.streak_world_record.to_string(), [198, 204, 214, 248], 25.0, true));
     }
-    entries.push((lang.t("Сессия", "Session"), format!("{wr_pct}%"), [78, 196, 139, 255], 17.5, false));
+    entries.push((lang.t("Сессия", "Session"), format!("{wr_pct}%"), [84, 206, 146, 255], 25.0, false));
 
     for (i, (label, val, col, base_px, use_digit_font)) in entries.into_iter().enumerate() {
         let cx = rx + i as f32 * (col_w + col_gap);
-        draw_text_outlined(&mut pm, &fb.ui_regular, label, s(cx), s(45.0), s(col_w), s(10.6), [176, 182, 192, 240], out_col, TextAlign::Left);
+        draw_text_outlined(&mut pm, &fb.ui_bold, label, s(cx), s(59.5), s(col_w), s(13.8), [194, 200, 212, 248], out_col, TextAlign::Left);
         let f = if use_digit_font { digit_font } else { &fb.ui_bold };
         let px = fit_val(f, &val, base_px);
-        let y_off = 58.0 + (22.0 - px) * 0.55;
+        let y_off = 78.0 + (33.0 - px) * 0.52;
         draw_text_outlined(&mut pm, f, &val, s(cx), s(y_off), s(col_w + 4.0), s(px), col, out_col, TextAlign::Left);
     }
 

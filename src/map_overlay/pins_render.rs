@@ -281,14 +281,15 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Computes the compact badge radius for mini-overlay or interactive tactical map.
+/// Computes a clear, readable badge radius for mini-overlay or interactive tactical map
+/// without obscuring nearby map callout labels.
 #[inline]
 pub(crate) fn pin_badge_radius(map_rect: (f32, f32, f32, f32), mini_mode: bool) -> f32 {
     let min_side = map_rect.2.min(map_rect.3);
     if mini_mode {
-        (min_side * 0.025).clamp(6.0, 9.0)
+        (min_side * 0.034).clamp(8.5, 12.5)
     } else {
-        (min_side * 0.0145).clamp(9.5, 13.5)
+        (min_side * 0.0225).clamp(13.5, 18.5)
     }
 }
 
@@ -325,10 +326,12 @@ pub(crate) fn pin_screen_center(
 /// Computes the interactive hit-test radius for own pins on the tactical map.
 #[inline]
 pub(crate) fn tactical_pin_hit_radius(map_rect: (f32, f32, f32, f32)) -> f32 {
-    (map_rect.2.min(map_rect.3) * 0.024).clamp(16.0, 23.0)
+    (map_rect.2.min(map_rect.3) * 0.030).clamp(20.0, 28.0)
 }
 
-/// Finds the topmost own (`is_local`) pin under `(cursor_x, cursor_y)` in pixmap coordinates.
+/// Finds the nearest eligible own (`is_local`) pin within `tactical_pin_hit_radius` of
+/// `(cursor_x, cursor_y)` in pixmap coordinates, breaking distance ties by reverse drawing order
+/// (topmost / newest pin wins).
 pub(crate) fn hit_test_own_pin(
     cursor_x: f32,
     cursor_y: f32,
@@ -345,6 +348,7 @@ pub(crate) fn hit_test_own_pin(
     let badge_r = pin_badge_radius(map_rect, false);
     let hit_r = tactical_pin_hit_radius(map_rect);
     let hit_r2 = hit_r * hit_r;
+    let mut best: Option<(f32, &str)> = None;
     for pin in pins.iter().rev() {
         if !pin.is_local {
             continue;
@@ -352,11 +356,12 @@ pub(crate) fn hit_test_own_pin(
         let (px, py) = pin_screen_center(pin, map_rect, rotation_deg, pm_w, pm_h, badge_r, false);
         let dx = cursor_x - px;
         let dy = cursor_y - py;
-        if dx * dx + dy * dy <= hit_r2 {
-            return Some(pin.id.clone());
+        let d2 = dx * dx + dy * dy;
+        if d2 <= hit_r2 && best.is_none_or(|(best_d2, _)| d2 < best_d2) {
+            best = Some((d2, pin.id.as_str()));
         }
     }
-    None
+    best.map(|(_, id)| id.to_owned())
 }
 
 /// Renders active SWF pins onto either the compact mini-overlay (`mini_mode == true`)
@@ -384,13 +389,13 @@ pub(crate) fn draw_map_pins(
     let pm_h = pm.height() as f32;
     let fb = fonts();
     let badge_r = pin_badge_radius(map_rect, mini_mode);
-    let halo_pad = if mini_mode { 1.6 } else { 1.8 };
-    let ring_w = if mini_mode { 1.5 } else { 2.0 };
-    let ring_off = if mini_mode { 0.4 } else { 0.5 };
+    let halo_pad = if mini_mode { 1.8 } else { 2.2 };
+    let ring_w = if mini_mode { 1.8 } else { 2.3 };
+    let ring_off = if mini_mode { 0.45 } else { 0.55 };
     let font_px = if mini_mode {
-        (badge_r * 0.98).clamp(7.4, 9.2)
+        (badge_r * 0.84).clamp(8.2, 10.2)
     } else {
-        (badge_r * 0.84).clamp(9.4, 11.2)
+        (badge_r * 0.74).clamp(11.0, 13.5)
     };
     let global_alpha = alpha_scale.clamp(0.0, 1.0);
 
@@ -423,11 +428,11 @@ pub(crate) fn draw_map_pins(
             px,
             py,
             badge_r + halo_pad,
-            [8, 10, 14, scale_alpha(222, alpha)],
+            [8, 10, 14, scale_alpha(232, alpha)],
         );
 
         // Inner matte disc
-        fill_circle(pm, px, py, badge_r, [16, 19, 25, scale_alpha(238, alpha)]);
+        fill_circle(pm, px, py, badge_r, [14, 17, 23, scale_alpha(244, alpha)]);
 
         // Player-colored ring: full double-accented ring for permanent pins, live countdown arc for temporary pins
         if pin.is_permanent {
@@ -467,8 +472,8 @@ pub(crate) fn draw_map_pins(
             );
         }
 
-        // Crisp marker-type icon inside disc
-        draw_pin_icon(pm, px, py, badge_r * 0.64, pin.kind, alpha);
+        // Crisp marker-type icon inside disc (larger fill ratio for instant silhouette recognition)
+        draw_pin_icon(pm, px, py, badge_r * 0.72, pin.kind, alpha);
 
         // Compact author + type badge pill directly below (flips above if close to bottom edge)
         let label = if is_hovered_own {
@@ -631,4 +636,77 @@ pub(crate) fn draw_diagram_mismatch_badge(
         TextAlign::Center,
         false,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_pin(id: &str, x: f32, y: f32, is_local: bool) -> ActivePinView {
+        ActivePinView {
+            id: id.into(),
+            peer_id: if is_local { "me".into() } else { "ally".into() },
+            nick: "Player".into(),
+            kind: SwfMapPinKind::Generator,
+            x,
+            y,
+            is_local,
+            is_permanent: true,
+            color_rgb: [56, 189, 248],
+            remaining_frac: 1.0,
+            fade_alpha: 1.0,
+        }
+    }
+
+    #[test]
+    fn hit_test_own_pin_prefers_nearest_pin_and_breaks_ties_by_topmost_draw_order() {
+        // Reproduces Astra #8: 650x650 tactical map, two local pins 19 px apart (< 20 px hit_r).
+        // Right-clicking the exact center of the older pin MUST select the older pin, not newer!
+        let map_rect = (100.0, 100.0, 650.0, 650.0);
+        let pm_w = 900.0;
+        let pm_h = 900.0;
+        let older_x = 0.5;
+        let newer_x = 0.5 + 19.0 / 650.0;
+        let pins = vec![
+            make_pin("older", older_x, 0.5, true),
+            make_pin("newer", newer_x, 0.5, true),
+        ];
+
+        let older_px = map_rect.0 + older_x * map_rect.2;
+        let older_py = map_rect.1 + 0.5 * map_rect.3;
+        assert_eq!(
+            hit_test_own_pin(older_px, older_py, map_rect, pm_w, pm_h, 0, &pins).as_deref(),
+            Some("older"),
+            "clicking center of older pin must delete older pin even when newer pin is 19px away"
+        );
+
+        let newer_px = map_rect.0 + newer_x * map_rect.2;
+        assert_eq!(
+            hit_test_own_pin(newer_px, older_py, map_rect, pm_w, pm_h, 0, &pins).as_deref(),
+            Some("newer")
+        );
+
+        // Exact distance tie (identical coordinates): reverse draw order (topmost/newest) wins!
+        let tied_pins = vec![
+            make_pin("bottom", 0.4, 0.4, true),
+            make_pin("top", 0.4, 0.4, true),
+        ];
+        let tie_x = map_rect.0 + 0.4 * map_rect.2;
+        let tie_y = map_rect.1 + 0.4 * map_rect.3;
+        assert_eq!(
+            hit_test_own_pin(tie_x, tie_y, map_rect, pm_w, pm_h, 0, &tied_pins).as_deref(),
+            Some("top"),
+            "distance tie must break in favor of topmost (newer) pin"
+        );
+
+        // Closer remote pin must be ignored in favor of eligible local pin within hit radius.
+        let mixed = vec![
+            make_pin("local-near", 0.5 + 10.0 / 650.0, 0.5, true),
+            make_pin("remote-exact", 0.5, 0.5, false),
+        ];
+        assert_eq!(
+            hit_test_own_pin(older_px, older_py, map_rect, pm_w, pm_h, 0, &mixed).as_deref(),
+            Some("local-near")
+        );
+    }
 }

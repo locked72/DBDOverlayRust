@@ -126,6 +126,7 @@ fn failed_analysis(
     fitted_scale: Option<f32>,
     read_ms: u64,
     failure: TabOutcome,
+    confirmed_killer_scoreboard: bool,
 ) -> (TabReadAnalysis, Option<ScoreboardGridMeta>) {
     (
         TabReadAnalysis {
@@ -138,6 +139,7 @@ fn failed_analysis(
             rows: Vec::new(),
             own_row: None,
             failure: Some(failure),
+            confirmed_killer_scoreboard,
         },
         None,
     )
@@ -842,8 +844,9 @@ impl<'a> ScoreboardFitter<'a> {
     }
 
     /// Fallback stretched search when isotropic Stage 1 found zero fits (e.g. heavily stretched
-    /// 4:3 / 5:4 / 16:10 at 70%..105% UI scale), or classifies the final failure outcome.
-    fn anisotropic_fallback_search(&mut self) -> Result<FitCandidate, TabOutcome> {
+    /// 4:3 / 5:4 / 16:10 at 70%..105% UI scale), or classifies the final failure outcome along
+    /// with whether a genuine Killer scoreboard layout (`killer_row4`) was verified.
+    fn anisotropic_fallback_search(&mut self) -> Result<FitCandidate, (TabOutcome, bool)> {
         let killer_row4 = self
             .killer_probe_cand
             .is_some_and(|(ks, ktx, kty, _)| self.is_killer_scoreboard_at(ks, ks, ktx, kty));
@@ -910,14 +913,14 @@ impl<'a> ScoreboardFitter<'a> {
                 }
             }
         }
-        aniso_rescue.ok_or_else(|| {
-            if killer_row4 || (self.saw_killer_band && self.max_good_bands < 2) {
-                TabOutcome::KillerBandRejected
-            } else if self.max_good_bands < 2 {
-                TabOutcome::InsufficientBands
-            } else {
-                TabOutcome::NoScoreboardFit
-            }
+        aniso_rescue.ok_or(if killer_row4 {
+            (TabOutcome::KillerBandRejected, true)
+        } else if self.saw_killer_band && self.max_good_bands < 2 {
+            (TabOutcome::KillerBandRejected, false)
+        } else if self.max_good_bands < 2 {
+            (TabOutcome::InsufficientBands, false)
+        } else {
+            (TabOutcome::NoScoreboardFit, false)
         })
     }
 
@@ -1181,7 +1184,14 @@ impl<'a> ScoreboardFitter<'a> {
             .map_or(0, |r| r.tiles.iter().flatten().count());
         let read_ms = started.elapsed().as_millis() as u64;
         if read_perks == 0 && own_perks == 0 {
-            return failed_analysis(self.frame, ui_scale_pct, Some(ui_s), read_ms, TabOutcome::ZeroPerkTiles);
+            return failed_analysis(
+                self.frame,
+                ui_scale_pct,
+                Some(ui_s),
+                read_ms,
+                TabOutcome::ZeroPerkTiles,
+                false,
+            );
         }
 
         (
@@ -1195,6 +1205,7 @@ impl<'a> ScoreboardFitter<'a> {
                 rows,
                 own_row,
                 failure: (read_perks == 0).then_some(TabOutcome::ZeroPerkTiles),
+                confirmed_killer_scoreboard: false,
             },
             Some(ScoreboardGridMeta {
                 half_x,
@@ -1212,7 +1223,7 @@ fn analyze_tab_scoreboard_with_grid(
 ) -> (TabReadAnalysis, Option<ScoreboardGridMeta>) {
     let started = Instant::now();
     if !frame.is_valid() {
-        return failed_analysis(frame, ui_scale_pct, None, 0, TabOutcome::CaptureInvalid);
+        return failed_analysis(frame, ui_scale_pct, None, 0, TabOutcome::CaptureInvalid, false);
     }
     let mut fitter = ScoreboardFitter::new(frame, ui_scale_pct);
     let (mut best, fast_locked) = match fitter.fast_lock() {
@@ -1222,13 +1233,14 @@ fn analyze_tab_scoreboard_with_grid(
             let fit = if scale_fits.is_empty() {
                 match fitter.anisotropic_fallback_search() {
                     Ok(f) => f,
-                    Err(reason) => {
+                    Err((reason, confirmed_killer)) => {
                         return failed_analysis(
                             frame,
                             ui_scale_pct,
                             None,
                             started.elapsed().as_millis() as u64,
                             reason,
+                            confirmed_killer,
                         );
                     }
                 }
@@ -1244,6 +1256,7 @@ fn analyze_tab_scoreboard_with_grid(
                 scale,
                 started.elapsed().as_millis() as u64,
                 reason,
+                reason == TabOutcome::KillerBandRejected,
             );
         }
     };

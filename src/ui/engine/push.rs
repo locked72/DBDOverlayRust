@@ -77,6 +77,7 @@ impl EngineState {
             tick_ds,
             tick_map,
             tick_swf_party,
+            cur_swf_party_sig,
             tick_diag_test,
         ) = {
             let s = self.shared.read_or_recover();
@@ -131,10 +132,12 @@ impl EngineState {
             };
             let map_pins_changed = cur_map_pins_sig != self.last_map_pins_sig;
             self.last_map_pins_sig = cur_map_pins_sig;
-            let swf_in_chase_now =
-                (s.cfg.swf_party.enabled || s.layout_studio_mode) && s.swf.any_in_chase();
-            let swf_chase_edge = swf_in_chase_now != self.prev_swf_in_chase;
-            self.prev_swf_in_chase = swf_in_chase_now;
+            let cur_swf_party_sig = if s.cfg.swf_party.enabled || s.layout_studio_mode {
+                s.swf.render_signature(now_tick, s.any_edit_mode())
+            } else {
+                0
+            };
+            let swf_party_changed = cur_swf_party_sig != self.last_swf_party_sig;
             (
                 s.overlays_dirty,
                 s.tp_dirty,
@@ -152,8 +155,8 @@ impl EngineState {
                             .is_some_and(|(map, (_, last_frame, _))| {
                                 *last_frame != map.picture.playback(now_tick).0
                             })),
-                swf_chase_edge
-                    || (swf_in_chase_now && self.last_swf_party_push.elapsed() >= Duration::from_secs(1)),
+                swf_party_changed,
+                cur_swf_party_sig,
                 diag_test_changed,
             )
         };
@@ -162,7 +165,7 @@ impl EngineState {
             self.last_timer_push = Instant::now();
             self.last_chase_timer_push = Instant::now();
             self.last_ds_push = Instant::now();
-            self.last_swf_party_push = Instant::now();
+            self.last_swf_party_sig = cur_swf_party_sig;
             self.last_1v1_sec = cur_1v1_sec;
             self.last_pablo_sec = cur_pablo_sec;
             push_all_overlays(
@@ -216,7 +219,7 @@ impl EngineState {
                 );
             }
             if tick_swf_party {
-                self.last_swf_party_push = Instant::now();
+                self.last_swf_party_sig = cur_swf_party_sig;
                 push_swf_party_only(
                     &self.shared,
                     &mut self.overlay_caches,

@@ -673,7 +673,17 @@ impl DirectHostHub {
                         if !h.update_snapshot(&msg) {
                             continue;
                         }
-                        let members_rev = matches!(*msg, SwfWireMsg::Chase { .. })
+                        let local_chase_update = match *msg {
+                            SwfWireMsg::Chase {
+                                ref peer_id,
+                                in_chase,
+                                elapsed_ms,
+                                last_sec,
+                            } => Some((peer_id.clone(), in_chase, elapsed_ms, last_sec)),
+                            _ => None,
+                        };
+                        let members_rev = local_chase_update
+                            .is_some()
                             .then(|| h.next_members_wire());
                         let dropped = h.broadcast_except(None, &msg);
                         drop(h);
@@ -688,6 +698,9 @@ impl DirectHostHub {
                                     "tx",
                                     format!("slow peer queue dropped {dropped} frame(s)"),
                                 );
+                            }
+                            if let Some((pid, in_c, ms, last)) = local_chase_update {
+                                st.apply_member_chase(&pid, in_c, ms, last);
                             }
                             if let Some((rev, m)) = members_rev {
                                 let _ = st.set_members_from_wire_rev(rev, m);
@@ -1128,6 +1141,7 @@ fn handle_direct_host_client(
                                         st.diag_summary.tx_dropped.saturating_add(dropped);
                                 }
                                 if st.set_members_from_wire_rev(rev, members).is_some() {
+                                    st.apply_member_chase(&peer_id, in_chase, elapsed_ms, last_sec);
                                     st.inbound.push(SwfInboundEvent::MembersChanged);
                                 }
                                 true
@@ -1524,6 +1538,15 @@ pub(super) fn spawn_direct_client(
                                 }
                                 let mut st = state.lock_or_recover();
                                 st.tx_count = st.tx_count.saturating_add(1);
+                                if let SwfWireMsg::Chase {
+                                    in_chase,
+                                    elapsed_ms,
+                                    last_sec,
+                                    ..
+                                } = *msg
+                                {
+                                    st.apply_member_chase(&peer_id, in_chase, elapsed_ms, last_sec);
+                                }
                             }
                             SwfOutboundCmd::UpdateCaps {
                                 can_scan_map: m,
@@ -1607,7 +1630,7 @@ pub(super) fn spawn_direct_client(
                                 let is_reconnect = st.mark_connected();
                                 st.endpoint_label = format!("TCP {host}:{port}");
                                 let generation = st.conn_gen;
-                                st.set_members_from_wire(members);
+                                st.set_members_from_welcome(members);
                                 st.push_welcome_snapshot(snapshot);
                                 st.inbound.push(SwfInboundEvent::MembersChanged);
                                 st.push_diag(

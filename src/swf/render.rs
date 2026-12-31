@@ -112,17 +112,17 @@ pub fn render_swf_party_overlay(
 
     let scale = (cfg.swf_party.scale.clamp(70, 160) as f32) / 100.0;
     if cfg.ui_theme.is_quiet() {
-        // Frameless Quiet Graphite SWF Party: clean `● Nick  0:24` rows, no `SWF · CODE · HOST` header or coral border
+        // Frameless Quiet Graphite SWF Party: clean readable `● Nick  0:24` rows, no `SWF · CODE · HOST` header or coral border
         let fb = fonts();
-        let row_h = 26.0 * scale;
-        let pad_y = 5.0 * scale;
-        let pad_x = 14.0 * scale;
-        let dot_r = 3.2 * scale;
-        let nick_px = 12.6 * scale;
-        let time_px = 12.6 * scale;
-        let out_col = [8, 8, 10, 236];
+        let row_h = 33.0 * scale;
+        let pad_y = 6.0 * scale;
+        let pad_x = 16.0 * scale;
+        let dot_r = 4.2 * scale;
+        let nick_px = 16.0 * scale;
+        let time_px = 16.0 * scale;
+        let out_col = [8, 8, 10, 238];
 
-        let mut max_row_w = 108.0 * scale;
+        let mut max_row_w = 142.0 * scale;
         let quiet_rows: Vec<(String, String, bool)> = rows
             .iter()
             .map(|r| {
@@ -136,16 +136,16 @@ pub fn render_swf_party_overlay(
                 } else {
                     r.right_text.clone()
                 };
-                let nw = measure_text(&fb.ui_bold, &r.nick, nick_px).min(110.0 * scale);
-                let rw = measure_text(&fb.ui_bold, &compact_right, time_px).min(80.0 * scale);
-                let needed = pad_x * 2.0 + dot_r * 2.0 + 22.0 * scale + nw + rw;
+                let nw = measure_text(&fb.ui_bold, &r.nick, nick_px).min(140.0 * scale);
+                let rw = measure_text(&fb.ui_bold, &compact_right, time_px).min(104.0 * scale);
+                let needed = pad_x * 2.0 + dot_r * 2.0 + 26.0 * scale + nw + rw;
                 max_row_w = max_row_w.max(needed);
                 (r.nick.clone(), compact_right, r.in_chase)
             })
             .collect();
 
-        let w = max_row_w.ceil().clamp(108.0 * scale, 240.0 * scale) as u32;
-        let h = (pad_y * 2.0 + quiet_rows.len() as f32 * row_h).ceil().max(24.0) as u32;
+        let w = max_row_w.ceil().clamp(142.0 * scale, 312.0 * scale) as u32;
+        let h = (pad_y * 2.0 + quiet_rows.len() as f32 * row_h).ceil().max(28.0) as u32;
         let mut pm = Pixmap::new(w, h)?;
 
         for (idx, (nick, right_txt, in_chase)) in quiet_rows.iter().enumerate() {
@@ -154,33 +154,33 @@ pub fn render_swf_party_overlay(
                 &mut pm,
                 2.0 * scale,
                 ry,
-                (w as f32 - 4.0 * scale).max(20.0),
+                (w as f32 - 4.0 * scale).max(24.0),
                 row_h,
-                11.0 * scale,
-                if *in_chase { 154 } else { 132 },
+                14.0 * scale,
+                if *in_chase { 172 } else { 150 },
             );
 
             let dot_cx = pad_x + dot_r;
             let dot_cy = ry + row_h * 0.50;
-            fill_circle(&mut pm, dot_cx, dot_cy, dot_r + 1.1, [8, 8, 10, 225]);
+            fill_circle(&mut pm, dot_cx, dot_cy, dot_r + 1.2, [8, 8, 10, 228]);
             let dot_col = if *in_chase {
-                [78, 196, 139, 255] // calm jade
+                [84, 206, 146, 255] // calm jade
             } else {
-                [144, 150, 160, 220]
+                [152, 158, 168, 228]
             };
             fill_circle(&mut pm, dot_cx, dot_cy, dot_r, dot_col);
 
-            let nick_x = dot_cx + dot_r + 8.0 * scale;
-            let right_w = (measure_text(&fb.ui_bold, right_txt, time_px) + 6.0 * scale).min(84.0 * scale);
-            let nick_w = (w as f32 - pad_x - right_w - nick_x - 6.0 * scale).max(32.0 * scale);
-            let nick_col = if *in_chase { [237, 239, 242, 255] } else { [196, 202, 212, 235] };
-            let right_col = if *in_chase { [230, 232, 236, 255] } else { [156, 162, 172, 225] };
+            let nick_x = dot_cx + dot_r + 9.0 * scale;
+            let right_w = (measure_text(&fb.ui_bold, right_txt, time_px) + 8.0 * scale).min(108.0 * scale);
+            let nick_w = (w as f32 - pad_x - right_w - nick_x - 8.0 * scale).max(38.0 * scale);
+            let nick_col = if *in_chase { [242, 244, 247, 255] } else { [204, 210, 220, 242] };
+            let right_col = if *in_chase { [236, 238, 242, 255] } else { [170, 176, 186, 235] };
             draw_text_outlined(
                 &mut pm,
                 if *in_chase { &fb.ui_bold } else { &fb.ui_regular },
                 nick,
                 nick_x,
-                ry + 5.5 * scale,
+                ry + 6.5 * scale,
                 nick_w,
                 nick_px,
                 nick_col,
@@ -192,7 +192,7 @@ pub fn render_swf_party_overlay(
                 &fb.ui_bold,
                 right_txt,
                 w as f32 - pad_x - right_w,
-                ry + 5.5 * scale,
+                ry + 6.5 * scale,
                 right_w,
                 time_px,
                 right_col,

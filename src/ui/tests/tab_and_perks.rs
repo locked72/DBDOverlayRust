@@ -1252,3 +1252,357 @@ fn swf_connected_tab_worker_continues_probing_until_own_row_reaches_four_perks()
     );
     shared.write_or_recover().swf.leave();
 }
+
+#[test]
+fn tab_capture_preserved_across_map_intro_grace_and_extended_during_dxgi_retry() {
+    // 1. Bug 1: Opening Match Details (Tab/Esc) during Match Intro while Map Intro OCR finishes
+    //    and bumps `match_epoch` via `confirm_new_map_intro` MUST preserve the in-flight capture!
+    let t0 = Instant::now();
+    let mut ms = MatchState::new(None);
+    ms.observe_hud(Some(HudObservation::strong_4v1()), false, t0);
+    ms.observe_hud(None, false, t0 + Duration::from_secs(10));
+    let ep_before = ms.epoch;
+    let rev_before = TabRevision {
+        match_epoch: ep_before,
+        perk_generation: 3,
+        vision_revision: 1,
+    };
+    assert!(!ms.has_tab_intro_grace_from(ep_before));
+    let _ = ms.confirm_new_map_intro(t0 + Duration::from_secs(15));
+    assert_eq!(ms.epoch, ep_before + 1);
+    assert!(ms.has_tab_intro_grace_from(ep_before));
+
+    let rev_after = TabRevision {
+        match_epoch: ms.epoch,
+        perk_generation: 3,
+        vision_revision: 1,
+    };
+    assert!(
+        !crate::ui::engine::should_cancel_tab_on_revision_change(
+            Some(rev_before),
+            rev_after,
+            ms.has_tab_intro_grace_from(rev_before.match_epoch),
+        ),
+        "epoch bump under active tab_intro_grace must NOT cancel in-flight Match Details capture"
+    );
+    // Explicit perk clear (perk_generation bump) or non-grace epoch bump MUST still cancel!
+    assert!(crate::ui::engine::should_cancel_tab_on_revision_change(
+        Some(rev_before),
+        TabRevision { perk_generation: 4, ..rev_after },
+        true,
+    ));
+    assert!(crate::ui::engine::should_cancel_tab_on_revision_change(
+        Some(rev_before),
+        rev_after,
+        false,
+    ));
+
+    // 2. Bug 3: Tapping Tab/Esc right after returning from Alt+Tab while DXGI is transiently
+    //    re-attaching extends post-release probing past 560ms up to 1.4s so the first open works!
+    let mut cap = TabCapture::default();
+    assert_eq!(cap.poll_elapsed_with_retry(t0, true, true), None);
+    assert_eq!(cap.poll_elapsed_with_retry(t0 + Duration::from_millis(40), false, true), Some(40));
+    assert!(
+        cap.poll_elapsed_with_retry(t0 + Duration::from_millis(800), false, false).is_some(),
+        "post-Alt+Tab DXGI retry must keep Match Details probing alive past 560ms when 0 valid frames landed"
+    );
+    assert_eq!(
+        cap.poll_elapsed_with_retry(t0 + Duration::from_millis(1600), false, false),
+        None,
+        "extended DXGI retry window must still expire cleanly after 1.5s"
+    );
+}
+
+#[test]
+fn bug7_visual_menu_esc_veto_and_anti_flicker_hysteresis_preserve_bug1_match_details_hide() {
+    use crate::ui::engine::{should_veto_menu_esc_bar, step_visual_perks_hide};
+
+    // 1. Live-HUD veto: mid-match live HUD ALWAYS vetoes false `is_menu_esc_bar` hits
+    //    (e.g. Visceral red survivor addons / Borgo red wood beside Med-Kit), while real
+    //    Match Details / Pause Menu (`live_hud = false`) and confirmed Lobby are NEVER vetoed.
+    assert!(should_veto_menu_esc_bar(true, false, true));
+    assert!(!should_veto_menu_esc_bar(true, false, false));
+    assert!(!should_veto_menu_esc_bar(true, true, true));
+    assert!(!should_veto_menu_esc_bar(false, false, true));
+
+    // 2. Bug 7 regression: `PabloOnly` (`is_full_hud = false`) must NEVER visually flip
+    //    `tab_hides_perks` from `false -> true`, even if a noisy frame drops `live_strip_hud`,
+    //    eliminating the 60ms `PabloOnly` OFF / 220ms `FullHud` ON perk-blinking oscillator!
+    let mut tab_hides = false;
+    let mut streak = 0u8;
+    for _ in 0..5 {
+        assert!(!step_visual_perks_hide(&mut tab_hides, &mut streak, false, true, false, false));
+        assert!(!tab_hides);
+        assert_eq!(streak, 0);
+    }
+
+    // 3. Single transient `FullHud` visual `menu_esc_bar` glitch (without a Tab/Esc keypress)
+    //    must NOT blink perks off; next live HUD frame resets the streak cleanly.
+    assert!(!step_visual_perks_hide(&mut tab_hides, &mut streak, true, true, false, false));
+    assert!(!tab_hides);
+    assert_eq!(streak, 1);
+    assert!(!step_visual_perks_hide(&mut tab_hides, &mut streak, true, false, true, false));
+    assert!(!tab_hides);
+    assert_eq!(streak, 0);
+
+    // 4. Genuine keyless Pause Menu (e.g. gamepad Start or Alt+Tab back into an open menu):
+    //    2 consecutive `FullHud` samples with `menu_esc_bar && !live_hud` hide perks cleanly!
+    assert!(!step_visual_perks_hide(&mut tab_hides, &mut streak, true, true, false, false));
+    assert!(!tab_hides);
+    assert!(step_visual_perks_hide(&mut tab_hides, &mut streak, true, true, false, false));
+    assert!(tab_hides);
+    assert_eq!(streak, 2);
+
+    // 5. Bug 1 preservation: while Match Details is open (`tab_hides == true` from Esc/Tab
+    //    keypress or confirmed pause menu), perks stay hidden across `PabloOnly` and `FullHud`
+    //    until live HUD returns AND `tab_covering_hud` clears!
+    assert!(!step_visual_perks_hide(&mut tab_hides, &mut streak, false, true, false, false));
+    assert!(tab_hides);
+    // Live HUD returns while `tab_covering_hud` is still true -> stay hidden until Tab settles
+    assert!(!step_visual_perks_hide(&mut tab_hides, &mut streak, false, false, true, true));
+    assert!(tab_hides);
+    assert_eq!(streak, 0);
+    // `tab_covering_hud` clears with live HUD -> unhides immediately!
+    assert!(step_visual_perks_hide(&mut tab_hides, &mut streak, false, false, true, false));
+    assert!(!tab_hides);
+}
+
+#[test]
+fn astra_findings_2b_3_8_9_and_11_input_gates_esc_lobby_verify_and_tab_recovery() {
+    use crate::ui::engine::{
+        evaluate_tactical_open_target, should_allow_esc_scoreboard_capture,
+        should_restore_perks_after_tab, should_suppress_tactical_hold_reopen, TacticalOpenTarget,
+    };
+
+    // 1. Finding #2 (Part B): Defer in-game Tactical Map open when DBD is foreground but its
+    //    client window rect/identity is not yet available (never open unhooked over DBD!).
+    assert_eq!(
+        evaluate_tactical_open_target(false, true, false),
+        TacticalOpenTarget::DeferOverDbd
+    );
+    assert_eq!(
+        evaluate_tactical_open_target(false, true, true),
+        TacticalOpenTarget::Open { over_dbd: true }
+    );
+    assert_eq!(
+        evaluate_tactical_open_target(true, true, false),
+        TacticalOpenTarget::Open { over_dbd: false }
+    );
+    assert_eq!(
+        evaluate_tactical_open_target(false, false, false),
+        TacticalOpenTarget::Open { over_dbd: false }
+    );
+
+    // 2. Finding #3: Hold dismissal while physical base key remains down (e.g. Ctrl pressed
+    //    during Hold Alt+M) must latch suppression so releasing Ctrl does NOT reopen & wipe pins!
+    assert!(should_suppress_tactical_hold_reopen(true));
+    assert!(!should_suppress_tactical_hold_reopen(false));
+    let mut local_sup = false;
+    let host_sup = should_suppress_tactical_hold_reopen(true);
+    // Tick after Ctrl pressed while M still down: latch stays active.
+    assert!(!crate::ui::engine::step_tactical_hold_reopen_latch(
+        &mut local_sup,
+        host_sup,
+        false,
+        false,
+        true,
+        false,
+    ));
+    assert!(local_sup);
+    // Tick when Ctrl released while Alt+M STILL held: MUST stay suppressed (no reopen)!
+    assert!(!crate::ui::engine::step_tactical_hold_reopen_latch(
+        &mut local_sup,
+        host_sup,
+        false,
+        true,
+        true,
+        false,
+    ));
+    assert!(local_sup);
+    // Tick when physical M finally released -> clears suppression cleanly!
+    assert!(crate::ui::engine::step_tactical_hold_reopen_latch(
+        &mut local_sup,
+        host_sup,
+        false,
+        false,
+        false,
+        false,
+    ));
+    assert!(!local_sup);
+
+    // 3. Finding #8: Early Esc during Match 2+ intro (stale confirmed Lobby phase) is allowed to
+    //    run bounded scoreboard verification, and TabWorker requires actual scoreboard evidence
+    //    before committing perks/map or leaving Lobby!
+    assert!(should_allow_esc_scoreboard_capture(false, false, false, false));
+    assert!(!should_allow_esc_scoreboard_capture(true, false, true, false));
+    assert!(!should_allow_esc_scoreboard_capture(false, false, false, true));
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let image = image::open(root.join("tests/fixtures/teammate-perks/pair02.png"))
+        .unwrap()
+        .to_rgba8();
+    let mut bgra = image.into_raw();
+    for p in bgra.chunks_exact_mut(4) {
+        p.swap(0, 2);
+    }
+    let scoreboard_frame = Frame::from_bgra(1920, 1080, bgra);
+    let non_scoreboard_lobby = Frame::from_bgra(1920, 1080, vec![22u8; 1920 * 1080 * 4]);
+
+    let mut cfg = Config::default();
+    cfg.tp_enabled = true;
+    let mut rt = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
+    let t0 = Instant::now();
+    rt.match_state.enter_lobby(t0, LobbyReason::EndgameOcr, false);
+    assert!(rt.match_state.is_confirmed_lobby());
+    let shared = Arc::new(RwLock::new(rt));
+    let tab_worker = TabWorker::spawn_with(shared.clone(), egui::Context::default(), analyze_tab_scoreboard);
+
+    // 3a. Non-scoreboard frame while in confirmed Lobby -> commits NOTHING and stays in Lobby!
+    tab_worker.submit_test_frame(non_scoreboard_lobby, 100, 120, 1, false);
+    assert!(tab_worker.wait_until_idle(Duration::from_secs(3)));
+    {
+        let s = shared.read_or_recover();
+        assert!(
+            s.match_state.is_confirmed_lobby(),
+            "non-scoreboard Esc press in Lobby must NOT exit Lobby"
+        );
+        assert!(!s.tp.has_match_perks());
+    }
+
+    // 3b. Round 2 NEW P1: Red non-scoreboard frame (`KillerBandRejected` with 0 valid rows and
+    //     0 perks, NOT verified by `is_killer_scoreboard_at`) MUST NOT exit Lobby or confirm a match!
+    let mut red_bgra = vec![0u8; 1920 * 1080 * 4];
+    for px in red_bgra.chunks_exact_mut(4) {
+        px[0] = 20;
+        px[1] = 20;
+        px[2] = 210;
+        px[3] = 255;
+    }
+    let red_non_scoreboard = Frame::from_bgra(1920, 1080, red_bgra);
+    let red_analysis = analyze_tab_scoreboard(&red_non_scoreboard, 100);
+    assert!(
+        !red_analysis.is_confirmed_killer_scoreboard(),
+        "weak red-band frame with 0 valid rows must NOT be marked confirmed_killer_scoreboard"
+    );
+    assert!(
+        !red_analysis.has_scoreboard_evidence(),
+        "weak red-band rejection must NOT count as positive scoreboard evidence"
+    );
+    tab_worker.submit_test_frame(red_non_scoreboard, 100, 130, 2, false);
+    assert!(tab_worker.wait_until_idle(Duration::from_secs(3)));
+    {
+        let s = shared.read_or_recover();
+        assert!(
+            s.match_state.is_confirmed_lobby(),
+            "weak KillerBandRejected red frame must NOT exit confirmed Lobby"
+        );
+    }
+
+    // 3c. Round 2 #8: A genuine fitted Survivor scoreboard with < 4 recognized teammate perks
+    //     (e.g. 2 teammate perks) MUST still count as scoreboard evidence and exit stale Lobby!
+    let mut partial_analysis = analyze_tab_scoreboard(&scoreboard_frame, 100);
+    assert!(partial_analysis.fitted_scale.is_some());
+    partial_analysis.trim_teammate_perks_for_test(2);
+    assert_eq!(partial_analysis.read_perks, 2);
+    assert!(
+        partial_analysis.has_scoreboard_evidence(),
+        "fitted survivor scoreboard with < 4 recognized teammate perks MUST still count as evidence"
+    );
+
+    // 3d. Real Match 2 scoreboard frame while stale Lobby persists -> commits perks & exits Lobby!
+    tab_worker.submit_test_frame(scoreboard_frame, 100, 140, 3, false);
+    assert!(tab_worker.wait_until_idle(Duration::from_secs(3)));
+    {
+        let s = shared.read_or_recover();
+        assert!(
+            !s.match_state.is_confirmed_lobby(),
+            "confirmed scoreboard evidence during Match 2+ intro Esc must exit stale Lobby"
+        );
+        assert!(s.tp.has_match_perks());
+    }
+
+    // 4. Finding #9: Holding Alt > 650ms after tapping Tab (or seeing non-gameplay frames) MUST
+    //    NOT expose perks over Match Details while HUD capture is active!
+    assert!(
+        !should_restore_perks_after_tab(
+            true,
+            false,
+            false,
+            true,
+            /*hud_capture_enabled=*/ true,
+            /*post_tab_hud_verified=*/ false,
+            Some(Duration::from_millis(900)),
+        ),
+        "holding Alt >650ms after Toggle-Tab must NOT restore perks without positive gameplay HUD"
+    );
+    assert!(
+        !should_restore_perks_after_tab(
+            true,
+            false,
+            false,
+            false,
+            /*hud_capture_enabled=*/ true,
+            /*post_tab_hud_verified=*/ false,
+            Some(Duration::from_millis(900)),
+        ),
+        "active HUD capture must require positive gameplay HUD verification before restoring perks"
+    );
+    assert!(should_restore_perks_after_tab(
+        true,
+        false,
+        false,
+        false,
+        /*hud_capture_enabled=*/ true,
+        /*post_tab_hud_verified=*/ true,
+        Some(Duration::from_millis(160)),
+    ));
+    // Separate recovery path ONLY when HUD capture is genuinely disabled/unavailable:
+    assert!(!should_restore_perks_after_tab(
+        true,
+        false,
+        false,
+        true,
+        /*hud_capture_enabled=*/ false,
+        false,
+        Some(Duration::from_millis(900)),
+    ));
+    assert!(should_restore_perks_after_tab(
+        true,
+        false,
+        false,
+        false,
+        /*hud_capture_enabled=*/ false,
+        false,
+        Some(Duration::from_millis(700)),
+    ));
+
+    // 5. Finding #11: Pending Toggle-Tab capture tapped 200ms after returning from Alt+Tab stays
+    //    alive across the 900ms DXGI verification reset (`note_dxgi_recovery_reset`)!
+    let mut cap = TabCapture::default();
+    let t_press = t0 + Duration::from_millis(200);
+    assert_eq!(cap.poll_elapsed_with_retry(t_press, true, true), None);
+    assert_eq!(
+        cap.poll_elapsed_with_retry(t_press + Duration::from_millis(60), false, true),
+        Some(60)
+    );
+    // At t0 + 900ms (700ms after press), verification reset fires with 0 valid frames landed so far:
+    let t_reset = t0 + Duration::from_millis(900);
+    cap.note_dxgi_recovery_reset(t_reset);
+    // Capture must remain alive after the 120ms re-init delay (e.g. t_reset + 150ms = 850ms after press)
+    // AND even past the 1500ms transient window while the 900ms recovery extension is active!
+    assert!(
+        cap.poll_elapsed_with_retry(t_reset + Duration::from_millis(150), false, true)
+            .is_some(),
+        "pending Toggle-Tab capture must survive the 900ms post-Alt+Tab verification reset"
+    );
+    assert!(
+        cap.poll_elapsed_with_retry(t_reset + Duration::from_millis(850), false, false)
+            .is_some(),
+        "post-reset recovery extension must keep probing until newly attached DXGI presents"
+    );
+    assert_eq!(
+        cap.poll_elapsed_with_retry(t_press + Duration::from_millis(3600), false, false),
+        None,
+        "hard 3.5s ceiling must still expire stuck captures cleanly"
+    );
+}

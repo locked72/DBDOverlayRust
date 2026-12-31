@@ -400,6 +400,25 @@ mod lobby_bar_tests {
             !is_post_match_continue_bar(&Frame::from_bgra(w as u32, h as u32, quit)),
             "Narrow mid-match pause `QUIT |` button must NOT falsely match Post-Match CONTINUE bar"
         );
+
+        // 4. Mid-match Cenobite Chain Hunt (blood-red diagonal barbed chains sweeping across dark
+        //    perk diamonds with white icon detail in bottom-right corner) MUST NOT match CONTINUE!
+        let mut cenobite = vec![22u8; w * h * 4];
+        // Bright white perk-diamond strokes across the button box span
+        for x in (348..444).step_by(6) {
+            fill_rect(&mut cenobite, w, x, 110, x + 2, 124, 236, 236, 236);
+        }
+        // Diagonal red chain sweeping across the right side AND barbed red arcs above/below the perks
+        for dy in 0..34usize {
+            let cx = 458 + dy / 2;
+            fill_rect(&mut cenobite, w, cx, 98 + dy, cx + 6, 100 + dy, 22, 18, 174);
+        }
+        fill_rect(&mut cenobite, w, 320, 94, 440, 100, 22, 18, 170);
+        fill_rect(&mut cenobite, w, 330, 136, 450, 142, 22, 18, 170);
+        assert!(
+            !is_post_match_continue_bar(&Frame::from_bgra(w as u32, h as u32, cenobite)),
+            "Diagonal red Cenobite chains wrapping around bottom-right perk diamonds must NOT falsely trigger Post-Match CONTINUE"
+        );
     }
 
     #[test]
@@ -426,5 +445,128 @@ mod lobby_bar_tests {
                 "Patch 10.3 hook-counter icon must match at {hud_pct}% HUD scale"
             );
         }
+    }
+
+    #[test]
+    fn menu_esc_bar_rejects_survivor_visceral_addons_and_accepts_real_esc_fixtures() {
+        // 1. Exact Bug #7 reproduction (100% HUD scale): crimson Visceral upper addon (Syringe)
+        //    at x=106..144, y=932..970 where the diagonal white syringe splits the bottom-right
+        //    crimson corner into a compact ~18x15px triangle protruding past y=955, immediately
+        //    left of the bright white Ranger Med-Kit (x=174..258, y=924..1018) on dark shack floor.
+        let mut upper_visceral = Frame::from_bgra(460, 1080, vec![24; 460 * 1080 * 4]);
+        {
+            let raw = upper_visceral.bgra_mut();
+            fill_rect(raw, 460, 106, 932, 144, 970, 26, 22, 178);
+            // Diagonal white syringe cutting from bottom-left to top-right through y=970,
+            // leaving a <=26px-wide bottom-right crimson corner protruding past y=955.
+            for d in 0..38usize {
+                let sx0 = 106 + d.saturating_sub(4);
+                let sx1 = (106 + d + 12).min(144);
+                let sy = 969 - d;
+                fill_rect(raw, 460, sx0, sy, sx1, sy + 1, 238, 238, 238);
+            }
+            // Tall white Med-Kit + charge arc strokes spanning y=924..1018
+            for x in (176..256).step_by(6) {
+                fill_rect(raw, 460, x, 924, x + 2, 1014, 236, 236, 236);
+            }
+        }
+        assert!(
+            !is_menu_esc_bar(&upper_visceral),
+            "Upper Visceral red survivor addon + Med-Kit must NOT trigger is_menu_esc_bar"
+        );
+
+        // 2. Lower Visceral red survivor addon (Slot 2, e.g. Brand New Part / Syringe) sitting
+        //    directly at y=984..1016 where a bright white icon splits left/right crimson halves
+        //    (x=106..118 and x=132..144) beside a tall white item box (x=176..256, y=924..1018).
+        let mut lower_visceral = Frame::from_bgra(460, 1080, vec![24; 460 * 1080 * 4]);
+        {
+            let raw = lower_visceral.bgra_mut();
+            fill_rect(raw, 460, 106, 984, 118, 1016, 26, 22, 178);
+            fill_rect(raw, 460, 132, 984, 144, 1016, 26, 22, 178);
+            fill_rect(raw, 460, 118, 986, 132, 1014, 238, 238, 238);
+            for x in (176..256).step_by(6) {
+                fill_rect(raw, 460, x, 924, x + 2, 1018, 236, 236, 236);
+            }
+        }
+        assert!(
+            !is_menu_esc_bar(&lower_visceral),
+            "Lower Slot-2 Visceral red survivor addon + item box must NOT trigger is_menu_esc_bar"
+        );
+
+        // 3. Borgo red floor/ember patch (x=106..118, y=990..1012) immediately left of a tall
+        //    white survivor Med-Kit (x=176..256, y=924..1018) over dark shadow -> MUST reject!
+        let mut borgo_medkit = Frame::from_bgra(460, 1080, vec![24; 460 * 1080 * 4]);
+        {
+            let raw = borgo_medkit.bgra_mut();
+            fill_rect(raw, 460, 106, 990, 118, 1012, 26, 22, 174);
+            for x in (176..256).step_by(6) {
+                fill_rect(raw, 460, x, 924, x + 2, 1018, 236, 236, 236);
+            }
+        }
+        assert!(
+            !is_menu_esc_bar(&borgo_medkit),
+            "Red Borgo wood/ember patch beside tall white survivor Med-Kit must NOT match < BACK [ESC]"
+        );
+
+        // 4. Real 1080p DBD screenshots containing `< BACK [ESC]` MUST still match!
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for rel in [
+            "tests/fixtures/bloodweb/10_3_0_level14.png",
+            "tests/fixtures/bloodweb/10_3_0_level45.png",
+            "tests/fixtures/bloodweb/native_ready.png",
+        ] {
+            let mut rgba = image::open(root.join(rel)).unwrap().into_rgba8();
+            for px in rgba.pixels_mut() {
+                px.0.swap(0, 2);
+            }
+            let frame = Frame::from_bgra(rgba.width(), rgba.height(), rgba.into_raw());
+            assert!(
+                is_menu_esc_bar(&frame),
+                "Real DBD screenshot {rel} with `< BACK [ESC]` MUST be detected"
+            );
+        }
+
+        for rel in [
+            "tests/fixtures/teammate-perks/10_3_duplicate_portraits_hud.png",
+            "tests/fixtures/teammate-perks/live-hudslice.png",
+            "tests/fixtures/teammate-perks/live-hudslice-injured.png",
+        ] {
+            let mut rgba = image::open(root.join(rel)).unwrap().into_rgba8();
+            for px in rgba.pixels_mut() {
+                px.0.swap(0, 2);
+            }
+            let frame = Frame::from_bgra(rgba.width(), rgba.height(), rgba.into_raw());
+            assert!(
+                !is_menu_esc_bar(&frame),
+                "Real live gameplay HUD screenshot {rel} MUST NOT trigger is_menu_esc_bar"
+            );
+        }
+
+        // 5. 70% and 115% UI scale `< BACK [ESC]` pills MUST still match!
+        let mut esc_70 = Frame::from_bgra(460, 1080, vec![26; 460 * 1080 * 4]);
+        {
+            let raw = esc_70.bgra_mut();
+            fill_rect(raw, 460, 82, 1020, 91, 1034, 26, 22, 176);
+            for x in (98..206).step_by(5) {
+                fill_rect(raw, 460, x, 1022, x + 2, 1032, 236, 236, 236);
+            }
+        }
+        assert!(
+            is_menu_esc_bar(&esc_70),
+            "70% UI scale `< BACK [ESC]` pill must be detected"
+        );
+
+        let mut esc_115 = Frame::from_bgra(460, 1080, vec![26; 460 * 1080 * 4]);
+        {
+            let raw = esc_115.bgra_mut();
+            fill_rect(raw, 460, 106, 982, 119, 1006, 26, 22, 176);
+            for x in (128..264).step_by(5) {
+                fill_rect(raw, 460, x, 986, x + 2, 1002, 236, 236, 236);
+            }
+        }
+        assert!(
+            is_menu_esc_bar(&esc_115),
+            "115% UI scale `< BACK [ESC]` pill must be detected"
+        );
     }
 }

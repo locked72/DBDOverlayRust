@@ -2003,14 +2003,22 @@ impl SwfSyncTracker {
                     }
                 }
             }
-            if sync_chase && s.cfg.chase_timer.enabled && s.chase_timer.running {
-                let elapsed_ms = (s.chase_timer.current_sec().max(0.0) * 1000.0).round() as u64;
+            if sync_chase && s.cfg.chase_timer.enabled {
+                let running = s.chase_timer.running && !confirmed_lobby;
                 let last_sec = s.chase_timer.history.first().map(|r| r.total_sec);
-                if s.swf.publish_chase(true, elapsed_ms, last_sec) {
-                    let last_bits = last_sec.map(|v| (v * 10.0).round() as u64);
-                    self.last_pub_chase = Some((true, s.chase_timer.session_seq(), last_bits));
-                    self.last_chase_heartbeat = Some(Instant::now());
-                    replied_parts.push("chase");
+                if running || last_sec.is_some() {
+                    let elapsed_ms = if running {
+                        (s.chase_timer.current_sec().max(0.0) * 1000.0).round() as u64
+                    } else {
+                        0
+                    };
+                    if s.swf.publish_chase(running, elapsed_ms, last_sec) {
+                        let last_bits = last_sec.map(|v| (v * 10.0).round() as u64);
+                        let run_seq = if running { s.chase_timer.session_seq() } else { 0 };
+                        self.last_pub_chase = Some((running, run_seq, last_bits));
+                        self.last_chase_heartbeat = running.then(Instant::now);
+                        replied_parts.push("chase");
+                    }
                 }
             }
             if s.cfg.swf_sync_pins && s.loaded_map.is_some() {
@@ -2239,9 +2247,10 @@ impl SwfSyncTracker {
             self.last_checked_tp_rev = None;
         }
 
-        let chase_running_active = sync_chase && s.cfg.chase_timer.enabled && s.chase_timer.running;
+        let chase_running_active =
+            sync_chase && s.cfg.chase_timer.enabled && s.chase_timer.running && !confirmed_lobby;
         if sync_chase && s.cfg.chase_timer.enabled {
-            let running = s.chase_timer.running;
+            let running = s.chase_timer.running && !confirmed_lobby;
             let elapsed_ms = if running {
                 (s.chase_timer.current_sec().max(0.0) * 1000.0).round() as u64
             } else {

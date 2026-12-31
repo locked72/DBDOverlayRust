@@ -9,9 +9,9 @@ use crate::overlay::{
 
 use super::timer::{ChaseBreakdown, ChaseTimerState};
 
-const QUIET_PABLO_W: f32 = 320.0;
-const QUIET_PABLO_H_COMPACT: f32 = 46.0;
-const QUIET_PABLO_H_SUBLINE: f32 = 66.0;
+const QUIET_PABLO_W: f32 = 428.0;
+const QUIET_PABLO_H_COMPACT: f32 = 64.0;
+const QUIET_PABLO_H_SUBLINE: f32 = 88.0;
 
 fn quiet_pablo_subline(cfg: &Config, ct: &ChaseTimerState) -> Option<String> {
     let lang = cfg.ui_lang;
@@ -97,27 +97,27 @@ pub fn render_chase_timer_backdrop_ex(cfg: &Config, ct: &ChaseTimerState, previe
         let mut pm = Pixmap::new(w.max(16), h.max(16)).unwrap();
 
         let dimmed = cfg.pablo_dim_idle && !ct.running && !preview;
-        let scrim_alpha = if dimmed { 92 } else { 154 };
+        let scrim_alpha = if dimmed { 104 } else { 172 };
         if let Some(ref sub) = subline {
             let fb = fonts();
-            let max_sub_w = s(base_w - 36.0);
-            let mut sub_px = s(11.6);
+            let max_sub_w = s(base_w - 40.0);
+            let mut sub_px = s(15.2);
             let nat_w = measure_text(&fb.ui_regular, sub, sub_px);
             if nat_w > max_sub_w && nat_w > 0.0 {
-                sub_px = (sub_px * ((max_sub_w - s(2.0)).max(1.0) / nat_w)).max(s(9.0));
+                sub_px = (sub_px * ((max_sub_w - s(2.0)).max(1.0) / nat_w)).max(s(11.5));
             }
-            let pill_w = (measure_text(&fb.ui_regular, sub, sub_px) + s(56.0))
-                .clamp(s(176.0), s(base_w - 8.0));
+            let pill_w = (measure_text(&fb.ui_regular, sub, sub_px) + s(64.0))
+                .clamp(s(256.0), s(base_w - 8.0));
             let pill_x = (s(base_w) - pill_w) * 0.5;
-            fill_soft_scrim_pill(&mut pm, pill_x, s(2.0), pill_w, s(base_h - 4.0), s(18.0), scrim_alpha);
-            let sub_col = if dimmed { [186, 192, 200, 165] } else { [202, 208, 218, 240] };
-            let out_col = [8, 8, 10, if dimmed { 150 } else { 228 }];
+            fill_soft_scrim_pill(&mut pm, pill_x, s(2.0), pill_w, s(base_h - 4.0), s(22.0), scrim_alpha);
+            let sub_col = if dimmed { [190, 196, 206, 168] } else { [214, 220, 230, 246] };
+            let out_col = [8, 8, 10, if dimmed { 155 } else { 235 }];
             draw_text_outlined(
                 &mut pm,
                 &fb.ui_regular,
                 sub,
-                s(18.0),
-                s(41.5),
+                s(20.0),
+                s(55.5),
                 max_sub_w,
                 sub_px,
                 sub_col,
@@ -125,9 +125,9 @@ pub fn render_chase_timer_backdrop_ex(cfg: &Config, ct: &ChaseTimerState, previe
                 TextAlign::Center,
             );
         } else {
-            let pill_w = s(184.0);
+            let pill_w = s(256.0);
             let pill_x = (s(base_w) - pill_w) * 0.5;
-            fill_soft_scrim_pill(&mut pm, pill_x, s(2.0), pill_w, s(base_h - 4.0), s(16.0), scrim_alpha);
+            fill_soft_scrim_pill(&mut pm, pill_x, s(2.0), pill_w, s(base_h - 4.0), s(20.0), scrim_alpha);
         }
 
         if cfg.edit_mode {
@@ -290,37 +290,37 @@ pub fn draw_chase_timer_digits_ex(
 
     if cfg.ui_theme.is_quiet() {
         let dimmed = cfg.pablo_dim_idle && !running && !preview;
-        let px = s(27.0);
+        let px = s(38.0);
         let tw = measure_text(digit_font, t_str, px);
-        let dot_r = s(3.2);
-        let gap = s(8.0);
+        let dot_r = s(4.6);
+        let gap = s(10.5);
         let group_w = dot_r * 2.0 + gap + tw;
         let start_x = (pm.width() as f32 - group_w) * 0.5;
         let dot_cx = start_x + dot_r;
-        let dot_cy = s(23.0);
-        let out_col = [8, 8, 10, if dimmed { 150 } else { 235 }];
+        let dot_cy = s(30.0);
+        let out_col = [8, 8, 10, if dimmed { 155 } else { 238 }];
         let dot_col = if running {
-            [78, 196, 139, 255] // calm jade
+            [84, 206, 146, 255] // calm jade
         } else if dimmed {
-            [144, 150, 160, 150]
+            [148, 154, 164, 156]
         } else {
-            [174, 179, 188, 228]
+            [184, 190, 200, 236]
         };
         fill_dot(pm, dot_cx, dot_cy, dot_r, dot_col, out_col);
         let t_col = if running {
-            [237, 239, 242, 255]
+            [242, 244, 247, 255]
         } else if dimmed {
-            [210, 214, 222, 165]
+            [212, 216, 224, 168]
         } else {
-            [232, 235, 240, 248]
+            [236, 239, 244, 250]
         };
         draw_text_outlined(
             pm,
             digit_font,
             t_str,
             start_x + dot_r * 2.0 + gap,
-            s(8.5),
-            tw + s(12.0),
+            s(10.5),
+            tw + s(14.0),
             px,
             t_col,
             out_col,

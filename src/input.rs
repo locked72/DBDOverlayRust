@@ -514,10 +514,6 @@ pub fn is_ctrl_z_only_down() -> bool {
     is_ctrl_down() && is_vk_down(b'Z' as i32) && !is_any_modifier_other_than_ctrl_down()
 }
 
-pub fn is_escape_down() -> bool {
-    is_vk_down(0x1B)
-}
-
 #[allow(dead_code)]
 pub fn is_tab_down() -> bool {
     is_vk_down(VK_TAB.0 as i32)
@@ -527,6 +523,13 @@ pub fn is_tab_down() -> bool {
 /// so quick <50ms Tab taps between engine ticks are never missed!
 pub fn poll_tab_state() -> (bool, bool) {
     let raw = unsafe { GetAsyncKeyState(VK_TAB.0 as i32) as u16 };
+    ((raw & 0x8000) != 0, (raw & 0x0001) != 0)
+}
+
+/// Returns `(currently_held, pressed_since_last_poll)` for Escape (`VK_ESCAPE`),
+/// which opens the identical Match Details / Players scoreboard in modern DBD.
+pub fn poll_escape_state() -> (bool, bool) {
+    let raw = unsafe { GetAsyncKeyState(0x1B) as u16 };
     ((raw & 0x8000) != 0, (raw & 0x0001) != 0)
 }
 
@@ -626,6 +629,40 @@ impl HotkeyPoller {
         })
     }
 
+    fn swf_map_ping_matches_mods(
+        parsed: &[(String, KeyCombo)],
+        combo: KeyCombo,
+        c_down: bool,
+        a_down: bool,
+        s_down: bool,
+    ) -> bool {
+        let exact = c_down == combo.ctrl && a_down == combo.alt && s_down == combo.shift;
+        if exact {
+            return true;
+        }
+        let other_chord_matches = parsed.iter().any(|(other_id, other)| {
+            other_id != "swf_map_ping"
+                && other.vk == combo.vk
+                && (other.ctrl || other.alt || other.shift)
+                && (c_down == other.ctrl && a_down == other.alt && s_down == other.shift
+                    || (other_id == "t_pause"
+                        && (!other.ctrl || c_down)
+                        && (!other.alt || a_down)
+                        && (!other.shift || s_down)))
+        });
+        if other_chord_matches {
+            return false;
+        }
+        let has_mod = combo.ctrl || combo.alt || combo.shift;
+        if !has_mod {
+            // Unmodified tactical map key (e.g. M / Mouse4) still works while sprinting (Shift) or crouching (Ctrl).
+            !a_down
+        } else {
+            // Default Alt+<key> (no Shift/Ctrl) still works while sprinting (Shift).
+            combo.alt && !combo.ctrl && !combo.shift && a_down && !c_down
+        }
+    }
+
     /// Returns `true` when the binding `id` is currently held down as of the latest poll
     /// (used for Crosshair Hold Mode without issuing any extra `GetAsyncKeyState` syscalls).
     /// Unmodified hold keys (e.g. `Mouse4` or `F10`) stay held while gameplay modifiers like
@@ -648,6 +685,12 @@ impl HotkeyPoller {
         let a_down = is_down(VK_MENU.0 as i32);
         let s_down = is_down(VK_SHIFT.0 as i32);
         let has_mod = combo.ctrl || combo.alt || combo.shift;
+        if id == "swf_map_ping" {
+            if !has_mod && self.suppressed_vks.contains(&combo.vk) {
+                return false;
+            }
+            return Self::swf_map_ping_matches_mods(&self.parsed, *combo, c_down, a_down, s_down);
+        }
         let conflicting_chord = self.parsed.iter().any(|(other_id, other)| {
             other_id != id
                 && other.vk == combo.vk
@@ -657,24 +700,9 @@ impl HotkeyPoller {
                 && s_down == other.shift
         });
         if has_mod {
-            let exact = c_down == combo.ctrl && a_down == combo.alt && s_down == combo.shift;
-            if exact {
-                return true;
-            }
-            // Allow gameplay Shift (sprint) while holding an Alt+key tactical map bind (e.g. Alt+M)
-            // when no explicit Shift+Alt+key chord conflicts.
-            id == "swf_map_ping"
-                && combo.alt
-                && !combo.ctrl
-                && !combo.shift
-                && a_down
-                && !c_down
-                && !conflicting_chord
+            c_down == combo.ctrl && a_down == combo.alt && s_down == combo.shift
         } else {
             if self.suppressed_vks.contains(&combo.vk) {
-                return false;
-            }
-            if id == "swf_map_ping" && a_down {
                 return false;
             }
             !conflicting_chord
@@ -745,13 +773,21 @@ impl HotkeyPoller {
         for (id, combo) in &self.parsed {
             let (key_down, key_tapped) = lookup(&self.vk_cache, combo.vk);
             let has_mod = combo.ctrl || combo.alt || combo.shift;
-            if self.timer_base_vk == Some(combo.vk) && (id == "t_main" || has_mod) {
-                // On this physical key, explicit chords take priority over the
-                // timer fallback. Modifier changes while held must not fire it again.
+            if self.timer_base_vk == Some(combo.vk)
+                && (id == "t_main" || id == "swf_map_ping" || has_mod)
+            {
+                // On this physical key, explicit chords (including `swf_map_ping`'s sprint-compatible
+                // Alt+<key> match) take priority over the timer fallback so one physical press
+                // dispatches at most one hotkey action.
                 let exact = c_down == combo.ctrl && a_down == combo.alt && s_down == combo.shift;
                 let pause_chord = id == "t_pause"
                     && (!combo.ctrl || c_down) && (!combo.alt || a_down) && (!combo.shift || s_down);
-                if timer_pressed && !timer_key_used && (id == "t_main" || exact || pause_chord) {
+                let tac_sprint_chord = id == "swf_map_ping"
+                    && Self::swf_map_ping_matches_mods(&self.parsed, *combo, c_down, a_down, s_down);
+                if timer_pressed
+                    && !timer_key_used
+                    && (id == "t_main" || exact || pause_chord || tac_sprint_chord)
+                {
                     fired.push(id.clone());
                     timer_key_used = true;
                 }
@@ -767,28 +803,7 @@ impl HotkeyPoller {
                 // Emergency STOP (e.g. bare F9) still triggers with unbound modifiers (e.g. Shift+F9 / Alt+F9)!
                 true
             } else if id == "swf_map_ping" {
-                let exact = c_down == combo.ctrl && a_down == combo.alt && s_down == combo.shift;
-                if exact {
-                    true
-                } else {
-                    let other_chord_matches = self.parsed.iter().any(|(other_id, other)| {
-                        other_id != id
-                            && other.vk == combo.vk
-                            && (other.ctrl || other.alt || other.shift)
-                            && c_down == other.ctrl
-                            && a_down == other.alt
-                            && s_down == other.shift
-                    });
-                    if other_chord_matches {
-                        false
-                    } else if !has_mod {
-                        // Unmodified tactical map key (e.g. M / Mouse4) still works while sprinting (Shift) or crouching (Ctrl).
-                        !a_down
-                    } else {
-                        // Default Alt+M (no Shift) still works while sprinting (Shift).
-                        combo.alt && !combo.ctrl && !combo.shift && a_down && !c_down
-                    }
-                }
+                Self::swf_map_ping_matches_mods(&self.parsed, *combo, c_down, a_down, s_down)
             } else {
                 c_down == combo.ctrl && a_down == combo.alt && s_down == combo.shift
             };
@@ -1087,6 +1102,77 @@ mod tests {
         assert!(
             !poller.is_binding_held("swf_map_ping"),
             "Alt + unmodified swf_map_ping must NOT report held (prevents Hold-mode open/abort loop)"
+        );
+    }
+
+    #[test]
+    fn shift_alt_f5_tactical_bind_does_not_trigger_1v1_timer_fallback() {
+        // Reproduces Astra #6: 1v1 timer uses default F5 + Ctrl+F5 while tactical map is rebound
+        // to Alt+F5. Pressing Shift+Alt+F5 (sprinting in DBD) must fire ONLY `swf_map_ping`,
+        // never falling back to `t_main`!
+        let mut poller = HotkeyPoller::new();
+        let bindings = HashMap::from([
+            ("t_main".into(), "F5".into()),
+            ("t_pause".into(), "Ctrl+F5".into()),
+            ("swf_map_ping".into(), "Alt+F5".into()),
+        ]);
+        poller.sync_bindings(&bindings);
+
+        let f5 = name_to_vk("F5").unwrap();
+        let alt = VK_MENU.0 as i32;
+        let shift = VK_SHIFT.0 as i32;
+        let ctrl = VK_CONTROL.0 as i32;
+
+        // Warmup poll
+        assert!(poller.poll_with(|_| false).is_empty());
+
+        // 1. Shift+Alt+F5 -> ONLY swf_map_ping (never t_main!)
+        let fired = poller.poll_with(|vk| vk == shift || vk == alt || vk == f5);
+        assert_eq!(fired, vec!["swf_map_ping".to_string()]);
+        assert!(poller.is_binding_held("swf_map_ping"));
+
+        assert!(poller.poll_with(|_| false).is_empty());
+
+        // 2. Exact Alt+F5 -> ONLY swf_map_ping
+        let fired_alt = poller.poll_with(|vk| vk == alt || vk == f5);
+        assert_eq!(fired_alt, vec!["swf_map_ping".to_string()]);
+
+        assert!(poller.poll_with(|_| false).is_empty());
+
+        // 3. Shift+Ctrl+F5 -> ONLY t_pause (never swf_map_ping or t_main)
+        let fired_pause = poller.poll_with(|vk| vk == shift || vk == ctrl || vk == f5);
+        assert_eq!(fired_pause, vec!["t_pause".to_string()]);
+
+        assert!(poller.poll_with(|_| false).is_empty());
+
+        // 4. Bare F5 or Shift+F5 -> ONLY t_main
+        let fired_main = poller.poll_with(|vk| vk == shift || vk == f5);
+        assert_eq!(fired_main, vec!["t_main".to_string()]);
+
+        assert!(poller.poll_with(|_| false).is_empty());
+
+        // 5. Explicit Shift+Alt+F5 bound to another action (`t_pause`) takes precedence over sprint fallback!
+        let mut bindings_explicit = bindings.clone();
+        bindings_explicit.insert("t_pause".into(), "Shift+Alt+F5".into());
+        poller.sync_bindings(&bindings_explicit);
+        assert!(poller.poll_with(|_| false).is_empty());
+        let fired_exp = poller.poll_with(|vk| vk == shift || vk == alt || vk == f5);
+        assert_eq!(fired_exp, vec!["t_pause".to_string()]);
+
+        // 6. Unmodified `swf_map_ping = F5` sharing physical key with `t_main = F5` must STILL
+        //    dispatch at most ONE action per physical press (never both `swf_map_ping` and `t_main`!).
+        let bindings_same_bare = HashMap::from([
+            ("t_main".into(), "F5".into()),
+            ("t_pause".into(), "Ctrl+F5".into()),
+            ("swf_map_ping".into(), "F5".into()),
+        ]);
+        poller.sync_bindings(&bindings_same_bare);
+        assert!(poller.poll_with(|_| false).is_empty());
+        let fired_same = poller.poll_with(|vk| vk == shift || vk == f5);
+        assert_eq!(
+            fired_same.len(),
+            1,
+            "one physical press must dispatch at most one hotkey action (got {fired_same:?})"
         );
     }
 }

@@ -11,16 +11,16 @@ pub fn page_header(ui: &mut Ui, title: &str, subtitle: &str) {
     let title_sz = if palette.glass {
         26.0
     } else if palette.quiet {
-        20.5
+        24.0
     } else {
         24.5
     };
-    let sub_sz = if palette.quiet { 12.6 } else { 13.2 };
-    let sub_col = if palette.quiet { palette.muted } else { palette.secondary };
+    let sub_sz = 13.2;
+    let sub_col = palette.secondary;
     ui.label(text_semibold(title, title_sz, palette.text));
-    ui.add_space(if palette.quiet { 3.0 } else { 4.0 });
+    ui.add_space(if palette.quiet { 3.5 } else { 4.0 });
     ui.label(RichText::new(subtitle).size(sub_sz).color(sub_col));
-    ui.add_space(if palette.quiet { 12.0 } else { 16.0 });
+    ui.add_space(if palette.quiet { 13.0 } else { 16.0 });
 }
 
 /// Clear section caption above a settings block or card
@@ -29,12 +29,12 @@ pub fn section_label(ui: &mut Ui, text: &str) {
     let col = if palette.glass {
         Color32::from_rgb(196, 212, 236)
     } else if palette.quiet {
-        palette.muted
+        palette.secondary
     } else {
         Color32::from_rgb(176, 196, 224)
     };
-    ui.label(text_medium(text, if palette.quiet { 11.0 } else { 11.4 }, col));
-    ui.add_space(if palette.quiet { 4.0 } else { 6.0 });
+    ui.label(text_medium(text, if palette.quiet { 11.6 } else { 11.4 }, col));
+    ui.add_space(if palette.quiet { 4.5 } else { 6.0 });
 }
 
 /// An inset, feathered highlight. egui tessellates the underlying fill and outline.

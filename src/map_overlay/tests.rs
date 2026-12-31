@@ -751,11 +751,11 @@ fn mini_map_overlay_renders_pins_across_all_rotations_and_respects_toggle() {
         remaining_frac: 1.0,
         fade_alpha: 1.0,
     };
-    // Verify refined smaller badge radii on both mini-map and tactical map
+    // Verify readable-yet-compact badge radii on both mini-map and tactical map
     let mini_r = super::pins_render::pin_badge_radius((0.0, 0.0, 280.0, 280.0), true);
     let tac_r = super::pins_render::pin_badge_radius((0.0, 0.0, 720.0, 720.0), false);
-    assert!(mini_r >= 6.0 && mini_r <= 9.0, "expected compact mini pin radius 6..=9, got {mini_r}");
-    assert!(tac_r >= 9.5 && tac_r <= 13.5, "expected compact tactical pin radius 9.5..=13.5, got {tac_r}");
+    assert!((8.5..=12.5).contains(&mini_r), "expected readable mini pin radius 8.5..=12.5, got {mini_r}");
+    assert!((13.5..=18.5).contains(&tac_r), "expected readable tactical pin radius 13.5..=18.5, got {tac_r}");
 
     for rot in [0, 90, 180, 270] {
         let mut cfg = Config::default();

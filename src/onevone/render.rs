@@ -63,10 +63,48 @@ pub fn accent(idx: usize) -> AccentDef {
     PALETTE[idx.min(PALETTE.len() - 1)]
 }
 
+#[inline]
+fn timer_base_width(cfg: &Config) -> f32 {
+    if cfg.ui_theme.is_quiet() {
+        if cfg.timer_style == 1 {
+            504.0
+        } else {
+            620.0
+        }
+    } else {
+        560.0
+    }
+}
+
+/// Computes the effective 1v1 timer rendering scale, fitting cleanly within `max_width` when
+/// provided so enlarged overlays never clip past narrower game displays while leaving
+/// `cfg.timer.scale` untouched.
+pub fn effective_timer_scale(cfg: &Config, max_width: Option<i32>) -> f32 {
+    let configured = (cfg.timer.scale as f32 / 100.0).clamp(0.5, 2.0);
+    let Some(avail_w) = max_width.filter(|&w| w > 0) else {
+        return configured;
+    };
+    let base_w = timer_base_width(cfg);
+    if (base_w * configured).ceil() as i32 <= avail_w {
+        return configured;
+    }
+    let fit_scale = ((avail_w as f32 - 0.5).max(16.0) / base_w).max(0.25);
+    configured.min(fit_scale)
+}
 
 /// Crisp, flat modern dark 1v1 Timer renderer (large legible names & digits, ZERO Liquid Glass / blur!)
 pub fn render_timer_overlay(cfg: &Config, logic: &OneVOneLogic) -> Pixmap {
-    let scale = (cfg.timer.scale as f32 / 100.0).clamp(0.5, 2.0);
+    render_timer_overlay_for_width(cfg, logic, None)
+}
+
+/// Renders the 1v1 Timer overlay while capping the effective rendering scale against `max_width`
+/// (e.g. active game client width) before allocating the pixmap, without mutating `cfg.timer.scale`.
+pub fn render_timer_overlay_for_width(
+    cfg: &Config,
+    logic: &OneVOneLogic,
+    max_width: Option<i32>,
+) -> Pixmap {
+    let scale = effective_timer_scale(cfg, max_width);
     if cfg.ui_theme.is_quiet() {
         return render_quiet_timer_overlay(cfg, logic, scale);
     }
@@ -192,8 +230,8 @@ pub fn render_timer_overlay(cfg: &Config, logic: &OneVOneLogic) -> Pixmap {
 /// - Style 1 (`Digital Banner`): ultra-compact single-line competitive strip
 fn render_quiet_timer_overlay(cfg: &Config, logic: &OneVOneLogic, scale: f32) -> Pixmap {
     let compact = cfg.timer_style == 1;
-    let base_w = if compact { 420.0_f32 } else { 516.0_f32 };
-    let base_h = if compact { 42.0_f32 } else { 54.0_f32 };
+    let base_w = if compact { 504.0_f32 } else { 620.0_f32 };
+    let base_h = if compact { 58.0_f32 } else { 76.0_f32 };
     let w = (base_w * scale).ceil() as u32;
     let h = (base_h * scale).ceil() as u32;
     let mut pm = Pixmap::new(w.max(16), h.max(16)).unwrap();
@@ -202,24 +240,24 @@ fn render_quiet_timer_overlay(cfg: &Config, logic: &OneVOneLogic, scale: f32) ->
     let (times, warn) = logic.shown();
     let fb = fonts();
     let digit_font = if cfg.use_square_font { &fb.square } else { &fb.ui_bold };
-    let out_col = [8, 8, 10, 236];
+    let out_col = [8, 8, 10, 238];
 
     let center_x = s(base_w * 0.5);
     let score_txt = format!("{} : {}", logic.score[0], logic.score[1]);
-    let score_px = s(if compact { 13.5 } else { 16.5 });
-    let score_w = (measure_text(&fb.ui_bold, &score_txt, score_px) + s(16.0))
-        .max(s(if compact { 54.0 } else { 68.0 }))
-        .min(s(108.0));
-    let score_y = s(if compact { 14.5 } else { 18.0 });
-    let time_px = s(if compact { 18.0 } else { 23.5 });
-    let name_px = s(if compact { 11.0 } else { 12.2 });
-    let time_y = s(if compact { 10.5 } else { 12.5 });
-    let name_y = s(if compact { 15.5 } else { 19.5 });
-    let gap_name_time = s(if compact { 7.0 } else { 9.0 });
-    let side_gap = s(if compact { 8.0 } else { 12.0 });
-    let outer_pad = s(if compact { 16.0 } else { 20.0 });
-    let underline_y = s(if compact { 33.5 } else { 41.0 });
-    let underline_h = s(2.0).max(1.5);
+    let score_px = s(if compact { 18.0 } else { 22.0 });
+    let score_w = (measure_text(&fb.ui_bold, &score_txt, score_px) + s(20.0))
+        .max(s(if compact { 68.0 } else { 86.0 }))
+        .min(s(132.0));
+    let score_y = s(if compact { 20.5 } else { 25.0 });
+    let time_px = s(if compact { 25.5 } else { 33.5 });
+    let name_px = s(if compact { 14.2 } else { 16.2 });
+    let time_y = s(if compact { 13.5 } else { 16.5 });
+    let name_y = s(if compact { 21.0 } else { 26.5 });
+    let gap_name_time = s(if compact { 9.0 } else { 11.0 });
+    let side_gap = s(if compact { 10.0 } else { 14.0 });
+    let outer_pad = s(if compact { 18.0 } else { 20.0 });
+    let underline_y = s(if compact { 45.5 } else { 57.5 });
+    let underline_h = s(if compact { 2.2 } else { 2.6 }).max(1.8);
 
     // Pre-measure both player sides so the soft scrim hugs the exact content width symmetrically!
     let side_avail = (center_x - score_w * 0.5 - side_gap - outer_pad).max(s(80.0));
@@ -230,8 +268,8 @@ fn render_quiet_timer_overlay(cfg: &Config, logic: &OneVOneLogic, scale: f32) ->
         let name = if idx == 0 { cfg.player1.trim() } else { cfg.player2.trim() };
         let t_str = OneVOneLogic::format_time(times[idx], cfg.timer_show_ms);
         let tw = measure_text(digit_font, &t_str, time_px);
-        let max_name_w = (side_avail - tw - gap_name_time).max(s(24.0));
-        let nw = if name.is_empty() {
+        let max_name_w = (side_avail - tw - gap_name_time).max(0.0);
+        let nw = if name.is_empty() || max_name_w < s(16.0) {
             0.0
         } else {
             measure_text(&fb.ui_bold, name, name_px).min(max_name_w)
@@ -255,10 +293,10 @@ fn render_quiet_timer_overlay(cfg: &Config, logic: &OneVOneLogic, scale: f32) ->
         &mut pm,
         scrim_x,
         s(2.0),
-        (scrim_r - scrim_x).max(s(80.0)),
+        (scrim_r - scrim_x).max(s(96.0)),
         s(base_h - 4.0),
-        s(if compact { 12.0 } else { 18.0 }),
-        148,
+        s(if compact { 16.0 } else { 22.0 }),
+        168,
     );
 
     draw_text_outlined(
@@ -269,20 +307,20 @@ fn render_quiet_timer_overlay(cfg: &Config, logic: &OneVOneLogic, scale: f32) ->
         score_y,
         score_w,
         score_px,
-        [182, 188, 198, 245],
+        [194, 200, 210, 248],
         out_col,
         TextAlign::Center,
     );
 
     // Subtle status indicator dot centered above score only while live/armed/paused (no loud green pill)
     let state_dot = match logic.state {
-        OneVOneState::Running => Some([78, 196, 139, 255]),
+        OneVOneState::Running => Some([84, 206, 146, 255]),
         OneVOneState::Armed | OneVOneState::Paused => Some([224, 172, 82, 255]),
         OneVOneState::Idle => None,
     };
     if let Some(dc) = state_dot {
-        let dr = s(if compact { 2.1 } else { 2.6 });
-        let dy = s(if compact { 8.8 } else { 11.5 });
+        let dr = s(if compact { 2.6 } else { 3.2 });
+        let dy = s(if compact { 11.5 } else { 15.0 });
         if let Some(outer) = PathBuilder::from_circle(center_x, dy, dr + 1.0) {
             let mut p = Paint::default();
             p.set_color(Color::from_rgba8(8, 8, 10, 225));
@@ -374,4 +412,159 @@ fn render_quiet_timer_overlay(cfg: &Config, logic: &OneVOneLogic, scale: f32) ->
         stroke_round_rect(&mut pm, s(1.0), s(1.0), s(base_w - 2.0), s(base_h - 2.0), s(10.0), s(1.8), [224, 172, 82, 235]);
     }
     pm
+}
+
+#[cfg(test)]
+mod width_cap_tests {
+    use super::*;
+    use crate::config::UiTheme;
+
+    #[test]
+    fn quiet_graphite_1v1_timer_caps_effective_scale_on_1024x768_without_mutating_config() {
+        // Reproduces Astra #9: 1024x768 display, standard Quiet Graphite timer at 180% scale,
+        // milliseconds enabled, and a long second-player name.
+        let mut cfg = Config {
+            ui_theme: UiTheme::QuietGraphite,
+            timer_style: 0,
+            timer_show_ms: true,
+            player1: "SurvivorAlpha".into(),
+            player2: "VeryLongSecondPlayerName".into(),
+            ..Default::default()
+        };
+        cfg.timer.scale = 180;
+        let mut logic = OneVOneLogic::sample_preview(72.45, [2, 1]);
+        logic.survivor = 1;
+        logic.state = OneVOneState::Running;
+
+        // Uncapped (e.g. 1920x1080): keeps full 180% width (1116px)
+        let pm_1080 = render_timer_overlay_for_width(&cfg, &logic, Some(1920));
+        assert_eq!(pm_1080.width(), 1116);
+        assert_eq!(cfg.timer.scale, 180);
+
+        // Narrow display (1024x768): caps effective scale before pixmap allocation so width <= 1024,
+        // preserving cfg.timer.scale = 180 and keeping rendered pixels strictly inside [0, 1024).
+        let pm_1024 = render_timer_overlay_for_width(&cfg, &logic, Some(1024));
+        assert!(
+            pm_1024.width() <= 1024,
+            "1024x768 Quiet Graphite timer must fit within 1024px width, got {}px",
+            pm_1024.width()
+        );
+        assert!(
+            pm_1024.width() >= 960,
+            "1024x768 capped timer should still use nearly full available width (got {}px)",
+            pm_1024.width()
+        );
+        assert_eq!(cfg.timer.scale, 180, "configured user scale must never be mutated");
+        assert!(
+            effective_timer_scale(&cfg, Some(1024)) < 1.8,
+            "effective scale must be capped below 1.8 on 1024px width"
+        );
+
+        // Verify right-edge pixels of the pixmap do not suffer hard clipping (outer padding stays transparent
+        // at the rightmost column while P2 content sits visibly inside).
+        let w = pm_1024.width() as usize;
+        let h = pm_1024.height() as usize;
+        let right_col_max_a = (0..h)
+            .map(|y| pm_1024.data()[(y * w + (w - 1)) * 4 + 3])
+            .max()
+            .unwrap_or(0);
+        assert!(
+            right_col_max_a < 200,
+            "rightmost column should remain feathered/unclipped (max_a={right_col_max_a})"
+        );
+
+        // Stress case: square font + double-digit score + 59:59.99 + long P1 & P2 names on 1024x768 @ 180%
+        let mut cfg_sq = cfg.clone();
+        cfg_sq.use_square_font = true;
+        let mut logic_sq = OneVOneLogic::sample_preview(3599.99, [12, 11]);
+        logic_sq.rounds = vec![
+            crate::onevone::logic::ChaseRound { survivor: 0, seconds: 3599.99 },
+            crate::onevone::logic::ChaseRound { survivor: 1, seconds: 3599.99 },
+        ];
+        logic_sq.survivor = 1;
+        logic_sq.state = OneVOneState::Idle;
+        let pm_sq = render_timer_overlay_for_width(&cfg_sq, &logic_sq, Some(1024));
+        assert!(pm_sq.width() <= 1024);
+        let sw = pm_sq.width() as usize;
+        let sh = pm_sq.height() as usize;
+        let sq_left_max_a = (0..sh)
+            .map(|y| pm_sq.data()[(y * sw) * 4 + 3])
+            .max()
+            .unwrap_or(0);
+        let sq_right_max_a = (0..sh)
+            .map(|y| pm_sq.data()[(y * sw + (sw - 1)) * 4 + 3])
+            .max()
+            .unwrap_or(0);
+        assert!(
+            sq_left_max_a < 200 && sq_right_max_a < 200,
+            "square-font 59:59.99 1024x768 timer must not clip left/right edges (left={sq_left_max_a}, right={sq_right_max_a})"
+        );
+
+        // Compact Digital Banner + square font + 59:59.99 + [12, 11] on 1024x768 @ 180%
+        let mut cfg_compact_sq = cfg_sq.clone();
+        cfg_compact_sq.timer_style = 1;
+        let pm_compact_sq = render_timer_overlay_for_width(&cfg_compact_sq, &logic_sq, Some(1024));
+        assert!(pm_compact_sq.width() <= 1024);
+        let cw = pm_compact_sq.width() as usize;
+        let ch = pm_compact_sq.height() as usize;
+        let c_left_max_a = (0..ch)
+            .map(|y| pm_compact_sq.data()[(y * cw) * 4 + 3])
+            .max()
+            .unwrap_or(0);
+        let c_right_max_a = (0..ch)
+            .map(|y| pm_compact_sq.data()[(y * cw + (cw - 1)) * 4 + 3])
+            .max()
+            .unwrap_or(0);
+        assert!(
+            c_left_max_a < 200 && c_right_max_a < 200,
+            "compact square-font 59:59.99 1024x768 timer must not clip edges (left={c_left_max_a}, right={c_right_max_a})"
+        );
+
+        // Export visual QA render of the 1024x768@180% capped timer over dark Midwich & bright Ormond backdrops
+        let mut qa_img = image::RgbaImage::new(1024, pm_1024.height() * 2 + 48);
+        let mid_y = qa_img.height() / 2;
+        for (x, y, px) in qa_img.enumerate_pixels_mut() {
+            let _ = x;
+            *px = if y < mid_y {
+                image::Rgba([20, 23, 25, 255])
+            } else {
+                image::Rgba([244, 247, 252, 255])
+            };
+        }
+        let blend = |dst: &mut image::RgbaImage, src: &Pixmap, ox: i32, oy: i32| {
+            let dw = dst.width() as i32;
+            let dh = dst.height() as i32;
+            let sw = src.width() as i32;
+            let sh = src.height() as i32;
+            for sy in 0..sh {
+                let dy = oy + sy;
+                if dy < 0 || dy >= dh {
+                    continue;
+                }
+                for sx in 0..sw {
+                    let dx = ox + sx;
+                    if dx < 0 || dx >= dw {
+                        continue;
+                    }
+                    let si = ((sy * sw + sx) * 4) as usize;
+                    let sa = u32::from(src.data()[si + 3]);
+                    if sa == 0 {
+                        continue;
+                    }
+                    let inv = 255 - sa;
+                    let p = dst.get_pixel_mut(dx as u32, dy as u32);
+                    p.0[0] = (u32::from(src.data()[si]) + (u32::from(p.0[0]) * inv + 127) / 255).min(255) as u8;
+                    p.0[1] = (u32::from(src.data()[si + 1]) + (u32::from(p.0[1]) * inv + 127) / 255).min(255) as u8;
+                    p.0[2] = (u32::from(src.data()[si + 2]) + (u32::from(p.0[2]) * inv + 127) / 255).min(255) as u8;
+                    p.0[3] = 255;
+                }
+            }
+        };
+        let ox = ((1024 - pm_1024.width() as i32) / 2).max(0);
+        blend(&mut qa_img, &pm_1024, ox, 12);
+        blend(&mut qa_img, &pm_1024, ox, mid_y as i32 + 12);
+        let qa_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/qa/quiet-graphite");
+        let _ = std::fs::create_dir_all(&qa_dir);
+        let _ = qa_img.save(qa_dir.join("timer_1v1_1024x768_180pct.png"));
+    }
 }

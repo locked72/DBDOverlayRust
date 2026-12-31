@@ -12,4 +12,6 @@ pub use logic::{AutoStartGate, OneVOneLogic, OneVOneState};
 #[cfg(test)]
 #[allow(unused_imports)]
 pub use logic::ChaseRound;
-pub use render::{accent, render_timer_overlay, PALETTE, PRIDE_STOPS};
+pub use render::{
+    accent, render_timer_overlay, render_timer_overlay_for_width, PALETTE, PRIDE_STOPS,
+};

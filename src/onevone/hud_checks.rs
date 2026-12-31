@@ -476,10 +476,49 @@ pub fn is_post_match_continue_bar(bottom_right: &Frame) -> bool {
             let below_y = (ry1 + (8.0 * res_k).round().max(4.0) as usize).min(h - 1);
             let (ab, ag, ar) = bottom_right.pixel_bgr(x as u32, above_y as u32);
             let (bb, bg, br) = bottom_right.pixel_bgr(x as u32, below_y as u32);
-            if bar_w <= max_bar_w && !is_accent_red(ab, ag, ar) && !is_accent_red(bb, bg, br) {
+            // Verify vertical stripe straightness (top & bottom rows stay bounded horizontally
+            // inside `bar_left..=bar_right`, rejecting diagonal red Cenobite chains crossing perks!).
+            let top_y = (ry0 + 1).min(mid_y);
+            let bot_y = ry1.saturating_sub(1).max(mid_y);
+            let left_out = bar_left.saturating_sub(2);
+            let right_out = (bar_right + 2).min(w - 1);
+            let straight_bar = {
+                let is_red_at = |px: usize, py: usize| {
+                    let (b, g, r) = bottom_right.pixel_bgr(px as u32, py as u32);
+                    is_accent_red(b, g, r)
+                };
+                !is_red_at(left_out, top_y)
+                    && !is_red_at(left_out, bot_y)
+                    && !is_red_at(right_out, top_y)
+                    && !is_red_at(right_out, bot_y)
+            };
+            if bar_w <= max_bar_w
+                && straight_bar
+                && !is_accent_red(ab, ag, ar)
+                && !is_accent_red(bb, bg, br)
+            {
                 let bx1 = bar_left.saturating_sub(bar_gap);
                 let bx0 = bar_left.saturating_sub(box_w);
                 if bx1 > bx0 + min_span_x {
+                    // Confirm clean low-red margins above AND below the full button box
+                    // (rejects red killer screen overlays / Cenobite barbed chains wrapping around perks).
+                    let margin_red_low = |my: usize| -> bool {
+                        let row = bottom_right.row_bytes(my as u32);
+                        let mut mr = 0u32;
+                        let mut mt = 0u32;
+                        for xx in (bx0..=bar_right).step_by(2) {
+                            let off = xx * 4;
+                            if is_accent_red(row[off], row[off + 1], row[off + 2]) {
+                                mr += 1;
+                            }
+                            mt += 1;
+                        }
+                        mt == 0 || mr * 100 < mt * 15
+                    };
+                    if !margin_red_low(above_y) || !margin_red_low(below_y) {
+                        x = bar_right + 2;
+                        continue;
+                    }
                     let mut dark = 0u32;
                     let mut white = 0u32;
                     let mut red_in_box = 0u32;
@@ -542,9 +581,12 @@ pub fn is_menu_esc_bar(left_hud: &Frame) -> bool {
     }
     let res_k = left_hud.ui_ref_scale();
     let rx0 = (48.0 * res_k).round() as i32;
-    let ry0 = (left_hud.height as f32 - 125.0 * res_k).round().max(0.0) as i32;
+    // Covers `< BACK/QUIT/LEAVE PARTY [ESC]` across 70..115% UI scales (1080p y=982..1035)
+    // and Friends glowing red brush (y=986..1028), while excluding upper 100% HUD survivor
+    // Visceral addons (y=915..970) and sidebar `!` notification badges (y=940..970).
+    let ry0 = (left_hud.height as f32 - 108.0 * res_k).round().max(0.0) as i32;
     let rw = (260.0 * res_k).round().max(40.0) as i32;
-    let rh = (96.0 * res_k).round().max(24.0) as i32;
+    let rh = (80.0 * res_k).round().max(24.0) as i32;
     let roi = left_hud.crop(rx0, ry0, rw, rh);
     if !roi.is_valid() || roi.width < 40 || roi.height < 20 {
         return false;
@@ -568,7 +610,7 @@ pub fn is_menu_esc_bar(left_hud: &Frame) -> bool {
     let max_chev_w = (30.0 * res_k).round().max(10.0) as usize;
     let min_chev_h = (10.0 * res_k).round().max(5.0) as usize;
     let max_chev_h = (42.0 * res_k).round().max(16.0) as usize;
-    let pad_y = (5.0 * res_k).round().max(2.0) as usize;
+    let pad_y = (5.0 * res_k).round().max(3.0) as usize;
 
     // 1. Fast zero-alloc crimson prescan: skip `red_mask` + `connected_components` on 99%+ of
     //    live gameplay frames where there is no crimson chevron/brush in the bottom-left pill area!
@@ -621,29 +663,48 @@ pub fn is_menu_esc_bar(left_hud: &Frame) -> bool {
         for c in comps.iter() {
             let cw = c.width() as usize;
             let ch = c.height() as usize;
+            let cy0 = c.min_y as usize;
+            let cy1 = c.max_y as usize;
             if (c.min_x as usize) >= left_limit
                 || c.area < min_chev_px
                 || cw < 3
                 || cw > max_chev_w
                 || ch < min_chev_h
                 || ch > max_chev_h
+                // Real `<` chevrons sit vertically bounded inside the dark pill; reject red
+                // survivor addons / badges clipped across the top or bottom ROI boundary.
+                || cy0 <= 1
+                || cy1 + 2 >= h
             {
                 continue;
             }
-            let pill_y0 = (c.min_y as usize).saturating_sub(pad_y);
-            let pill_y1 = (c.max_y as usize + pad_y + 1).min(h);
+            let pill_y0 = cy0.saturating_sub(pad_y);
+            let pill_y1 = (cy1 + pad_y + 1).min(h);
             let pill_x0 = (c.max_x as usize + 2).min(w);
             let pill_x1 = (c.max_x as usize + (165.0 * res_k).round().max(48.0) as usize).min(w);
             if pill_x1 <= pill_x0 + 20 || pill_y1 <= pill_y0 + 8 {
                 continue;
             }
+            let top_border_end = cy0.saturating_sub(1);
+            let bot_border_start = (cy1 + 2).min(pill_y1);
             let mut pill_dark = 0u32;
             let mut pill_white = 0u32;
+            let mut pill_red = 0u32;
             let mut pill_tot = 0u32;
+            let mut inner_white = 0u32;
+            let mut inner_tot = 0u32;
+            let mut top_white = 0u32;
+            let mut top_tot = 0u32;
+            let mut bot_white = 0u32;
+            let mut bot_tot = 0u32;
             let mut white_transitions = 0u32;
             for y in pill_y0..pill_y1 {
                 let row = roi.row_bytes(y as u32);
+                let mask_row = y * w;
                 let mut prev_w = false;
+                let in_top = y < top_border_end;
+                let in_bot = y >= bot_border_start;
+                let in_inner = y >= cy0 && y <= cy1;
                 for x in pill_x0..pill_x1 {
                     let off = x * 4;
                     let (b, g, r) = (row[off], row[off + 1], row[off + 2]);
@@ -656,15 +717,48 @@ pub fn is_menu_esc_bar(left_hud: &Frame) -> bool {
                     } else if b.max(g).max(r) <= 72 {
                         pill_dark += 1;
                     }
+                    if red_mask[mask_row + x] != 0 {
+                        pill_red += 1;
+                    }
+                    if in_inner {
+                        inner_tot += 1;
+                        if is_w {
+                            inner_white += 1;
+                        }
+                    } else if in_top {
+                        top_tot += 1;
+                        if is_w {
+                            top_white += 1;
+                        }
+                    } else if in_bot {
+                        bot_tot += 1;
+                        if is_w {
+                            bot_white += 1;
+                        }
+                    }
                     prev_w = is_w;
                     pill_tot += 1;
                 }
             }
+            // Single-line dark pill invariants:
+            // - Virtually zero crimson clutter inside the dark text box (rejects split Visceral
+            //   red addons whose right red half lands inside `pill_x0..pill_x1`).
+            // - Top & bottom dark padding strips carry <= 30% of the inner text line's white
+            //   density (rejects tall white survivor Med-Kit/Toolbox icons extending past the band).
+            let clean_borders = inner_white > 0
+                && (top_tot == 0
+                    || u64::from(top_white) * u64::from(inner_tot) * 10
+                        <= u64::from(inner_white) * u64::from(top_tot) * 3)
+                && (bot_tot == 0
+                    || u64::from(bot_white) * u64::from(inner_tot) * 10
+                        <= u64::from(inner_white) * u64::from(bot_tot) * 3);
             if pill_tot >= 120
                 && pill_dark * 100 >= pill_tot * 38
+                && pill_red * 100 <= pill_tot * 4
                 && pill_white * 1000 >= pill_tot * 35
                 && pill_white * 100 <= pill_tot * 42
                 && white_transitions >= 18
+                && clean_borders
             {
                 return true;
             }

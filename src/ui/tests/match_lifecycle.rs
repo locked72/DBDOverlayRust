@@ -1298,7 +1298,10 @@ fn toggle_pablo_manual_resets_chase_detector_when_stopping_active_chase() {
     }));
     let before = crate::ui::overlays::pablo_overlay_update(&s, &mut caches, None);
     let before_h = before.pixmap.as_ref().unwrap().height();
-    assert!(before_h <= 50, "single accepted chase without breakdown uses compact Quiet Graphite pill, got {before_h}");
+    assert_eq!(
+        before_h, 64,
+        "single accepted chase without breakdown uses compact Quiet Graphite pill, got {before_h}"
+    );
     // Now reject a 3.5s false chase WITHOUT rendering the intermediate running state:
     assert!(s.chase_timer.on_chase_started());
     assert!(s.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
@@ -1308,7 +1311,7 @@ fn toggle_pablo_manual_resets_chase_detector_when_stopping_active_chase() {
     let after = crate::ui::overlays::pablo_overlay_update(&s, &mut caches, None);
     let after_h = after.pixmap.as_ref().unwrap().height();
     assert!(
-        after_h >= 64,
+        after_h >= 84 && after_h > before_h,
         "Quiet Graphite backdrop cache must invalidate and render subline (`пред. 0:44`) after rejected chase, got {after_h}"
     );
 
@@ -1328,5 +1331,276 @@ fn toggle_pablo_manual_resets_chase_detector_when_stopping_active_chase() {
     assert!(
         s.chase_timer.history.is_empty(),
         "3s finalized auto-chase without contact must be rejected on profile switch"
+    );
+}
+
+#[test]
+fn auto_chase_start_blocked_in_unknown_lobby_and_endgame_ocr_vetoed_under_strong_4v1() {
+    let t0 = Instant::now();
+    // 1. Fresh app startup in Party Lobby (`MatchPhase::Unknown`, never saw in-match HUD yet):
+    //    `should_block_auto_chase_start` MUST block fresh chases so campfire / winter event VFX
+    //    cannot flash bogus 0:00-0:01 chases into SWF Party!
+    let mut ms = MatchState::new(None);
+    assert!(
+        crate::ui::engine::should_block_auto_chase_start(false, false, &ms, t0),
+        "MatchPhase::Unknown without live HUD must block automatic chase start"
+    );
+    assert!(
+        crate::ui::engine::should_block_auto_chase_start(true, true, &ms, t0),
+        "menu/lobby bar must always block automatic chase start"
+    );
+
+    // 2. Confirmed InMatch with live HUD -> allowed!
+    ms.observe_hud(Some(HudObservation::strong_4v1()), false, t0 + Duration::from_secs(1));
+    assert!(
+        !crate::ui::engine::should_block_auto_chase_start(
+            false,
+            true,
+            &ms,
+            t0 + Duration::from_secs(2)
+        ),
+        "live InMatch HUD must allow automatic chase start"
+    );
+    // Brief <850ms HUD flicker while InMatch -> still allowed; >=850ms HudAbsent -> blocked!
+    ms.observe_hud(None, false, t0 + Duration::from_secs(3));
+    assert!(
+        !crate::ui::engine::should_block_auto_chase_start(
+            false,
+            false,
+            &ms,
+            t0 + Duration::from_millis(3400)
+        )
+    );
+    assert!(
+        crate::ui::engine::should_block_auto_chase_start(
+            false,
+            false,
+            &ms,
+            t0 + Duration::from_millis(4000)
+        ),
+        "sustained >=850ms HUD absence must block fresh automatic chase starts"
+    );
+
+    // 3. Confirmed Lobby -> always blocked even if pablo_hud_vis glitches true.
+    ms.enter_lobby(t0 + Duration::from_secs(5), LobbyReason::EndgameOcr, false);
+    assert!(crate::ui::engine::should_block_auto_chase_start(
+        false,
+        true,
+        &ms,
+        t0 + Duration::from_secs(6)
+    ));
+
+    // 4. Bug 4 regression: spurious Endgame OCR result arriving while live `StrongFourSurv` HUD is
+    //    active MUST be rejected by `ocr_worker` so mid-match map pins & Pablo timer are never wiped!
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = Config::default();
+    cfg.map.enabled = true;
+    cfg.map_auto_hide_endgame = true;
+    let mut s = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
+    let now = Instant::now();
+    s.match_state.observe_hud(Some(HudObservation::strong_4v1()), false, now);
+    let _ = s.map_pins.add_local_pin(
+        "me",
+        "Professional",
+        crate::swf::SwfMapPinKind::Killer,
+        0.5,
+        0.5,
+        15,
+        1,
+        1,
+        "crotus prenn asylum|father campbells chapel",
+        "chapel",
+        now,
+        &["me"],
+    );
+    assert_eq!(s.map_pins.active_count(now), 1);
+    let epoch = s.match_state.epoch;
+    let vis = s.vision_revision;
+    let shared = Arc::new(RwLock::new(s));
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let ocr_tx = spawn_ocr_worker_with(shared.clone(), egui::Context::default(), move |_, _| {
+        move |_f: &Frame, _lang: i32| {
+            let _ = done_tx.send(());
+            vec!["CONTINUE".to_string(), "SCOREBOARD".to_string()]
+        }
+    });
+    let dummy = Frame::from_bgra(16, 16, vec![255; 16 * 16 * 4]);
+    queue_endgame_sample(&ocr_tx, dummy, 0, (epoch, vis));
+    assert!(done_rx.recv_timeout(Duration::from_secs(3)).is_ok());
+    // Allow worker to complete its post-OCR state check after returning lines.
+    std::thread::sleep(Duration::from_millis(40));
+    drop(ocr_tx);
+    let sr = shared.read_or_recover();
+    assert!(
+        !sr.match_state.is_confirmed_lobby(),
+        "spurious Endgame OCR during live StrongFourSurv HUD must NEVER transition to Lobby"
+    );
+    assert_eq!(
+        sr.map_pins.active_count(Instant::now()),
+        1,
+        "spurious Endgame OCR during live StrongFourSurv HUD must NEVER wipe active map pins"
+    );
+}
+
+#[test]
+fn astra_findings_6_7_and_10_lobby_cleanup_pause_clock_and_self_occlusion() {
+    use crate::ui::engine::{step_hud_match_observation, step_visual_lobby_bars, HudMatchAction};
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    // 1. Finding #6: Genuine Lobby (BACK/ESC + PLAY/READY) MUST clean up even when
+    //    `tab_hides_perks` is still true and `MatchPhase` retained `StrongFourSurv`!
+    let mut lobby_streak = 0u8;
+    let mut continue_streak = 0u8;
+    let (l1, c1) = step_visual_lobby_bars(&mut lobby_streak, &mut continue_streak, true, false, true, false);
+    assert!(!l1 && !c1 && lobby_streak == 1);
+    let (l2, c2) = step_visual_lobby_bars(&mut lobby_streak, &mut continue_streak, true, false, true, false);
+    assert!(l2 && !c2 && lobby_streak == 2);
+    assert_eq!(
+        step_hud_match_observation(l2, c2, /*tab_hides_perks=*/ true, false, true, false, true),
+        HudMatchAction::CleanupVisual { is_lobby: true },
+        "positive Lobby PLAY/READY + BACK/ESC must trigger cleanup even when tab_hides_perks is set"
+    );
+
+    // Endgame OCR must ALSO run & succeed when `StrongFourSurv` is retained behind
+    // `tab_hides_perks` (Finding #6) or `hud_self_occluded` (Finding #10)!
+    for (tab_hidden, self_occ) in [(true, false), (false, true)] {
+        let mut cfg = Config::default();
+        cfg.map.enabled = true;
+        cfg.map_auto_hide_endgame = true;
+        let mut s = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
+        let now = Instant::now();
+        s.match_state.observe_hud(Some(HudObservation::strong_4v1()), false, now);
+        s.tab_hides_perks = tab_hidden;
+        s.hud_self_occluded = self_occ;
+        let _ = s.map_pins.add_local_pin(
+            "me",
+            "Me",
+            crate::swf::SwfMapPinKind::Killer,
+            0.5,
+            0.5,
+            15,
+            1,
+            1,
+            "macmillan estate|coal tower",
+            "coal",
+            now,
+            &["me"],
+        );
+        let epoch = s.match_state.epoch;
+        let vis = s.vision_revision;
+        let shared = Arc::new(RwLock::new(s));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let ocr_tx = spawn_ocr_worker_with(shared.clone(), egui::Context::default(), move |_, _| {
+            move |_f: &Frame, _lang: i32| {
+                let _ = done_tx.send(());
+                vec!["PLAY".to_string(), "READY".to_string()]
+            }
+        });
+        queue_endgame_sample(&ocr_tx, Frame::from_bgra(16, 16, vec![255; 16 * 16 * 4]), 0, (epoch, vis));
+        assert!(done_rx.recv_timeout(Duration::from_secs(3)).is_ok());
+        std::thread::sleep(Duration::from_millis(40));
+        drop(ocr_tx);
+        let sr = shared.read_or_recover();
+        assert!(
+            sr.match_state.is_confirmed_lobby(),
+            "Endgame/Lobby OCR must clear retained StrongFourSurv when tab_hides_perks={tab_hidden}, hud_self_occluded={self_occ}"
+        );
+        assert_eq!(sr.map_pins.active_count(Instant::now()), 0);
+        assert!(!sr.tab_hides_perks && !sr.hud_self_occluded);
+    }
+
+    // 2. Finding #7: Returning from Alt+Tab into an already-open pause menu for >= 9s and then
+    //    resuming with generic portrait-backed or SingleSurv1v1 HUD must NEVER wipe match state!
+    let t0 = Instant::now();
+    let mut ms = MatchState::new(None);
+    ms.observe_hud(Some(HudObservation::strong_4v1()), false, t0);
+    // Sample 1 of visual pause menu (before 2-sample hide threshold) starts HudAbsent.
+    let tr1 = ms.observe_hud(None, false, t0 + Duration::from_secs(1));
+    assert!(!tr1.sustained_absence_due);
+    // Sample 2 confirms pause menu -> PauseForMenu freezes the absence clock!
+    assert_eq!(
+        step_hud_match_observation(false, false, true, false, true, false, false),
+        HudMatchAction::PauseForMenu
+    );
+    ms.set_menu_absence_paused(true, t0 + Duration::from_millis(1240));
+    // Stay in pause menu for 15 seconds (> 9s SUSTAINED_ABSENCE_CLEANUP!).
+    let t_resume = t0 + Duration::from_secs(16);
+    assert!(
+        !ms.hud_absent_for(MatchState::SUSTAINED_ABSENCE_CLEANUP, t_resume),
+        "absence clock must stay frozen during confirmed pause menu"
+    );
+    // Resume gameplay with SingleSurv1v1 (needs 3-frame confirmation) -> MUST NOT fire cleanup!
+    let single_surv_obs = HudObservation {
+        strong_4v1: false,
+        generic_4v1: false,
+        generic_4v1_portraits: false,
+        killer_1v1: false,
+        single_surv_1v1: true,
+    };
+    let tr_res = ms.observe_hud(Some(single_surv_obs), false, t_resume);
+    assert!(
+        !tr_res.sustained_absence_due,
+        "resuming from a 15s pause with valid single-survivor HUD must never trigger cleanup"
+    );
+    // Belt-and-suspenders: even an unpaused >=9s HudAbsent NEVER fires sustained-absence cleanup
+    // on a frame that contains valid generic portrait-backed gameplay HUD!
+    let mut ms2 = MatchState::new(None);
+    ms2.observe_hud(Some(HudObservation::strong_4v1()), false, t0);
+    ms2.observe_hud(None, false, t0 + Duration::from_secs(1));
+    let generic_portrait_obs = HudObservation {
+        strong_4v1: false,
+        generic_4v1: true,
+        generic_4v1_portraits: true,
+        killer_1v1: false,
+        single_surv_1v1: false,
+    };
+    let tr_unpaused = ms2.observe_hud(
+        Some(generic_portrait_obs),
+        false,
+        t0 + Duration::from_secs(12),
+    );
+    assert!(
+        !tr_unpaused.sustained_absence_due,
+        "sustained-absence cleanup must NEVER fire on a frame containing live gameplay HUD"
+    );
+
+    // 3. Finding #10: At 1080p 100% HUD scale, placing large capture-included perk clusters around
+    //    x=133 over 3 portraits & short nicknames marks `hud_occluded_inconclusive == true` and
+    //    preserves the previous InMatch HUD state without starting a 1.5s blink loop!
+    let hud_det = crate::ds_tracker::HudGlyphDetector::load(&root.join("assets"));
+    let blank_1080p = Frame::from_bgra(1920, 1080, vec![28u8; 1920 * 1080 * 4]);
+    // Large perk clusters placed at x=133 covering portraits (x=128±26) and short names (x=178..245)
+    // across 3 survivor slots (y ~ 454, 543, 630).
+    let custom_perk_occluders = vec![
+        (133, 424, 130, 62),
+        (133, 513, 130, 62),
+        (133, 600, 130, 62),
+    ];
+    let (_st, _sc, slot_occ, hud_vis, _strong, _portraits, occluded_inconclusive) =
+        hud_det.scan_frame_with_occlusion_masked_ex(
+            &blank_1080p,
+            100,
+            &custom_perk_occluders,
+            [false; 4],
+        );
+    assert!(!hud_vis);
+    assert!(
+        slot_occ.iter().filter(|&&o| o).count() >= 3,
+        "custom perk cluster at x=133 must mark >=3 portrait cores occluded"
+    );
+    assert!(
+        occluded_inconclusive,
+        "insufficient HUD evidence caused by >=2 overlay-occluded slots must report hud_occluded_inconclusive"
+    );
+    assert_eq!(
+        step_hud_match_observation(false, false, false, false, false, occluded_inconclusive, true),
+        HudMatchAction::PreserveSelfOccluded,
+        "self-occluded inconclusive scan must preserve previous InMatch HUD state (preventing 1.5s blink loop)"
+    );
+    // Independent Lobby bar detection STILL cleans up while self-occluded!
+    assert_eq!(
+        step_hud_match_observation(true, false, false, false, true, occluded_inconclusive, true),
+        HudMatchAction::CleanupVisual { is_lobby: true }
     );
 }

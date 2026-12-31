@@ -649,3 +649,92 @@ fn window_origin_rejects_minimized_sentinels_but_allows_negative_monitors() {
     assert!(!is_window_borderless_or_popup_style(0));
     assert!(!is_window_borderless_or_popup_style(0x0012_3456));
 }
+
+#[test]
+fn wedged_dxgi_counts_cold_timeouts_and_alternates_to_legacy_on_first_reset() {
+    let mut cap = ScreenCapturer::new();
+    // Before any watchdog reset -> DuplicateOutput1 preferred; on reset #1 -> immediately try legacy!
+    assert!(!cap.should_prefer_legacy_dupl());
+    cap.note_watchdog_reset();
+    assert!(
+        cap.should_prefer_legacy_dupl(),
+        "first post-Alt+Tab watchdog reset must immediately try legacy DuplicateOutput"
+    );
+    cap.note_watchdog_reset();
+    assert!(!cap.should_prefer_legacy_dupl());
+    cap.note_watchdog_reset();
+    assert!(cap.should_prefer_legacy_dupl());
+
+    // After Alt+Tab reset (`dupl_init_grace_probes == 0`, `!frame_acquired`, zero live presents),
+    // `hud_acquire_timeout_ms()` returns 1 AND `should_count_hud_timeout(1)` MUST return true so
+    // the wedged-DXGI watchdog never deadlocks at `consecutive_timeouts == 3`!
+    cap.dupl_init_grace_probes = 0;
+    cap.frame_acquired = false;
+    cap.last_live_present_at = None;
+    assert_eq!(cap.hud_acquire_timeout_ms(), 1);
+    assert!(
+        cap.should_count_hud_timeout(1),
+        "cold wedged 1ms probes with no live presents must count toward watchdog recovery"
+    );
+
+    // Recent live present (<1s) with 1ms idle probe does NOT spuriously count as wedged.
+    cap.last_live_present_at = Some(Instant::now() - Duration::from_millis(400));
+    assert!(!cap.should_count_hud_timeout(1));
+    // Once stalled >= 1s with !frame_acquired, 1ms probes count again.
+    cap.last_live_present_at = Some(Instant::now() - Duration::from_millis(1200));
+    assert!(cap.should_count_hud_timeout(1));
+    // Active/grace probes (0ms / 2ms) always count.
+    assert!(cap.should_count_hud_timeout(0));
+    assert!(cap.should_count_hud_timeout(2));
+}
+
+#[test]
+fn astra_finding_11_post_focus_dupl_is_transient_and_zero_timeout_tab_recovers() {
+    let mut cap = ScreenCapturer::new();
+    let t0 = Instant::now();
+
+    // 1. Even when `has_dupl == true`, post-focus recovery awaiting the first live present MUST
+    //    report transient retry so TabCapture stays alive past 560ms until the 900ms reset fires!
+    assert!(!cap.is_in_transient_dxgi_retry_at(t0, true));
+    cap.post_focus_awaiting_present_since = Some(t0);
+    assert!(
+        cap.is_in_transient_dxgi_retry_at(t0 + Duration::from_millis(200), true),
+        "post-focus duplication awaiting first live present must be treated as transient"
+    );
+    assert!(
+        cap.is_in_transient_dxgi_retry_at(t0 + Duration::from_millis(1200), true),
+        "transient retry must cover the 900ms verification reset window"
+    );
+    // Once the bounded post-focus window expires (2.5s), transient flag clears.
+    assert!(!cap.is_in_transient_dxgi_retry_at(
+        t0 + ScreenCapturer::POST_FOCUS_AWAITING_PRESENT_WINDOW,
+        true
+    ));
+    // Once a real live present lands after `since`, transient flag immediately clears!
+    cap.last_live_present_at = Some(t0 + Duration::from_millis(350));
+    assert!(
+        !cap.is_in_transient_dxgi_retry_at(t0 + Duration::from_millis(400), true),
+        "first live present after focus return must end transient DXGI retry immediately"
+    );
+
+    // 2. Repeated zero-timeout Tab probes (e.g. held Tab after a shorter focus change) must
+    //    trigger time-based recovery after >= 6 probes and >= 900ms with no live present.
+    cap.last_live_present_at = Some(t0 - Duration::from_secs(2));
+    cap.last_watchdog_reset = t0 - Duration::from_secs(10);
+    for i in 0..5u64 {
+        assert!(
+            !cap.note_zero_timeout_tab_miss_at(t0 + Duration::from_millis(i * 100), true),
+            "fewer than 6 probes / <900ms must not reset prematurely"
+        );
+    }
+    // 6th probe at 500ms -> still < 900ms recovery age.
+    assert!(!cap.note_zero_timeout_tab_miss_at(t0 + Duration::from_millis(500), true));
+    // Probe at 900ms -> triggers zero-timeout watchdog recovery!
+    assert!(
+        cap.note_zero_timeout_tab_miss_at(t0 + Duration::from_millis(900), true),
+        "repeated zero-timeout Tab probes stalled >=900ms must trigger DXGI recovery"
+    );
+    // Cooldown prevents immediate thrashing right after a reset.
+    cap.last_watchdog_reset = t0 + Duration::from_millis(900);
+    assert!(!cap.note_zero_timeout_tab_miss_at(t0 + Duration::from_millis(1200), true));
+}

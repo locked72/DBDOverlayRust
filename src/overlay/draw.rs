@@ -267,7 +267,7 @@ pub fn decorate_layout_studio(
     }
 
     let orig_h = pm.height();
-    let extra_strip = orig_h < 78;
+    let extra_strip = orig_h < 92;
     if extra_strip {
         if let Some(mut expanded) = Pixmap::new(pm.width(), orig_h + 24) {
             expanded.draw_pixmap(

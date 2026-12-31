@@ -736,6 +736,8 @@ pub(super) fn spawn_cloud_room(
 
             if !stop.load(Ordering::Acquire) {
                 ever_connected = true;
+                let init_list: Vec<SwfMemberWire> =
+                    roster.values().map(|(m, _, _)| m.clone()).collect();
                 let mut st = state.lock_or_recover();
                 let is_reconnect = st.mark_connected();
                 st.room_code = active_code.clone();
@@ -746,6 +748,11 @@ pub(super) fn spawn_cloud_room(
                 );
                 let label = st.endpoint_label.clone();
                 let generation = st.conn_gen;
+                let departed = st.set_members_from_welcome(init_list);
+                for pid in departed {
+                    st.inbound.push(SwfInboundEvent::PeerLeft { peer_id: pid });
+                }
+                st.inbound.push(SwfInboundEvent::MembersChanged);
                 st.push_diag(
                     SwfDiagDir::Sys,
                     "conn",
@@ -756,7 +763,6 @@ pub(super) fn spawn_cloud_room(
                     },
                 );
             }
-            push_roster(&roster);
             if !stop.load(Ordering::Acquire) {
                 crate::ui::notify_ui_repaint_if_visible();
             }
@@ -1285,6 +1291,12 @@ pub(super) fn spawn_cloud_room(
                                         *at = now;
                                         *chase_at = now;
                                     }
+                                    state.lock_or_recover().apply_member_chase(
+                                        &peer_id,
+                                        local_in_chase,
+                                        local_chase_ms,
+                                        local_last_chase,
+                                    );
                                     if !*in_chase
                                         && !is_any_member_active(
                                             &roster,

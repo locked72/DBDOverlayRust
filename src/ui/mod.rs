@@ -39,7 +39,7 @@ use crate::ds_tracker::{DsTracker, HudGlyphDetector, SurvivorHudStatus};
 use crate::hex_tracker::{hex_notice_region, hex_overlay_position, hex_strip_width, usable_hex_strip, HexDetector, HexSignal, HexTracker};
 use crate::input::{
     is_alt_down, is_any_modifier_other_than_ctrl_down, is_ctrl_down, is_ctrl_z_only_down,
-    is_escape_down, is_lmb_down, is_rmb_down, poll_tab_state, HotkeyPoller, KeyCombo,
+    is_lmb_down, is_rmb_down, poll_escape_state, poll_tab_state, HotkeyPoller, KeyCombo,
 };
 use crate::map_overlay::{
     composite_map_overlay_pins, is_endgame_ocr, render_map_base_overlay, LoadedMapImage,

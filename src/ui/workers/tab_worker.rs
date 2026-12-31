@@ -11,6 +11,8 @@ pub(in crate::ui) struct TabCapture {
     pub(in crate::ui) released_at: Option<Instant>,
     pub(in crate::ui) probed_while_held: bool,
     pub(in crate::ui) valid_probes_while_held: u32,
+    pub(in crate::ui) saw_dxgi_retry: bool,
+    pub(in crate::ui) dxgi_recovery_extended_until: Option<Instant>,
 }
 
 impl TabCapture {
@@ -19,11 +21,21 @@ impl TabCapture {
         self.poll_elapsed(now, down).is_some()
     }
 
+    #[cfg(test)]
     pub(in crate::ui) fn poll_elapsed(&mut self, now: Instant, down: bool) -> Option<u64> {
+        self.poll_elapsed_with_retry(now, down, false)
+    }
+
+    pub(in crate::ui) fn poll_elapsed_with_retry(
+        &mut self,
+        now: Instant,
+        down: bool,
+        dxgi_transient_retry: bool,
+    ) -> Option<u64> {
         let pressed = down && !self.down;
         if self.down && !down {
             self.released_at = Some(now);
-            // In DBD, Match Details (Tab) is a toggle UI: a short tap (< 380ms) opens the
+            // In DBD, Match Details (Tab/Esc) is a toggle UI: a short tap (< 380ms) opens the
             // scoreboard and leaves it on screen while UE5 finishes fading/streaming all 12 perk
             // icons (~90-220ms on first open). Stop immediately on release ONLY after a long hold
             // (>= 380ms with >= 1 held probe); short taps continue probing through the post-release
@@ -46,13 +58,38 @@ impl TabCapture {
             self.released_at = None;
             self.probed_while_held = false;
             self.valid_probes_while_held = 0;
+            self.saw_dxgi_retry = false;
+            self.dxgi_recovery_extended_until = None;
         }
-        let post_release_expired = self.released_at.is_some_and(|at| {
-            now.saturating_duration_since(at) >= Duration::from_millis(420)
-                || self
-                    .pending_since
-                    .is_some_and(|start| now.saturating_duration_since(start) >= Duration::from_millis(560))
-        });
+        if dxgi_transient_retry && self.pending_since.is_some() {
+            self.saw_dxgi_retry = true;
+        }
+        // When the player taps Tab/Esc right after returning from Alt+Tab while DXGI is still
+        // transiently re-attaching (including awaiting first live present after init) or across
+        // a verification/watchdog reset, keep the pending capture alive until recovery finishes.
+        let recovery_ext_active = self.valid_probes_while_held == 0
+            && self
+                .dxgi_recovery_extended_until
+                .is_some_and(|until| now < until);
+        let (rel_limit_ms, total_limit_ms) =
+            if dxgi_transient_retry || (self.saw_dxgi_retry && self.valid_probes_while_held == 0) {
+                (1400_u64, 1500_u64)
+            } else {
+                (420_u64, 560_u64)
+            };
+        let hard_expired = self.released_at.is_some()
+            && self.pending_since.is_some_and(|start| {
+                now.saturating_duration_since(start) >= Duration::from_millis(3500)
+            });
+        let post_release_expired = hard_expired
+            || (!recovery_ext_active
+                && self.released_at.is_some_and(|at| {
+                    now.saturating_duration_since(at) >= Duration::from_millis(rel_limit_ms)
+                        || self.pending_since.is_some_and(|start| {
+                            now.saturating_duration_since(start)
+                                >= Duration::from_millis(total_limit_ms)
+                        })
+                }));
         if post_release_expired {
             self.accepted();
         }
@@ -107,6 +144,24 @@ impl TabCapture {
         }
     }
 
+    /// Preserves an in-flight `TabCapture` across a DXGI verification or zero-timeout recovery
+    /// reset when no valid frame has landed yet so the newly re-attached duplication captures the
+    /// open scoreboard instead of expiring mid-recovery.
+    pub(in crate::ui) fn note_dxgi_recovery_reset(&mut self, now: Instant) {
+        if self.pending_since.is_some() {
+            self.saw_dxgi_retry = true;
+            if self.valid_probes_while_held == 0 {
+                self.probed_while_held = false;
+                let ext = now + Duration::from_millis(900);
+                self.dxgi_recovery_extended_until = Some(
+                    self.dxgi_recovery_extended_until
+                        .map_or(ext, |prev| prev.max(ext)),
+                );
+            }
+            self.next_probe = Some(now + Duration::from_millis(120));
+        }
+    }
+
     pub(in crate::ui) fn cancel(&mut self, key_down: bool) {
         self.down = key_down;
         self.accepted();
@@ -119,6 +174,8 @@ impl TabCapture {
         self.released_at = None;
         self.probed_while_held = false;
         self.valid_probes_while_held = 0;
+        self.saw_dxgi_retry = false;
+        self.dxgi_recovery_extended_until = None;
     }
 
     pub(in crate::ui) fn change_context(&mut self, previous: Option<TabRevision>, next: TabRevision, down: bool) {
@@ -506,20 +563,33 @@ impl TabWorker {
                 };
                 let mut perks_done = !read_perks || perks_done_seq || already_complete_match;
                 let mut pending_name_ocr: Option<(TabReadAnalysis, Instant)> = None;
-                let mut read_perks_this_job = 0usize;
                 let mut defer_slow_ocr = false;
                 let mut pre_tab_no_scoreboard = false;
                 let mut job_no_scoreboard = false;
+                let mut ran_scoreboard_check = false;
+                let mut saw_scoreboard_evidence = false;
 
                 if read_perks && !perks_done {
                     let analysis = recognize(&job.frame, job.ui_scale_pct);
-                    read_perks_this_job = analysis.read_perks;
+                    ran_scoreboard_check = true;
+                    saw_scoreboard_evidence = analysis.has_scoreboard_evidence();
+                    let confirmed_killer = analysis.is_confirmed_killer_scoreboard();
+                    let read_perks_this_job = analysis.read_perks;
                     job_no_scoreboard = analysis.is_no_scoreboard();
                     pre_tab_no_scoreboard = job_no_scoreboard && job.since_press_ms < 85;
+                    let in_confirmed_lobby = shared_bg
+                        .read_or_recover()
+                        .match_state
+                        .is_confirmed_lobby();
+                    // During stale `Lobby` verification (e.g. early Match 2+ Esc press), require
+                    // actual scoreboard evidence before committing match data or exiting Lobby.
+                    if in_confirmed_lobby && !saw_scoreboard_evidence {
+                        // Do not commit noisy partial/non-scoreboard reads while in Lobby.
+                    } else {
                     // If this early/partial frame read < 12 perks and a fresher probe from the
                     // SAME Tab press (`p.press_seq == job.press_seq`) is already queued, defer slow
-                    // OCR so the fuller frame runs immediately — NEVER defer on a Killer scoreboard
-                    // (0 survivor perks) or a DIFFERENT press_seq (e.g. 2nd Toggle-Tab closing it)!
+                    // OCR so the fuller frame runs immediately — NEVER defer on a verified Killer
+                    // scoreboard (0 survivor perks) or a DIFFERENT press_seq (e.g. 2nd Toggle-Tab)!
                     let pending_meta = lock
                         .lock_or_recover()
                         .pending
@@ -527,7 +597,7 @@ impl TabWorker {
                         .map(|(p, _)| (p.press_seq, p.revision));
                     defer_slow_ocr = should_defer_slow_ocr(
                         read_perks_this_job,
-                        analysis.is_killer_scoreboard(),
+                        confirmed_killer,
                         job.since_press_ms,
                         job.press_seq,
                         job.revision,
@@ -546,7 +616,7 @@ impl TabWorker {
                         && job.map_generation.is_some()
                         && !map_done
                         && !pre_tab_no_scoreboard
-                        && read_perks_this_job >= 4
+                        && saw_scoreboard_evidence
                     {
                         deferred_map_frame = Some((job.revision, job.frame.clone()));
                     }
@@ -556,9 +626,14 @@ impl TabWorker {
                         let mut preview_changed = false;
                         {
                             let mut s = shared_bg.write_or_recover();
-                            if s.cfg.tp_enabled && s.accepts_tab_revision(job.revision, job.frame.captured_at) {
+                            if s.cfg.tp_enabled
+                                && s.accepts_tab_revision(job.revision, job.frame.captured_at)
+                                && (!s.match_state.is_confirmed_lobby()
+                                    || analysis.has_scoreboard_evidence())
+                            {
+                                let has_evidence = analysis.has_scoreboard_evidence();
                                 let preview_summary = s.tp.apply_tab_analysis(analysis.clone());
-                                let exited_hidden = if preview_summary.read_perks >= 4 {
+                                let exited_hidden = if has_evidence {
                                     s.match_state.note_tab_match_confirmed(job.frame.captured_at)
                                 } else {
                                     if preview_summary.changed {
@@ -663,10 +738,13 @@ impl TabWorker {
                                     outcome: TabOutcome::StaleMatchIgnored,
                                 },
                             );
-                        } else {
+                        } else if !s.match_state.is_confirmed_lobby()
+                            || analysis.has_scoreboard_evidence()
+                        {
+                            let has_evidence = analysis.has_scoreboard_evidence();
                             let summary = s.tp.apply_tab_analysis(analysis);
                             s.last_tab_capture_failed = summary.outcome == TabOutcome::CaptureInvalid;
-                            let exited_hidden = if summary.read_perks >= 4 {
+                            let exited_hidden = if has_evidence {
                                 s.match_state.note_tab_match_confirmed(job.frame.captured_at)
                             } else {
                                 if summary.changed {
@@ -684,7 +762,7 @@ impl TabWorker {
                             }
                             let own_ok = !(s.swf.is_connected() && s.cfg.swf_sync_perks)
                                 || s.tp.has_complete_own_perks();
-                            if summary.outcome == TabOutcome::KillerBandRejected
+                            if confirmed_killer
                                 || (s.tp.has_all_twelve_perks() && own_ok)
                                 || (s.tp.scoreboard_read_complete() && job.since_press_ms >= 450)
                             {
@@ -717,6 +795,7 @@ impl TabWorker {
                             repaint = false;
                         }
                     }
+                    }
                 }
 
                 // 2. Run Tab Map footer OCR IMMEDIATELY after fast visual perks (~120-180ms total)
@@ -733,14 +812,27 @@ impl TabWorker {
                 };
                 let map_bonus = !map_bonus_used
                     && map_attempt_at > 0
-                    && (read_perks_this_job >= 4 || rescue_map_frame.is_some());
+                    && (saw_scoreboard_evidence || rescue_map_frame.is_some());
                 let map_frame_for_ocr = rescue_map_frame.as_ref().unwrap_or(&job.frame);
+                let map_frame_captured_at = map_frame_for_ocr.captured_at;
+                let lobby_requires_scoreboard = shared_bg
+                    .read_or_recover()
+                    .match_state
+                    .is_confirmed_lobby();
+                let lobby_scoreboard_verified = if !lobby_requires_scoreboard || rescue_map_frame.is_some() {
+                    true
+                } else if ran_scoreboard_check {
+                    saw_scoreboard_evidence
+                } else {
+                    recognize(map_frame_for_ocr, job.ui_scale_pct).has_scoreboard_evidence()
+                };
                 if !defer_slow_ocr
+                    && lobby_scoreboard_verified
                     && (!pre_tab_no_scoreboard || rescue_map_frame.is_some())
                     && job.map_generation.is_some()
                     && !map_done
                     && (job.since_press_ms >= map_attempt_at || map_bonus)
-                    && map_frame_for_ocr.captured_at.elapsed() <= Duration::from_millis(3500)
+                    && map_frame_captured_at.elapsed() <= Duration::from_millis(3500)
                 {
                     if map_bonus && job.since_press_ms < map_attempt_at {
                         map_bonus_used = true;
@@ -815,6 +907,15 @@ impl TabWorker {
                         deferred_map_frame = None;
                     }
                     if map_outcome == TabMapOutcome::Applied {
+                        if lobby_requires_scoreboard {
+                            let mut s = shared_bg.write_or_recover();
+                            if s.match_state.is_confirmed_lobby() {
+                                let _ = s
+                                    .match_state
+                                    .note_tab_match_confirmed(map_frame_captured_at);
+                                s.overlays_dirty = true;
+                            }
+                        }
                         crate::ui::request_ui_repaint_if_visible(&egui_ctx);
                     }
                     let _ = &mut map_outcome;
@@ -900,9 +1001,11 @@ impl TabWorker {
                                 },
                             );
                         } else {
+                            let has_evidence = analysis.has_scoreboard_evidence();
+                            let confirmed_killer_ocr = analysis.is_confirmed_killer_scoreboard();
                             let summary = s.tp.apply_tab_analysis(analysis);
                             s.last_tab_capture_failed = summary.outcome == TabOutcome::CaptureInvalid;
-                            let exited_hidden = if summary.read_perks >= 4 {
+                            let exited_hidden = if has_evidence {
                                 s.match_state.note_tab_match_confirmed(analysis_captured_at)
                             } else {
                                 if summary.changed {
@@ -920,7 +1023,7 @@ impl TabWorker {
                             }
                             let own_ok = !(s.swf.is_connected() && s.cfg.swf_sync_perks)
                                 || s.tp.has_complete_own_perks();
-                            if summary.outcome == TabOutcome::KillerBandRejected
+                            if confirmed_killer_ocr
                                 || (s.tp.has_all_twelve_perks() && own_ok)
                                 || (s.tp.scoreboard_read_complete() && job.since_press_ms >= 450)
                             {

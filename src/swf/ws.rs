@@ -528,7 +528,17 @@ pub(super) fn spawn_relay_client(
                                     send_failed = true;
                                     break;
                                 }
-                                state.lock_or_recover().tx_count += 1;
+                                let mut st = state.lock_or_recover();
+                                st.tx_count += 1;
+                                if let SwfWireMsg::Chase {
+                                    in_chase,
+                                    elapsed_ms,
+                                    last_sec,
+                                    ..
+                                } = *msg
+                                {
+                                    st.apply_member_chase(&peer_id, in_chase, elapsed_ms, last_sec);
+                                }
                             }
                             SwfOutboundCmd::UpdateCaps {
                                 can_scan_map: m,
@@ -644,7 +654,7 @@ pub(super) fn spawn_relay_client(
                                 let is_reconnect = st.mark_connected();
                                 st.endpoint_label = endpoint_desc.clone();
                                 let generation = st.conn_gen;
-                                st.set_members_from_wire(members);
+                                st.set_members_from_welcome(members);
                                 st.push_welcome_snapshot(snapshot);
                                 st.inbound.push(SwfInboundEvent::MembersChanged);
                                 st.push_diag(

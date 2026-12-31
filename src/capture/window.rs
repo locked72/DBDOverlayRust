@@ -601,6 +601,29 @@ pub fn window_still_owned(hwnd: isize, pid: u32) -> bool {
     owner != 0 && owner == pid
 }
 
+/// Verifies whether `hwnd` currently belongs to a live Shipping Dead by Daylight process
+/// (`DeadByDaylight-Win64-Shipping.exe`) and returns its verified PID if so.
+pub fn verified_shipping_dbd_pid(hwnd: HWND) -> Option<u32> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == std::process::id() {
+            return None;
+        }
+        if let Ok(guard) = DBD_CACHE.lock() {
+            if let Some(c) = guard.as_ref() {
+                if c.hwnd == hwnd.0 as isize && c.pid == pid && c.kind.is_shipping() {
+                    return Some(pid);
+                }
+            }
+        }
+        lookup_fg_pid_kind(pid).is_shipping().then_some(pid)
+    }
+}
+
 pub fn get_window_client_rect(hwnd: HWND, pid: u32) -> Option<WindowRect> {
     unsafe {
         if IsIconic(hwnd).as_bool() || is_window_cloaked(hwnd) {

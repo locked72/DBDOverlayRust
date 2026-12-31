@@ -501,6 +501,7 @@ pub struct SharedRuntime {
     pub(in crate::ui) diag_host_telemetry: crate::overlay::OverlayHostTelemetry,
     pub(in crate::ui) diag_capture: crate::capture::CaptureDiagSnapshot,
     pub(in crate::ui) tab_hides_perks: bool,
+    pub(in crate::ui) hud_self_occluded: bool,
     pub(in crate::ui) last_tab_capture_failed: bool,
     pub(in crate::ui) position_undo_stack: Vec<PositionUndoRecord>,
     pub overlays_dirty: bool,
@@ -602,6 +603,7 @@ impl SharedRuntime {
             diag_host_telemetry: crate::overlay::OverlayHostTelemetry::default(),
             diag_capture: crate::capture::CaptureDiagSnapshot::default(),
             tab_hides_perks: false,
+            hud_self_occluded: false,
             last_tab_capture_failed: false,
             position_undo_stack: Vec::new(),
             overlays_dirty: true,
@@ -953,6 +955,7 @@ impl SharedRuntime {
             party_legend,
             target_bounds,
             opened_over_dbd,
+            expected_dbd: opened_over_dbd.then(|| game.map(|w| (w.hwnd, w.pid))).flatten(),
             exclude_from_capture: self.cfg.exclude_from_capture,
         }
     }
@@ -1392,6 +1395,8 @@ impl SharedRuntime {
                 self.map_from_intro = false;
                 self.unavailable_map_name = None;
                 self.last_tab_capture_failed = false;
+                self.tab_hides_perks = false;
+                self.hud_self_occluded = false;
                 self.overlays_dirty |= self.map_pins.clear_all();
                 self.pending_pin_removes.clear();
                 false
@@ -1402,6 +1407,8 @@ impl SharedRuntime {
                 self.map_from_intro = false;
                 self.unavailable_map_name = None;
                 self.last_tab_capture_failed = false;
+                self.tab_hides_perks = false;
+                self.hud_self_occluded = false;
                 if hide_map {
                     self.match_state.hidden_by_endgame_at = Some(at);
                     self.cfg.map_hidden = true;

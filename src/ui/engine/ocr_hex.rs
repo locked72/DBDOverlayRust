@@ -12,7 +12,13 @@ impl EngineState {
         // Detect match end / lobby FIRST when full in-match HUD is absent, AND also
         // proactively verify bottom-right is NOT a Lobby screen whenever 1v1 auto-start is Idle/Armed!
         let mut endgame_queued = false;
-        let (want_1v1_lobby_check, want_endgame_cleanup, lobby_clear_fresh, has_strong_match_hud) = {
+        let (
+            want_1v1_lobby_check,
+            want_endgame_cleanup,
+            lobby_clear_fresh,
+            has_strong_match_hud,
+            retained_strong_masked,
+        ) = {
             let s = self.shared.read_or_recover();
             let pablo_needs_post_match_clear = s.cfg.chase_timer.enabled
                 && s.chase_timer.has_recorded_data()
@@ -35,6 +41,7 @@ impl EngineState {
                 cleanup,
                 s.is_lobby_ocr_clear_for_1v1(),
                 s.match_state.has_strong_match_hud(),
+                s.tab_hides_perks || s.hud_self_occluded,
             )
         };
         // Keep steady 1v1 lobby-clear refresh (2600ms) strictly below `LOBBY_OCR_CLEAR_TTL` (4000ms)
@@ -49,7 +56,8 @@ impl EngineState {
             && !tick.tab_covering_hud
             && !skip_confirmed_lobby_bar
             && self.last_endgame_scan.elapsed() >= endgame_interval
-            && (want_1v1_lobby_check || (!has_strong_match_hud && want_endgame_cleanup));
+            && (want_1v1_lobby_check
+                || ((!has_strong_match_hud || retained_strong_masked) && want_endgame_cleanup));
         let roi_from_tab = |roi: &Frame| -> bool {
             tick.last_tab_held
                 .is_some_and(|held| roi.captured_at <= held + Duration::from_millis(260))

@@ -142,6 +142,9 @@ pub struct MatchState {
     /// into `new_epoch` after `confirm_new_map_intro` bumps `epoch`.
     tab_intro_grace: Option<(u64, Instant)>,
     unfocused_since: Option<Instant>,
+    /// Freezes the `HudAbsent` clock while a confirmed Pause Menu / Match Details screen hides
+    /// gameplay HUD so long mid-match pauses never trigger 9s sustained-absence cleanup on resume.
+    menu_paused_since: Option<Instant>,
     /// `(left_at, until)` for the 12s post-Alt-Tab intro window; cleared once a map is observed `>= left_at`.
     post_unfocus_probe: Option<(Instant, Instant)>,
 }
@@ -172,6 +175,7 @@ impl MatchState {
             tp_last_tab_at: None,
             tab_intro_grace: None,
             unfocused_since: None,
+            menu_paused_since: None,
             post_unfocus_probe: None,
         }
     }
@@ -227,15 +231,40 @@ impl MatchState {
     }
 
     pub fn hud_absent_for(&self, dur: Duration, now: Instant) -> bool {
-        self.hud_absent_since()
-            .is_some_and(|since| now.saturating_duration_since(since) >= dur)
+        self.hud_absent_since().is_some_and(|since| {
+            let eff_now = self.menu_paused_since.map_or(now, |p| p.min(now));
+            eff_now.saturating_duration_since(since) >= dur
+        })
     }
 
-    /// In-focus HUD absence duration: pauses while DBD is unfocused (`unfocused_since`) so
-    /// Alt-Tabbing to Settings never inflates a brief HUD dip into a prolonged HUD-loss warning.
+    /// Pauses or resumes the `HudAbsent` absence clock during confirmed Pause Menu / Match Details
+    /// screens so returning to gameplay after a >=9s pause never wipes perks, pins, or match state.
+    pub fn set_menu_absence_paused(&mut self, paused: bool, now: Instant) {
+        if paused {
+            self.menu_paused_since.get_or_insert(now);
+        } else if let Some(paused_at) = self.menu_paused_since.take() {
+            let paused_dur = now.saturating_duration_since(paused_at);
+            if let MatchPhase::HudAbsent {
+                ref mut absent_since,
+                ..
+            } = self.phase
+            {
+                *absent_since += paused_dur;
+            }
+        }
+    }
+
+    /// In-focus HUD absence duration: pauses while DBD is unfocused (`unfocused_since`) or in a
+    /// confirmed menu (`menu_paused_since`) so Alt-Tabbing or pausing never inflates HUD absence.
     pub fn effective_hud_absent_duration(&self, now: Instant) -> Option<Duration> {
         let since = self.hud_absent_since()?;
-        let effective_now = self.unfocused_since.map_or(now, |left| left.min(now));
+        let mut effective_now = now;
+        if let Some(left) = self.unfocused_since {
+            effective_now = effective_now.min(left);
+        }
+        if let Some(paused) = self.menu_paused_since {
+            effective_now = effective_now.min(paused);
+        }
         Some(effective_now.saturating_duration_since(since))
     }
 
@@ -263,6 +292,8 @@ impl MatchState {
         lobby_play_bar: bool,
         now: Instant,
     ) -> HudTransition {
+        // Flush any active menu pause offset before evaluating absence durations.
+        self.set_menu_absence_paused(false, now);
         let Some(obs) = (!lobby_play_bar).then_some(sample).flatten().filter(|o| o.any()) else {
             self.consecutive_hud_returns = 0;
             match self.phase {
@@ -316,12 +347,10 @@ impl MatchState {
             }
             MatchPhase::HudAbsent { absent_since, .. } => {
                 if !can_restore_strict && !sustained_generic_absent {
-                    let due = now.saturating_duration_since(absent_since)
-                        >= Self::SUSTAINED_ABSENCE_CLEANUP;
-                    return HudTransition {
-                        flush_pablo: false,
-                        sustained_absence_due: due,
-                    };
+                    // Valid gameplay HUD evidence is present on this frame (awaiting 2-3 frame
+                    // confirmation for SingleSurv1v1/generic HUD): NEVER trigger sustained-absence
+                    // cleanup on a frame containing live gameplay HUD!
+                    return HudTransition::default();
                 }
                 let gap = (now.saturating_duration_since(absent_since) >= Self::MIN_HUD_GAP)
                     .then_some((absent_since, now));
@@ -374,6 +403,7 @@ impl MatchState {
 
         self.lobby_ocr_clear_at = None;
         self.consecutive_hud_returns = 0;
+        self.menu_paused_since = None;
         self.post_unfocus_probe = None;
 
         if was_already_lobby && !has_match_artifacts {
@@ -406,6 +436,7 @@ impl MatchState {
         self.map_observed_at = None;
         self.lobby_ocr_clear_at = None;
         self.consecutive_hud_returns = 0;
+        self.menu_paused_since = None;
         self.tp_last_tab_at = None;
         self.tab_intro_grace = None;
         self.post_unfocus_probe = None;
@@ -416,6 +447,7 @@ impl MatchState {
     /// - Long Alt-Tab (>= 6s): opens a 12s post-unfocus map-intro probe window so skipping Lobby/Endgame
     ///   still recognizes Match B's title and cleanly resets Match A state!
     pub fn on_focus_change(&mut self, dbd_fg: bool, now: Instant) {
+        self.set_menu_absence_paused(false, now);
         self.lobby_ocr_clear_at = None;
         self.consecutive_hud_returns = 0;
         if !dbd_fg {
@@ -579,9 +611,10 @@ impl MatchState {
     /// Confirms a missed-endgame Match B map intro, bumping `epoch` while preserving live Match B
     /// HUD state and granting an in-flight early-spawn Tab OCR grace window!
     pub fn confirm_new_map_intro(&mut self, intro_at: Instant) -> IntroTransition {
-        // Any Tab press captured after the pre-match HUD gap (`since + MIN_HUD_GAP`) already
-        // belongs to Match B even when the player opened Tab 1-3s before the Map Intro banner faded in.
-        let match_b_tab_floor = match self.phase {
+        // Any Tab press captured after the pre-match HUD gap (`since + MIN_HUD_GAP`) or after
+        // leaving Match A via Alt+Tab (`post_unfocus_probe.left_at`) already belongs to Match B
+        // even when the player opened Tab 1-3s before the Map Intro banner finished OCR.
+        let mut match_b_tab_floor = match self.phase {
             MatchPhase::InMatch {
                 recent_gap: Some((since, _)),
                 ..
@@ -591,6 +624,11 @@ impl MatchState {
             }
             _ => intro_at,
         };
+        if let Some((left_at, until)) = self.post_unfocus_probe {
+            if intro_at <= until {
+                match_b_tab_floor = match_b_tab_floor.min(left_at.min(intro_at));
+            }
+        }
         let preserve_tp = self
             .tp_last_tab_at
             .is_some_and(|tab_at| tab_at >= match_b_tab_floor);
@@ -601,6 +639,7 @@ impl MatchState {
         self.map_read_for_match = false;
         self.map_observed_at = None;
         self.lobby_ocr_clear_at = None;
+        self.menu_paused_since = None;
         self.post_unfocus_probe = None;
         if !preserve_tp {
             self.tp_last_tab_at = None;
@@ -631,6 +670,7 @@ impl MatchState {
     /// `MatchPhase` was still lingering in `Lobby` or `HudAbsent` (e.g. bright map / Wesker HUD).
     /// Returns `true` when this call exited `Lobby` or `HudAbsent` into `InMatch`.
     pub fn note_tab_match_confirmed(&mut self, now: Instant) -> bool {
+        self.set_menu_absence_paused(false, now);
         self.tp_last_tab_at = Some(now);
         match self.phase {
             MatchPhase::Lobby { .. } => {
@@ -699,6 +739,15 @@ impl MatchState {
                 && self
                     .tab_intro_grace
                     .is_some_and(|(next, intro_at)| next == self.epoch && captured_at >= intro_at))
+    }
+
+    /// Returns `true` when `prev_epoch` transitioned into `self.epoch` via `confirm_new_map_intro`
+    /// with active `tab_intro_grace`, so an in-flight early-spawn Tab/Esc capture is preserved.
+    pub fn has_tab_intro_grace_from(&self, prev_epoch: u64) -> bool {
+        self.epoch == prev_epoch.wrapping_add(1)
+            && self
+                .tab_intro_grace
+                .is_some_and(|(next, _)| next == self.epoch)
     }
 }
 

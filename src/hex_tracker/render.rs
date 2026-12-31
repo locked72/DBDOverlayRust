@@ -53,48 +53,49 @@ pub(super) fn render_hex_overlay(
     };
 
     if theme.is_quiet() {
-        // Frameless right-aligned floating perk lines with subtle ◆ marker (no pink box or header)
-        let row_h = 25.0_f32;
+        // Frameless right-aligned floating perk lines with crisp ◆ marker (no pink box or header)
+        let q_px = hex_px * 1.18;
+        let row_h = 30.0_f32;
         let pad_y = 6.0_f32;
-        let marker_reserve = if show_markers { 18.0_f32 } else { 0.0_f32 };
+        let marker_reserve = if show_markers { 22.0_f32 } else { 0.0_f32 };
         let max_line_w = names
             .iter()
-            .map(|n| measure_text(hex_font, n, hex_px))
+            .map(|n| measure_text(hex_font, n, q_px))
             .fold(0.0_f32, f32::max);
-        let w = (max_line_w + marker_reserve + 32.0)
+        let w = (max_line_w + marker_reserve + 36.0)
             .ceil()
-            .clamp(112.0, width.max(112) as f32) as u32;
-        let h = (pad_y * 2.0 + names.len() as f32 * row_h).round().max(24.0) as u32;
+            .clamp(132.0, width.max(132) as f32) as u32;
+        let h = (pad_y * 2.0 + names.len() as f32 * row_h).round().max(28.0) as u32;
         let mut pm = Pixmap::new(w, h)?;
-        let out_col = [8, 8, 10, 236];
-        let right_edge = w as f32 - 12.0;
+        let out_col = [8, 8, 10, 238];
+        let right_edge = w as f32 - 14.0;
 
         for (row, name) in names.iter().enumerate() {
             let row_y = pad_y + row as f32 * row_h;
             let text_right = right_edge - marker_reserve;
-            let max_tw = (text_right - 12.0).max(24.0);
-            let tw = measure_text(hex_font, name, hex_px).min(max_tw);
-            let scrim_w = (tw + marker_reserve + 26.0).min(w as f32 - 2.0);
+            let max_tw = (text_right - 14.0).max(28.0);
+            let tw = measure_text(hex_font, name, q_px).min(max_tw);
+            let scrim_w = (tw + marker_reserve + 30.0).min(w as f32 - 2.0);
             let scrim_x = (w as f32 - scrim_w - 1.0).max(1.0);
-            fill_soft_scrim_pill(&mut pm, scrim_x, row_y - 1.0, scrim_w, row_h + 1.0, 11.0, 148);
+            fill_soft_scrim_pill(&mut pm, scrim_x, row_y - 1.0, scrim_w, row_h + 1.0, 13.0, 168);
 
             draw_text_outlined(
                 &mut pm,
                 hex_font,
                 name,
-                12.0,
-                row_y + 3.0 + y_nudge,
+                14.0,
+                row_y + 4.0 + y_nudge,
                 max_tw,
-                hex_px,
-                if show_markers { [237, 239, 242, 255] } else { [196, 200, 208, 235] },
+                q_px,
+                if show_markers { [242, 244, 247, 255] } else { [202, 206, 214, 240] },
                 out_col,
                 TextAlign::Right,
             );
             if show_markers {
-                let dcx = right_edge - 5.0;
+                let dcx = right_edge - 6.0;
                 let dcy = row_y + row_h * 0.48;
-                fill_hex_diamond(&mut pm, dcx, dcy, 4.9, [8, 8, 10, 225]);
-                fill_hex_diamond(&mut pm, dcx, dcy, 3.6, [185, 131, 214, 248]);
+                fill_hex_diamond(&mut pm, dcx, dcy, 5.8, [8, 8, 10, 228]);
+                fill_hex_diamond(&mut pm, dcx, dcy, 4.4, [192, 140, 222, 250]);
             }
         }
         return Some(pm);

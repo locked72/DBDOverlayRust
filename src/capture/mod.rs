@@ -19,8 +19,8 @@ pub use window::{
     find_dbd_window, focus_dbd_window, game_bounds, get_window_client_rect, is_dbd_foreground,
     is_dbd_shipping_process_name, is_game_window_fullscreen_like,
     is_window_borderless_or_popup_style, is_window_cloaked, primary_screen_size,
-    virtual_screen_bounds, window_still_owned, DbdProcessKind, DbdWindowTelemetry, MonitorSnap,
-    WindowRect,
+    verified_shipping_dbd_pid, virtual_screen_bounds, window_still_owned, DbdProcessKind,
+    DbdWindowTelemetry, MonitorSnap, WindowRect,
 };
 #[cfg(test)]
 pub(self) use window::{

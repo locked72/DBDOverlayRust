@@ -840,6 +840,7 @@ impl TeammatePerksState {
             mut rows,
             own_row,
             failure,
+            confirmed_killer_scoreboard: _,
         } = analysis;
 
         if let Some(reason) = failure {

@@ -423,8 +423,9 @@ pub(in crate::ui) fn timer_overlay_update(
         .is_none_or(|(cached, ..)| *cached != key)
     {
         let rt0 = crate::perf_diag::start();
+        let bounds = game_bounds(active_game);
         let (mut pm, surfaces) = crate::glass_scene::collect_optical(optical, || {
-            render_timer_overlay(&s.cfg, &s.timer)
+            crate::onevone::render_timer_overlay_for_width(&s.cfg, &s.timer, Some(bounds.2))
         });
         if studio {
             pm = crate::overlay::decorate_layout_studio(
@@ -441,7 +442,7 @@ pub(in crate::ui) fn timer_overlay_update(
             (pos.x, pos.y),
             (pm.width() as i32, pm.height() as i32),
             crate::overlay::overlay_size_signature(&s.cfg, OverlayId::Timer),
-            game_bounds(active_game),
+            bounds,
             active_game,
             14,
             s.any_edit_mode(),

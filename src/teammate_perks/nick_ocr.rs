@@ -11,6 +11,7 @@ pub struct TabReadAnalysis {
     pub(super) rows: Vec<TabRow>,
     pub(super) own_row: Option<TabRow>,
     pub(super) failure: Option<TabOutcome>,
+    pub(super) confirmed_killer_scoreboard: bool,
 }
 
 impl TabReadAnalysis {
@@ -21,8 +22,51 @@ impl TabReadAnalysis {
         )
     }
 
+    #[cfg(test)]
     pub fn is_killer_scoreboard(&self) -> bool {
         self.failure == Some(TabOutcome::KillerBandRejected)
+    }
+
+    /// True ONLY when `ScoreboardFitter::is_killer_scoreboard_at` verified a real Killer
+    /// scoreboard layout (4 blue survivor rows + red Killer row 4 with perk) — NOT on weak
+    /// red-band rejections with 0 valid rows.
+    pub fn is_confirmed_killer_scoreboard(&self) -> bool {
+        self.confirmed_killer_scoreboard
+    }
+
+    /// True when the analyzed frame shows positive Match Details scoreboard evidence:
+    /// either a verified Killer scoreboard layout OR a fitted Survivor scoreboard with at least
+    /// one recognized perk (including survivor scoreboards with < 4 teammate perks or 1v1 own perks).
+    pub fn has_scoreboard_evidence(&self) -> bool {
+        if self.confirmed_killer_scoreboard {
+            return true;
+        }
+        let own_perks = self
+            .own_row
+            .as_ref()
+            .map_or(0, |r| r.tiles.iter().flatten().count());
+        let row_count = self.rows.len() + usize::from(self.own_row.is_some());
+        self.read_perks >= 4
+            || (self.fitted_scale.is_some()
+                && (self.read_perks >= 1 || own_perks >= 1)
+                && row_count >= 2)
+    }
+
+    #[cfg(test)]
+    pub fn trim_teammate_perks_for_test(&mut self, max_perks: usize) {
+        let mut kept = 0usize;
+        for row in &mut self.rows {
+            for tile in &mut row.tiles {
+                if tile.is_some() {
+                    if kept < max_perks {
+                        kept += 1;
+                    } else {
+                        *tile = None;
+                    }
+                }
+            }
+        }
+        self.read_perks = kept;
     }
 }
 

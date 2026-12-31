@@ -25,9 +25,9 @@
 
 ## Showcase
 
-### New Design (Beta) — v5.7.1
+### New Design (Beta) — v5.7.2
 
-![DBD Overlay Suite v5.7.1 Quiet Graphite Beta theme, Feature Search Ctrl+K, and Quick Reset](docs/media/quiet-graphite-beta-en.jpg)
+![DBD Overlay Suite v5.7.2 Quiet Graphite Beta theme, Feature Search Ctrl+K, and Quick Reset](docs/media/quiet-graphite-beta-en.jpg)
 
 ***Quiet Graphite** is an optional new monochrome design currently in **Beta** — switch anytime in **Settings & Keybinds → UI Theme** (**Google UI** remains the default).*
 
@@ -56,7 +56,7 @@
 | **UI Themes: Google UI, Liquid Glass & Quiet Graphite (Beta)** | Unified **Google Sans** typography (full Cyrillic & Latin) with Windows Light Theme contrast protection across dropdowns and search fields. Default theme is lightweight **Google UI**. **Liquid Glass** adds opt-in D3D11 + DirectComposition + Zero-Copy WGC optical glass (OFF by default). **Quiet Graphite (Beta)** offers a monochrome UI with frameless HUD overlays and idle-dim Pablo. Zero Electron/WebView2 runtime. |
 | **Map Callouts** | Auto-detects maps from match intro or Tab scoreboard via native WinRT `Windows.Media.Ocr` with a built-in offline RTen PaddleOCR fallback for RU/EN (4K & 32:9 safe). Supports LucaFontanot & Hens333 catalogs, transparent cutout & local custom map folder, animated GIF/WebP/APNG multi-floor maps, offline cache, `0°/90°/180°/270°` rotation, corner presets, and endgame auto-hide. |
 | **Teammate Perks** | Reads perk diamonds from a quick `Tab` press, matches against the 180-perk bundled library, and pins icons beside each survivor portrait in a compact 2×2 diamond. Includes a **live 3-slot settings preview with an overlay visibility status indicator** (works without DBD running and explains why perks are shown or hidden), and survives occluded portraits, colorblind filters, stretched screens, and duplicate characters via HUD name matching. |
-| **SWF Party** | Share a 6-character code for built-in end-to-end encrypted (E2EE) Cloud room sync of Map, **Interactive Map Pins** (semi-transparent tactical map on `Alt+M` with 7 marker types, temporary or permanent-until-cleared pins, per-player colors & author labels, Toggle/Hold modes, optional auto-close & auto-clear-on-open, rotation/resolution-invariant sync, mini-map overlay pins, offline preview, and instant `Esc`/`Space` skill-check-safe close), revealed Hexes (including pre-map Hexes for late joiners), Teammate Perks, and live chase status with automatic late-load/reconnect catch-up (`SyncReq` + Lobby buffering), always-visible party mini-overlay, Guest Economy Mode (skips Map & idle Hex OCR while still tracking personal Hexes), and a lightweight collapsible **Diagnostics** panel (one-click disabled-overlay enable banner, manual resync, and privacy-sanitized report export). Also supports Direct TCP (LAN/VPN) and Custom WebSocket Relay (`wss://`). |
+| **SWF Party** | Share a 6-character code for built-in end-to-end encrypted (E2EE) Cloud room sync of Map, **Interactive Map Pins** (instant-open semi-transparent tactical map on `Alt+M` that keeps DBD audio live and lets `Space` hit skill checks directly while blocking camera turns and accidental game clicks via scoped `WH_MOUSE_LL`, with 7 enlarged marker types, temporary or permanent-until-cleared pins, per-player colors & author labels, Toggle/Hold modes, optional auto-close & auto-clear-on-open, rotation/resolution-invariant sync, mini-map overlay pins, offline preview, and instant `Esc` close), revealed Hexes (including pre-map Hexes for late joiners), Teammate Perks, and live chase status with automatic late-load/reconnect catch-up (`SyncReq` + Lobby buffering), always-visible party mini-overlay, Guest Economy Mode (skips Map & idle Hex OCR while still tracking personal Hexes), and a lightweight collapsible **Diagnostics** panel (one-click disabled-overlay enable banner, manual resync, and privacy-sanitized report export). Also supports Direct TCP (LAN/VPN) and Custom WebSocket Relay (`wss://`). |
 | **Pablo & Hex Tracker** | Auto-times survivor chases from HUD cues (or manual controls), filters accidental short drive-by chases (`< 5s` without contact) while keeping short chases with a hit, down, or grab, splits 1st-hit / down breakdown, keeps last 3 chases, and tracks 23 revealed Hex perks across 15 DBD languages with 4 font styles. |
 | **1v1 Timer** | Tracks two players' rounds & scores with 28 accent swatches, auto-arming in matches, start on `Ctrl` / `LMB`, auto-stop on survivor down/carry/hook, and lobby protection (including 21:9/32:9 ultrawide). |
 | **Decisive Strike (60s)** | Clean post-unhook countdown in radial **Perk Diamond** or **Capsules** style (appears only after unhook, with no pre-unhook label or glow). Automatically stops when DS triggers, survivor is dropped/saved, and locks out the second hook once spent. |
@@ -115,7 +115,7 @@ This builds the optimized release binary `DBDOverlaySuite.exe` and packages `dis
 | **Move HUD** | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd> unlock / lock overlay dragging |
 | **Auto Bloodweb** | <kbd>F8</kbd> start/pause · <kbd>F9</kbd> emergency stop · <kbd>Ctrl</kbd>+<kbd>F10</kbd> scanner overlay |
 | **Map Callouts** | <kbd>Ctrl</kbd>+<kbd>H</kbd> show/hide · <kbd>Ctrl</kbd>+<kbd>R</kbd> rotate · <kbd>Ctrl</kbd>+<kbd>F8</kbd> read now · <kbd>Ctrl</kbd>+<kbd>F1</kbd> next creator |
-| **SWF Map Pins** | <kbd>Alt</kbd>+<kbd>M</kbd> open/close tactical map (Toggle or Hold) · <kbd>1</kbd>–<kbd>7</kbd> / wheel pick type · <kbd>LMB</kbd> place · <kbd>RMB</kbd> delete own · <kbd>Esc</kbd> / <kbd>Space</kbd> instant close |
+| **SWF Map Pins** | <kbd>Alt</kbd>+<kbd>M</kbd> open/close tactical map (Toggle or Hold; keeps DBD audio live & passes <kbd>Space</kbd> skill checks to game) · <kbd>1</kbd>–<kbd>7</kbd> / wheel pick type · <kbd>LMB</kbd> place · <kbd>RMB</kbd> delete own · <kbd>Esc</kbd> instant close |
 | **Teammate Perks** | <kbd>Tab</kbd> read in-game scoreboard (fixed) · <kbd>Ctrl</kbd>+<kbd>F9</kbd> show/hide |
 | **1v1 Timer** | <kbd>F6</kbd> show/hide · <kbd>F5</kbd> start/stop · <kbd>Ctrl</kbd>+<kbd>F5</kbd> pause · <kbd>F2</kbd> reset round · <kbd>F3</kbd> undo · <kbd>F4</kbd> swap · <kbd>F11</kbd> reset match |
 | **Decisive Strike** | <kbd>Ctrl</kbd>+<kbd>F6</kbd> show/hide · <kbd>Alt</kbd>+<kbd>F6</kbd> demo/reset |
@@ -161,4 +161,4 @@ Open **Settings & Binds → Diagnostics & Auto-Repair**. Click **Test Overlay (6
 DBD Overlay Suite is an independent fan project. Dead by Daylight and all game assets belong to Behaviour Interactive Inc.
 
 ---
-*Latest release: **v5.7.1** — built in Rust with Google Antigravity (Gemini).*
+*Latest release: **v5.7.2** — built in Rust with Google Antigravity (Gemini).*

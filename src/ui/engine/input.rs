@@ -53,6 +53,22 @@ fn tactical_render_signature(
     h.finish().max(1)
 }
 
+fn tactical_prewarm_signature(s: &SharedRuntime, dbd_win: WindowRect) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let m = s.loaded_map.as_ref()?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    m.file_path.hash(&mut h);
+    m.md5.hash(&mut h);
+    s.cfg.map_rotation.hash(&mut h);
+    s.cfg.swf_map_ping_height_pct.hash(&mut h);
+    s.cfg.swf_map_ping_opacity.hash(&mut h);
+    s.cfg.map_transparent_style.hash(&mut h);
+    (s.cfg.ui_theme as u8).hash(&mut h);
+    (s.cfg.ui_lang as u8).hash(&mut h);
+    game_bounds(Some(dbd_win)).hash(&mut h);
+    Some(h.finish().max(1))
+}
+
 impl EngineState {
     pub(super) fn tick_edit_mode_and_map_refresh(&mut self) {
         if self.last_map_index_refresh.elapsed() >= Duration::from_secs(60 * 60) {
@@ -199,24 +215,30 @@ impl EngineState {
             request_ui_repaint_if_visible(&self.egui_ctx);
         }
 
+        let tac_hwnd_raw = self.tactical_map.hwnd_raw();
+        if tac_hwnd_raw != 0 && tac_hwnd_raw != self.last_published_tactical_hwnd {
+            self.last_published_tactical_hwnd = tac_hwnd_raw;
+            self.host.set_tactical_hwnd(tac_hwnd_raw);
+        }
+
         let raw_dbd_win = find_dbd_window();
-        let dbd_fg_raw = is_dbd_foreground();
-        let tac_over_dbd = self.tactical_map.was_opened_over_dbd();
-        let dbd_fg = dbd_fg_raw || (tac_over_dbd && raw_dbd_win.is_some());
+        let dbd_fg = is_dbd_foreground();
+        let prev_valid_dbd_win = self.last_valid_dbd_win;
+        let is_prev_valid = |prev: WindowRect| {
+            crate::capture::window_still_owned(prev.hwnd, prev.pid)
+                && unsafe {
+                    !windows::Win32::UI::WindowsAndMessaging::IsIconic(
+                        windows::Win32::Foundation::HWND(prev.hwnd as *mut _),
+                    )
+                    .as_bool()
+                }
+        };
         let (dbd_win, next_valid) = resolve_dbd_window_with_grace(
             raw_dbd_win,
             dbd_fg,
-            self.last_valid_dbd_win,
+            prev_valid_dbd_win,
             now_tick,
-            |prev| {
-                crate::capture::window_still_owned(prev.hwnd, prev.pid)
-                    && unsafe {
-                        !windows::Win32::UI::WindowsAndMessaging::IsIconic(
-                            windows::Win32::Foundation::HWND(prev.hwnd as *mut _),
-                        )
-                        .as_bool()
-                    }
-            },
+            is_prev_valid,
         );
         self.last_valid_dbd_win = next_valid;
         let menu_occluded = crate::glass_scene::sync_menu_background_occlusion(dbd_fg, dbd_win);
@@ -326,9 +348,19 @@ impl EngineState {
         }
         let alt_recent = alt_down
             || self.last_alt_down_at.is_some_and(|t| t.elapsed() < Duration::from_millis(120));
+        if self.prev_alt_recent && !alt_recent && self.tab_hides_perks {
+            // Releasing Alt after holding it over/after Match Details triggers an immediate HUD
+            // scan so visibility restores promptly once positive gameplay HUD is verified.
+            let past = Instant::now() - Duration::from_secs(1);
+            self.last_hud_scan = past;
+            self.last_full_hud_scan = past;
+        }
+        self.prev_alt_recent = alt_recent;
+        let tac_open_now = self.tactical_map.is_open_or_opening();
         let (tab_held_raw, tab_tapped_raw) = poll_tab_state();
-        let tab_held = tab_held_raw && !alt_recent;
-        let tab_tapped = tab_tapped_raw && !alt_recent;
+        let (esc_held_raw, esc_tapped_raw) = poll_escape_state();
+        let tab_held = tab_held_raw && !alt_recent && !tac_open_now;
+        let tab_tapped = tab_tapped_raw && !alt_recent && !tac_open_now;
         let tab_down = tab_held || tab_tapped;
 
         // 2. Poll global hotkeys OUTSIDE `shared` lock with deduplicated `GetAsyncKeyState` calls
@@ -361,8 +393,14 @@ impl EngineState {
                 s.any_edit_mode(),
             )
         };
-        let fired = self.hotkeys.poll_synced();
-        let emergency_stop = fired.iter().any(|key| key == "bw_stop");
+        let tac_consumed_hotkey = self.tactical_map.take_consumed_tactical_hotkey();
+        let fired_raw = self.hotkeys.poll_synced();
+        let emergency_stop = fired_raw.iter().any(|key| key == "bw_stop");
+        let fired = filter_polled_hotkeys_for_tactical_consume(
+            &fired_raw,
+            tac_consumed_hotkey,
+            &self.cached_hotkeys,
+        );
         let mut any_hotkey_fired = emergency_stop;
         for hk in fired.iter().filter(|key| key.as_str() != "bw_stop") {
             let reopen_suppressed =
@@ -370,7 +408,7 @@ impl EngineState {
             if hk == "swf_map_ping" && (tac_closed_this_tick || reopen_suppressed) {
                 continue;
             }
-            let allow_tac_close = hk == "swf_map_ping" && self.tactical_map.is_open();
+            let allow_tac_close = hk == "swf_map_ping" && self.tactical_map.is_open_or_opening();
             if allow_tac_close
                 || should_dispatch_hotkey(
                     hk,
@@ -456,7 +494,7 @@ impl EngineState {
         // Finding #3: dismissal stays atomically latched until the physical base key is released!
         let tac_bind_held = self.hotkeys.is_binding_held("swf_map_ping");
         let tac_base_vk_down = self.hotkeys.is_binding_base_vk_down("swf_map_ping");
-        let tac_is_open = self.tactical_map.is_open();
+        let tac_is_open = self.tactical_map.is_open_or_opening();
         if step_tactical_hold_reopen_latch(
             &mut self.tactical_suppress_reopen,
             self.tactical_map.is_reopen_suppressed(),
@@ -467,14 +505,24 @@ impl EngineState {
         ) {
             self.tactical_map.clear_reopen_suppression();
         }
-        let esc_now = is_escape_down();
+        let esc_now = esc_held_raw;
         let esc_edge = esc_now && !self.prev_tactical_esc;
         self.prev_tactical_esc = esc_now;
 
         let mut tac_should_close = tac_req_close;
         let mut tac_close_suppress = tac_bind_held || tac_base_vk_down;
         let mut tac_should_open = tac_req_open;
+        if self.tactical_deferred_over_dbd_since.is_some()
+            && (!dbd_fg || esc_edge || tac_req_close)
+        {
+            self.tactical_deferred_over_dbd_since = None;
+            if tac_req_open == Some(false) {
+                self.shared.write_or_recover().tactical_map_request_open = None;
+                tac_should_open = None;
+            }
+        }
         if tac_is_open {
+            self.tactical_deferred_over_dbd_since = None;
             if esc_edge {
                 tac_should_close = true;
                 tac_close_suppress = true;
@@ -482,7 +530,14 @@ impl EngineState {
                 self.tactical_map.latch_reopen_suppression();
             } else if tac_hold_mode && !tac_open_preview && !tac_bind_held {
                 tac_should_close = true;
-                tac_close_suppress = false;
+                // Finding #3: latch reopen suppression whenever a Hold dismissal happens while the
+                // physical base key is still pressed (e.g. pressing/releasing Ctrl during Alt+M),
+                // preventing automatic reopen + Clear-on-open pin erasure without lifting the key.
+                tac_close_suppress = should_suppress_tactical_hold_reopen(tac_base_vk_down);
+                if tac_close_suppress {
+                    self.tactical_suppress_reopen = true;
+                    self.tactical_map.latch_reopen_suppression();
+                }
             }
         } else if tac_hold_mode
             && tac_bind_held
@@ -499,6 +554,7 @@ impl EngineState {
         let mut tac_opened_this_tick = false;
         if tac_req_close || tac_req_open.is_some() || tac_should_close || tac_should_open.is_some() {
             if tac_should_close {
+                self.tactical_deferred_over_dbd_since = None;
                 self.tactical_map.close(tac_close_suppress);
                 if tac_close_suppress {
                     self.tactical_suppress_reopen = true;
@@ -513,23 +569,48 @@ impl EngineState {
                 request_ui_repaint_if_visible(&self.egui_ctx);
             } else if let Some(from_preview) = tac_should_open {
                 let mut s = self.shared.write_or_recover();
-                s.tactical_map_request_open = None;
                 s.tactical_map_request_close = false;
                 let blocked = self.tactical_suppress_reopen || self.tactical_map.is_reopen_suppressed();
                 if from_preview || !blocked {
-                    let over_dbd = !from_preview && dbd_fg_raw && dbd_win.is_some();
-                    let st = s.prepare_tactical_map_open(now_tick, dbd_win, over_dbd, from_preview);
-                    self.last_tactical_render_sig = tactical_render_signature(&s, dbd_win, now_tick);
-                    drop(s);
-                    self.tactical_map.open(st);
-                    tac_opened_this_tick = true;
-                    request_ui_repaint_if_visible(&self.egui_ctx);
+                    match evaluate_tactical_open_target(from_preview, dbd_fg, dbd_win.is_some()) {
+                        TacticalOpenTarget::Open { over_dbd } => {
+                            self.tactical_deferred_over_dbd_since = None;
+                            s.tactical_map_request_open = None;
+                            let st =
+                                s.prepare_tactical_map_open(now_tick, dbd_win, over_dbd, from_preview);
+                            self.last_tactical_render_sig =
+                                tactical_render_signature(&s, dbd_win, now_tick);
+                            drop(s);
+                            self.tactical_map.open(st);
+                            tac_opened_this_tick = true;
+                            request_ui_repaint_if_visible(&self.egui_ctx);
+                        }
+                        TacticalOpenTarget::DeferOverDbd => {
+                            // Finding #2: DBD is foreground but its client window identity/rect is
+                            // not yet available — NEVER open an unhooked in-game map over DBD!
+                            let since = *self
+                                .tactical_deferred_over_dbd_since
+                                .get_or_insert(now_tick);
+                            if now_tick.saturating_duration_since(since)
+                                >= Duration::from_millis(1500)
+                            {
+                                self.tactical_deferred_over_dbd_since = None;
+                                s.tactical_map_request_open = None;
+                            } else if tac_req_open == Some(false) {
+                                s.tactical_map_request_open = Some(false);
+                            }
+                        }
+                    }
+                } else {
+                    self.tactical_deferred_over_dbd_since = None;
+                    s.tactical_map_request_open = None;
                 }
             }
         }
 
-        // Prune expired pins lazily & live-update the tactical map window if open.
-        let (need_prune, live_tac_update) = {
+        // Prune expired pins lazily, live-update open tactical map, or prewarm off-screen buffers
+        // once whenever a match map loads/rotates/resizes so the first open takes ~1-3ms!
+        let (need_prune, live_tac_update, tac_prewarm_state) = {
             let s = self.shared.read_or_recover();
             let need_prune = s.map_pins.has_expired_entries(now_tick)
                 || s.preview_map_pins.has_expired_entries(now_tick);
@@ -549,7 +630,25 @@ impl EngineState {
             } else {
                 None
             };
-            (need_prune, tac_update)
+            let tac_prewarm = if !tac_opened_this_tick && !self.tactical_map.is_open_or_opening() {
+                if let Some(w) = dbd_win {
+                    if let Some(psig) = tactical_prewarm_signature(&s, w) {
+                        if psig != self.last_tactical_prewarm_sig {
+                            self.last_tactical_prewarm_sig = psig;
+                            Some(s.build_tactical_map_state(now_tick, Some(w), true, false))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (need_prune, tac_update, tac_prewarm)
         };
         if need_prune {
             let mut s = self.shared.write_or_recover();
@@ -565,6 +664,8 @@ impl EngineState {
         }
         if let Some(st) = live_tac_update {
             self.tactical_map.update(st);
+        } else if let Some(st) = tac_prewarm_state {
+            self.tactical_map.prewarm(st);
         }
 
         // End-Game Scoreboard Screenshot capture (triggered via hotkey or UI button; runs off UI thread).
@@ -764,7 +865,11 @@ impl EngineState {
             self.previous_game = None;
             self.unfocused_since = None;
             self.post_unfocus_dxgi_verify_at = None;
+            self.post_unfocus_dxgi_retries = 0;
             self.dxgi_polls_since_return = 0;
+            self.prev_menu_esc_bar = false;
+            self.menu_esc_bar_streak = 0;
+            self.post_tab_hud_verified = true;
             self.prev_hud_visible = false;
             self.prev_1v1_match_hud = false;
             self.lobby_bar_streak = 0;
@@ -815,14 +920,36 @@ impl EngineState {
             self.prev_dbd_fg_for_overlays = dbd_fg_for_overlays;
         }
         if vision_ctx_changed {
+            let entering_dbd_fg = dbd_fg_for_overlays && !self.prev_dbd_fg;
             self.last_pablo_frame_at = None;
             self.last_status_frame_at = None;
             self.last_verified_hex_hud = None;
+            self.prev_menu_esc_bar = false;
+            self.menu_esc_bar_streak = 0;
+            // Never mark HUD verified without positive gameplay evidence while Match Details
+            // is hiding perks (e.g. window resize/move during Match Details!).
+            self.post_tab_hud_verified = !self.tab_hides_perks;
             self.lobby_bar_streak = 0;
             self.continue_bar_streak = 0;
             self.last_endgame_sig = None;
             self.last_menu_esc_sig = None;
             self.last_intro_sig = None;
+            if entering_dbd_fg {
+                // Probe HUD & Map Intro immediately on the first live frame after returning from
+                // Alt+Tab instead of waiting for a stale 1.5s-2.4s lobby/in-match throttle!
+                let past = Instant::now() - Duration::from_secs(5);
+                self.last_hud_scan = past;
+                self.last_full_hud_scan = past;
+                self.last_title_probe = past;
+                self.last_ocr_scan = past;
+                // Keep DXGI treated as transient until the first post-focus live desktop present
+                // lands (cleared immediately on the very first present in `note_live_present`).
+                self.capturer.mark_post_focus_recovery();
+            } else if geom_changed && dbd_fg_for_overlays && self.tab_hides_perks {
+                let past = Instant::now() - Duration::from_secs(5);
+                self.last_hud_scan = past;
+                self.last_full_hud_scan = past;
+            }
             if !dbd_fg_for_overlays {
                 self.prev_1v1_match_hud = false;
             }
@@ -831,34 +958,58 @@ impl EngineState {
         }
 
         // Post-Alt+Tab DXGI lifecycle OUTSIDE `shared` lock:
-        // 1. On return from >=3s Alt+Tab, reset DXGI and defer re-init by 150ms so we don't race
+        // 1. On return from >=3s Alt+Tab, reset DXGI and defer re-init by 120ms so we don't race
         //    DX12 fullscreen swapchain re-creation at t=0ms!
-        // 2. Only trigger the 1.2s follow-up reset if DXGI actually polled >= 3 times outside idle
-        //    lobby without receiving a live present (prevents false resets when capture is paused),
-        //    and bump `watchdog_resets` so `init_dxgi` can alternate `DuplicateOutput1` <-> legacy!
+        // 2. If DXGI polls >= 3 times outside idle lobby (or while a Tab/Esc capture is waiting!)
+        //    without a live present within 900ms, bump `watchdog_resets` (which immediately
+        //    alternates `DuplicateOutput1` <-> legacy `IDXGIOutput1::DuplicateOutput`!), preserve
+        //    any in-flight `TabCapture`, and allow up to 2 verify retries.
         if returning_after_long_unfocus {
             self.capturer.reset_dxgi_and_output();
-            self.capturer.defer_dxgi_init(Duration::from_millis(150));
+            self.capturer.defer_dxgi_init(Duration::from_millis(120));
+            self.capturer.mark_post_focus_recovery();
             self.post_unfocus_dxgi_verify_at = Some(Instant::now());
+            self.post_unfocus_dxgi_retries = 0;
             self.dxgi_polls_since_return = 0;
         } else if !dbd_fg_for_overlays {
+            self.capturer.clear_post_focus_recovery();
             self.post_unfocus_dxgi_verify_at = None;
+            self.post_unfocus_dxgi_retries = 0;
             self.dxgi_polls_since_return = 0;
         } else if let Some(returned_at) = self.post_unfocus_dxgi_verify_at {
             if self.capturer.has_live_present_since(returned_at) {
                 self.post_unfocus_dxgi_verify_at = None;
+                self.post_unfocus_dxgi_retries = 0;
                 self.dxgi_polls_since_return = 0;
-            } else if returned_at.elapsed() >= Duration::from_millis(1200) {
-                if self.dxgi_polls_since_return >= 3 && !in_lobby_idle_now {
+            } else if returned_at.elapsed() >= Duration::from_millis(900) {
+                if self.dxgi_polls_since_return >= 3
+                    && (!in_lobby_idle_now || self.tab_capture.pending_since.is_some())
+                {
                     crate::log_step(
-                        "DXGI post-Alt-Tab verify: zero live frames in 1.2s after return, resetting DXGI",
+                        "DXGI post-Alt-Tab verify: zero live frames in 0.9s after return, resetting DXGI",
                     );
+                    let reset_now = Instant::now();
                     self.capturer.note_watchdog_reset();
                     self.capturer.reset_dxgi_and_output();
-                    self.capturer.defer_dxgi_init(Duration::from_millis(150));
+                    self.capturer.defer_dxgi_init(Duration::from_millis(120));
+                    self.capturer.mark_post_focus_recovery();
+                    self.tab_async_meta.clear();
+                    self.tab_capture.note_dxgi_recovery_reset(reset_now);
+                    if self.post_unfocus_dxgi_retries < 2 {
+                        self.post_unfocus_dxgi_retries =
+                            self.post_unfocus_dxgi_retries.saturating_add(1);
+                        self.post_unfocus_dxgi_verify_at = Some(reset_now);
+                        self.dxgi_polls_since_return = 0;
+                    } else {
+                        self.post_unfocus_dxgi_verify_at = None;
+                        self.post_unfocus_dxgi_retries = 0;
+                        self.dxgi_polls_since_return = 0;
+                    }
+                } else {
+                    self.post_unfocus_dxgi_verify_at = None;
+                    self.post_unfocus_dxgi_retries = 0;
+                    self.dxgi_polls_since_return = 0;
                 }
-                self.post_unfocus_dxgi_verify_at = None;
-                self.dxgi_polls_since_return = 0;
             }
         }
 
@@ -953,6 +1104,7 @@ impl EngineState {
                 }
                 if vision_ctx_changed {
                     s.match_state.on_focus_change(dbd_fg_for_overlays, Instant::now());
+                    s.hud_self_occluded = false;
                     s.hex.interrupt_observation();
                     s.invalidate_vision();
                 }
@@ -1037,11 +1189,43 @@ impl EngineState {
             self.auto_start_gate.queue(current_epoch, Instant::now());
         }
 
+        // Modern DBD opens the identical Match Details / Players scoreboard on BOTH `Tab` and `Esc`!
+        // Finding #8: allow bounded Esc scoreboard verification even during stale `Lobby` phase
+        // (e.g. Match 2+ opening camera pan); `tab_worker.rs` requires positive scoreboard evidence
+        // before committing match data or exiting Lobby.
+        let esc_scoreboard_allowed = should_allow_esc_scoreboard_capture(
+            tac_open_now,
+            tac_closed_this_tick,
+            self.tactical_map.is_open_or_opening(),
+            alt_recent,
+        );
+        let scoreboard_held = tab_held || (esc_held_raw && esc_scoreboard_allowed);
+        let scoreboard_tapped = tab_tapped || (esc_tapped_raw && esc_scoreboard_allowed);
+        let scoreboard_down = scoreboard_held || scoreboard_tapped;
+
+        let (shared_tab_hides_perks, hud_capture_enabled) = {
+            let s = self.shared.read_or_recover();
+            let hud_scan_on = dbd_win.is_some()
+                && !bw_running
+                && (s.cfg.tp_enabled
+                    || (s.cfg.ds.enabled && s.cfg.ds_auto_detect)
+                    || (s.cfg.timer.enabled && s.cfg.timer_auto_mode)
+                    || (s.cfg.chase_timer.enabled && s.cfg.pablo_auto_timer)
+                    || s.cfg.pablo_hex_tracker
+                    || (s.wants_map_acquisition() && s.cfg.map_auto_detect));
+            (s.tab_hides_perks, hud_scan_on)
+        };
+        if self.tab_hides_perks && !shared_tab_hides_perks {
+            self.tab_hides_perks = false;
+            self.menu_esc_bar_streak = 0;
+        }
         let perks_were_hidden = self.tab_hides_perks;
         if !dbd_fg {
             self.last_tab_held = None;
             self.tab_hides_perks = false;
-        } else if tab_down {
+            self.menu_esc_bar_streak = 0;
+            self.post_tab_hud_verified = true;
+        } else if scoreboard_down {
             if !perks_were_hidden {
                 self.last_verified_hex_hud = None;
                 let mut hide_batch = Vec::with_capacity(2);
@@ -1049,9 +1233,9 @@ impl EngineState {
                     let mut s = self.shared.write_or_recover();
                     s.tab_hides_perks = true;
                     s.hex.interrupt_observation();
-                    // Hide Teammate Perks & DS IMMEDIATELY on Tab press in a SINGLE batched DComp
+                    // Hide Teammate Perks & DS IMMEDIATELY on Tab/Esc press in a SINGLE batched DComp
                     // Present1 (BEFORE TabCapture runs!) so right-of-avatar horizontal perks never
-                    // overlap the Tab scoreboard and Tab causes 1 dirty-rect Present1 instead of 2!
+                    // overlap the Match Details scoreboard!
                     if !s.layout_studio_mode {
                         let (tp_upd, tp_rects) =
                             build_teammate_perks_overlay(&s, &mut self.overlay_caches, false, dbd_win);
@@ -1077,23 +1261,30 @@ impl EngineState {
             }
             self.last_tab_held = Some(Instant::now());
             self.tab_hides_perks = true;
-        } else if self.tab_hides_perks
-            && self.tab_capture.pending_since.is_none()
-            && !self.capturer.has_tab_async_pending()
-            && self.last_tab_held.is_some_and(|at| at.elapsed() >= Duration::from_millis(150))
-        {
-            // Safety fallback: prevent teammate perks from staying hidden if HUD scan misses after
-            // Tab closes, WITHOUT re-showing perks on top of the open Toggle-Tab scoreboard while
-            // post-release `TabCapture` probing is still actively running!
+            self.post_tab_hud_verified = false;
+        } else if should_restore_perks_after_tab(
+            self.tab_hides_perks,
+            self.prev_menu_esc_bar,
+            self.tab_capture.pending_since.is_some() || self.capturer.has_tab_async_pending(),
+            alt_recent,
+            hud_capture_enabled,
+            self.post_tab_hud_verified,
+            self.last_tab_held.map(|at| at.elapsed()),
+        ) {
+            // Finding #9: when HUD capture is active, require positive live gameplay HUD evidence
+            // (`post_tab_hud_verified`) before restoring perks after Match Details; use the 650ms
+            // recovery path ONLY when HUD capture is genuinely disabled/unavailable.
             self.tab_hides_perks = false;
         }
         if !self.tab_hides_perks && perks_were_hidden {
             self.shared.write_or_recover().tab_hides_perks = false;
             request_ui_repaint_if_visible(&self.egui_ctx);
         }
-        // Keep a 200ms post-release grace so closing-Tab frames / Tab `gpu_shadow` snapshots
-        // never leak into HUD absence tracking, Pablo Chase detection, or Endgame/Map Intro OCR.
-        let tab_covering_hud = self.last_tab_held.is_some_and(|held| held.elapsed() < Duration::from_millis(200));
+        let tab_covering_hud_pre = self
+            .last_tab_held
+            .is_some_and(|held| held.elapsed() < Duration::from_millis(200))
+            || self.tab_capture.pending_since.is_some()
+            || self.capturer.has_tab_async_pending();
         let allow_view_probe = {
             let s = self.shared.read_or_recover();
             let auto_bar_mode = s.cfg.game_viewport_mode == GameViewportMode::Auto;
@@ -1122,7 +1313,7 @@ impl EngineState {
             allow_view_probe
                 && dbd_fg
                 && !alt_recent
-                && !tab_covering_hud
+                && !tab_covering_hud_pre
                 && !bw_running
                 && Instant::now() >= self.next_view_probe
                 && is_non_16x9_rect(*w)
@@ -1183,8 +1374,18 @@ impl EngineState {
             };
             self.next_view_probe = Instant::now() + Duration::from_millis(next_delay);
         }
+        let was_tab_capture_active =
+            self.tab_capture.pending_since.is_some() || self.capturer.has_tab_async_pending();
         if let Some(wr) = dbd_win.filter(|_| dbd_fg && !bw_running) {
-            let (enabled, ui_scale_pct, revision, map_generation, map_ocr_lang_mode, match_tab_complete) = {
+            let (
+                enabled,
+                ui_scale_pct,
+                revision,
+                map_generation,
+                map_ocr_lang_mode,
+                match_tab_complete,
+                preserve_intro_tab_grace,
+            ) = {
                 let s = self.shared.read_or_recover();
                 let map_generation = (s.wants_map_acquisition() && s.cfg.map_detect_on_tab).then_some(s.map_requests.generation);
                 let need_own_for_swf = s.swf.is_connected() && s.cfg.swf_sync_perks;
@@ -1193,30 +1394,45 @@ impl EngineState {
                     && (!need_own_for_swf || s.tp.has_complete_own_perks());
                 let need_tab_perks = s.cfg.tp_enabled && !perks_complete;
                 let map_already_read = map_generation.is_none() || s.match_state.map_read_for_match;
+                let rev = s.tab_revision();
+                let has_intro_grace = self
+                    .seen_tab_revision
+                    .is_some_and(|prev| s.match_state.has_tab_intro_grace_from(prev.match_epoch));
                 (
                     need_tab_perks || map_generation.is_some(),
                     s.cfg.ui_scale_pct,
-                    s.tab_revision(),
+                    rev,
                     map_generation,
                     s.cfg.map_ocr_lang_mode,
                     !need_tab_perks && map_already_read,
+                    has_intro_grace,
                 )
             };
             if !enabled {
                 self.seen_tab_revision = Some(revision);
-                self.tab_capture.cancel(tab_held);
+                self.tab_capture.cancel(scoreboard_held);
                 self.tab_worker.clear_pending();
                 self.capturer.clear_tab_async_pending();
                 self.tab_async_meta.clear();
             } else {
                 if self.seen_tab_revision != Some(revision) {
-                    self.tab_capture.change_context(self.seen_tab_revision, revision, tab_held);
+                    if should_cancel_tab_on_revision_change(
+                        self.seen_tab_revision,
+                        revision,
+                        preserve_intro_tab_grace,
+                    ) {
+                        self.tab_capture.change_context(
+                            self.seen_tab_revision,
+                            revision,
+                            scoreboard_held,
+                        );
+                        self.tab_worker.clear_pending();
+                        self.capturer.clear_tab_async_pending();
+                        self.tab_async_meta.clear();
+                    }
                     self.seen_tab_revision = Some(revision);
-                    self.tab_worker.clear_pending();
-                    self.capturer.clear_tab_async_pending();
-                    self.tab_async_meta.clear();
                 }
-                // Phase 2 of non-blocking Tab capture: harvest any completed `DO_NOT_WAIT` staging
+                // Phase 2 of non-blocking Tab/Esc capture: harvest any completed `DO_NOT_WAIT` staging
                 // ring frames BEFORE scheduling a new probe (0 ms GPU wait on engine/hotkey thread!).
                 while let crate::capture::AsyncTabReadback::Ready { frame: raw_tab, token } =
                     self.capturer.try_read_tab_async()
@@ -1225,7 +1441,15 @@ impl EngineState {
                         continue;
                     };
                     let meta = self.tab_async_meta.remove(pos);
-                    if meta.revision != revision {
+                    let meta_rev_ok = meta.revision == revision
+                        || (meta.revision.perk_generation == revision.perk_generation
+                            && meta.revision.vision_revision == revision.vision_revision
+                            && self
+                                .shared
+                                .read_or_recover()
+                                .match_state
+                                .has_tab_intro_grace_from(meta.revision.match_epoch));
+                    if !meta_rev_ok {
                         continue;
                     }
                     let (frame, stretch_vp) = if meta.fallback_bar_crop {
@@ -1236,7 +1460,7 @@ impl EngineState {
                         (meta.vp.normalize_full_frame(raw_tab), None)
                     };
                     let valid = frame.is_valid();
-                    self.tab_capture.note_probe_result(Instant::now(), valid, tab_held);
+                    self.tab_capture.note_probe_result(Instant::now(), valid, scoreboard_held);
                     if valid || meta.since_press_ms >= 200 {
                         self.tab_worker.submit_stretched(
                             TabJob {
@@ -1249,7 +1473,7 @@ impl EngineState {
                                 frame,
                             },
                             stretch_vp,
-                            tab_held,
+                            scoreboard_held,
                         );
                         self.tab_worker.sync_completed(&mut self.tab_capture);
                     }
@@ -1262,19 +1486,25 @@ impl EngineState {
                 // Once all 12 perks and the current match's map are already read, stop post-release
                 // probing immediately on release (even for quick <35ms Toggle-Tab closes so closing
                 // Tab or checking ping mid-match never triggers 4 extra DXGI captures + Map OCR passes!).
-                if match_tab_complete && !tab_held {
+                if match_tab_complete && !scoreboard_held {
                     self.tab_capture.accepted();
                 }
                 let now_tab = Instant::now();
-                let probed_ms = if !match_tab_complete && tab_tapped && !tab_held && !self.tab_capture.down {
-                    // Ultra-quick Tab tap completed between 16ms ticks: register press + release cleanly!
-                    let _ = self.tab_capture.poll_elapsed(now_tab, true);
-                    self.tab_capture.poll_elapsed(now_tab, false)
+                let dxgi_retry = self.capturer.is_in_transient_dxgi_retry();
+                let probed_ms = if !match_tab_complete
+                    && scoreboard_tapped
+                    && !scoreboard_held
+                    && !self.tab_capture.down
+                {
+                    // Ultra-quick Tab/Esc tap completed between 16ms ticks: register press + release cleanly!
+                    let _ = self.tab_capture.poll_elapsed_with_retry(now_tab, true, dxgi_retry);
+                    self.tab_capture.poll_elapsed_with_retry(now_tab, false, dxgi_retry)
                 } else {
-                    self.tab_capture.poll_elapsed(now_tab, tab_held)
+                    self.tab_capture
+                        .poll_elapsed_with_retry(now_tab, scoreboard_held, dxgi_retry)
                 };
                 if let Some(since_press_ms) = probed_ms {
-                    // Phase 1 of non-blocking Tab capture: enqueue a `0 ms` DXGI acquire + direct
+                    // Phase 1 of non-blocking Tab/Esc capture: enqueue a `0 ms` DXGI acquire + direct
                     // `&tex` staging copy into the 2-slot ring (rejecting pre-Tab frames via exact
                     // `LastPresentTime` QPC). Zero 16ms waits and zero blocking `ctx.Map(0)`!
                     let (vp, fallback_bar_crop, excluded_bars) = {
@@ -1323,7 +1553,12 @@ impl EngineState {
                             });
                         }
                         crate::capture::AsyncEnqueueResult::NoNewFrame => {
-                            self.tab_capture.note_async_no_frame(now_tab);
+                            if self.capturer.take_tab_recovery_reset() {
+                                self.tab_async_meta.clear();
+                                self.tab_capture.note_dxgi_recovery_reset(now_tab);
+                            } else {
+                                self.tab_capture.note_async_no_frame(now_tab);
+                            }
                         }
                         crate::capture::AsyncEnqueueResult::FallbackGdi => {
                             let raw_tab = self.capturer.capture_rect_fresh_after(
@@ -1341,7 +1576,7 @@ impl EngineState {
                                 (vp.normalize_full_frame(raw_tab), None)
                             };
                             let valid = frame.is_valid();
-                            self.tab_capture.note_probe_result(now_tab, valid, tab_held);
+                            self.tab_capture.note_probe_result(now_tab, valid, scoreboard_held);
                             if valid || since_press_ms >= 200 {
                                 self.tab_worker.submit_stretched(
                                     TabJob {
@@ -1354,7 +1589,7 @@ impl EngineState {
                                         frame,
                                     },
                                     stretch_vp,
-                                    tab_held,
+                                    scoreboard_held,
                                 );
                                 self.tab_worker.sync_completed(&mut self.tab_capture);
                             }
@@ -1363,11 +1598,26 @@ impl EngineState {
                 }
             }
         } else {
-            self.tab_capture.cancel(tab_held);
+            self.tab_capture.cancel(scoreboard_held);
             self.tab_worker.clear_pending();
             self.capturer.clear_tab_async_pending();
             self.tab_async_meta.clear();
         }
+        let now_tab_capture_active =
+            self.tab_capture.pending_since.is_some() || self.capturer.has_tab_async_pending();
+        if was_tab_capture_active && !now_tab_capture_active {
+            // Trigger an immediate HUD scan right after TabCapture completes so `hud.rs` verifies
+            // whether Match Details (`< BACK [ESC]`) is still open on screen or already closed!
+            let past = Instant::now() - Duration::from_secs(1);
+            self.last_hud_scan = past;
+            self.last_full_hud_scan = past;
+        }
+        // Keep `hud.rs` from stealing DXGI presents while `TabCapture` is actively capturing,
+        // plus a brief post-release grace so closing-Tab frames don't leak into HUD/OCR!
+        let tab_covering_hud = now_tab_capture_active
+            || self
+                .last_tab_held
+                .is_some_and(|held| held.elapsed() < Duration::from_millis(120));
 
         let (bw_preview_on, fast_chase_scan, chase_hot, in_lobby_idle) = {
             let s = self.shared.read_or_recover();
@@ -1437,6 +1687,129 @@ impl EngineState {
             in_lobby_idle,
         }
     }
+}
+
+/// Decides whether a `TabRevision` transition should abort in-flight Tab/Esc scoreboard probing.
+/// Preserves active early-spawn Match Details captures across a `confirm_new_map_intro` epoch bump
+/// (where `tab_intro_grace` authorizes committing the in-flight capture into the new epoch!).
+pub(in crate::ui) fn should_cancel_tab_on_revision_change(
+    previous: Option<TabRevision>,
+    next: TabRevision,
+    has_intro_grace: bool,
+) -> bool {
+    let Some(prev) = previous else {
+        return true;
+    };
+    if prev == next {
+        return false;
+    }
+    let only_intro_epoch_bumped = has_intro_grace
+        && prev.perk_generation == next.perk_generation
+        && prev.vision_revision == next.vision_revision
+        && next.match_epoch == prev.match_epoch.wrapping_add(1);
+    !only_intro_epoch_bumped
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui) enum TacticalOpenTarget {
+    Open { over_dbd: bool },
+    DeferOverDbd,
+}
+
+/// Decides how to open the Tactical Map so an in-game open over foreground DBD NEVER runs
+/// without `opened_over_dbd = true` (and `WH_MOUSE_LL` protection) while DBD's client window
+/// rectangle/identity is transiently unavailable.
+pub(in crate::ui) fn evaluate_tactical_open_target(
+    from_preview: bool,
+    dbd_fg: bool,
+    dbd_win_present: bool,
+) -> TacticalOpenTarget {
+    if from_preview || !dbd_fg {
+        TacticalOpenTarget::Open { over_dbd: false }
+    } else if dbd_win_present {
+        TacticalOpenTarget::Open { over_dbd: true }
+    } else {
+        TacticalOpenTarget::DeferOverDbd
+    }
+}
+
+/// Hold-mode dismissal must latch reopen suppression whenever the physical base key remains down
+/// (e.g. pressing Ctrl while holding Alt+M) so releasing the interfering modifier cannot reopen
+/// the Tactical Map and wipe pins via Clear-on-open without first lifting the base key.
+#[inline]
+pub(in crate::ui) fn should_suppress_tactical_hold_reopen(base_vk_down: bool) -> bool {
+    base_vk_down
+}
+
+/// Allows bounded Esc scoreboard verification even during a stale `Lobby` phase (e.g. Match 2+
+/// opening camera pan); `tab_worker.rs` strictly requires positive scoreboard evidence before
+/// committing perks/map or exiting `Lobby`.
+#[inline]
+pub(in crate::ui) fn should_allow_esc_scoreboard_capture(
+    tac_open_now: bool,
+    tac_closed_this_tick: bool,
+    tac_open_or_opening: bool,
+    alt_recent: bool,
+) -> bool {
+    !tac_open_now && !tac_closed_this_tick && !tac_open_or_opening && !alt_recent
+}
+
+/// Restores perk/DS visibility after Tab/Esc Match Details:
+/// - When HUD capture is active (`hud_capture_enabled == true`), strictly requires positive
+///   gameplay HUD verification (`post_tab_hud_verified`) so holding Alt >650ms over Match Details
+///   or capturing non-gameplay frames can NEVER expose perks over the scoreboard.
+/// - When HUD capture is genuinely disabled/unavailable (`hud_capture_enabled == false`),
+///   provides a separate 650ms recovery path once Alt is not held.
+pub(in crate::ui) fn should_restore_perks_after_tab(
+    tab_hides_perks: bool,
+    prev_menu_esc_bar: bool,
+    tab_capture_active: bool,
+    alt_recent: bool,
+    hud_capture_enabled: bool,
+    post_tab_hud_verified: bool,
+    since_last_tab_held: Option<Duration>,
+) -> bool {
+    if !tab_hides_perks || prev_menu_esc_bar || tab_capture_active {
+        return false;
+    }
+    if hud_capture_enabled {
+        return post_tab_hud_verified
+            && since_last_tab_held.is_none_or(|el| el >= Duration::from_millis(150));
+    }
+    !alt_recent && since_last_tab_held.is_some_and(|el| el >= Duration::from_millis(650))
+}
+
+/// Reconciles tactical-window consumed hotkeys with polled hotkey fires on the same tick
+/// so one physical press dispatches at most one hotkey action (e.g. a fast `Alt+F5` close tap
+/// where `Alt` lifts before `poll_synced` reads `F5` bit-0 cannot trigger `t_main` too).
+pub(super) fn filter_polled_hotkeys_for_tactical_consume(
+    fired: &[String],
+    tac_consumed_hotkey: bool,
+    bindings: &HashMap<String, String>,
+) -> Vec<String> {
+    if !tac_consumed_hotkey || fired.iter().any(|k| k == "swf_map_ping") {
+        return fired.to_vec();
+    }
+    let Some(tac_vk) = bindings
+        .get("swf_map_ping")
+        .and_then(|s| KeyCombo::parse(s))
+        .map(|c| c.vk)
+    else {
+        return fired.to_vec();
+    };
+    fired
+        .iter()
+        .filter(|hk| {
+            if hk.as_str() == "bw_stop" {
+                return true;
+            }
+            !bindings
+                .get(hk.as_str())
+                .and_then(|s| KeyCombo::parse(s))
+                .is_some_and(|c| c.vk == tac_vk)
+        })
+        .cloned()
+        .collect()
 }
 
 /// Bridges transient `find_dbd_window() == None` blips (e.g. during 1920x1080 -> 1280x720
@@ -1593,5 +1966,30 @@ mod grace_tests {
         );
         assert_eq!(eff4, None);
         assert_eq!(saved4, None);
+    }
+
+    #[test]
+    fn tactical_consume_hotkey_reconciliation_prevents_double_dispatch_on_shared_vk() {
+        let bindings = HashMap::from([
+            ("t_main".into(), "F5".into()),
+            ("swf_map_ping".into(), "Alt+F5".into()),
+            ("s_win".into(), "F6".into()),
+            ("bw_stop".into(), "F5".into()),
+        ]);
+        // Fast Alt+F5 close tap where Alt released before poll_synced read F5 bit-0 -> drops stale t_main,
+        // preserves unrelated s_win and emergency bw_stop!
+        let raw = vec!["t_main".to_string(), "s_win".to_string(), "bw_stop".to_string()];
+        let filtered = filter_polled_hotkeys_for_tactical_consume(&raw, true, &bindings);
+        assert_eq!(filtered, vec!["s_win".to_string(), "bw_stop".to_string()]);
+
+        // When tactical window did NOT consume a hotkey, t_main stays intact.
+        assert_eq!(filter_polled_hotkeys_for_tactical_consume(&raw, false, &bindings), raw);
+
+        // When poll_synced already fired swf_map_ping itself, keep as-is.
+        let with_tac = vec!["swf_map_ping".to_string()];
+        assert_eq!(
+            filter_polled_hotkeys_for_tactical_consume(&with_tac, true, &bindings),
+            with_tac
+        );
     }
 }

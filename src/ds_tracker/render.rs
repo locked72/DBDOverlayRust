@@ -315,7 +315,8 @@ pub fn render_ds_overlay_vp(
     let draw_k_global = (eff_rad / 30.0).clamp(0.45, 2.6);
     let diamond_margin_top = (eff_rad + 10.0 * draw_k_global).ceil();
     let diamond_margin_bot = (eff_rad + 20.0 * draw_k_global).ceil();
-    let cap_h = (34.0 * hud_k * user_k).min(pitch * 0.78);
+    let quiet = cfg.ui_theme.is_quiet();
+    let cap_h = (if quiet { 38.0 } else { 34.0 } * hud_k * user_k).min(pitch * 0.80);
     let cap_margin = (cap_h * 0.5 + 10.0).ceil();
 
     let (w, h, ox, oy) = if cfg.ds_style == 0 {
@@ -360,7 +361,7 @@ pub fn render_ds_overlay_vp(
         (w, h, ox, oy)
     } else {
         // Modern HUD Capsules with embedded Decisive Strike icon (keep clear of survivor nicknames `x=178..286`!)
-        let w = (192.0 * hud_k * user_k).ceil().max(134.0) as u32;
+        let w = (if quiet { 212.0 } else { 192.0 } * hud_k * user_k).ceil().max(142.0) as u32;
         let h = (pitch * 3.0 + cap_margin * 2.0).ceil() as u32;
         let default_x = match cfg.ds_position_mode {
             1 => (REF_RIGHT_X * hud_kx).round() as i32,
@@ -395,7 +396,6 @@ pub fn render_ds_overlay_vp(
     let mut pm = Pixmap::new(w.max(16), h.max(16))?;
     let fb = fonts();
     let glass = cfg.ui_theme.is_glass();
-    let quiet = cfg.ui_theme.is_quiet();
     let digit_font = if cfg.use_square_font {
         &fb.square
     } else if quiet {
@@ -540,31 +540,31 @@ pub fn render_ds_overlay_vp(
             }
 
             // Crisp outlined white/bone countdown digits (warm highlight strictly at <= 10s)
-            let num_sz = (19.5 * draw_k).clamp(11.0, 44.0);
+            let num_sz = (22.5 * draw_k).clamp(12.5, 48.0);
             let bottom_y = cy + rad - num_sz * 0.56;
-            let out_col = [8, 8, 10, 242];
+            let out_col = [8, 8, 10, 245];
             if s.active && !s.expired {
                 let sec_txt = format!("{:.0}", s.remaining_sec.ceil());
                 let core = if urgent {
                     [240, 184, 96, 255] // warm highlight <= 10s
                 } else {
-                    [242, 239, 232, 255] // crisp bone white
+                    [244, 241, 235, 255] // crisp bone white
                 };
                 crate::overlay::draw_text_outlined(
                     &mut pm,
                     digit_font,
                     &sec_txt,
-                    cx - rad * 1.1,
+                    cx - rad * 1.15,
                     bottom_y,
-                    rad * 2.2,
+                    rad * 2.3,
                     num_sz,
                     core,
                     out_col,
                     TextAlign::Center,
                 );
             } else if s.expired {
-                let a = (225.0 * s.progress_fraction as f32) as u8;
-                let sz = (11.5 * draw_k).clamp(8.5, 26.0);
+                let a = (232.0 * s.progress_fraction as f32) as u8;
+                let sz = (13.5 * draw_k).clamp(9.5, 28.0);
                 crate::overlay::draw_text_outlined(
                     &mut pm,
                     &fb.ui_bold,
@@ -573,12 +573,12 @@ pub fn render_ds_overlay_vp(
                     cy + rad - sz * 0.56,
                     rad * 2.0,
                     sz,
-                    [196, 198, 204, a],
+                    [204, 208, 216, a],
                     [8, 8, 10, a],
                     TextAlign::Center,
                 );
             } else {
-                let sz = (11.5 * draw_k).clamp(8.5, 26.0);
+                let sz = (13.5 * draw_k).clamp(9.5, 28.0);
                 crate::overlay::draw_text_outlined(
                     &mut pm,
                     &fb.ui_bold,
@@ -587,8 +587,8 @@ pub fn render_ds_overlay_vp(
                     cy + rad - sz * 0.58,
                     rad * 1.8,
                     sz,
-                    [202, 206, 214, 220],
-                    [8, 8, 10, 215],
+                    [210, 214, 222, 230],
+                    [8, 8, 10, 222],
                     TextAlign::Center,
                 );
             }
@@ -786,31 +786,31 @@ pub fn render_ds_overlay_vp(
         } else if quiet {
             // ── Quiet Graphite: clean frameless-style capsule (Tier-3 purple icon, no loud neon magenta) ──
             let ch = cap_h;
-            let cap_k = (ch / 34.0).clamp(0.45, 2.6);
+            let cap_k = (ch / 36.0).clamp(0.48, 2.6);
             let cw = w as f32 - 4.0;
             let x0 = 2.0_f32;
             let y0 = cy - ch * 0.5;
-            let out_col = [8, 8, 10, 236];
-            let fade_a = if s.expired { (144.0 * s.progress_fraction as f32) as u8 } else { 146 };
-            crate::overlay::fill_soft_scrim_pill(&mut pm, x0, y0, cw, ch, (12.0 * cap_k).max(4.0), fade_a);
+            let out_col = [8, 8, 10, 240];
+            let fade_a = if s.expired { (158.0 * s.progress_fraction as f32) as u8 } else { 166 };
+            crate::overlay::fill_soft_scrim_pill(&mut pm, x0, y0, cw, ch, (14.0 * cap_k).max(5.0), fade_a);
 
             let content_cy = y0 + ch * if s.active && !s.expired { 0.42 } else { 0.50 };
-            let mini_cx = x0 + 19.0 * cap_k;
-            let mini_rad = 10.5 * cap_k;
-            if let Some(mini_d) = rounded_diamond_path(mini_cx, content_cy, mini_rad, 1.4 * cap_k) {
+            let mini_cx = x0 + 21.0 * cap_k;
+            let mini_rad = 11.8 * cap_k;
+            if let Some(mini_d) = rounded_diamond_path(mini_cx, content_cy, mini_rad, 1.5 * cap_k) {
                 let (mt, mb) = if s.active && !s.expired {
-                    ([122, 60, 158, 242], [60, 29, 82, 248])
+                    ([122, 60, 158, 246], [60, 29, 82, 250])
                 } else {
-                    ([52, 28, 68, 196], [28, 16, 38, 208])
+                    ([52, 28, 68, 204], [28, 16, 38, 216])
                 };
                 fill_diamond_gradient(&mut pm, &mini_d, mini_cx, content_cy, mini_rad, mt, mb);
                 let mut rim = Paint::default();
-                rim.set_color(Color::from_rgba8(236, 233, 226, 145));
+                rim.set_color(Color::from_rgba8(236, 233, 226, 155));
                 rim.anti_alias = true;
                 pm.stroke_path(
                     &mini_d,
                     &rim,
-                    &Stroke { width: (1.05 * cap_k).max(0.9), ..Default::default() },
+                    &Stroke { width: (1.1 * cap_k).max(0.95), ..Default::default() },
                     Transform::identity(),
                     None,
                 );
@@ -824,13 +824,13 @@ pub fn render_ds_overlay_vp(
                 );
             }
 
-            let mid_x = mini_cx + mini_rad + 8.0 * cap_k;
+            let mid_x = mini_cx + mini_rad + 9.0 * cap_k;
             let right_pad = 15.0 * cap_k;
-            let avail_w = (x0 + cw - right_pad - mid_x).max(24.0);
+            let avail_w = (x0 + cw - right_pad - mid_x).max(28.0);
             if s.active && !s.expired {
-                let lbl_sz = (12.0 * cap_k).clamp(8.0, 26.0);
-                let num_sz = (14.5 * cap_k).clamp(9.0, 32.0);
-                let num_col = if urgent { [240, 184, 96, 255] } else { [242, 239, 232, 255] };
+                let lbl_sz = (14.5 * cap_k).clamp(9.5, 28.0);
+                let num_sz = (17.5 * cap_k).clamp(11.0, 34.0);
+                let num_col = if urgent { [242, 188, 98, 255] } else { [244, 241, 235, 255] };
                 crate::overlay::draw_text_outlined(
                     &mut pm,
                     &fb.ui_bold,
@@ -839,7 +839,7 @@ pub fn render_ds_overlay_vp(
                     content_cy - lbl_sz * 0.54,
                     avail_w * 0.58,
                     lbl_sz,
-                    [206, 210, 218, 245],
+                    [216, 220, 228, 250],
                     out_col,
                     TextAlign::Left,
                 );
@@ -857,17 +857,17 @@ pub fn render_ds_overlay_vp(
                     TextAlign::Right,
                 );
 
-                let track_h = (2.8 * cap_k).clamp(2.0, 5.0);
+                let track_h = (3.2 * cap_k).clamp(2.2, 5.5);
                 let track_x = mid_x;
                 let track_w = avail_w;
                 let track_y = y0 + ch - track_h - 4.5 * cap_k;
-                fill_round_rect(&mut pm, track_x, track_y, track_w, track_h, track_h * 0.5, [12, 12, 15, 195]);
+                fill_round_rect(&mut pm, track_x, track_y, track_w, track_h, track_h * 0.5, [12, 12, 15, 200]);
                 let fill_w = (track_w * rem_frac).max(if rem_frac > 0.01 { track_h } else { 0.0 });
                 if fill_w > 0.5 {
                     let bar_col = if urgent {
-                        [224, 172, 82, 245]
+                        [228, 176, 86, 248]
                     } else {
-                        [156, 98, 196, 240]
+                        [162, 104, 202, 244]
                     };
                     fill_round_rect(&mut pm, track_x, track_y, fill_w, track_h, track_h * 0.5, bar_col);
                 }
@@ -882,11 +882,11 @@ pub fn render_ds_overlay_vp(
                 } else {
                     format!("S{}  {}", i + 1, disp_status.label_lang(cfg.ui_lang))
                 };
-                let font_sz = (12.0 * cap_k).clamp(8.0, 28.0);
+                let font_sz = (14.0 * cap_k).clamp(9.5, 28.0);
                 let txt_col = if s.expired {
-                    [188, 192, 200, (220.0 * s.progress_fraction as f32) as u8]
+                    [196, 200, 208, (226.0 * s.progress_fraction as f32) as u8]
                 } else {
-                    [186, 192, 202, 225]
+                    [198, 204, 214, 236]
                 };
                 crate::overlay::draw_text_outlined(
                     &mut pm,

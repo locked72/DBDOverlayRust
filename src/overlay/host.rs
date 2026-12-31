@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,10 +15,11 @@ use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
-    GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, LoadCursorW,
-    MsgWaitForMultipleObjectsEx, PeekMessageW, RegisterClassW, SendMessageW,
+    GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible,
+    LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, RegisterClassW, SendMessageW,
     SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    UpdateLayeredWindow, GWL_EXSTYLE, GW_HWNDNEXT, HTCAPTION, HWND_TOPMOST, IDC_ARROW, MSG,
+    UpdateLayeredWindow, GWL_EXSTYLE, GW_HWNDNEXT, GW_HWNDPREV, HTCAPTION, HWND_TOPMOST, IDC_ARROW,
+    MSG,
     MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
     WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOWPOS, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE,
@@ -405,6 +406,7 @@ pub struct OverlayHost {
     obs_mode: Arc<AtomicU8>,
     compat_legacy: Arc<AtomicBool>,
     force_recover_seq: Arc<AtomicU64>,
+    tactical_hwnd: Arc<AtomicIsize>,
     game_ctx: Arc<Mutex<(Option<(i32, i32, i32, i32)>, bool, u64)>>,
     telemetry: Arc<Mutex<OverlayHostTelemetry>>,
     moved: Arc<Mutex<HashMap<OverlayId, (i32, i32)>>>,
@@ -428,6 +430,7 @@ impl OverlayHost {
         let obs_mode = Arc::new(AtomicU8::new(0));
         let compat_legacy = Arc::new(AtomicBool::new(false));
         let force_recover_seq = Arc::new(AtomicU64::new(0));
+        let tactical_hwnd = Arc::new(AtomicIsize::new(0));
         let game_ctx = Arc::new(Mutex::new((None, false, 0u64)));
         let telemetry = Arc::new(Mutex::new(OverlayHostTelemetry::default()));
         let moved = Arc::new(Mutex::new(HashMap::new()));
@@ -455,6 +458,7 @@ impl OverlayHost {
         let obs_mode_bg = obs_mode.clone();
         let compat_legacy_bg = compat_legacy.clone();
         let force_recover_bg = force_recover_seq.clone();
+        let tactical_hwnd_bg = tactical_hwnd.clone();
         let game_ctx_bg = game_ctx.clone();
         let telemetry_bg = telemetry.clone();
         let worker = thread::spawn(move || {
@@ -464,6 +468,7 @@ impl OverlayHost {
                 obs_mode_bg,
                 compat_legacy_bg,
                 force_recover_bg,
+                tactical_hwnd_bg,
                 game_ctx_bg,
                 telemetry_bg,
                 moved_bg,
@@ -481,6 +486,7 @@ impl OverlayHost {
             obs_mode,
             compat_legacy,
             force_recover_seq,
+            tactical_hwnd,
             game_ctx,
             telemetry,
             moved,
@@ -511,6 +517,16 @@ impl OverlayHost {
     /// Session-local compatibility toggle forcing classic layered windows without touching `settings.json`.
     pub fn set_force_legacy_compat(&self, enabled: bool) {
         if self.compat_legacy.swap(enabled, Ordering::AcqRel) != enabled {
+            if let Some(ref wake) = self.wake {
+                wake.signal();
+            }
+        }
+    }
+
+    /// Publishes the interactive Tactical Map HWND so Z-order repair never classifies it as a
+    /// foreign foreground app or promotes ordinary HUD layers above the tactical map's controls.
+    pub fn set_tactical_hwnd(&self, hwnd: isize) {
+        if self.tactical_hwnd.swap(hwnd, Ordering::AcqRel) != hwnd {
             if let Some(ref wake) = self.wake {
                 wake.signal();
             }
@@ -751,6 +767,28 @@ pub(super) fn decide_z_order_from_walk(
         need_promote,
         optical_dirty,
     }
+}
+
+/// Returns `true` if any visible HUD overlay HWND sits strictly ABOVE `target_hwnd` (e.g. the
+/// interactive tactical map) in the top-to-bottom Z-order walk.
+pub(super) fn is_any_overlay_above_window(
+    active_hwnds: &[isize],
+    target_hwnd: isize,
+    top_to_bottom: impl IntoIterator<Item = isize>,
+) -> bool {
+    if active_hwnds.is_empty() || target_hwnd == 0 {
+        return false;
+    }
+    let mut saw_overlay = false;
+    for cur in top_to_bottom {
+        if cur == target_hwnd {
+            return saw_overlay;
+        }
+        if active_hwnds.contains(&cur) {
+            saw_overlay = true;
+        }
+    }
+    false
 }
 
 const MAX_LEGACY_SLOT_RETRIES: u8 = 8;
@@ -1277,6 +1315,7 @@ fn run_overlay_thread(
     obs_mode_atomic: Arc<AtomicU8>,
     compat_legacy_atomic: Arc<AtomicBool>,
     force_recover_atomic: Arc<AtomicU64>,
+    tactical_hwnd_atomic: Arc<AtomicIsize>,
     game_ctx_mutex: Arc<Mutex<(Option<(i32, i32, i32, i32)>, bool, u64)>>,
     telemetry_out: Arc<Mutex<OverlayHostTelemetry>>,
     moved_cb: Arc<Mutex<HashMap<OverlayId, (i32, i32)>>>,
@@ -1345,6 +1384,7 @@ fn run_overlay_thread(
 
         let mut last_z_pulse = Instant::now();
         let mut steady_z_clean = false;
+        let mut prev_tac_topmost_visible = false;
         let mut last_fg = HWND::default();
         let mut msg = MSG::default();
 
@@ -2017,9 +2057,11 @@ fn run_overlay_thread(
                                     "Reconciled overlay window bounds & visibility",
                                 );
                             }
-                            if became_visible {
+                            if became_visible || force_full {
                                 promoted_any = true;
-                                transition_burst.arm(now_loop);
+                                if became_visible {
+                                    transition_burst.arm(now_loop);
+                                }
                             }
                             true
                         }
@@ -2419,6 +2461,14 @@ fn run_overlay_thread(
             }
 
             let any_visible = !active_hwnds.is_empty();
+            let tac_raw = tactical_hwnd_atomic.load(Ordering::Acquire);
+            let tac_hwnd = HWND(tac_raw as *mut _);
+            let tac_topmost_visible = tac_raw != 0
+                && IsWindow(tac_hwnd).as_bool()
+                && IsWindowVisible(tac_hwnd).as_bool()
+                && (GetWindowLongPtrW(tac_hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+            let tac_became_visible = tac_topmost_visible && !prev_tac_topmost_visible;
+            prev_tac_topmost_visible = tac_topmost_visible;
             let cur_fg = GetForegroundWindow();
             let fg_switched = !cur_fg.0.is_null() && cur_fg != last_fg;
             if !cur_fg.0.is_null() {
@@ -2428,7 +2478,7 @@ fn run_overlay_thread(
                 cloak_guard.reset();
                 transition_burst.arm(now_loop);
             }
-            if fg_switched || promoted_any || !any_visible {
+            if fg_switched || tac_became_visible || promoted_any || !any_visible {
                 steady_z_clean = false;
             }
 
@@ -2443,12 +2493,19 @@ fn run_overlay_thread(
             } else {
                 Duration::from_millis(750)
             };
-            if any_visible && (fg_switched || burst_due || last_z_pulse.elapsed() >= z_pulse_interval) {
+            let mut need_demote_below_tactical = false;
+            if any_visible
+                && (fg_switched
+                    || tac_became_visible
+                    || burst_due
+                    || last_z_pulse.elapsed() >= z_pulse_interval)
+            {
                 last_z_pulse = now_loop;
                 let plane_raw = optical.plane_hwnd();
                 let plane_hwnd = HWND(plane_raw as *mut _);
                 let cur_fg_is_ours = cur_fg.0.is_null()
                     || cur_fg == plane_hwnd
+                    || (tac_raw != 0 && cur_fg == tac_hwnd)
                     || crate::glass_scene::menu_hwnd().is_some_and(|m| m == cur_fg)
                     || unified_dcomp.as_ref().is_some_and(|u| u.hwnd() == cur_fg)
                     || windows_map.values().any(|s| s.hwnd == cur_fg);
@@ -2468,22 +2525,34 @@ fn run_overlay_thread(
                 }
                 if !need_promote {
                     let active_raw: Vec<isize> = active_hwnds.iter().map(|h| h.0 as isize).collect();
-                    let top_to_bottom = std::iter::successors(
+                    let top_order: Vec<isize> = std::iter::successors(
                         GetTopWindow(None).ok(),
                         |&cur| GetWindow(cur, GW_HWNDNEXT).ok(),
                     )
                     .take(256)
-                    .map(|h| h.0 as isize);
+                    .map(|h| h.0 as isize)
+                    .collect();
                     let decision = decide_z_order_from_walk(
                         &active_raw,
                         plane_raw,
                         plane_visible,
                         cur_fg.0 as isize,
                         cur_fg_is_ours,
-                        top_to_bottom,
+                        top_order.iter().copied(),
                     );
                     need_promote = decision.need_promote;
                     optical_dirty |= decision.optical_dirty;
+                    if !need_promote && tac_topmost_visible {
+                        need_demote_below_tactical = is_any_overlay_above_window(
+                            &active_raw,
+                            tac_raw,
+                            top_order.iter().copied(),
+                        ) || std::iter::successors(GetWindow(tac_hwnd, GW_HWNDPREV).ok(), |&cur| {
+                            GetWindow(cur, GW_HWNDPREV).ok()
+                        })
+                        .take(64)
+                        .any(|h| active_raw.contains(&(h.0 as isize)));
+                    }
                 }
                 if need_promote {
                     z_reassert_count = z_reassert_count.saturating_add(1);
@@ -2545,9 +2614,37 @@ fn run_overlay_thread(
                         );
                     }
                 }
-                if !need_promote && !optical_dirty && !fg_switched && !transition_burst.is_active() {
+                if !need_promote
+                    && !promoted_any
+                    && !need_demote_below_tactical
+                    && !optical_dirty
+                    && !fg_switched
+                    && !transition_burst.is_active()
+                {
                     steady_z_clean = true;
                 }
+            }
+
+            // Keep the interactive Tactical Map strictly above ordinary HUD layers whenever it is
+            // visible & topmost, inserting ONLY our own thread's HUD HWNDs immediately below
+            // `tac_hwnd` in their existing relative order (zero cross-thread SendMessage).
+            if any_visible && tac_topmost_visible && (promoted_any || need_demote_below_tactical) {
+                let mut insert_after = tac_hwnd;
+                for &hud_hwnd in &active_hwnds {
+                    if hud_hwnd != tac_hwnd {
+                        let _ = SetWindowPos(
+                            hud_hwnd,
+                            insert_after,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
+                        );
+                        insert_after = hud_hwnd;
+                    }
+                }
+                optical_dirty = true;
             }
 
             let all_visible_excluded = all_visible_overlays_excluded(
@@ -3069,6 +3166,30 @@ mod tests {
                 optical_dirty: false,
             }
         );
+
+        // Tactical Map HWND foreground (`cur_fg_is_ours = true`) above HUD overlays:
+        // must NOT promote ordinary HUD overlays above the tactical map, and `is_any_overlay_above_window`
+        // detects when a HUD overlay slipped above the tactical map!
+        let tac = 0x400isize;
+        assert_eq!(
+            decide_z_order_from_walk(&[ov1, ov2], plane, true, tac, true, [tac, ov1, ov2, plane, game]),
+            ZOrderDecision {
+                need_promote: false,
+                optical_dirty: false,
+            }
+        );
+        assert!(
+            !is_any_overlay_above_window(&[ov1, ov2], tac, [tac, ov1, ov2, plane, game]),
+            "tactical map already above all HUD overlays"
+        );
+        assert!(
+            is_any_overlay_above_window(&[ov1, ov2], tac, [ov1, tac, ov2, plane, game]),
+            "HUD overlay above tactical map must be detected for demotion below tactical HWND"
+        );
+        assert!(
+            !is_any_overlay_above_window(&[ov1], tac, [ov1, plane, game]),
+            "missing/non-topmost target must not falsely request demotion"
+        );
     }
 
     #[test]
@@ -3407,5 +3528,163 @@ mod tests {
         assert!(!slot_retry_exhausted(&map_slot));
         assert_eq!(map_slot.retry_attempts, 0);
         assert!(map_slot.retry_after.is_none());
+    }
+
+    #[test]
+    fn tactical_hwnd_stays_above_hud_overlay_after_hud_promotion() {
+        let host = OverlayHost::spawn();
+        host.set_force_legacy_compat(true);
+
+        unsafe extern "system" fn test_tac_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        // Create a real topmost layered tactical HWND offscreen to test real Win32 Z-order repair.
+        let tac_hwnd = unsafe {
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+            let cls: Vec<u16> = "DBDOverlayTestTacZOrder\0".encode_utf16().collect();
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(test_tac_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: PCWSTR(cls.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            let h = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                PCWSTR(cls.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                -3500,
+                -3500,
+                64,
+                64,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .expect("create test tactical hwnd");
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                h,
+                HWND_TOPMOST,
+                -3500,
+                -3500,
+                64,
+                64,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            h
+        };
+        host.set_tactical_hwnd(tac_hwnd.0 as isize);
+
+        let mut pm = Pixmap::new(120, 48).expect("pixmap");
+        pm.fill(tiny_skia::Color::from_rgba8(24, 28, 36, 220));
+        let pm = Arc::new(pm);
+        host.push(OverlayUpdate {
+            id: OverlayId::Timer,
+            visible: true,
+            x: -3500,
+            y: -3500,
+            opacity: 255,
+            edit_mode: false,
+            exclude_from_capture: false,
+            pixmap: Some(Arc::clone(&pm)),
+            surfaces: Vec::new(),
+        });
+        let wait_vis = Instant::now();
+        while wait_vis.elapsed() < Duration::from_secs(3) {
+            let t = host.telemetry();
+            if t.backend == OverlayBackendKind::LegacyLayeredCompat && t.os_hwnd_visible {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        // Trigger an explicit HUD promotion/recovery while tactical HWND is visible & topmost,
+        // and wait until the worker thread actually processed ManualRestart before checking Z-order!
+        let prev_restarts = host
+            .telemetry()
+            .recent_repairs
+            .iter()
+            .filter(|e| e.kind == RepairKind::ManualRestart)
+            .count();
+        host.force_recover();
+        let wait_recover = Instant::now();
+        while wait_recover.elapsed() < Duration::from_secs(2) {
+            let cur_restarts = host
+                .telemetry()
+                .recent_repairs
+                .iter()
+                .filter(|e| e.kind == RepairKind::ManualRestart)
+                .count();
+            if cur_restarts > prev_restarts {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        let wait_z = Instant::now();
+        let mut tac_above_all_huds = false;
+        let mut last_diag = String::new();
+        while wait_z.elapsed() < Duration::from_secs(2) {
+            let hud_hwnds: Vec<isize> = OVERLAY_EDIT_FLAGS
+                .get()
+                .and_then(|m| m.lock().ok())
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(&h, &(id, _))| {
+                            (id == OverlayId::Timer
+                                && unsafe { IsWindowVisible(HWND(h as *mut _)).as_bool() })
+                            .then_some(h)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            // Walk directly from our own `tac_hwnd` (works cleanly even under AppContainer UIPI
+            // where `GetTopWindow(None)` stops at higher-integrity shell windows):
+            // - Every Timer HUD HWND must appear strictly BELOW `tac_hwnd` (`GW_HWNDNEXT`)
+            // - ZERO Timer HUD HWNDs may appear ABOVE `tac_hwnd` (`GW_HWNDPREV`)!
+            let below_tac: Vec<isize> = unsafe {
+                std::iter::successors(GetWindow(tac_hwnd, GW_HWNDNEXT).ok(), |&cur| {
+                    GetWindow(cur, GW_HWNDNEXT).ok()
+                })
+                .take(128)
+                .map(|h| h.0 as isize)
+                .collect()
+            };
+            let above_tac: Vec<isize> = unsafe {
+                std::iter::successors(GetWindow(tac_hwnd, GW_HWNDPREV).ok(), |&cur| {
+                    GetWindow(cur, GW_HWNDPREV).ok()
+                })
+                .take(128)
+                .map(|h| h.0 as isize)
+                .collect()
+            };
+            let all_below = !hud_hwnds.is_empty() && hud_hwnds.iter().all(|h| below_tac.contains(h));
+            let none_above = hud_hwnds.iter().all(|h| !above_tac.contains(h));
+            last_diag = format!(
+                "tac={:#x} huds={hud_hwnds:?} all_below={all_below} none_above={none_above} below_len={} above_len={}",
+                tac_hwnd.0 as isize,
+                below_tac.len(),
+                above_tac.len()
+            );
+            if all_below && none_above {
+                tac_above_all_huds = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        unsafe {
+            let _ = DestroyWindow(tac_hwnd);
+        }
+        drop(host);
+        assert!(
+            tac_above_all_huds,
+            "published topmost tactical HWND must stay strictly above HUD Timer overlay even after HUD promotion ({last_diag})"
+        );
     }
 }

@@ -408,7 +408,17 @@ where
                     crate::perf_diag::record(crate::perf_diag::PerfMetric::Ocr, ocr_t0);
                     if is_endgame_ocr(&lines) {
                         let mut s = shared.write_or_recover();
-                        if !s.match_state.accepts_endgame_ocr(match_epoch, frame.captured_at) {
+                        if !s.match_state.accepts_endgame_ocr(match_epoch, frame.captured_at)
+                            || (!s.tab_hides_perks
+                                && !s.hud_self_occluded
+                                && matches!(
+                                    s.match_state.phase,
+                                    crate::match_state::MatchPhase::InMatch {
+                                        hud_kind: crate::match_state::MatchHudKind::StrongFourSurv,
+                                        ..
+                                    }
+                                ))
+                        {
                             continue;
                         }
                         let cleaned = s.enter_lobby_and_cleanup(

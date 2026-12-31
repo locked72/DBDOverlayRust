@@ -2,6 +2,142 @@ use super::super::*;
 use super::{AsyncHudMode, EngineState, TickInput};
 use crate::capture::{AsyncEnqueueResult, AsyncHudBatch, AsyncHudReadback};
 
+/// Pure guard deciding whether automatic Pablo chase detection MUST reject a fresh chase start:
+/// - Always blocks on Menu/Lobby/Tally bars (`menu_or_lobby`) or confirmed `Lobby`.
+/// - Blocks whenever live survivor HUD is NOT visible (`!pablo_hud_vis`) AND either we have not
+///   yet confirmed an in-match HUD (`MatchPhase::Unknown` / Lobby — prevents animated campfire /
+///   winter event boxes in the Party Lobby from falsely starting a chase!) OR HUD has been absent
+///   for >= 850ms (escape/sacrifice/endgame transition).
+pub(in crate::ui) fn should_block_auto_chase_start(
+    menu_or_lobby: bool,
+    pablo_hud_vis: bool,
+    ms: &MatchState,
+    sample_at: Instant,
+) -> bool {
+    menu_or_lobby
+        || ms.is_confirmed_lobby()
+        || (!pablo_hud_vis
+            && (!ms.saw_hud_in_match()
+                || ms.hud_absent_for(Duration::from_millis(850), sample_at)))
+}
+
+/// Live-HUD veto for bottom-left `< BACK/QUIT [ESC]` detection (`is_menu_esc_bar`):
+/// Genuine gameplay HUD (4v1 portraits/names, 1v1 lone survivor, or Killer hook counter)
+/// NEVER coexists with DBD's Pause / Match Details / Lobby / Main Menu screens.
+/// Vetoing protects Teammate Perks, DS, and Pablo chase tracking against red map VFX or
+/// survivor Visceral addons even when `TeammatePerks` occludes name strips.
+pub(in crate::ui) fn should_veto_menu_esc_bar(
+    menu_esc_bar: bool,
+    in_confirmed_lobby: bool,
+    live_hud_present: bool,
+) -> bool {
+    menu_esc_bar && !in_confirmed_lobby && live_hud_present
+}
+
+/// Pure state transition for `tab_hides_perks` driven by visual HUD scans (`FullHud` / `PabloOnly`).
+/// - Keyboard `Tab`/`Esc` hides perks at 0 ms in `input.rs` (`scoreboard_down`).
+/// - Visual-only hiding (`false -> true`, e.g. gamepad Pause Menu or returning from Alt+Tab into
+///   an already-open menu) is allowed ONLY on `FullHud` after 2 consecutive unvetoed menu-bar
+///   samples with NO live HUD, so a 1-frame visual false positive or `PabloOnly` scan can NEVER
+///   blink Teammate Perks!
+/// - Unhiding (`true -> false`) happens immediately once live HUD returns without `menu_esc_bar`
+///   and without `tab_covering_hud`.
+pub(in crate::ui) fn step_visual_perks_hide(
+    tab_hides_perks: &mut bool,
+    menu_esc_bar_streak: &mut u8,
+    is_full_hud: bool,
+    menu_esc_bar: bool,
+    live_hud: bool,
+    tab_covering_hud: bool,
+) -> bool {
+    if live_hud && !menu_esc_bar {
+        *menu_esc_bar_streak = 0;
+        if *tab_hides_perks && !tab_covering_hud {
+            *tab_hides_perks = false;
+            return true;
+        }
+        return false;
+    }
+    if menu_esc_bar && !live_hud {
+        if is_full_hud {
+            *menu_esc_bar_streak = menu_esc_bar_streak.saturating_add(1);
+            if !*tab_hides_perks && *menu_esc_bar_streak >= 2 {
+                *tab_hides_perks = true;
+                return true;
+            }
+        }
+        return false;
+    }
+    *menu_esc_bar_streak = 0;
+    false
+}
+
+/// Pure visual Lobby / Post-Match bar streak tracker (independent of `tab_hides_perks` and
+/// overlay self-occlusion so genuine Lobby / Post-Match cleanup is NEVER blocked).
+/// Returns `(lobby_bar_cleanup, continue_bar_cleanup)`.
+pub(in crate::ui) fn step_visual_lobby_bars(
+    lobby_bar_streak: &mut u8,
+    continue_bar_streak: &mut u8,
+    lobby_play_bar: bool,
+    post_match_continue_bar: bool,
+    menu_esc_bar: bool,
+    strong_hud: bool,
+) -> (bool, bool) {
+    if lobby_play_bar {
+        *lobby_bar_streak = lobby_bar_streak.saturating_add(1);
+    } else {
+        *lobby_bar_streak = 0;
+    }
+    if post_match_continue_bar && !menu_esc_bar && !strong_hud {
+        *continue_bar_streak = continue_bar_streak.saturating_add(1);
+    } else {
+        *continue_bar_streak = 0;
+    }
+    let lobby_bar_cleanup = (*lobby_bar_streak >= 2 && menu_esc_bar) || *lobby_bar_streak >= 3;
+    let continue_bar_cleanup = *continue_bar_streak >= 4;
+    (lobby_bar_cleanup, continue_bar_cleanup)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui) enum HudMatchAction {
+    /// Positive visual Lobby or Post-Match bar confirmed cleanup.
+    CleanupVisual { is_lobby: bool },
+    /// Confirmed menu (Pause / Match Details) hides HUD: freeze `HudAbsent` clock and skip
+    /// ambiguous HUD-absence updates while leaving independent lobby/endgame detection active.
+    PauseForMenu,
+    /// Insufficient HUD evidence caused by our own capture-included overlays: treat as unknown,
+    /// preserve previous HUD state, and keep independent lobby/endgame detection active.
+    PreserveSelfOccluded,
+    /// Normal gameplay / absence observation fed into `MatchState::observe_hud`.
+    ObserveHud,
+}
+
+/// Pure decision function coordinating visual Lobby/Post-Match cleanup (Finding #6),
+/// Pause Menu absence-clock freezing (Finding #7), and self-occlusion preservation (Finding #10).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::ui) fn step_hud_match_observation(
+    lobby_bar_cleanup: bool,
+    continue_bar_cleanup: bool,
+    tab_hides_perks: bool,
+    match_hud: bool,
+    menu_or_lobby: bool,
+    hud_occluded_inconclusive: bool,
+    in_match_hud_visible: bool,
+) -> HudMatchAction {
+    if lobby_bar_cleanup || continue_bar_cleanup {
+        return HudMatchAction::CleanupVisual {
+            is_lobby: lobby_bar_cleanup,
+        };
+    }
+    if tab_hides_perks {
+        return HudMatchAction::PauseForMenu;
+    }
+    if !match_hud && !menu_or_lobby && hud_occluded_inconclusive && in_match_hud_visible {
+        return HudMatchAction::PreserveSelfOccluded;
+    }
+    HudMatchAction::ObserveHud
+}
+
 pub(super) struct HudScanContext {
     pub(super) need_1v1: bool,
     pub(super) in_confirmed_lobby: bool,
@@ -158,6 +294,7 @@ impl EngineState {
             should_probe_title,
             in_confirmed_lobby,
             has_strong_match_hud,
+            hud_self_occluded,
             need_endgame_watch,
             need_endgame_ocr_now,
             want_1v1_lobby_check,
@@ -197,6 +334,8 @@ impl EngineState {
                 && !past_intro_window
                 && (!s.match_state.map_read_for_match || new_match_win);
             let strong_match_hud = s.match_state.has_strong_match_hud();
+            let self_occluded = s.hud_self_occluded;
+            let retained_strong_masked = self.tab_hides_perks || self_occluded;
             let pablo_needs_post_match_clear = s.cfg.chase_timer.enabled
                 && s.chase_timer.has_recorded_data()
                 && s.match_state.pablo_clear_due_at.is_none();
@@ -219,9 +358,11 @@ impl EngineState {
                     || n1v1
                     || swf_lobby_watch);
             // Match `ocr_hex.rs::check_endgame` 1-to-1 so `endgame_due_soon` never stays latched
-            // while live 4v1 HUD is strong (which previously disabled 65ms `pablo_only_tick`!).
-            let end_ocr_now =
-                tick.dbd_fg && (want_1v1_lobby_check || (!strong_match_hud && want_endgame_cleanup));
+            // while live 4v1 HUD is strong, while STILL running Endgame/Lobby checks whenever
+            // `StrongFourSurv` is only retained behind `tab_hides_perks` or `hud_self_occluded`!
+            let end_ocr_now = tick.dbd_fg
+                && (want_1v1_lobby_check
+                    || ((!strong_match_hud || retained_strong_masked) && want_endgame_cleanup));
             (
                 tick.dbd_fg && s.cfg.ds.enabled && s.cfg.ds_auto_detect,
                 n1v1,
@@ -244,6 +385,7 @@ impl EngineState {
                 map_probe || intro_cleanup,
                 s.match_state.is_confirmed_lobby(),
                 strong_match_hud,
+                self_occluded,
                 end_watch,
                 end_ocr_now,
                 want_1v1_lobby_check,
@@ -386,8 +528,10 @@ impl EngineState {
                     && (want_1v1_lobby_check
                         || in_confirmed_lobby
                         || self.prev_menu_esc_bar
+                        || self.tab_hides_perks
+                        || hud_self_occluded
                         || endgame_due_soon
-                        || (!has_strong_match_hud && need_endgame_watch)
+                        || (!has_strong_match_hud && (need_endgame_watch || chase_detect_on))
                         || self.lobby_bar_streak > 0
                         || self.continue_bar_streak > 0);
                 let end_rect = want_end_roi
@@ -515,10 +659,13 @@ impl EngineState {
                 // never enters Pablo Chase detection with stale `self.prev_hud_visible == true`!
                 if fresh_pablo_frame {
                     menu_esc_bar = is_menu_esc_bar(&frame);
-                    self.prev_menu_esc_bar = menu_esc_bar;
                 }
                 let pablo_slot = self.prev_pablo_slot.min(3);
-                let (own_occluders, prev_hooked_slot) = if fresh_pablo_frame && !menu_esc_bar {
+                // Always verify live strip HUD when not in a confirmed Lobby so a mid-match
+                // bottom-left red addon/VFX false positive NEVER skips the live-HUD veto,
+                // never blinks Teammate Perks off, and never disrupts active Pablo chases!
+                let check_live_strip = fresh_pablo_frame && (!menu_esc_bar || !in_confirmed_lobby);
+                let (own_occluders, prev_hooked_slot) = if check_live_strip {
                     let s = self.shared.read_or_recover();
                     (
                         s.own_hud_occluders_for(&frame, Some(vp)),
@@ -527,7 +674,7 @@ impl EngineState {
                 } else {
                     (Vec::new(), false)
                 };
-                let slot_status = if fresh_pablo_frame && !menu_esc_bar {
+                let slot_status = if check_live_strip {
                     self.hud_det.classify_slot_masked(
                         &frame,
                         pablo_slot,
@@ -540,7 +687,7 @@ impl EngineState {
                 };
                 // Verify live HUD presence directly on the 316px strip so Post-Match Tally /
                 // Sacrifice fade-out NEVER coasts on stale 220ms-old `prev_hud_visible == true`!
-                let live_strip_hud = if fresh_pablo_frame && !menu_esc_bar {
+                let live_strip_hud = if check_live_strip {
                     slot_status != SurvivorHudStatus::Other
                         || if self.prev_pablo_single_surv || pablo_slot == 3 {
                             self.hud_det
@@ -553,17 +700,43 @@ impl EngineState {
                 } else {
                     false
                 };
+                if should_veto_menu_esc_bar(menu_esc_bar, in_confirmed_lobby, live_strip_hud) {
+                    menu_esc_bar = false;
+                }
+                if fresh_pablo_frame {
+                    self.prev_menu_esc_bar = menu_esc_bar;
+                }
                 let pablo_hud_visible = self.prev_hud_visible && live_strip_hud && !menu_esc_bar;
                 let mut s = self.shared.write_or_recover();
+                if fresh_pablo_frame {
+                    // Finding #9: only mark post-Tab HUD verified on positive live gameplay HUD.
+                    if live_strip_hud && !menu_esc_bar {
+                        self.post_tab_hud_verified = true;
+                    }
+                    if step_visual_perks_hide(
+                        &mut self.tab_hides_perks,
+                        &mut self.menu_esc_bar_streak,
+                        false,
+                        menu_esc_bar,
+                        live_strip_hud,
+                        tick.tab_covering_hud,
+                    ) {
+                        s.tab_hides_perks = self.tab_hides_perks;
+                        *hud_overlays_dirty = true;
+                    }
+                }
                 if s.cfg.chase_timer.enabled
                     && s.cfg.pablo_auto_timer
                     && (!s.match_state.is_confirmed_lobby() || s.chase_detector.in_chase)
                     && (!fresh_pablo_frame || self.last_pablo_frame_at.is_none_or(|at| frame.captured_at > at))
                 {
                     let sample_at = if fresh_pablo_frame { frame.captured_at } else { frame_at };
-                    let block_start = menu_esc_bar
-                        || (!pablo_hud_visible
-                            && s.match_state.hud_absent_for(Duration::from_millis(850), sample_at));
+                    let block_start = should_block_auto_chase_start(
+                        menu_esc_bar,
+                        pablo_hud_visible,
+                        &s.match_state,
+                        sample_at,
+                    );
                     if !s.chase_detector.in_chase && block_start {
                         s.chase_detector.clear_pending_start();
                     } else if menu_esc_bar {
@@ -653,7 +826,9 @@ impl EngineState {
                     && ((need_1v1 && timer_needs_lobby_check)
                         || in_confirmed_lobby
                         || menu_esc_bar
-                        || (!has_strong_match_hud && need_endgame_watch)
+                        || self.tab_hides_perks
+                        || hud_self_occluded
+                        || (!has_strong_match_hud && (need_endgame_watch || chase_detect_on))
                         || self.lobby_bar_streak > 0
                         || self.continue_bar_streak > 0);
                 if check_end_bars {
@@ -679,25 +854,71 @@ impl EngineState {
                         }
                     }
                 }
-                let menu_or_lobby = menu_esc_bar || lobby_play_bar || post_match_continue_bar;
-                let (mut statuses, mut scores, mut slot_occluded, mut hud_vis, mut strong_hud, mut portrait_slots) =
-                    if new_hud_sample && !menu_or_lobby {
-                        self.hud_det
-                            .scan_frame_with_portraits_masked_ex(&frame, hud_scale, &own_occluders, prev_hooked)
-                    } else {
-                        ([SurvivorHudStatus::Other; 4], [0.0; 4], [false; 4], false, false, 0)
-                    };
+                let mut menu_or_lobby = menu_esc_bar || lobby_play_bar || post_match_continue_bar;
+                let (
+                    mut statuses,
+                    mut scores,
+                    mut slot_occluded,
+                    mut hud_vis,
+                    mut strong_hud,
+                    mut portrait_slots,
+                    mut hud_occluded_inconclusive,
+                ) = if new_hud_sample && (!menu_or_lobby || !in_confirmed_lobby) {
+                    self.hud_det.scan_frame_with_occlusion_masked_ex(
+                        &frame,
+                        hud_scale,
+                        &own_occluders,
+                        prev_hooked,
+                    )
+                } else {
+                    (
+                        [SurvivorHudStatus::Other; 4],
+                        [0.0; 4],
+                        [false; 4],
+                        false,
+                        false,
+                        0,
+                        false,
+                    )
+                };
+                // Live-HUD veto: genuine gameplay HUD NEVER coexists with the Lobby PLAY/READY
+                // bar, Post-Match CONTINUE | bar, or Pause/Main Menu `< BACK [ESC]` bar.
+                // - Verified `strong_hud` vetoes all three bars (e.g. Cenobite Chain Hunt).
+                // - Portrait-backed 4v1 HUD (`hud_vis && portrait_slots >= 2`, including when
+                //   `TeammatePerks` occludes name strips) and verified 1v1 HUD veto standalone
+                //   `menu_esc_bar` so red addons/Borgo VFX can NEVER blink Teammate Perks!
+                let menu_esc_only = menu_esc_bar && !lobby_play_bar && !post_match_continue_bar;
+                if menu_or_lobby && !in_confirmed_lobby && strong_hud {
+                    menu_esc_bar = false;
+                    lobby_play_bar = false;
+                    post_match_continue_bar = false;
+                    menu_or_lobby = false;
+                    self.prev_menu_esc_bar = false;
+                    cached_left_hud = None;
+                } else if should_veto_menu_esc_bar(
+                    menu_esc_only,
+                    in_confirmed_lobby,
+                    hud_vis && portrait_slots >= 2,
+                ) {
+                    menu_esc_bar = false;
+                    menu_or_lobby = false;
+                    self.prev_menu_esc_bar = false;
+                    cached_left_hud = None;
+                }
                 let want_1v1_or_solo_hud = need_1v1 || hex_enabled || chase_detect_on;
-                let mut killer_hud_for_1v1 = new_hud_sample
-                    && !menu_or_lobby
+                let allow_1v1_check = new_hud_sample
                     && want_1v1_or_solo_hud
+                    && (!menu_or_lobby
+                        || (menu_esc_bar
+                            && !lobby_play_bar
+                            && !post_match_continue_bar
+                            && !in_confirmed_lobby));
+                let mut killer_hud_for_1v1 = allow_1v1_check
                     && !hud_vis
                     && killer_match_hud_visible(&frame, hud_scale);
                 // 1v1 as Survivor has only 1 survivor portrait (bottom slot `REF_PORTRAIT_Y[3]` or slot 0)
                 // and no killer hook counter: confirm via portrait + nickname + bottom-left generator counter!
-                let mut one_surv_slot_for_1v1 = if new_hud_sample
-                    && !menu_or_lobby
-                    && want_1v1_or_solo_hud
+                let mut one_surv_slot_for_1v1 = if allow_1v1_check
                     && !strong_hud
                     && !killer_hud_for_1v1
                 {
@@ -706,13 +927,37 @@ impl EngineState {
                 } else {
                     None
                 };
+                if should_veto_menu_esc_bar(
+                    menu_esc_bar && !lobby_play_bar && !post_match_continue_bar,
+                    in_confirmed_lobby,
+                    killer_hud_for_1v1 || one_surv_slot_for_1v1.is_some(),
+                ) {
+                    menu_esc_bar = false;
+                    menu_or_lobby = false;
+                    self.prev_menu_esc_bar = false;
+                    cached_left_hud = None;
+                } else if menu_or_lobby {
+                    statuses = [SurvivorHudStatus::Other; 4];
+                    scores = [0.0; 4];
+                    slot_occluded = [false; 4];
+                    hud_vis = false;
+                    strong_hud = false;
+                    portrait_slots = 0;
+                    hud_occluded_inconclusive = false;
+                    killer_hud_for_1v1 = false;
+                    one_surv_slot_for_1v1 = None;
+                }
                 let mut auto_detected_scale: Option<i32> = None;
                 if new_hud_sample && !menu_or_lobby {
                     if has_scale_override && self.last_pref_scale_recheck.elapsed() >= Duration::from_secs(5) {
                         self.last_pref_scale_recheck = Instant::now();
-                        let (pref_st, pref_sc, pref_occ, pref_vis, pref_strong, pref_portraits) = self
-                            .hud_det
-                            .scan_frame_with_portraits_masked_ex(&frame, cfg_hud_scale, &own_occluders, prev_hooked);
+                        let (pref_st, pref_sc, pref_occ, pref_vis, pref_strong, pref_portraits, _) =
+                            self.hud_det.scan_frame_with_occlusion_masked_ex(
+                                &frame,
+                                cfg_hud_scale,
+                                &own_occluders,
+                                prev_hooked,
+                            );
                         if pref_vis && pref_strong {
                             hud_scale = cfg_hud_scale;
                             statuses = pref_st;
@@ -721,12 +966,17 @@ impl EngineState {
                             hud_vis = true;
                             strong_hud = true;
                             portrait_slots = pref_portraits;
+                            hud_occluded_inconclusive = false;
                             self.hud_miss_since = None;
                             self.weak_hud_since = None;
                             auto_detected_scale = Some(cfg_hud_scale);
                         }
                     }
-                    if (hud_vis && strong_hud) || one_surv_slot_for_1v1.is_some() || killer_hud_for_1v1 {
+                    if (hud_vis && strong_hud)
+                        || one_surv_slot_for_1v1.is_some()
+                        || killer_hud_for_1v1
+                        || hud_occluded_inconclusive
+                    {
                         self.hud_miss_since = None;
                         self.weak_hud_since = None;
                     } else {
@@ -763,6 +1013,7 @@ impl EngineState {
                                 slot_occluded = alt_occ;
                                 hud_vis = true;
                                 strong_hud = alt_strong;
+                                hud_occluded_inconclusive = false;
                                 self.hud_miss_since = None;
                                 self.weak_hud_since = None;
                                 auto_detected_scale = Some(alt_scale);
@@ -797,46 +1048,46 @@ impl EngineState {
                 if new_hud_sample {
                     // Always scan HUD glyph slots whenever any HUD-dependent overlay is active
                     // so `hud_vis` & `occluded_slots()` stay accurate for DS, 1v1, teammate perks and chase detection.
-                    // A short key press can leave the game menu open. Wait for the HUD itself.
-                    if match_hud && frame.captured_at.elapsed() <= Duration::from_millis(300) {
-                        self.tab_hides_perks = false;
-                        s.tab_hides_perks = false;
+                    // Finding #9: only mark post-Tab HUD verified on positive live gameplay HUD.
+                    if match_hud && !menu_esc_bar {
+                        self.post_tab_hud_verified = true;
                     }
-                    if !self.tab_hides_perks {
-                        let obs = match_hud.then_some(HudObservation {
-                            strong_4v1: strong_hud,
-                            generic_4v1: hud_vis,
-                            generic_4v1_portraits: portrait_slots >= 2,
-                            killer_1v1: killer_hud_for_1v1,
-                            single_surv_1v1: one_surv_hud_for_1v1,
-                        });
-                        let tr = s.match_state.observe_hud(
-                            obs,
-                            lobby_play_bar || post_match_continue_bar,
-                            frame.captured_at,
-                        );
-                        if tr.flush_pablo {
-                            s.flush_pending_pablo_clear_for_new_match();
-                        }
-                        if lobby_play_bar {
-                            self.lobby_bar_streak = self.lobby_bar_streak.saturating_add(1);
-                        } else {
-                            self.lobby_bar_streak = 0;
-                        }
-                        if post_match_continue_bar && !menu_esc_bar && !strong_hud {
-                            self.continue_bar_streak = self.continue_bar_streak.saturating_add(1);
-                        } else {
-                            self.continue_bar_streak = 0;
-                        }
-                        // Zero-OCR visual Lobby / Post-Match cleanup: cleans up reliably even on
-                        // Windows systems with missing WinRT OCR language packs!
-                        // - Lobby `PLAY`/`READY` crimson bar: 2 ticks with `< BACK [ESC]` (~440ms) or 3 ticks alone (~660ms).
-                        // - Post-Match `CONTINUE |` bar without `< BACK [ESC]` and without strong HUD: 4 ticks (~880ms).
-                        let lobby_bar_cleanup =
-                            (self.lobby_bar_streak >= 2 && menu_esc_bar) || self.lobby_bar_streak >= 3;
-                        let continue_bar_cleanup = self.continue_bar_streak >= 4;
-                        if lobby_bar_cleanup || continue_bar_cleanup {
-                            let reason_msg = if lobby_bar_cleanup {
+                    if step_visual_perks_hide(
+                        &mut self.tab_hides_perks,
+                        &mut self.menu_esc_bar_streak,
+                        true,
+                        menu_esc_bar && !lobby_play_bar && !post_match_continue_bar,
+                        match_hud,
+                        tick.tab_covering_hud,
+                    ) {
+                        s.tab_hides_perks = self.tab_hides_perks;
+                        *hud_overlays_dirty = true;
+                    }
+                    // Finding #6: process positive visual Lobby / Post-Match bars INDEPENDENTLY of
+                    // `tab_hides_perks` and overlay self-occlusion so genuine lobby cleanup is never
+                    // blocked while a menu flag or retained StrongFourSurv phase persists.
+                    let (lobby_bar_cleanup, continue_bar_cleanup) = step_visual_lobby_bars(
+                        &mut self.lobby_bar_streak,
+                        &mut self.continue_bar_streak,
+                        lobby_play_bar,
+                        post_match_continue_bar,
+                        menu_esc_bar,
+                        strong_hud,
+                    );
+                    let match_action = step_hud_match_observation(
+                        lobby_bar_cleanup,
+                        continue_bar_cleanup,
+                        self.tab_hides_perks,
+                        match_hud,
+                        menu_or_lobby,
+                        hud_occluded_inconclusive,
+                        s.match_state.in_match_hud_visible(),
+                    );
+                    let self_occluded_unknown = match_action == HudMatchAction::PreserveSelfOccluded;
+                    s.hud_self_occluded = self_occluded_unknown;
+                    match match_action {
+                        HudMatchAction::CleanupVisual { is_lobby } => {
+                            let reason_msg = if is_lobby {
                                 "Обнаружено лобби"
                             } else {
                                 "Обнаружен конец матча"
@@ -848,16 +1099,50 @@ impl EngineState {
                             ) {
                                 *hud_overlays_dirty = true;
                             }
-                        } else if tr.sustained_absence_due && !s.chase_detector.in_chase {
-                            // Sustained HUD-absence fallback cleanup: if gameplay HUD has been gone >= 9.0s
-                            // (longer than Esc menu visits / brief animations, while still cleaning up
-                            // Main Menu / Loadout / missed Endgame OCR without persisting `map_hidden`!).
-                            if s.enter_lobby_and_cleanup(
-                                frame.captured_at,
-                                LobbyReason::SustainedHudAbsence,
-                                "Матч завершён (HUD скрыт)",
-                            ) {
+                            if self.tab_hides_perks {
+                                self.tab_hides_perks = false;
+                                s.tab_hides_perks = false;
+                                self.menu_esc_bar_streak = 0;
                                 *hud_overlays_dirty = true;
+                            }
+                        }
+                        HudMatchAction::PauseForMenu => {
+                            // Finding #7: freeze the `HudAbsent` clock during confirmed Pause /
+                            // Match Details menus so resuming after >= 9s never wipes match state.
+                            s.match_state.set_menu_absence_paused(true, frame.captured_at);
+                        }
+                        HudMatchAction::PreserveSelfOccluded => {
+                            // Finding #10: treat insufficient HUD evidence caused by our own
+                            // capture-included overlays as an unknown observation, preserving the
+                            // previous HUD state while independent Lobby/Endgame detection runs.
+                        }
+                        HudMatchAction::ObserveHud => {
+                            let obs = match_hud.then_some(HudObservation {
+                                strong_4v1: strong_hud,
+                                generic_4v1: hud_vis,
+                                generic_4v1_portraits: portrait_slots >= 2,
+                                killer_1v1: killer_hud_for_1v1,
+                                single_surv_1v1: one_surv_hud_for_1v1,
+                            });
+                            let tr = s.match_state.observe_hud(
+                                obs,
+                                lobby_play_bar || post_match_continue_bar,
+                                frame.captured_at,
+                            );
+                            if tr.flush_pablo {
+                                s.flush_pending_pablo_clear_for_new_match();
+                            }
+                            if tr.sustained_absence_due && !s.chase_detector.in_chase {
+                                // Sustained HUD-absence fallback cleanup: if gameplay HUD has been gone >= 9.0s
+                                // (longer than Esc menu visits / brief animations, while still cleaning up
+                                // Main Menu / Loadout / missed Endgame OCR without persisting `map_hidden`!).
+                                if s.enter_lobby_and_cleanup(
+                                    frame.captured_at,
+                                    LobbyReason::SustainedHudAbsence,
+                                    "Матч завершён (HUD скрыт)",
+                                ) {
+                                    *hud_overlays_dirty = true;
+                                }
                             }
                         }
                     }
@@ -875,10 +1160,16 @@ impl EngineState {
                     let strict_match_hud = s.match_state.has_strong_match_hud();
                     let prev_ds_sig = s.ds.state_signature();
                     let ds_dur = s.cfg.ds_duration_sec;
-                    let ds_hud_vis = match_hud && !s.match_state.is_confirmed_lobby();
+                    let ds_hud_vis =
+                        (match_hud || self_occluded_unknown) && !s.match_state.is_confirmed_lobby();
+                    let eff_hud_surv = if self_occluded_unknown {
+                        self.prev_hud_visible
+                    } else {
+                        match_hud_surv
+                    };
                     s.ds.set_duration_sec(ds_dur);
                     s.ds.update_full(statuses, scores, slot_occluded, ds_hud_vis, need_ds, obsession_slot);
-                    if s.ds.state_signature() != prev_ds_sig || match_hud_surv != self.prev_hud_visible {
+                    if s.ds.state_signature() != prev_ds_sig || eff_hud_surv != self.prev_hud_visible {
                         *hud_overlays_dirty = true;
                     }
 
@@ -1101,7 +1392,9 @@ impl EngineState {
                         }
                     }
 
-                    self.prev_hud_visible = match_hud_surv;
+                    if !self_occluded_unknown {
+                        self.prev_hud_visible = match_hud_surv;
+                    }
                     if s.match_state.is_confirmed_lobby() {
                         self.prev_pablo_slot = 0;
                         self.prev_pablo_single_surv = false;
@@ -1149,11 +1442,14 @@ impl EngineState {
                     let sample_at = if fresh_pablo_frame { frame.captured_at } else { frame_at };
                     let pablo_slot = self.prev_pablo_slot.min(3);
                     let pablo_hud_vis = match_hud_surv && !menu_or_lobby;
-                    // Never feed post-match Tally/Lobby/Menu screens OR frames after sustained
-                    // HUD absence (escape/sacrifice camera) into a fresh chase start!
-                    let block_start = menu_or_lobby
-                        || (!pablo_hud_vis
-                            && s.match_state.hud_absent_for(Duration::from_millis(850), sample_at));
+                    // Never feed post-match Tally/Lobby/Menu screens, unconfirmed MatchPhase::Unknown
+                    // Party Lobby frames, OR sustained HUD-absence frames into a fresh chase start!
+                    let block_start = should_block_auto_chase_start(
+                        menu_or_lobby,
+                        pablo_hud_vis,
+                        &s.match_state,
+                        sample_at,
+                    );
                     if !s.chase_detector.in_chase && block_start {
                         s.chase_detector.clear_pending_start();
                     } else if menu_or_lobby {
