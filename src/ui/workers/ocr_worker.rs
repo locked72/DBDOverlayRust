@@ -102,44 +102,86 @@ pub(in crate::ui) fn queue_endgame_ocr(
     queue_endgame_sample(tx, frame, lang_mode, (s.match_state.epoch, s.vision_revision));
 }
 
+pub(in crate::ui) fn apply_ocr_init_state(
+    s: &mut SharedRuntime,
+    native_langs: Vec<String>,
+    effective_langs: Vec<String>,
+    using_builtin: bool,
+    builtin_supplement: bool,
+    builtin_status: crate::vision::BuiltinOcrStatus,
+) {
+    let has_native = !native_langs.is_empty();
+    s.ocr_native_languages = native_langs;
+    s.ocr_languages = effective_langs;
+    s.ocr_using_builtin = using_builtin;
+    s.ocr_builtin_supplement = builtin_supplement;
+    s.ocr_builtin_status = builtin_status;
+    s.ocr_initialized = true;
+    // Preserve active map recognition or user-action status across automatic supplemental reloads.
+    if SharedRuntime::is_generic_ocr_status(&s.ocr_status) {
+        s.ocr_status = if has_native && builtin_supplement {
+            format!(
+                "Готов (WinRT [{}] + Встроенный [ru, en])",
+                s.ocr_native_languages.join(", ")
+            )
+        } else if has_native {
+            format!("Готов (WinRT OCR: {})", s.ocr_native_languages.join(", "))
+        } else if using_builtin {
+            "Готов (Встроенный OCR: RU + EN)".into()
+        } else if let crate::vision::BuiltinOcrStatus::Downloading { done_bytes, total_bytes } =
+            &s.ocr_builtin_status
+        {
+            let done_mb = *done_bytes as f64 / (1024.0 * 1024.0);
+            let total_mb = (*total_bytes).max(1) as f64 / (1024.0 * 1024.0);
+            format!(
+                "Загрузка встроенного OCR (RU+EN): {:.1} / {:.1} МБ…",
+                done_mb, total_mb
+            )
+        } else if let crate::vision::BuiltinOcrStatus::Failed(err) = &s.ocr_builtin_status {
+            format!("Ошибка загрузки встроенного OCR: {err}")
+        } else {
+            "Загрузка встроенного OCR (RU+EN)…".into()
+        };
+    }
+}
+
 pub(in crate::ui) fn spawn_ocr_worker(
     shared: Arc<RwLock<SharedRuntime>>,
     egui_ctx: egui::Context,
 ) -> std::sync::mpsc::SyncSender<OcrJob> {
     spawn_ocr_worker_inner(shared, egui_ctx, |shared, egui_ctx| {
         let win_ocr = WinOcr::new();
-        let needs_dl = win_ocr.needs_builtin_download();
+        let want_builtin_dl = win_ocr.wants_builtin_supplement();
         {
             let mut s = shared.write_or_recover();
-            s.ocr_languages = win_ocr.installed_languages();
-            s.ocr_using_builtin = win_ocr.is_using_builtin();
-            s.ocr_builtin_status = crate::vision::builtin_ocr_status();
-            s.ocr_initialized = true;
-            s.ocr_status = if win_ocr.has_native_windows_ocr() {
-                format!("Готов (WinRT OCR: {})", s.ocr_languages.join(", "))
-            } else if win_ocr.is_using_builtin() {
-                "Готов (Встроенный OCR: RU + EN)".into()
-            } else if let crate::vision::BuiltinOcrStatus::Downloading { done_bytes, total_bytes } =
-                &s.ocr_builtin_status
-            {
-                let done_mb = *done_bytes as f64 / (1024.0 * 1024.0);
-                let total_mb = (*total_bytes).max(1) as f64 / (1024.0 * 1024.0);
-                format!(
-                    "Загрузка встроенного OCR (RU+EN): {:.1} / {:.1} МБ…",
-                    done_mb, total_mb
-                )
-            } else if let crate::vision::BuiltinOcrStatus::Failed(err) = &s.ocr_builtin_status {
-                format!("Ошибка загрузки встроенного OCR: {err}")
-            } else {
-                "Загрузка встроенного OCR (RU+EN)…".into()
-            };
+            apply_ocr_init_state(
+                &mut s,
+                win_ocr.native_languages(),
+                win_ocr.installed_languages(),
+                win_ocr.is_using_builtin(),
+                win_ocr.uses_builtin_supplement(),
+                crate::vision::builtin_ocr_status(),
+            );
         }
-        if needs_dl {
+        if want_builtin_dl {
             SharedRuntime::start_builtin_ocr_download_bg(shared, egui_ctx, false);
         }
         egui_ctx.request_repaint();
         move |frame: &Frame, lang_mode: i32| win_ocr.recognize_frame_with_mode(frame, lang_mode)
     })
+}
+
+#[cfg(test)]
+pub(in crate::ui) fn spawn_ocr_worker_reloadable<Init, Rec>(
+    shared: Arc<RwLock<SharedRuntime>>,
+    egui_ctx: egui::Context,
+    init: Init,
+) -> std::sync::mpsc::SyncSender<OcrJob>
+where
+    Init: FnMut(&Arc<RwLock<SharedRuntime>>, &egui::Context) -> Rec + Send + 'static,
+    Rec: Fn(&Frame, i32) -> Vec<String>,
+{
+    spawn_ocr_worker_inner(shared, egui_ctx, init)
 }
 
 #[cfg(test)]

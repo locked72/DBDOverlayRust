@@ -118,21 +118,50 @@ impl DbdSuiteApp {
                 Status::Downloading(progress, size) => {
                     let received = progress.load(Ordering::Relaxed);
                     let fraction = (received as f32 / (*size).max(1) as f32).min(1.0);
+                    let target = self.updater.target_version();
                     let message = if received >= *size && *size > 0 {
-                        lang.t("Проверяю и распаковываю архив", "Verifying and unpacking archive")
+                        match target {
+                            Some(ver) if lang.is_en() => format!("Verifying and unpacking v{ver}"),
+                            Some(ver) => format!("Проверяю и распаковываю v{ver}"),
+                            None => lang
+                                .t("Проверяю и распаковываю архив", "Verifying and unpacking archive")
+                                .to_owned(),
+                        }
                     } else if is_rollback_op {
-                        lang.t("Скачиваю предыдущую версию", "Downloading previous version")
+                        match target {
+                            Some(ver) if lang.is_en() => format!("Downloading v{ver}"),
+                            Some(ver) => format!("Скачиваю версию v{ver}"),
+                            None => lang
+                                .t("Скачиваю предыдущую версию", "Downloading previous version")
+                                .to_owned(),
+                        }
                     } else {
-                        lang.t("Скачиваю обновление", "Downloading update")
+                        match target {
+                            Some(ver) if lang.is_en() => format!("Downloading update v{ver}"),
+                            Some(ver) => format!("Скачиваю обновление v{ver}"),
+                            None => lang.t("Скачиваю обновление", "Downloading update").to_owned(),
+                        }
                     };
                     ui.add(egui::ProgressBar::new(fraction).text(message));
                 }
                 Status::Restarting => {
-                    ui.label(if is_rollback_op {
-                        lang.t("Перезапускаю оверлей для отката…", "Restarting overlay to roll back…")
+                    let target = self.updater.target_version();
+                    let text = if is_rollback_op {
+                        match target {
+                            Some(ver) if lang.is_en() => format!("Restarting overlay to roll back to v{ver}…"),
+                            Some(ver) => format!("Перезапускаю оверлей для отката на v{ver}…"),
+                            None => lang
+                                .t("Перезапускаю оверлей для отката…", "Restarting overlay to roll back…")
+                                .to_owned(),
+                        }
                     } else {
-                        lang.t("Перезапускаю оверлей…", "Restarting overlay…")
-                    });
+                        match target {
+                            Some(ver) if lang.is_en() => format!("Restarting overlay to install v{ver}…"),
+                            Some(ver) => format!("Перезапускаю оверлей для установки v{ver}…"),
+                            None => lang.t("Перезапускаю оверлей…", "Restarting overlay…").to_owned(),
+                        }
+                    };
+                    ui.label(text);
                 }
                 Status::Installed => { ui.label(lang.t("Обновление установлено.", "Update installed.")); }
                 Status::RolledBack => {
@@ -140,7 +169,20 @@ impl DbdSuiteApp {
                 }
                 Status::Error(message) => {
                     let msg = crate::i18n::localize_status(message, lang);
-                    ui.label(RichText::new(msg).color(palette.danger_text));
+                    if let Some(ver) = self.updater.target_version() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(
+                                RichText::new(format!("v{VERSION} → v{ver}"))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(palette.muted),
+                            );
+                            ui.label(RichText::new(msg).color(palette.danger_text));
+                        });
+                    } else {
+                        ui.label(RichText::new(msg).color(palette.danger_text));
+                    }
                 }
             }
         });
@@ -319,7 +361,13 @@ impl DbdSuiteApp {
                                     _ => lang.t("Обновление", "Update"),
                                 };
                                 ui.label(text_semibold(heading, 16.5, palette.text));
-                                if let Status::Available(release) = &self.updater.status {
+                                if let Some(target_ver) = self.updater.target_version() {
+                                    let is_err = matches!(self.updater.status, Status::Error(_));
+                                    let (pill_bg, pill_border, pill_fg) = if is_err {
+                                        (palette.danger_bg, palette.danger_border, palette.danger_text)
+                                    } else {
+                                        (palette.success_bg, palette.success_border, palette.success_text)
+                                    };
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
                                         ui.label(
@@ -330,29 +378,31 @@ impl DbdSuiteApp {
                                         );
                                         ui.label(RichText::new("->").size(11.0).color(palette.muted));
                                         egui::Frame::new()
-                                            .fill(palette.success_bg)
-                                            .stroke(Stroke::new(1.0_f32, palette.success_border))
+                                            .fill(pill_bg)
+                                            .stroke(Stroke::new(1.0_f32, pill_border))
                                             .corner_radius(CornerRadius::same(5))
                                             .inner_margin(egui::Margin::symmetric(6, 1))
                                             .show(ui, |ui| {
                                                 ui.label(
-                                                    RichText::new(format!("v{}", release.version))
+                                                    RichText::new(format!("v{target_ver}"))
                                                         .monospace()
                                                         .size(11.5)
                                                         .strong()
-                                                        .color(palette.success_text),
+                                                        .color(pill_fg),
                                                 );
                                             });
-                                        let size_mb = release.size as f64 / (1024.0 * 1024.0);
-                                        ui.label(
-                                            RichText::new(format!("· {size_mb:.1} {}", lang.t("МБ", "MB")))
-                                                .size(11.5)
-                                                .color(palette.muted),
-                                        );
+                                        if let Status::Available(release) = &self.updater.status {
+                                            let size_mb = release.size as f64 / (1024.0 * 1024.0);
+                                            ui.label(
+                                                RichText::new(format!("· {size_mb:.1} {}", lang.t("МБ", "MB")))
+                                                    .size(11.5)
+                                                    .color(palette.muted),
+                                            );
+                                        }
                                     });
                                 } else {
                                     ui.label(
-                                        RichText::new(format!("DBDOverlaySuite · v{current_ver}"))
+                                        RichText::new("DBDOverlaySuite")
                                             .size(11.5)
                                             .color(palette.muted),
                                     );

@@ -8,7 +8,9 @@ pub(in crate::ui) use ocr_worker::{
     spawn_ocr_worker, OcrJob,
 };
 #[cfg(test)]
-pub(in crate::ui) use ocr_worker::{queue_endgame_ocr, spawn_ocr_worker_with};
+pub(in crate::ui) use ocr_worker::{
+    apply_ocr_init_state, queue_endgame_ocr, spawn_ocr_worker_reloadable, spawn_ocr_worker_with,
+};
 pub(in crate::ui) use tab_worker::{LazyHudNameJob, TabCapture, TabJob, TabRevision, TabWorker};
 #[cfg(test)]
 pub(in crate::ui) use tab_worker::{apply_tab_map, should_defer_slow_ocr};

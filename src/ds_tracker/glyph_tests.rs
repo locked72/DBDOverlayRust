@@ -389,3 +389,250 @@ fn ds_manual_demo_survives_lobby_cleanup_and_clears_when_expired() {
         "expired manual preview must NOT leak stable[slot] and trigger spurious Lobby cleanup"
     );
 }
+
+#[test]
+fn snowy_ormond_1v1_rejects_empty_snow_slots_and_detects_slot3() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let detector = HudGlyphDetector::load(&root.join("assets"));
+
+    // Simulate snowy Ormond foliage/grass across the full left strip (high balanced contrast
+    // left & right, std >= 25, p_min <= 70, p_max >= 210, NO circular dark portrait vignette ring!)
+    // with a genuine survivor portrait + nickname ONLY at bottom 1v1 slot 3 + generator counter.
+    let (w, h) = (460usize, 1080usize);
+    let mut bgra = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let pat = ((x * 5 + y * 3) / 11 + (x / 17)) % 3;
+            let v = match pat {
+                0 => 210u8,
+                1 => 155u8,
+                _ => 62u8,
+            };
+            let off = (y * w + x) * 4;
+            bgra[off] = v;
+            bgra[off + 1] = v;
+            bgra[off + 2] = v;
+            bgra[off + 3] = 255;
+        }
+    }
+    let mut frame = Frame::from_bgra(w as u32, h as u32, bgra);
+    {
+        let raw = frame.bgra_mut();
+        let py = REF_PORTRAIT_Y[3] as i32;
+        for dy in -28..=28 {
+            for dx in -28..=28 {
+                let r2 = dx * dx + dy * dy;
+                if r2 <= 28 * 28 {
+                    let x = (REF_PORTRAIT_X as i32 + dx) as usize;
+                    let y = (py + dy) as usize;
+                    let off = (y * w + x) * 4;
+                    let v = if r2 >= 24 * 24 { 26 } else if dx > 0 { 168 } else { 78 };
+                    raw[off..off + 3].fill(v);
+                }
+            }
+        }
+        let ny = py + 13;
+        for x in (188..258).step_by(3) {
+            for dy in -2i32..=2 {
+                let off = ((ny + dy) as usize * w + x as usize) * 4;
+                let v = if dy == 0 { 242 } else { 28 };
+                raw[off..off + 3].fill(v);
+            }
+        }
+        for y in (812..844usize).step_by(8) {
+            for x in (80..170usize).step_by(3) {
+                for dy in -3i32..=3 {
+                    let off = ((y as i32 + dy) as usize * w + x) * 4;
+                    let v = if dy == 0 { 242 } else { 32 };
+                    raw[off..off + 3].fill(v);
+                }
+            }
+        }
+    }
+
+    let (_, _, _, _hud_vis, strong_hud, portrait_slots, _) =
+        detector.scan_frame_with_occlusion_masked_ex(&frame, 100, &[], [false; 4]);
+    assert!(
+        !strong_hud && portrait_slots <= 1,
+        "empty Ormond snowy slots 0..2 must NOT count as portraits or strong_hud (strong={strong_hud}, portraits={portrait_slots})"
+    );
+    assert_eq!(
+        detector.single_survivor_hud_slot(&frame, 100, &[]),
+        Some(3),
+        "1v1 Ormond frame with empty snowy slot 0 and real portrait at slot 3 must resolve Some(3)"
+    );
+
+    // Real 4v1 HUD fixtures under lifted-gamma competitive ReShade (`black floor +42, gamma 0.65`)
+    // MUST preserve `portrait_slots >= 3` and `hud_vis` (preventing absolute-luma ring regressions)!
+    let tp_dir = root.join("tests/fixtures/teammate-perks");
+    for (name, oy, expect_strong) in [
+        ("live-hudslice.png", 0usize, true),
+        ("live-hudslice-injured.png", 0, false),
+        ("judgment-hud-exits.png", 395, true),
+        ("judgment-hud-cheryl-frame.png", 395, true),
+        ("judgment-hud-lara-frame.png", 395, true),
+    ] {
+        let img = image::open(tp_dir.join(name)).unwrap().to_rgba8();
+        let (iw, ih) = img.dimensions();
+        let mut bgra = vec![0u8; 460 * 1080 * 4];
+        for y in 0..ih as usize {
+            for x in 0..(iw as usize).min(460) {
+                if oy + y < 1080 {
+                    let px = img.get_pixel(x as u32, y as u32).0;
+                    let off = ((oy + y) * 460 + x) * 4;
+                    bgra[off] = px[2];
+                    bgra[off + 1] = px[1];
+                    bgra[off + 2] = px[0];
+                    bgra[off + 3] = 255;
+                }
+            }
+        }
+        for px in bgra.chunks_exact_mut(4) {
+            for c in 0..3 {
+                let f = (px[c] as f32 / 255.0).powf(0.65);
+                px[c] = (42.0 + f * 213.0).clamp(0.0, 255.0) as u8;
+            }
+        }
+        let lifted = Frame::from_bgra(460, 1080, bgra);
+        let (_, _, _, hv, st, ps, _) =
+            detector.scan_frame_with_occlusion_masked_ex(&lifted, 100, &[], [false; 4]);
+        assert!(
+            hv && ps >= 3 && (!expect_strong || st),
+            "lifted-gamma ReShade on 4v1 fixture {name} must preserve portraits>=3 (hv={hv}, strong={st}, portraits={ps})"
+        );
+    }
+}
+
+#[test]
+fn astra_audit_masked_outer_edge_foliage_and_injured_single_dark_pixel() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let detector = HudGlyphDetector::load(&root.join("assets"));
+
+    // Bug 6: High-contrast snowy foliage across all 4 empty slots with a capture-included overlay
+    // intersecting ONLY the outer edge of each portrait patch (e.g. x=164..200, outer right rim
+    // of x=128±44 -> core occlusion < 25%) MUST still run bilateral + radial vignette checks and
+    // reject all 4 empty foliage patches!
+    let (w, h) = (460usize, 1080usize);
+    let mut foliage_bgra = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let pat = ((x * 5 + y * 3) / 11 + (x / 17)) % 3;
+            let v = match pat {
+                0 => 210u8,
+                1 => 155u8,
+                _ => 62u8,
+            };
+            let off = (y * w + x) * 4;
+            foliage_bgra[off] = v;
+            foliage_bgra[off + 1] = v;
+            foliage_bgra[off + 2] = v;
+            foliage_bgra[off + 3] = 255;
+        }
+    }
+    let foliage = Frame::from_bgra(w as u32, h as u32, foliage_bgra);
+    // Overlay rect touching only the outer right edge (`x = 162..220`) of all 4 portrait patches (`x = 84..172`)
+    let outer_edge_overlay = [(162, 410, 58, 360)];
+    let (_, _, _, _, _, masked_portraits, _) =
+        detector.scan_frame_with_occlusion_masked_ex(&foliage, 100, &outer_edge_overlay, [false; 4]);
+    assert_eq!(
+        masked_portraits, 0,
+        "Bug 6: overlay touching only the outer edge of empty foliage patches must NOT disable radial vignette guard (got portrait_slots={masked_portraits})"
+    );
+
+    // Bug 7: Real injured survivor portrait (`ring_mean ~ 92, out_mean ~ 75, in_mean ~ 110`) with
+    // a single dark compression/hair interior pixel (`luma = 14`) MUST still pass portrait check
+    // (using low percentile instead of strict single-pixel `patch_min`)!
+    let mut injured_frame = Frame::from_bgra(w as u32, h as u32, vec![75u8; w * h * 4]);
+    {
+        let raw = injured_frame.bgra_mut();
+        let py = REF_PORTRAIT_Y[3] as i32;
+        let cx = REF_PORTRAIT_X as i32;
+        for dy in -38..=38 {
+            for dx in -38..=38 {
+                let r2 = dx * dx + dy * dy;
+                let x = (cx + dx) as usize;
+                let y = (py + dy) as usize;
+                let off = (y * w + x) * 4;
+                if r2 <= 22 * 22 {
+                    // Bright injured interior with balanced left/right facial texture (`mean ~ 112`, `ls, rs >= 16`)
+                    let hi = (dx + dy).rem_euclid(6) < 3;
+                    let v = match (dx > 0, hi) {
+                        (true, true) => 166,
+                        (true, false) => 112,
+                        (false, true) => 116,
+                        (false, false) => 62,
+                    };
+                    raw[off..off + 3].fill(v);
+                } else if r2 <= 28 * 28 {
+                    // Translucent injured portrait rim over snow (`mean ~ 92`, ~80% pixels in 86..102)
+                    let v = if (dx + dy).rem_euclid(5) == 0 { 72 } else { 95 };
+                    raw[off..off + 3].fill(v);
+                } else if r2 <= 37 * 37 {
+                    // Dark shadow halo (`mean ~ 75`)
+                    raw[off..off + 3].fill(75);
+                }
+            }
+        }
+        // Plant a single dark interior pixel (`luma = 14`, exactly like recorded 78.500s!)
+        let off = ((py - 4) as usize * w + (cx - 4) as usize) * 4;
+        raw[off..off + 3].fill(14);
+
+        let ny = py + 13;
+        for x in (188..258).step_by(3) {
+            for dy in -2i32..=2 {
+                let off = ((ny + dy) as usize * w + x as usize) * 4;
+                let v = if dy == 0 { 240 } else { 28 };
+                raw[off..off + 3].fill(v);
+            }
+        }
+        for y in (812..844usize).step_by(8) {
+            for x in (80..170usize).step_by(3) {
+                for dy in -3i32..=3 {
+                    let off = ((y as i32 + dy) as usize * w + x as usize) * 4;
+                    let v = if dy == 0 { 240 } else { 28 };
+                    raw[off..off + 3].fill(v);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        detector.single_survivor_hud_slot(&injured_frame, 100, &[]),
+        Some(3),
+        "Bug 7: injured portrait with a single dark interior pixel (luma=14) must still pass portrait check"
+    );
+}
+
+#[test]
+fn review_audit_quick_hud_visible_masks_excluded_portrait_overlays() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let detector = HudGlyphDetector::load(&root.join("assets"));
+
+    // Empty dark lobby frame where our own capture-included overlay (inside `excluded_rects`)
+    // covers the portrait column x=84..172 + two nickname strips with bright portrait-like circles.
+    // `quick_hud_visible_on_strip` MUST respect `excluded_rects` on portrait patches too!
+    let (w, h) = (316usize, 1080usize);
+    let mut frame = Frame::from_bgra(w as u32, h as u32, vec![22u8; w * h * 4]);
+    {
+        let raw = frame.bgra_mut();
+        for &py_f in &REF_PORTRAIT_Y {
+            let py = py_f as i32;
+            for dy in -28..=28 {
+                for dx in -28..=28 {
+                    let r2 = dx * dx + dy * dy;
+                    if r2 <= 28 * 28 {
+                        let x = (REF_PORTRAIT_X as i32 + dx) as usize;
+                        let y = (py + dy) as usize;
+                        let off = (y * w + x) * 4;
+                        let v = if r2 >= 24 * 24 { 26 } else if dx > 0 { 172 } else { 76 };
+                        raw[off..off + 3].fill(v);
+                    }
+                }
+            }
+        }
+    }
+    let own_overlay = [(80, 405, 220, 365)];
+    assert!(
+        !detector.quick_hud_visible_on_strip(&frame, 100, &own_overlay),
+        "quick_hud_visible_on_strip must mask excluded_rects on portrait patches just like scan_frame_detailed"
+    );
+}

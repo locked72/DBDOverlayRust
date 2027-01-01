@@ -12,8 +12,8 @@ mod rendering_tests {
         sidebar_nav_grouped, sidebar_nav_grouped_with_gl_lens, NavIcon, SidebarNavItem,
     };
     use super::super::surfaces::{
-        glass_surface, lerp_color, list_item_row, recommended_badge, recommended_badge_colors,
-        search_input, settings_group, styled_text_input,
+        disclosure_row, glass_surface, lerp_color, list_item_row, recommended_badge,
+        recommended_badge_colors, search_input, settings_group, styled_text_input,
     };
     use super::super::theme::{
         cached_ui_fonts, configure_theme, font_medium, font_semibold, set_lang,
@@ -2618,5 +2618,333 @@ mod rendering_tests {
             "returning from another tab must cleanly exit stale slider edit mode back to '90%'"
         );
         assert_eq!(val_a, 90);
+    }
+
+    #[test]
+    fn disclosure_row_toggles_persists_force_open_and_fits_narrow_widths_in_all_themes() {
+        for theme in [UiTheme::Graphite, UiTheme::LiquidGlass, UiTheme::QuietGraphite] {
+            let ctx = egui::Context::default();
+            configure_theme(&ctx, theme);
+            let mut t = 0.0f64;
+
+            let run = |events: Vec<egui::Event>,
+                       width: f32,
+                       force_open: bool,
+                       t: &mut f64,
+                       body_rendered: &mut bool|
+             -> (egui::FullOutput, bool) {
+                *t += 0.05;
+                let mut input = egui::RawInput {
+                    time: Some(*t),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 320.0))),
+                    events,
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(1.0);
+                let mut is_open = false;
+                *body_rendered = false;
+                let mut inner_spacing_x = 0.0_f32;
+                let mut outer_spacing_x = 0.0_f32;
+                let out = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        settings_group(ui, |ui| {
+                            outer_spacing_x = ui.spacing().item_spacing.x;
+                            is_open = disclosure_row(
+                                ui,
+                                "test_disclosure",
+                                "Advanced OCR & Custom Options",
+                                Some("Tab · Auto · 100%"),
+                                false,
+                                force_open,
+                                |ui| {
+                                    *body_rendered = true;
+                                    inner_spacing_x = ui.spacing().item_spacing.x;
+                                    ui.horizontal(|ui| {
+                                        ui.label("Hidden inner control");
+                                        ui.label("Sibling control");
+                                    });
+                                },
+                            );
+                        });
+                    });
+                });
+                if *body_rendered {
+                    assert!(
+                        (inner_spacing_x - outer_spacing_x).abs() < 0.01 && inner_spacing_x >= 6.0,
+                        "{theme:?}: disclosure_row must preserve parent item_spacing.x (outer={outer_spacing_x}, inner={inner_spacing_x})"
+                    );
+                }
+                (out, is_open)
+            };
+
+            let find_txt = |out: &egui::FullOutput, needle: &str| -> Option<Rect> {
+                fn walk(s: &egui::Shape, needle: &str, found: &mut Option<Rect>) {
+                    match s {
+                        egui::Shape::Text(t) if t.galley.job.text == needle => {
+                            *found = Some(t.visual_bounding_rect());
+                        }
+                        egui::Shape::Vec(v) => v.iter().for_each(|c| walk(c, needle, found)),
+                        _ => {}
+                    }
+                }
+                let mut f = None;
+                for cs in &out.shapes {
+                    walk(&cs.shape, needle, &mut f);
+                }
+                f
+            };
+
+            // 1. Collapsed by default: summary visible, body NOT rendered.
+            let mut body = false;
+            let (out0, open0) = run(vec![], 480.0, false, &mut t, &mut body);
+            assert!(!open0 && !body, "{theme:?}: should start collapsed");
+            let title_r = find_txt(&out0, "Advanced OCR & Custom Options").expect("disclosure title");
+            assert!(
+                find_txt(&out0, "Tab · Auto · 100%").is_some(),
+                "{theme:?}: summary should be visible when collapsed"
+            );
+            assert!(find_txt(&out0, "Hidden inner control").is_none());
+
+            // 2. Clicking header opens disclosure and renders body.
+            let pt = title_r.center();
+            let _ = run(
+                vec![
+                    egui::Event::PointerMoved(pt),
+                    egui::Event::PointerButton {
+                        pos: pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                480.0,
+                false,
+                &mut t,
+                &mut body,
+            );
+            let _ = run(
+                vec![
+                    egui::Event::PointerMoved(pt),
+                    egui::Event::PointerButton {
+                        pos: pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                480.0,
+                false,
+                &mut t,
+                &mut body,
+            );
+            let (out1, open1) = run(vec![], 480.0, false, &mut t, &mut body);
+            assert!(open1 && body, "{theme:?}: clicking disclosure must open body");
+            assert!(find_txt(&out1, "Hidden inner control").is_some());
+            assert!(
+                find_txt(&out1, "Tab · Auto · 100%").is_none(),
+                "{theme:?}: collapsed summary should hide when expanded"
+            );
+
+            // 3. Clicking again collapses it.
+            let _ = run(
+                vec![
+                    egui::Event::PointerMoved(pt),
+                    egui::Event::PointerButton {
+                        pos: pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                480.0,
+                false,
+                &mut t,
+                &mut body,
+            );
+            let _ = run(
+                vec![
+                    egui::Event::PointerMoved(pt),
+                    egui::Event::PointerButton {
+                        pos: pt,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                480.0,
+                false,
+                &mut t,
+                &mut body,
+            );
+            let (_, open2) = run(vec![], 480.0, false, &mut t, &mut body);
+            assert!(!open2 && !body, "{theme:?}: second click must collapse disclosure");
+
+            // 4. force_open opens and persists on the next frame without force_open.
+            let (_, open_forced) = run(vec![], 480.0, true, &mut t, &mut body);
+            assert!(open_forced && body, "{theme:?}: force_open must expand immediately");
+            let (_, open_persisted) = run(vec![], 480.0, false, &mut t, &mut body);
+            assert!(
+                open_persisted && body,
+                "{theme:?}: force_open expansion must persist after jump completes"
+            );
+
+            // 5. Narrow width (240px) truncates cleanly with ellipsis and never overflows viewport.
+            let (out_narrow, _) = run(vec![], 240.0, false, &mut t, &mut body);
+            let mut narrow_rects = Vec::new();
+            fn walk_prefix(s: &egui::Shape, out: &mut Vec<Rect>) {
+                match s {
+                    egui::Shape::Text(t) if t.galley.job.text.starts_with("Advanced") => {
+                        out.push(t.visual_bounding_rect());
+                    }
+                    egui::Shape::Vec(v) => v.iter().for_each(|c| walk_prefix(c, out)),
+                    _ => {}
+                }
+            }
+            for cs in &out_narrow.shapes {
+                walk_prefix(&cs.shape, &mut narrow_rects);
+            }
+            let r = narrow_rects.into_iter().next().expect("narrow disclosure title");
+            assert!(
+                r.right() <= 240.0,
+                "{theme:?}: disclosure title overflowed narrow viewport: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn disclosure_row_stays_open_mid_edit_auto_opens_on_rising_edge_and_persists_force_open() {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, UiTheme::QuietGraphite);
+        let mut t = 0.0f64;
+
+        let run_disc = |id_salt: &str,
+                        default_open: bool,
+                        force_open: bool,
+                        events: Vec<egui::Event>,
+                        t: &mut f64|
+         -> (egui::FullOutput, bool) {
+            *t += 0.05;
+            let mut input = egui::RawInput {
+                time: Some(*t),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(480.0, 260.0))),
+                events,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(1.0);
+            let mut is_open = false;
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    is_open = disclosure_row(
+                        ui,
+                        id_salt,
+                        "Custom Relay & Folder",
+                        Some("Active"),
+                        default_open,
+                        force_open,
+                        |ui| {
+                            ui.label("Editable Body");
+                        },
+                    );
+                });
+            });
+            (out, is_open)
+        };
+
+        let find_title = |out: &egui::FullOutput| -> Rect {
+            fn walk(s: &egui::Shape, found: &mut Option<Rect>) {
+                match s {
+                    egui::Shape::Text(txt) if txt.galley.job.text == "Custom Relay & Folder" => {
+                        *found = Some(txt.visual_bounding_rect());
+                    }
+                    egui::Shape::Vec(v) => v.iter().for_each(|c| walk(c, found)),
+                    _ => {}
+                }
+            }
+            let mut found = None;
+            for cs in &out.shapes {
+                walk(&cs.shape, &mut found);
+            }
+            found.expect("disclosure title rect")
+        };
+
+        // 1. Starts open via default_open=true (e.g. non-empty custom Relay URL);
+        //    clearing the field transitions default_open true -> false and MUST keep it open!
+        let (out0, open0) = run_disc("mid_edit", true, false, vec![], &mut t);
+        assert!(open0, "first render with default_open=true must open");
+        let (_, open1) = run_disc("mid_edit", false, false, vec![], &mut t);
+        assert!(
+            open1,
+            "clearing a field (default_open true -> false) must NOT slam disclosure shut mid-editing"
+        );
+
+        // 2. User manually collapses while default_open=false, then default_open rises false -> true:
+        //    rising edge MUST auto-open it!
+        let pt = find_title(&out0).center();
+        for pressed in [true, false] {
+            let _ = run_disc(
+                "mid_edit",
+                false,
+                false,
+                vec![
+                    egui::Event::PointerMoved(pt),
+                    egui::Event::PointerButton {
+                        pos: pt,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut t,
+            );
+        }
+        let (_, collapsed) = run_disc("mid_edit", false, false, vec![], &mut t);
+        assert!(!collapsed, "manual click must collapse disclosure");
+
+        let (_, risen) = run_disc("mid_edit", true, false, vec![], &mut t);
+        assert!(
+            risen,
+            "rising edge (default_open false -> true) must auto-open previously collapsed disclosure"
+        );
+
+        // 3. User manually collapses while default_open stays true -> true: must stay collapsed (no re-snap).
+        for pressed in [true, false] {
+            let _ = run_disc(
+                "mid_edit",
+                true,
+                false,
+                vec![
+                    egui::Event::PointerMoved(pt),
+                    egui::Event::PointerButton {
+                        pos: pt,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                &mut t,
+            );
+        }
+        let (_, stay_closed) = run_disc("mid_edit", true, false, vec![], &mut t);
+        assert!(
+            !stay_closed,
+            "staying default_open=true must respect user's manual collapse"
+        );
+
+        // 4. force_open persists even when initially open via default_open=true and then both drop to false.
+        let (_, open_f0) = run_disc("force_with_def", true, true, vec![], &mut t);
+        assert!(open_f0);
+        let (_, open_f1) = run_disc("force_with_def", false, false, vec![], &mut t);
+        assert!(
+            open_f1,
+            "force_open when default_open was already true must persist across subsequent frames"
+        );
     }
 }

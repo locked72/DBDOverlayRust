@@ -4465,3 +4465,1287 @@ fn swf_review_concurrent_intro_and_lobby_join_pre_map_hex() {
         alice.write_or_recover().swf.leave();
     }
 }
+
+#[test]
+fn hex_worker_detects_back_to_back_crimson_noed_and_runs_stage2_for_second_hex() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use crate::capture::{GameViewport, WindowRect};
+    use crate::hex_tracker::{hex_strip_width, HexDetector};
+    use crate::ui::engine::{HexJob, HexOcrBackend, HexWorkerState};
+    use crate::vision::OcrLine;
+
+    struct MockOcr {
+        clock: Rc<Cell<Instant>>,
+        stage1_calls: usize,
+        stage2_calls: usize,
+        stage1_pages: Vec<Vec<OcrLine>>,
+        stage2_pages: Vec<Vec<OcrLine>>,
+    }
+
+    impl HexOcrBackend for MockOcr {
+        fn reset(&mut self) {}
+        fn ensure_ready(&mut self) -> bool {
+            false
+        }
+        fn is_using_builtin(&self) -> bool {
+            false
+        }
+        fn recognize_stage1(
+            &mut self,
+            _roi: &Frame,
+            _mask_only: bool,
+            _on_page: &mut dyn FnMut(&[OcrLine]) -> bool,
+        ) -> Vec<Vec<OcrLine>> {
+            self.stage1_calls += 1;
+            let _ = self.clock.get();
+            self.stage1_pages.clone()
+        }
+        fn recognize_stage2(
+            &mut self,
+            _crop: &Frame,
+            _on_page: &mut dyn FnMut(&[OcrLine]) -> bool,
+        ) -> Vec<Vec<OcrLine>> {
+            self.stage2_calls += 1;
+            self.stage2_pages.clone()
+        }
+    }
+
+    let make_strip = |y_shift: u32, at: Instant| -> Frame {
+        let strip_w = hex_strip_width(1920, 1080) as u32;
+        let strip_h = 1080u32;
+        let mut bgra = vec![28u8; (strip_w * strip_h * 4) as usize];
+        // Crisp white toast letters + right-column crimson ring inside hex_notice_region.
+        let y0 = 140 + y_shift;
+        for ch in 0..7u32 {
+            let lx0 = 260 + ch * 16;
+            for y in y0..(y0 + 16) {
+                for x in lx0..(lx0 + 10) {
+                    if x < strip_w && (y < y0 + 4 || y >= y0 + 12 || x < lx0 + 4) {
+                        let off = ((y * strip_w + x) * 4) as usize;
+                        bgra[off] = 235;
+                        bgra[off + 1] = 235;
+                        bgra[off + 2] = 238;
+                        bgra[off + 3] = 255;
+                    }
+                }
+            }
+        }
+        let cy = (y0 + 8) as i32;
+        let cx = strip_w as i32 - 95;
+        for y in (cy - 15).max(0)..=(cy + 15) {
+            for x in (cx - 15).max(0)..=(cx + 15) {
+                let d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+                if (9 * 9..=13 * 13).contains(&d2) {
+                    let off = ((y as u32 * strip_w + x as u32) * 4) as usize;
+                    bgra[off] = 24;
+                    bgra[off + 1] = 28;
+                    bgra[off + 2] = 210;
+                    bgra[off + 3] = 255;
+                }
+            }
+        }
+        Frame::from_bgra_at(strip_w, strip_h, bgra, 1920 - strip_w as i32, 0, at)
+    };
+
+    let vp = GameViewport::unstretched(WindowRect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        hwnd: 0,
+        pid: 0,
+    });
+    let det = HexDetector::new();
+    let ctx = egui::Context::default();
+
+    // 1. Back-to-back crimson toast: `BROKEN` / red score toast at t=0 sets `prev_has_crimson=true`,
+    //    then 550ms later NOED `EXPOSED` toast shifts the notice signature -> MUST scan promptly
+    //    at 550ms (instead of waiting 1500ms) and detect NOED!
+    {
+        let shared = runtime();
+        shared.write_or_recover().dbd_foreground = true;
+        let rev = {
+            let rt = shared.read_or_recover();
+            (rt.match_state.epoch, rt.vision_revision, rt.hex_revision)
+        };
+        let clock = Rc::new(Cell::new(Instant::now()));
+        let mut state = HexWorkerState::default();
+        let mut ocr = MockOcr {
+            clock: Rc::clone(&clock),
+            stage1_calls: 0,
+            stage2_calls: 0,
+            stage1_pages: vec![vec![OcrLine {
+                text: "BROKEN".into(),
+                bounds: (390.0, 108.0, 470.0, 124.0),
+            }]],
+            stage2_pages: Vec::new(),
+        };
+
+        let f1 = make_strip(0, clock.get());
+        let c1 = Rc::clone(&clock);
+        state.process_job_with_clock(
+            HexJob {
+                revision: rev,
+                frame: f1,
+                vp,
+                scale: 100,
+                match_hud_recent: true,
+                verified_hud: true,
+                masked_rects: Vec::new(),
+            },
+            &det,
+            &mut ocr,
+            &shared,
+            &ctx,
+            || c1.get(),
+        );
+        assert_eq!(ocr.stage1_calls, 1);
+
+        // 550ms later, NOED stacks below BROKEN (changed signature while crimson accent stays active).
+        clock.set(clock.get() + Duration::from_millis(550));
+        ocr.stage1_pages = vec![vec![
+            OcrLine { text: "EXPOSED".into(), bounds: (395.0, 148.0, 471.0, 159.0) },
+            OcrLine { text: "HEX: NO ONE ESCAPES DEATH".into(), bounds: (210.0, 176.0, 433.0, 185.0) },
+        ]];
+        let f2 = make_strip(48, clock.get());
+        let c2 = Rc::clone(&clock);
+        state.process_job_with_clock(
+            HexJob {
+                revision: rev,
+                frame: f2,
+                vp,
+                scale: 100,
+                match_hud_recent: true,
+                verified_hud: true,
+                masked_rects: Vec::new(),
+            },
+            &det,
+            &mut ocr,
+            &shared,
+            &ctx,
+            || c2.get(),
+        );
+        assert_eq!(
+            ocr.stage1_calls, 2,
+            "changed crimson toast 550ms after BROKEN must trigger Stage 1 OCR instead of waiting 1500ms"
+        );
+        assert_eq!(
+            shared.read_or_recover().hex.names_snapshot(),
+            vec!["No One Escapes Death".to_string()]
+        );
+    }
+
+    // 2. Second Hex (NOED while Ruin is already named) or toast-first NOED when Stage 1 misses the
+    //    header over a bright background -> Stage 2 enhanced fallback MUST run on crimson rising edge!
+    {
+        let shared = runtime();
+        shared.write_or_recover().dbd_foreground = true;
+        let t0 = Instant::now();
+        shared.write_or_recover().hex.observe_positioned(
+            t0,
+            crate::hex_tracker::HexSignal::Present,
+            Some(&[vec![
+                OcrLine { text: "CURSED".into(), bounds: (405.0, 86.0, 471.0, 97.0) },
+                OcrLine { text: "HEX: RUIN".into(), bounds: (340.0, 114.0, 433.0, 123.0) },
+            ]]),
+        );
+        let rev = {
+            let rt = shared.read_or_recover();
+            (rt.match_state.epoch, rt.vision_revision, rt.hex_revision)
+        };
+        let clock = Rc::new(Cell::new(t0 + Duration::from_secs(30)));
+        let mut state = HexWorkerState::default();
+        let mut ocr = MockOcr {
+            clock: Rc::clone(&clock),
+            stage1_calls: 0,
+            stage2_calls: 0,
+            stage1_pages: Vec::new(), // Stage 1 missed both header and subtitle on bright map
+            stage2_pages: vec![vec![
+                OcrLine { text: "EXPOSED".into(), bounds: (395.0, 20.0, 471.0, 31.0) },
+                OcrLine { text: "HEX: NO ONE ESCAPES DEATH".into(), bounds: (210.0, 48.0, 433.0, 57.0) },
+            ]],
+        };
+
+        let f_noed = make_strip(0, clock.get());
+        let c = Rc::clone(&clock);
+        state.process_job_with_clock(
+            HexJob {
+                revision: rev,
+                frame: f_noed,
+                vp,
+                scale: 100,
+                match_hud_recent: true,
+                verified_hud: true,
+                masked_rects: Vec::new(),
+            },
+            &det,
+            &mut ocr,
+            &shared,
+            &ctx,
+            || c.get(),
+        );
+        assert_eq!(ocr.stage1_calls, 1);
+        assert_eq!(
+            ocr.stage2_calls, 1,
+            "crimson rising edge for a 2nd Hex (NOED while Ruin is named) must still run Stage 2 fallback when Stage 1 misses the header"
+        );
+        assert_eq!(
+            shared.read_or_recover().hex.names_snapshot(),
+            vec!["Погибель (Ruin)".to_string(), "No One Escapes Death".to_string()]
+        );
+    }
+
+    // 3. Back-to-back crimson NOED stacking 550ms after BROKEN (where `crimson_pending` was ALREADY
+    //    consumed by BROKEN!) when Stage 1 misses the header on a bright map -> Stage 2 MUST run!
+    {
+        let shared = runtime();
+        shared.write_or_recover().dbd_foreground = true;
+        let rev = {
+            let rt = shared.read_or_recover();
+            (rt.match_state.epoch, rt.vision_revision, rt.hex_revision)
+        };
+        let clock = Rc::new(Cell::new(Instant::now()));
+        let mut state = HexWorkerState::default();
+        let mut ocr = MockOcr {
+            clock: Rc::clone(&clock),
+            stage1_calls: 0,
+            stage2_calls: 0,
+            stage1_pages: vec![vec![OcrLine {
+                text: "BROKEN".into(),
+                bounds: (390.0, 108.0, 470.0, 124.0),
+            }]],
+            stage2_pages: Vec::new(),
+        };
+
+        let f1 = make_strip(0, clock.get());
+        let c1 = Rc::clone(&clock);
+        state.process_job_with_clock(
+            HexJob {
+                revision: rev,
+                frame: f1,
+                vp,
+                scale: 100,
+                match_hud_recent: true,
+                verified_hud: true,
+                masked_rects: Vec::new(),
+            },
+            &det,
+            &mut ocr,
+            &shared,
+            &ctx,
+            || c1.get(),
+        );
+        assert_eq!(ocr.stage1_calls, 1);
+        let stage2_after_broken = ocr.stage2_calls;
+
+        // 550ms later, NOED stacks below BROKEN (changed crimson signature, crimson_pending == false).
+        // Stage 1 misses the header over bright background -> Stage 2 must run and resolve NOED!
+        clock.set(clock.get() + Duration::from_millis(550));
+        ocr.stage1_pages.clear();
+        ocr.stage2_pages = vec![vec![
+            OcrLine { text: "EXPOSED".into(), bounds: (395.0, 20.0, 471.0, 31.0) },
+            OcrLine { text: "HEX: NO ONE ESCAPES DEATH".into(), bounds: (210.0, 48.0, 433.0, 57.0) },
+        ]];
+        let f2 = make_strip(48, clock.get());
+        let c2 = Rc::clone(&clock);
+        state.process_job_with_clock(
+            HexJob {
+                revision: rev,
+                frame: f2,
+                vp,
+                scale: 100,
+                match_hud_recent: true,
+                verified_hud: true,
+                masked_rects: Vec::new(),
+            },
+            &det,
+            &mut ocr,
+            &shared,
+            &ctx,
+            || c2.get(),
+        );
+        assert_eq!(ocr.stage1_calls, 2);
+        assert_eq!(
+            ocr.stage2_calls,
+            stage2_after_broken + 1,
+            "changed crimson toast after BROKEN must still invoke Stage 2 fallback when Stage 1 misses header"
+        );
+        assert_eq!(
+            shared.read_or_recover().hex.names_snapshot(),
+            vec!["No One Escapes Death".to_string()]
+        );
+    }
+}
+
+#[test]
+fn hex_worker_astra_audit_late_silver_retry_and_white_gold_noed() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use crate::capture::{GameViewport, WindowRect};
+    use crate::hex_tracker::{hex_strip_width, HexDetector};
+    use crate::ui::engine::{HexJob, HexOcrBackend, HexWorkerState};
+    use crate::vision::OcrLine;
+
+    struct MockOcr {
+        stage1_calls: usize,
+        stage1_mask_only: Vec<bool>,
+        stage2_calls: usize,
+        stage1_pages: Vec<Vec<OcrLine>>,
+        stage2_pages: Vec<Vec<OcrLine>>,
+    }
+
+    impl HexOcrBackend for MockOcr {
+        fn reset(&mut self) {}
+        fn ensure_ready(&mut self) -> bool {
+            false
+        }
+        fn is_using_builtin(&self) -> bool {
+            false
+        }
+        fn recognize_stage1(
+            &mut self,
+            _roi: &Frame,
+            mask_only: bool,
+            _on_page: &mut dyn FnMut(&[OcrLine]) -> bool,
+        ) -> Vec<Vec<OcrLine>> {
+            self.stage1_calls += 1;
+            self.stage1_mask_only.push(mask_only);
+            self.stage1_pages.clone()
+        }
+        fn recognize_stage2(
+            &mut self,
+            _crop: &Frame,
+            _on_page: &mut dyn FnMut(&[OcrLine]) -> bool,
+        ) -> Vec<Vec<OcrLine>> {
+            self.stage2_calls += 1;
+            self.stage2_pages.clone()
+        }
+    }
+
+    let vp = GameViewport::unstretched(WindowRect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        hwnd: 0,
+        pid: 0,
+    });
+    let det = HexDetector::new();
+    let ctx = egui::Context::default();
+    let strip_w = hex_strip_width(1920, 1080) as u32;
+    let strip_h = 1080u32;
+
+    let make_exposed_strip =
+        |with_silver_subtitle: bool, ring_kind: &str, at: Instant| -> Frame {
+            let mut bgra = vec![28u8; (strip_w * strip_h * 4) as usize];
+            // White `EXPOSED` header at screen y = 120..134 (inside notice_roi y = 32..528)
+            for ch in 0..7u32 {
+                let lx0 = 360 + ch * 14;
+                for y in 120..134u32 {
+                    for x in lx0..(lx0 + 9) {
+                        if x < strip_w && (y < 123 || y >= 131 || x < lx0 + 3) {
+                            let off = ((y * strip_w + x) * 4) as usize;
+                            bgra[off] = 235;
+                            bgra[off + 1] = 235;
+                            bgra[off + 2] = 238;
+                            bgra[off + 3] = 255;
+                        }
+                    }
+                }
+            }
+            if with_silver_subtitle {
+                // Muted silver RGB(130,130,130) `HEX: NO ONE ESCAPES DEATH` subtitle at y = 148..158
+                for ch in 0..14u32 {
+                    let lx0 = 200 + ch * 15;
+                    for y in 148..158u32 {
+                        for x in lx0..(lx0 + 10) {
+                            if x < strip_w && (y < 151 || y >= 155 || x < lx0 + 3) {
+                                let off = ((y * strip_w + x) * 4) as usize;
+                                bgra[off] = 130;
+                                bgra[off + 1] = 130;
+                                bgra[off + 2] = 130;
+                                bgra[off + 3] = 255;
+                            }
+                        }
+                    }
+                }
+            }
+            if ring_kind != "none" {
+                let cy = 132i32;
+                let cx = strip_w as i32 - 95;
+                for y in (cy - 15).max(0)..=(cy + 15) {
+                    for x in (cx - 15).max(0)..=(cx + 15) {
+                        let d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+                        if (9 * 9..=13 * 13).contains(&d2) {
+                            let off = ((y as u32 * strip_w + x as u32) * 4) as usize;
+                            if ring_kind == "crimson" {
+                                bgra[off] = 24;
+                                bgra[off + 1] = 28;
+                                bgra[off + 2] = 210;
+                            } else {
+                                // Gold/amber status ring (no crimson!)
+                                bgra[off] = 36;
+                                bgra[off + 1] = 178;
+                                bgra[off + 2] = 228;
+                            }
+                            bgra[off + 3] = 255;
+                        }
+                    }
+                }
+            }
+            Frame::from_bgra_at(strip_w, strip_h, bgra, 1920 - strip_w as i32, 0, at)
+        };
+
+    // 1. Item 3 (late-appearing muted silver RGB(130,130,130) subtitle + bounded delayed retry):
+    //    (a) Ruin is already named; EXPOSED appears 1 frame before silver subtitle fades in ->
+    //        next frame with silver subtitle flips signature and resolves NOED!
+    //    (b) Even if signature stays identical (e.g. subtitle appeared too faint on frame 1),
+    //        ONE bounded delayed retry (~850ms) runs and resolves NOED, while a persistently
+    //        unresolved BROKEN toast runs at most 1 retry (2 calls total, never looping endlessly)!
+    {
+        let shared = runtime();
+        shared.write_or_recover().dbd_foreground = true;
+        let t0 = Instant::now();
+        shared.write_or_recover().hex.observe_positioned(
+            t0,
+            crate::hex_tracker::HexSignal::Present,
+            Some(&[vec![
+                OcrLine { text: "CURSED".into(), bounds: (405.0, 86.0, 471.0, 97.0) },
+                OcrLine { text: "HEX: RUIN".into(), bounds: (340.0, 114.0, 433.0, 123.0) },
+            ]]),
+        );
+        let rev = {
+            let rt = shared.read_or_recover();
+            (rt.match_state.epoch, rt.vision_revision, rt.hex_revision)
+        };
+        let clock = Rc::new(Cell::new(t0 + Duration::from_secs(30)));
+        let mut state = HexWorkerState::default();
+        let mut ocr = MockOcr {
+            stage1_calls: 0,
+            stage1_mask_only: Vec::new(),
+            stage2_calls: 0,
+            stage1_pages: vec![vec![OcrLine {
+                text: "EXPOSED".into(),
+                bounds: (395.0, 86.0, 471.0, 97.0),
+            }]],
+            stage2_pages: Vec::new(),
+        };
+
+        // Frame 1: EXPOSED alone (before silver subtitle fades in) -> runs Stage 1 + Stage 2, misses NOED.
+        let f1 = make_exposed_strip(false, "crimson", clock.get());
+        let c1 = Rc::clone(&clock);
+        state.process_job_with_clock(
+            HexJob { revision: rev, frame: f1, vp, scale: 100, match_hud_recent: true, verified_hud: true, masked_rects: Vec::new() },
+            &det, &mut ocr, &shared, &ctx, || c1.get(),
+        );
+        assert_eq!(ocr.stage1_calls, 1);
+
+        // Frame 2 (+550ms): silver RGB(130,130,130) subtitle fades in -> signature MUST change & resolve NOED!
+        clock.set(clock.get() + Duration::from_millis(550));
+        ocr.stage1_pages = vec![vec![
+            OcrLine { text: "EXPOSED".into(), bounds: (395.0, 86.0, 471.0, 97.0) },
+            OcrLine { text: "HEX: NO ONE ESCAPES DEATH".into(), bounds: (210.0, 114.0, 433.0, 123.0) },
+        ]];
+        let f2 = make_exposed_strip(true, "crimson", clock.get());
+        let c2 = Rc::clone(&clock);
+        state.process_job_with_clock(
+            HexJob { revision: rev, frame: f2, vp, scale: 100, match_hud_recent: true, verified_hud: true, masked_rects: Vec::new() },
+            &det, &mut ocr, &shared, &ctx, || c2.get(),
+        );
+        assert_eq!(
+            ocr.stage1_calls, 2,
+            "late-appearing RGB(130) silver subtitle must flip signature and re-trigger OCR"
+        );
+        assert_eq!(
+            shared.read_or_recover().hex.names_snapshot(),
+            vec!["Погибель (Ruin)".to_string(), "No One Escapes Death".to_string()]
+        );
+    }
+
+    // 1b. Bounded delayed retry on identical unresolved crimson toast (~850ms): resolves NOED on
+    //     retry, AND never loops endlessly on an unresolved static BROKEN toast!
+    {
+        let shared = runtime();
+        shared.write_or_recover().dbd_foreground = true;
+        let rev = {
+            let rt = shared.read_or_recover();
+            (rt.match_state.epoch, rt.vision_revision, rt.hex_revision)
+        };
+        let clock = Rc::new(Cell::new(Instant::now()));
+        let mut state = HexWorkerState::default();
+        let mut ocr = MockOcr {
+            stage1_calls: 0,
+            stage1_mask_only: Vec::new(),
+            stage2_calls: 0,
+            stage1_pages: vec![vec![OcrLine {
+                text: "BROKEN".into(),
+                bounds: (395.0, 86.0, 471.0, 97.0),
+            }]],
+            stage2_pages: Vec::new(),
+        };
+
+        // t=0: unresolved crimson toast -> runs once (call 1)
+        let f0 = make_exposed_strip(false, "crimson", clock.get());
+        let c0 = Rc::clone(&clock);
+        state.process_job_with_clock(
+            HexJob { revision: rev, frame: f0, vp, scale: 100, match_hud_recent: true, verified_hud: true, masked_rects: Vec::new() },
+            &det, &mut ocr, &shared, &ctx, || c0.get(),
+        );
+        assert_eq!(ocr.stage1_calls, 1);
+
+        // t=+400ms: identical frame before delayed retry window -> 0 extra calls
+        clock.set(clock.get() + Duration::from_millis(400));
+        let f_mid = make_exposed_strip(false, "crimson", clock.get());
+        let cm = Rc::clone(&clock);
+        state.process_job_with_clock(
+            HexJob { revision: rev, frame: f_mid, vp, scale: 100, match_hud_recent: true, verified_hud: true, masked_rects: Vec::new() },
+            &det, &mut ocr, &shared, &ctx, || cm.get(),
+        );
+        assert_eq!(ocr.stage1_calls, 1);
+
+        // t=+900ms: identical unresolved crimson frame -> ONE bounded delayed retry fires (call 2)!
+        clock.set(clock.get() + Duration::from_millis(500));
+        let f_retry = make_exposed_strip(false, "crimson", clock.get());
+        let cr = Rc::clone(&clock);
+        state.process_job_with_clock(
+            HexJob { revision: rev, frame: f_retry, vp, scale: 100, match_hud_recent: true, verified_hud: true, masked_rects: Vec::new() },
+            &det, &mut ocr, &shared, &ctx, || cr.get(),
+        );
+        assert_eq!(
+            ocr.stage1_calls, 2,
+            "unresolved crimson toast must allow one bounded delayed retry around 850ms"
+        );
+
+        // t=+2500ms, +5000ms, +8000ms: still identical unresolved toast -> NEVER loops endlessly!
+        for _ in 0..3 {
+            clock.set(clock.get() + Duration::from_millis(2500));
+            let f_static = make_exposed_strip(false, "crimson", clock.get());
+            let cs = Rc::clone(&clock);
+            state.process_job_with_clock(
+                HexJob { revision: rev, frame: f_static, vp, scale: 100, match_hud_recent: true, verified_hud: true, masked_rects: Vec::new() },
+                &det, &mut ocr, &shared, &ctx, || cs.get(),
+            );
+        }
+        assert_eq!(
+            ocr.stage1_calls, 2,
+            "bounded crimson retry must fire at most once per unresolved toast"
+        );
+    }
+
+    // 1c. Stacked toast where Toast 1 (`CURSED` + `HEX: RUIN`) resolves on Frame 1 (`applied=true`)
+    //     while Toast 2 (`EXPOSED` at y=198) is still unresolved (Stage 2 gets 1 crop, finds nothing):
+    //     MUST STILL schedule the one bounded +850ms delayed retry and resolve NOED on retry!
+    {
+        let shared = runtime();
+        shared.write_or_recover().dbd_foreground = true;
+        let rev = {
+            let rt = shared.read_or_recover();
+            (rt.match_state.epoch, rt.vision_revision, rt.hex_revision)
+        };
+        let clock = Rc::new(Cell::new(Instant::now()));
+        let mut state = HexWorkerState::default();
+        let mut ocr = MockOcr {
+            stage1_calls: 0,
+            stage1_mask_only: Vec::new(),
+            stage2_calls: 0,
+            stage1_pages: vec![vec![
+                OcrLine { text: "CURSED".into(), bounds: (405.0, 54.0, 471.0, 68.0) },
+                OcrLine { text: "HEX: RUIN".into(), bounds: (340.0, 80.0, 433.0, 92.0) },
+                OcrLine { text: "EXPOSED".into(), bounds: (395.0, 198.0, 471.0, 212.0) },
+            ]],
+            stage2_pages: Vec::new(),
+        };
+
+        let f0 = make_exposed_strip(false, "crimson", clock.get());
+        let c0 = Rc::clone(&clock);
+        state.process_job_with_clock(
+            HexJob { revision: rev, frame: f0, vp, scale: 100, match_hud_recent: true, verified_hud: true, masked_rects: Vec::new() },
+            &det, &mut ocr, &shared, &ctx, || c0.get(),
+        );
+        assert_eq!(ocr.stage1_calls, 1);
+        assert_eq!(ocr.stage2_calls, 1);
+        assert_eq!(shared.read_or_recover().hex.names_snapshot(), vec!["Погибель (Ruin)".to_string()]);
+
+        // +900ms: identical frame signature, NOED subtitle finishes fading in -> delayed retry fires!
+        clock.set(clock.get() + Duration::from_millis(900));
+        ocr.stage1_pages = vec![vec![
+            OcrLine { text: "CURSED".into(), bounds: (405.0, 54.0, 471.0, 68.0) },
+            OcrLine { text: "HEX: RUIN".into(), bounds: (340.0, 80.0, 433.0, 92.0) },
+            OcrLine { text: "EXPOSED".into(), bounds: (395.0, 198.0, 471.0, 212.0) },
+            OcrLine { text: "HEX: NO ONE ESCAPES DEATH".into(), bounds: (210.0, 224.0, 433.0, 236.0) },
+        ]];
+        let f1 = make_exposed_strip(false, "crimson", clock.get());
+        let c1 = Rc::clone(&clock);
+        state.process_job_with_clock(
+            HexJob { revision: rev, frame: f1, vp, scale: 100, match_hud_recent: true, verified_hud: true, masked_rects: Vec::new() },
+            &det, &mut ocr, &shared, &ctx, || c1.get(),
+        );
+        assert_eq!(
+            ocr.stage1_calls, 2,
+            "resolved Toast 1 must NOT cancel delayed retry for an unresolved stacked EXPOSED toast"
+        );
+        assert_eq!(
+            shared.read_or_recover().hex.names_snapshot(),
+            vec!["Погибель (Ruin)".to_string(), "No One Escapes Death".to_string()]
+        );
+    }
+
+    // 2. Item 6: White/gold EXPOSED + muted silver HEX: NO ONE ESCAPES DEATH (ZERO crimson pixels!)
+    //    with an already-named Hex (Ruin) MUST run full OCR (`mask_only=false`) in normal mode AND
+    //    MUST NOT be skipped in SWF Economy Mode, while staying 0 OCR on unchanged frames!
+    for economy in [false, true] {
+        let host = runtime();
+        let target = runtime();
+        let t0 = Instant::now();
+        {
+            let mut rt = target.write_or_recover();
+            rt.dbd_foreground = true;
+            rt.cfg.pablo_hex_tracker = true;
+            rt.cfg.swf_sync_hex = true;
+            rt.cfg.swf_economy_mode = economy;
+            rt.hex.observe_positioned(
+                t0,
+                crate::hex_tracker::HexSignal::Present,
+                Some(&[vec![
+                    OcrLine { text: "CURSED".into(), bounds: (405.0, 86.0, 471.0, 97.0) },
+                    OcrLine { text: "HEX: RUIN".into(), bounds: (340.0, 114.0, 433.0, 123.0) },
+                ]]),
+            );
+        }
+        if economy {
+            {
+                let mut h = host.write_or_recover();
+                h.cfg.swf_economy_mode = false;
+                h.cfg.swf_sync_hex = true;
+                h.cfg.pablo_hex_tracker = true;
+                h.swf.set_local_presence(true, true, true);
+            }
+            let invite = host
+                .write_or_recover()
+                .swf
+                .start_direct_host("127.0.0.1", "127.0.0.1", 0, "Alice".into(), Some("WGNOED".into()))
+                .unwrap();
+            {
+                let mut g = target.write_or_recover();
+                g.swf.set_local_presence(false, false, true);
+                g.swf.join_auto(&invite, "", "BobEco".into()).unwrap();
+            }
+            let wait_start = Instant::now();
+            while wait_start.elapsed() < Duration::from_secs(3) {
+                if target.read_or_recover().swf.has_remote_hex_scanner() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            assert!(target.read_or_recover().swf.has_remote_hex_scanner());
+        }
+        let rev = {
+            let rt = target.read_or_recover();
+            (rt.match_state.epoch, rt.vision_revision, rt.hex_revision)
+        };
+        let clock = Rc::new(Cell::new(t0 + Duration::from_secs(30)));
+        let mut state = HexWorkerState::default();
+        let mut ocr = MockOcr {
+            stage1_calls: 0,
+            stage1_mask_only: Vec::new(),
+            stage2_calls: 0,
+            stage1_pages: vec![vec![
+                OcrLine { text: "EXPOSED".into(), bounds: (395.0, 86.0, 471.0, 97.0) },
+                OcrLine { text: "HEX: NO ONE ESCAPES DEATH".into(), bounds: (210.0, 114.0, 433.0, 123.0) },
+            ]],
+            stage2_pages: Vec::new(),
+        };
+
+        // White/gold EXPOSED + silver subtitle (NO crimson ring at all, gold ring only!)
+        let f_wg = make_exposed_strip(true, "gold", clock.get());
+        let c1 = Rc::clone(&clock);
+        state.process_job_with_clock(
+            HexJob { revision: rev, frame: f_wg, vp, scale: 100, match_hud_recent: true, verified_hud: true, masked_rects: Vec::new() },
+            &det, &mut ocr, &target, &ctx, || c1.get(),
+        );
+        assert_eq!(
+            ocr.stage1_calls, 1,
+            "white/gold EXPOSED + silver NOED (economy={economy}) must trigger Stage 1 OCR even when Ruin is already named"
+        );
+        assert_eq!(
+            ocr.stage1_mask_only,
+            vec![false],
+            "white/gold status toast (economy={economy}) must not bypass Built-in/Pass 2 via mask_only=true"
+        );
+        assert_eq!(
+            target.read_or_recover().hex.names_snapshot(),
+            vec!["Погибель (Ruin)".to_string(), "No One Escapes Death".to_string()]
+        );
+
+        // Unchanged frame 3s later -> 0 extra OCR calls!
+        clock.set(clock.get() + Duration::from_secs(3));
+        let f_same = make_exposed_strip(true, "gold", clock.get());
+        let c2 = Rc::clone(&clock);
+        state.process_job_with_clock(
+            HexJob { revision: rev, frame: f_same, vp, scale: 100, match_hud_recent: true, verified_hud: true, masked_rects: Vec::new() },
+            &det, &mut ocr, &target, &ctx, || c2.get(),
+        );
+        assert_eq!(
+            ocr.stage1_calls, 1,
+            "unchanged white/gold status toast (economy={economy}) must run 0 steady-state OCR calls"
+        );
+        if economy {
+            target.write_or_recover().swf.leave();
+            host.write_or_recover().swf.leave();
+        }
+    }
+}
+
+#[test]
+fn builtin_ecoqos_slow_ocr_commits_hex_and_never_deadlocks_present_streak() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use crate::capture::{GameViewport, WindowRect};
+    use crate::hex_tracker::{hex_strip_width, HexDetector};
+    use crate::ui::engine::{HexJob, HexOcrBackend, HexWorkerState};
+    use crate::vision::OcrLine;
+
+    struct BuiltinMockOcr {
+        clock: Rc<Cell<Instant>>,
+        stage1_delay: Duration,
+        stage2_delay: Duration,
+        stage1_calls: usize,
+        stage2_calls: usize,
+        stage1_pages: Vec<Vec<OcrLine>>,
+        stage2_pages: Vec<Vec<OcrLine>>,
+    }
+
+    impl HexOcrBackend for BuiltinMockOcr {
+        fn reset(&mut self) {}
+        fn ensure_ready(&mut self) -> bool {
+            false
+        }
+        fn is_using_builtin(&self) -> bool {
+            true
+        }
+        fn recognize_stage1(
+            &mut self,
+            _roi: &Frame,
+            _mask_only: bool,
+            _on_page: &mut dyn FnMut(&[OcrLine]) -> bool,
+        ) -> Vec<Vec<OcrLine>> {
+            self.stage1_calls += 1;
+            self.clock.set(self.clock.get() + self.stage1_delay);
+            self.stage1_pages.clone()
+        }
+        fn recognize_stage2(
+            &mut self,
+            _crop: &Frame,
+            _on_page: &mut dyn FnMut(&[OcrLine]) -> bool,
+        ) -> Vec<Vec<OcrLine>> {
+            self.stage2_calls += 1;
+            self.clock.set(self.clock.get() + self.stage2_delay);
+            self.stage2_pages.clone()
+        }
+    }
+
+    let make_cursed_strip = |with_cursed: bool, toast_shift: Option<u32>, at: Instant| -> Frame {
+        let strip_w = hex_strip_width(1920, 1080) as u32;
+        let strip_h = 1080u32;
+        let mut bgra = vec![28u8; (strip_w * strip_h * 4) as usize];
+        if with_cursed {
+            let src = image::load_from_memory(include_bytes!(
+                "../../../tests/fixtures/pablo/patch103-cursed-and-broken.jpg"
+            ))
+            .unwrap()
+            .into_rgba8();
+            let dx_off = strip_w.saturating_sub(src.width());
+            for y in 488..536u32 {
+                for x in 478..526u32 {
+                    let p = *src.get_pixel(x, y);
+                    let tx = dx_off + x;
+                    if tx < strip_w && y < strip_h {
+                        let off = ((y * strip_w + tx) * 4) as usize;
+                        bgra[off] = p[2];
+                        bgra[off + 1] = p[1];
+                        bgra[off + 2] = p[0];
+                        bgra[off + 3] = 255;
+                    }
+                }
+            }
+        }
+        if let Some(shift) = toast_shift {
+            for ch in 0..7u32 {
+                let lx0 = 260 + shift + ch * 16;
+                for y in 160..176u32 {
+                    for x in lx0..(lx0 + 10) {
+                        if x < strip_w && (y < 164 || y >= 172 || x < lx0 + 4) {
+                            let off = ((y * strip_w + x) * 4) as usize;
+                            bgra[off] = 235;
+                            bgra[off + 1] = 235;
+                            bgra[off + 2] = 238;
+                            bgra[off + 3] = 255;
+                        }
+                    }
+                }
+            }
+            for y in 154..184u32 {
+                for x in (strip_w - 110)..(strip_w - 80) {
+                    let dx = x as i32 - (strip_w as i32 - 95);
+                    let dy = y as i32 - 169;
+                    let d2 = dx * dx + dy * dy;
+                    if (9 * 9..=13 * 13).contains(&d2) {
+                        let off = ((y * strip_w + x) * 4) as usize;
+                        bgra[off] = 24;
+                        bgra[off + 1] = 28;
+                        bgra[off + 2] = 210;
+                        bgra[off + 3] = 255;
+                    }
+                }
+            }
+        }
+        Frame::from_bgra_at(strip_w, strip_h, bgra, 1920 - strip_w as i32, 0, at)
+    };
+
+    let vp = GameViewport::unstretched(WindowRect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        hwnd: 0,
+        pid: 0,
+    });
+    let det = HexDetector::new();
+    let ctx = egui::Context::default();
+
+    // Case A: Built-in EcoQoS PaddleOCR takes 3400ms (>2400ms WinRT budget, <=7500ms Built-in budget)
+    // and resolves HEX: RUIN -> MUST commit instead of silently dropping as stale!
+    {
+        let shared = runtime();
+        shared.write_or_recover().dbd_foreground = true;
+        let rev = {
+            let rt = shared.read_or_recover();
+            (rt.match_state.epoch, rt.vision_revision, rt.hex_revision)
+        };
+        let clock = Rc::new(Cell::new(Instant::now()));
+        let mut state = HexWorkerState::default();
+        let mut ocr = BuiltinMockOcr {
+            clock: Rc::clone(&clock),
+            stage1_delay: Duration::from_millis(3400),
+            stage2_delay: Duration::ZERO,
+            stage1_calls: 0,
+            stage2_calls: 0,
+            stage1_pages: vec![vec![
+                OcrLine { text: "CURSED".into(), bounds: (40.0, 20.0, 160.0, 42.0) },
+                OcrLine { text: "HEX: RUIN".into(), bounds: (40.0, 46.0, 200.0, 68.0) },
+            ]],
+            stage2_pages: Vec::new(),
+        };
+        let f1 = make_cursed_strip(true, Some(0), clock.get());
+        let c1 = Rc::clone(&clock);
+        state.process_job_with_clock(
+            HexJob { revision: rev, frame: f1, vp, scale: 100, match_hud_recent: true, verified_hud: true, masked_rects: Vec::new() },
+            &det, &mut ocr, &shared, &ctx, || c1.get(),
+        );
+        assert_eq!(ocr.stage1_calls, 1);
+        assert_eq!(
+            shared.read_or_recover().hex.names_snapshot(),
+            vec!["Погибель (Ruin)".to_string()],
+            "Built-in EcoQoS OCR taking 3400ms in the same match revision must commit resolved Hex"
+        );
+    }
+
+    // Case B: Unreadable toast + persistent Cursed icon where EVERY frame triggers a 3400ms Built-in OCR:
+    // `present_streak` MUST bridge the blocking OCR elapsed time and confirm icon-only active by Frame 3
+    // instead of deadlocking at count=1 forever!
+    {
+        let shared = runtime();
+        shared.write_or_recover().dbd_foreground = true;
+        let rev = {
+            let rt = shared.read_or_recover();
+            (rt.match_state.epoch, rt.vision_revision, rt.hex_revision)
+        };
+        let clock = Rc::new(Cell::new(Instant::now()));
+        let mut state = HexWorkerState::default();
+        let mut ocr = BuiltinMockOcr {
+            clock: Rc::clone(&clock),
+            stage1_delay: Duration::from_millis(3400),
+            stage2_delay: Duration::ZERO,
+            stage1_calls: 0,
+            stage2_calls: 0,
+            stage1_pages: Vec::new(),
+            stage2_pages: Vec::new(),
+        };
+        for step in 0..3u32 {
+            if step > 0 {
+                clock.set(clock.get() + Duration::from_millis(260));
+            }
+            let f = make_cursed_strip(true, Some(step * 18), clock.get());
+            let c = Rc::clone(&clock);
+            state.process_job_with_clock(
+                HexJob { revision: rev, frame: f, vp, scale: 100, match_hud_recent: true, verified_hud: true, masked_rects: Vec::new() },
+                &det, &mut ocr, &shared, &ctx, || c.get(),
+            );
+        }
+        assert!(
+            shared.read_or_recover().hex.is_locally_active(),
+            "persistent Cursed icon must confirm active across 3 frames even when Built-in OCR blocks 3400ms per frame"
+        );
+    }
+
+    // Case C: Single 2-frame Cursed flicker followed by AbsentWithHud MUST STILL stay inactive!
+    {
+        let shared = runtime();
+        shared.write_or_recover().dbd_foreground = true;
+        let rev = {
+            let rt = shared.read_or_recover();
+            (rt.match_state.epoch, rt.vision_revision, rt.hex_revision)
+        };
+        let clock = Rc::new(Cell::new(Instant::now()));
+        let mut state = HexWorkerState::default();
+        let mut ocr = BuiltinMockOcr {
+            clock: Rc::clone(&clock),
+            stage1_delay: Duration::from_millis(3400),
+            stage2_delay: Duration::ZERO,
+            stage1_calls: 0,
+            stage2_calls: 0,
+            stage1_pages: Vec::new(),
+            stage2_pages: Vec::new(),
+        };
+        for step in 0..2u32 {
+            if step > 0 {
+                clock.set(clock.get() + Duration::from_millis(260));
+            }
+            let f = make_cursed_strip(true, Some(step * 18), clock.get());
+            let c = Rc::clone(&clock);
+            state.process_job_with_clock(
+                HexJob { revision: rev, frame: f, vp, scale: 100, match_hud_recent: true, verified_hud: true, masked_rects: Vec::new() },
+                &det, &mut ocr, &shared, &ctx, || c.get(),
+            );
+        }
+        clock.set(clock.get() + Duration::from_millis(260));
+        let f_abs = make_cursed_strip(false, None, clock.get());
+        let c_abs = Rc::clone(&clock);
+        state.process_job_with_clock(
+            HexJob { revision: rev, frame: f_abs, vp, scale: 100, match_hud_recent: true, verified_hud: true, masked_rects: Vec::new() },
+            &det, &mut ocr, &shared, &ctx, || c_abs.get(),
+        );
+        assert!(
+            !shared.read_or_recover().hex.is_locally_active(),
+            "2-frame Cursed flicker must NOT activate icon-only Hex overlay"
+        );
+    }
+}
+
+#[test]
+fn astra_audit_slow_stage1_ocr_preserves_stacked_exposed_retry() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use crate::capture::{GameViewport, WindowRect};
+    use crate::hex_tracker::{hex_strip_width, HexDetector};
+    use crate::ui::engine::{HexJob, HexOcrBackend, HexWorkerState};
+    use crate::vision::OcrLine;
+
+    struct SlowStage1MockOcr {
+        clock: Rc<Cell<Instant>>,
+        using_builtin: bool,
+        stage1_delay: Duration,
+        stage1_calls: usize,
+        stage2_calls: usize,
+        stage1_pages: Vec<Vec<OcrLine>>,
+    }
+
+    impl HexOcrBackend for SlowStage1MockOcr {
+        fn reset(&mut self) {}
+        fn ensure_ready(&mut self) -> bool {
+            false
+        }
+        fn is_using_builtin(&self) -> bool {
+            self.using_builtin
+        }
+        fn recognize_stage1(
+            &mut self,
+            _roi: &Frame,
+            _mask_only: bool,
+            _on_page: &mut dyn FnMut(&[OcrLine]) -> bool,
+        ) -> Vec<Vec<OcrLine>> {
+            self.stage1_calls += 1;
+            self.clock.set(self.clock.get() + self.stage1_delay);
+            self.stage1_pages.clone()
+        }
+        fn recognize_stage2(
+            &mut self,
+            _crop: &Frame,
+            _on_page: &mut dyn FnMut(&[OcrLine]) -> bool,
+        ) -> Vec<Vec<OcrLine>> {
+            self.stage2_calls += 1;
+            Vec::new()
+        }
+    }
+
+    let make_crimson_strip = |at: Instant| -> Frame {
+        let strip_w = hex_strip_width(1920, 1080) as u32;
+        let strip_h = 1080u32;
+        let mut bgra = vec![28u8; (strip_w * strip_h * 4) as usize];
+        for ch in 0..7u32 {
+            let lx0 = 260 + ch * 16;
+            for y in 160..176u32 {
+                for x in lx0..(lx0 + 10) {
+                    if x < strip_w && (y < 164 || y >= 172 || x < lx0 + 4) {
+                        let off = ((y * strip_w + x) * 4) as usize;
+                        bgra[off] = 235;
+                        bgra[off + 1] = 235;
+                        bgra[off + 2] = 238;
+                        bgra[off + 3] = 255;
+                    }
+                }
+            }
+        }
+        for y in 154..184u32 {
+            for x in (strip_w - 110)..(strip_w - 80) {
+                let dx = x as i32 - (strip_w as i32 - 95);
+                let dy = y as i32 - 169;
+                let d2 = dx * dx + dy * dy;
+                if (9 * 9..=13 * 13).contains(&d2) {
+                    let off = ((y * strip_w + x) * 4) as usize;
+                    bgra[off] = 24;
+                    bgra[off + 1] = 28;
+                    bgra[off + 2] = 210;
+                    bgra[off + 3] = 255;
+                }
+            }
+        }
+        Frame::from_bgra_at(strip_w, strip_h, bgra, 1920 - strip_w as i32, 0, at)
+    };
+
+    let vp = GameViewport::unstretched(WindowRect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        hwnd: 0,
+        pid: 0,
+    });
+    let det = HexDetector::new();
+    let ctx = egui::Context::default();
+
+    // Bug 14: Stage 1 resolves Ruin while leaving a stacked EXPOSED subtitle unresolved, AND
+    // Stage 1 takes >2.0s (WinRT) or >5.5s (Built-in), so Stage 2 is skipped by deadline.
+    // The bounded delayed retry MUST still fire on the unchanged signature and resolve NOED!
+    for &(label, using_builtin, delay_ms) in &[
+        ("WinRT slow Stage 1 (2150ms > 2000ms Stage-2 deadline)", false, 2150u64),
+        ("Built-in slow Stage 1 (5800ms > 5500ms Stage-2 deadline)", true, 5800u64),
+    ] {
+        let shared = runtime();
+        shared.write_or_recover().dbd_foreground = true;
+        let rev = {
+            let rt = shared.read_or_recover();
+            (rt.match_state.epoch, rt.vision_revision, rt.hex_revision)
+        };
+        let clock = Rc::new(Cell::new(Instant::now()));
+        let mut state = HexWorkerState::default();
+        let mut ocr = SlowStage1MockOcr {
+            clock: Rc::clone(&clock),
+            using_builtin,
+            stage1_delay: Duration::from_millis(delay_ms),
+            stage1_calls: 0,
+            stage2_calls: 0,
+            stage1_pages: vec![vec![
+                OcrLine { text: "CURSED".into(), bounds: (405.0, 54.0, 471.0, 68.0) },
+                OcrLine { text: "HEX: RUIN".into(), bounds: (340.0, 80.0, 433.0, 92.0) },
+                OcrLine { text: "EXPOSED".into(), bounds: (395.0, 198.0, 471.0, 212.0) },
+            ]],
+        };
+
+        let f0 = make_crimson_strip(clock.get());
+        let c0 = Rc::clone(&clock);
+        state.process_job_with_clock(
+            HexJob { revision: rev, frame: f0, vp, scale: 100, match_hud_recent: true, verified_hud: true, masked_rects: Vec::new() },
+            &det, &mut ocr, &shared, &ctx, || c0.get(),
+        );
+        assert_eq!(ocr.stage1_calls, 1, "{label}: Stage 1 must run");
+        assert_eq!(ocr.stage2_calls, 0, "{label}: Stage 2 should be skipped due to deadline");
+        assert_eq!(shared.read_or_recover().hex.names_snapshot(), vec!["Погибель (Ruin)".to_string()]);
+
+        // Next frame after +900ms with identical signature -> bounded retry MUST fire and resolve NOED!
+        clock.set(clock.get() + Duration::from_millis(900));
+        ocr.stage1_delay = Duration::from_millis(120);
+        ocr.stage1_pages = vec![vec![
+            OcrLine { text: "CURSED".into(), bounds: (405.0, 54.0, 471.0, 68.0) },
+            OcrLine { text: "HEX: RUIN".into(), bounds: (340.0, 80.0, 433.0, 92.0) },
+            OcrLine { text: "EXPOSED".into(), bounds: (395.0, 198.0, 471.0, 212.0) },
+            OcrLine { text: "HEX: NO ONE ESCAPES DEATH".into(), bounds: (210.0, 224.0, 433.0, 236.0) },
+        ]];
+        let f1 = make_crimson_strip(clock.get());
+        let c1 = Rc::clone(&clock);
+        state.process_job_with_clock(
+            HexJob { revision: rev, frame: f1, vp, scale: 100, match_hud_recent: true, verified_hud: true, masked_rects: Vec::new() },
+            &det, &mut ocr, &shared, &ctx, || c1.get(),
+        );
+        assert_eq!(
+            ocr.stage1_calls, 2,
+            "Bug 14 ({label}): slow Stage 1 skipping Stage 2 must NOT cancel bounded stacked-toast retry"
+        );
+        assert_eq!(
+            shared.read_or_recover().hex.names_snapshot(),
+            vec!["Погибель (Ruin)".to_string(), "No One Escapes Death".to_string()],
+            "Bug 14 ({label}): stacked EXPOSED NOED must resolve on bounded retry"
+        );
+    }
+}
+
+#[test]
+fn review_audit_slow_stage1_white_gold_exposed_preserves_stacked_retry() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use crate::capture::{GameViewport, WindowRect};
+    use crate::hex_tracker::{hex_strip_width, HexDetector};
+    use crate::ui::engine::{HexJob, HexOcrBackend, HexWorkerState};
+    use crate::vision::OcrLine;
+
+    struct SlowStage1MockOcr {
+        clock: Rc<Cell<Instant>>,
+        using_builtin: bool,
+        stage1_delay: Duration,
+        stage1_calls: usize,
+        stage2_calls: usize,
+        stage1_pages: Vec<Vec<OcrLine>>,
+    }
+
+    impl HexOcrBackend for SlowStage1MockOcr {
+        fn reset(&mut self) {}
+        fn ensure_ready(&mut self) -> bool {
+            false
+        }
+        fn is_using_builtin(&self) -> bool {
+            self.using_builtin
+        }
+        fn recognize_stage1(
+            &mut self,
+            _roi: &Frame,
+            _mask_only: bool,
+            _on_page: &mut dyn FnMut(&[OcrLine]) -> bool,
+        ) -> Vec<Vec<OcrLine>> {
+            self.stage1_calls += 1;
+            self.clock.set(self.clock.get() + self.stage1_delay);
+            self.stage1_pages.clone()
+        }
+        fn recognize_stage2(
+            &mut self,
+            _crop: &Frame,
+            _on_page: &mut dyn FnMut(&[OcrLine]) -> bool,
+        ) -> Vec<Vec<OcrLine>> {
+            self.stage2_calls += 1;
+            Vec::new()
+        }
+    }
+
+    // White/gold status toast (ZERO crimson pixels! Gold ring + crisp white header).
+    let make_gold_strip = |at: Instant| -> Frame {
+        let strip_w = hex_strip_width(1920, 1080) as u32;
+        let strip_h = 1080u32;
+        let mut bgra = vec![28u8; (strip_w * strip_h * 4) as usize];
+        for ch in 0..7u32 {
+            let lx0 = 260 + ch * 16;
+            for y in 160..176u32 {
+                for x in lx0..(lx0 + 10) {
+                    if x < strip_w && (y < 164 || y >= 172 || x < lx0 + 4) {
+                        let off = ((y * strip_w + x) * 4) as usize;
+                        bgra[off] = 235;
+                        bgra[off + 1] = 235;
+                        bgra[off + 2] = 238;
+                        bgra[off + 3] = 255;
+                    }
+                }
+            }
+        }
+        // Gold ring in right column (`R>=150, G>=110, B<=95`, zero crimson!)
+        for y in 154..184u32 {
+            for x in (strip_w - 110)..(strip_w - 80) {
+                let dx = x as i32 - (strip_w as i32 - 95);
+                let dy = y as i32 - 169;
+                let d2 = dx * dx + dy * dy;
+                if (9 * 9..=13 * 13).contains(&d2) {
+                    let off = ((y * strip_w + x) * 4) as usize;
+                    bgra[off] = 35;
+                    bgra[off + 1] = 175;
+                    bgra[off + 2] = 230;
+                    bgra[off + 3] = 255;
+                }
+            }
+        }
+        Frame::from_bgra_at(strip_w, strip_h, bgra, 1920 - strip_w as i32, 0, at)
+    };
+
+    let vp = GameViewport::unstretched(WindowRect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        hwnd: 0,
+        pid: 0,
+    });
+    let det = HexDetector::new();
+    let ctx = egui::Context::default();
+
+    for &(label, using_builtin, delay_ms) in &[
+        ("WinRT slow white/gold Stage 1", false, 2150u64),
+        ("Built-in slow white/gold Stage 1", true, 5800u64),
+    ] {
+        let shared = runtime();
+        shared.write_or_recover().dbd_foreground = true;
+        let rev = {
+            let rt = shared.read_or_recover();
+            (rt.match_state.epoch, rt.vision_revision, rt.hex_revision)
+        };
+        let clock = Rc::new(Cell::new(Instant::now()));
+        let mut state = HexWorkerState::default();
+        let mut ocr = SlowStage1MockOcr {
+            clock: Rc::clone(&clock),
+            using_builtin,
+            stage1_delay: Duration::from_millis(delay_ms),
+            stage1_calls: 0,
+            stage2_calls: 0,
+            stage1_pages: vec![vec![
+                OcrLine { text: "CURSED".into(), bounds: (405.0, 54.0, 471.0, 68.0) },
+                OcrLine { text: "HEX: RUIN".into(), bounds: (340.0, 80.0, 433.0, 92.0) },
+                OcrLine { text: "EXPOSED".into(), bounds: (395.0, 198.0, 471.0, 212.0) },
+            ]],
+        };
+
+        let f0 = make_gold_strip(clock.get());
+        let c0 = Rc::clone(&clock);
+        state.process_job_with_clock(
+            HexJob { revision: rev, frame: f0, vp, scale: 100, match_hud_recent: true, verified_hud: true, masked_rects: Vec::new() },
+            &det, &mut ocr, &shared, &ctx, || c0.get(),
+        );
+        assert_eq!(ocr.stage1_calls, 1, "{label}: Stage 1 must run");
+        assert_eq!(ocr.stage2_calls, 0, "{label}: Stage 2 should be skipped due to deadline");
+
+        // Next unchanged frame after +900ms -> bounded delayed retry MUST fire even on non-crimson gold EXPOSED!
+        clock.set(clock.get() + Duration::from_millis(900));
+        ocr.stage1_delay = Duration::from_millis(120);
+        ocr.stage1_pages = vec![vec![
+            OcrLine { text: "CURSED".into(), bounds: (405.0, 54.0, 471.0, 68.0) },
+            OcrLine { text: "HEX: RUIN".into(), bounds: (340.0, 80.0, 433.0, 92.0) },
+            OcrLine { text: "EXPOSED".into(), bounds: (395.0, 198.0, 471.0, 212.0) },
+            OcrLine { text: "HEX: NO ONE ESCAPES DEATH".into(), bounds: (210.0, 224.0, 433.0, 236.0) },
+        ]];
+        let f1 = make_gold_strip(clock.get());
+        let c1 = Rc::clone(&clock);
+        state.process_job_with_clock(
+            HexJob { revision: rev, frame: f1, vp, scale: 100, match_hud_recent: true, verified_hud: true, masked_rects: Vec::new() },
+            &det, &mut ocr, &shared, &ctx, || c1.get(),
+        );
+        assert_eq!(
+            ocr.stage1_calls, 2,
+            "{label}: slow Stage 1 skipping Stage 2 on white/gold EXPOSED must fire bounded retry"
+        );
+        assert_eq!(
+            shared.read_or_recover().hex.names_snapshot(),
+            vec!["Погибель (Ruin)".to_string(), "No One Escapes Death".to_string()],
+            "{label}: white/gold stacked EXPOSED NOED must resolve on retry"
+        );
+    }
+}

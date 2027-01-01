@@ -125,6 +125,12 @@ pub struct IntroTransition {
     pub match_b_floor: Instant,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostGapHud {
+    SingleSurv1v1,
+    FourSurv,
+}
+
 pub struct MatchState {
     pub epoch: u64,
     pub phase: MatchPhase,
@@ -150,6 +156,17 @@ pub struct MatchState {
     /// True once a multi-survivor 4v1 HUD has been confirmed during the current match epoch.
     /// Prevents transient single-slot fallbacks from hijacking Pablo from slot 0 onto Teammate #4 (slot 3).
     saw_four_surv_in_epoch: bool,
+    /// True once a confirmed 1v1 Survivor match (`SingleSurv1v1`) has been observed in this epoch.
+    /// Requires 3 consecutive 4v1 frames before overriding a confirmed 1v1 match so an isolated
+    /// snowy Ormond foliage frame (`p_slots == 2`) can never permanently hijack 1v1 slot-3 tracking.
+    saw_single_surv_in_epoch: bool,
+    /// Consecutive 4v1 observations (`strong_4v1` while in confirmed 1v1, or non-strong
+    /// `generic_4v1 && generic_4v1_portraits`) required before latching `saw_four_surv_in_epoch`.
+    four_surv_confirm_streak: u8,
+    /// Confirmed HUD mode observed AFTER a missed-endgame gap (`>= MIN_HUD_GAP`) or long Alt-Tab
+    /// (`post_unfocus_probe`), preventing Match A's stale epoch flags from poisoning Match B before
+    /// or during delayed `confirm_new_map_intro`.
+    post_gap_hud: Option<PostGapHud>,
 }
 
 impl MatchState {
@@ -181,12 +198,16 @@ impl MatchState {
             menu_paused_since: None,
             post_unfocus_probe: None,
             saw_four_surv_in_epoch: false,
+            saw_single_surv_in_epoch: false,
+            four_surv_confirm_streak: 0,
+            post_gap_hud: None,
         }
     }
 
-    /// True once 4v1 multi-survivor HUD has been seen during the current match epoch.
+    /// True once 4v1 multi-survivor HUD has been seen during the current match epoch (unless a
+    /// brand-new Match B after a >=3s gap / long Alt-Tab has already confirmed 1v1).
     pub fn is_four_surv_match(&self) -> bool {
-        self.saw_four_surv_in_epoch
+        self.saw_four_surv_in_epoch && self.post_gap_hud != Some(PostGapHud::SingleSurv1v1)
     }
 
     pub fn is_confirmed_lobby(&self) -> bool {
@@ -305,6 +326,7 @@ impl MatchState {
         self.set_menu_absence_paused(false, now);
         let Some(obs) = (!lobby_play_bar).then_some(sample).flatten().filter(|o| o.any()) else {
             self.consecutive_hud_returns = 0;
+            self.four_surv_confirm_streak = 0;
             match self.phase {
                 MatchPhase::InMatch { entered_at, .. } => {
                     self.phase = MatchPhase::HudAbsent {
@@ -328,8 +350,8 @@ impl MatchState {
         };
 
         self.consecutive_hud_returns = self.consecutive_hud_returns.saturating_add(1);
-        let hud_kind = obs.classify(self.consecutive_hud_returns);
-        let can_restore_strict = hud_kind.is_strong();
+        let raw_hud_kind = obs.classify(self.consecutive_hud_returns);
+        let can_restore_strict = raw_hud_kind.is_strong();
         // Safeguard against permanent Lobby/HudAbsent lockouts on Match 2+ when bright/crimson
         // maps (Borgo) or killer HUD infection rings (Wesker/Nemesis/Plague) weaken `strong_4v1`
         // while portrait-backed `generic_4v1` HUD stays continuously present without a Lobby PLAY bar.
@@ -337,7 +359,62 @@ impl MatchState {
         let sustained_generic_lobby =
             obs.generic_4v1 && obs.generic_4v1_portraits && self.consecutive_hud_returns >= 5;
         let sustained_generic_absent = obs.generic_4v1 && self.consecutive_hud_returns >= 3;
-        let is_four_surv_obs = obs.strong_4v1 || (obs.generic_4v1 && obs.generic_4v1_portraits);
+        // Count verified multi-survivor (4v1) observations independently of `single_surv_1v1` so
+        // partially recovered 4v1 HUDs (e.g. slots 0 & 3 occupied while 1-2 are obscured) still
+        // promote cleanly after 3 consecutive scans!
+        let four_surv_candidate = obs.strong_4v1 || (obs.generic_4v1 && obs.generic_4v1_portraits);
+        if four_surv_candidate {
+            self.four_surv_confirm_streak = self.four_surv_confirm_streak.saturating_add(1);
+        } else {
+            self.four_surv_confirm_streak = 0;
+        }
+        let entering_post_gap = matches!(
+            self.phase,
+            MatchPhase::HudAbsent { absent_since, .. }
+                if now.saturating_duration_since(absent_since) >= Self::MIN_HUD_GAP
+        );
+        let in_post_gap = entering_post_gap
+            || self.post_unfocus_probe.is_some_and(|(_, until)| now <= until)
+            || matches!(
+                self.phase,
+                MatchPhase::InMatch {
+                    recent_gap: Some((_, restored)),
+                    ..
+                } if now.saturating_duration_since(restored) <= Self::POST_GAP_INTRO_WINDOW
+            );
+        let active_post_gap = if entering_post_gap { None } else { self.post_gap_hud };
+        let effective_single_surv =
+            self.saw_single_surv_in_epoch || active_post_gap == Some(PostGapHud::SingleSurv1v1);
+        let effective_four_surv =
+            self.saw_four_surv_in_epoch && active_post_gap != Some(PostGapHud::SingleSurv1v1);
+        let is_four_surv_obs = if effective_single_surv {
+            self.four_surv_confirm_streak >= 3
+        } else {
+            obs.strong_4v1 || self.four_surv_confirm_streak >= 3
+        };
+        let hud_kind = if effective_single_surv
+            && !effective_four_surv
+            && !is_four_surv_obs
+            && four_surv_candidate
+            && matches!(raw_hud_kind, MatchHudKind::StrongFourSurv | MatchHudKind::Generic)
+        {
+            // Keep confirmed 1v1 classification intact across an unconfirmed 1-2 frame 4v1 glitch
+            // (whether StrongFourSurv or Generic multi_surv) so delayed map-intro OCR cannot lose
+            // 1v1 protection or mistake a transient glitch for confirmed 4v1!
+            MatchHudKind::SingleSurv1v1
+        } else if (is_four_surv_obs || (effective_four_surv && obs.generic_4v1_portraits))
+            && raw_hud_kind == MatchHudKind::SingleSurv1v1
+        {
+            if obs.strong_4v1 {
+                MatchHudKind::StrongFourSurv
+            } else {
+                MatchHudKind::Generic
+            }
+        } else {
+            raw_hud_kind
+        };
+        let is_single_surv_obs =
+            hud_kind == MatchHudKind::SingleSurv1v1 && !effective_four_surv && !is_four_surv_obs;
 
         match self.phase {
             MatchPhase::Lobby { .. } => {
@@ -346,8 +423,11 @@ impl MatchState {
                 }
                 if is_four_surv_obs {
                     self.saw_four_surv_in_epoch = true;
+                } else if is_single_surv_obs {
+                    self.saw_single_surv_in_epoch = true;
                 }
                 self.post_unfocus_probe = None;
+                self.post_gap_hud = None;
                 self.phase = MatchPhase::InMatch {
                     entered_at: now,
                     hud_kind,
@@ -365,11 +445,24 @@ impl MatchState {
                     // cleanup on a frame containing live gameplay HUD!
                     return HudTransition::default();
                 }
-                if is_four_surv_obs {
-                    self.saw_four_surv_in_epoch = true;
-                }
                 let gap = (now.saturating_duration_since(absent_since) >= Self::MIN_HUD_GAP)
                     .then_some((absent_since, now));
+                if gap.is_some() {
+                    self.post_gap_hud = None;
+                }
+                if is_four_surv_obs {
+                    self.saw_four_surv_in_epoch = true;
+                    if in_post_gap {
+                        self.post_gap_hud = Some(PostGapHud::FourSurv);
+                    }
+                } else if hud_kind == MatchHudKind::SingleSurv1v1 {
+                    if !self.saw_four_surv_in_epoch {
+                        self.saw_single_surv_in_epoch = true;
+                    }
+                    if in_post_gap && self.post_gap_hud != Some(PostGapHud::FourSurv) {
+                        self.post_gap_hud = Some(PostGapHud::SingleSurv1v1);
+                    }
+                }
                 self.phase = MatchPhase::InMatch {
                     entered_at: now,
                     hud_kind,
@@ -383,6 +476,8 @@ impl MatchState {
             MatchPhase::Unknown => {
                 if is_four_surv_obs {
                     self.saw_four_surv_in_epoch = true;
+                } else if is_single_surv_obs {
+                    self.saw_single_surv_in_epoch = true;
                 }
                 self.phase = MatchPhase::InMatch {
                     entered_at: now,
@@ -401,6 +496,16 @@ impl MatchState {
             } => {
                 if is_four_surv_obs {
                     self.saw_four_surv_in_epoch = true;
+                    if in_post_gap {
+                        self.post_gap_hud = Some(PostGapHud::FourSurv);
+                    }
+                } else if hud_kind == MatchHudKind::SingleSurv1v1 {
+                    if !effective_four_surv {
+                        self.saw_single_surv_in_epoch = true;
+                    }
+                    if in_post_gap && self.post_gap_hud != Some(PostGapHud::FourSurv) {
+                        self.post_gap_hud = Some(PostGapHud::SingleSurv1v1);
+                    }
                 }
                 self.phase = MatchPhase::InMatch {
                     entered_at,
@@ -428,6 +533,9 @@ impl MatchState {
         self.menu_paused_since = None;
         self.post_unfocus_probe = None;
         self.saw_four_surv_in_epoch = false;
+        self.saw_single_surv_in_epoch = false;
+        self.four_surv_confirm_streak = 0;
+        self.post_gap_hud = None;
 
         if was_already_lobby && !has_match_artifacts {
             return LobbyTransition::AlreadyInLobby;
@@ -464,6 +572,9 @@ impl MatchState {
         self.tab_intro_grace = None;
         self.post_unfocus_probe = None;
         self.saw_four_surv_in_epoch = false;
+        self.saw_single_surv_in_epoch = false;
+        self.four_surv_confirm_streak = 0;
+        self.post_gap_hud = None;
     }
 
     /// Handles DBD focus / window-geometry transitions WITHOUT blindly wiping `HudAbsent`!
@@ -474,6 +585,7 @@ impl MatchState {
         self.set_menu_absence_paused(false, now);
         self.lobby_ocr_clear_at = None;
         self.consecutive_hud_returns = 0;
+        self.four_surv_confirm_streak = 0;
         if !dbd_fg {
             self.unfocused_since.get_or_insert(now);
             return;
@@ -490,6 +602,7 @@ impl MatchState {
                 }
             } else if matches!(self.phase, MatchPhase::InMatch { .. } | MatchPhase::HudAbsent { .. }) {
                 self.post_unfocus_probe = Some((left_at, now + Self::POST_GAP_INTRO_WINDOW));
+                self.post_gap_hud = None;
                 if let MatchPhase::InMatch {
                     ref mut recent_gap, ..
                 } = self.phase
@@ -657,6 +770,17 @@ impl MatchState {
             .tp_last_tab_at
             .is_some_and(|tab_at| tab_at >= match_b_tab_floor);
         let preserved_live_hud = matches!(self.phase, MatchPhase::InMatch { .. });
+        let prev_saw_four = self.saw_four_surv_in_epoch;
+        let prev_saw_single = self.saw_single_surv_in_epoch;
+        let prev_post_gap = self.post_gap_hud;
+        let had_gap_or_unfocus = self.post_unfocus_probe.is_some()
+            || matches!(
+                self.phase,
+                MatchPhase::InMatch {
+                    recent_gap: Some(_),
+                    ..
+                }
+            );
 
         self.epoch = self.epoch.wrapping_add(1);
         self.prev_epoch_map_grace = None;
@@ -666,6 +790,9 @@ impl MatchState {
         self.menu_paused_since = None;
         self.post_unfocus_probe = None;
         self.saw_four_surv_in_epoch = false;
+        self.saw_single_surv_in_epoch = false;
+        self.four_surv_confirm_streak = 0;
+        self.post_gap_hud = None;
         if !preserve_tp {
             self.tp_last_tab_at = None;
         }
@@ -678,18 +805,48 @@ impl MatchState {
                 ..
             } => MatchPhase::InMatch {
                 entered_at,
-                hud_kind,
+                hud_kind: if prev_post_gap == Some(PostGapHud::SingleSurv1v1) {
+                    MatchHudKind::SingleSurv1v1
+                } else {
+                    hud_kind
+                },
                 recent_gap: None,
             },
             _ => MatchPhase::Unknown,
         };
-        self.saw_four_surv_in_epoch = matches!(
-            self.phase,
-            MatchPhase::InMatch {
-                hud_kind: MatchHudKind::StrongFourSurv,
-                ..
+        // Restore confirmed Match B classification from `prev_post_gap` when a gap/unfocus
+        // preceded delayed map-intro OCR (preventing stale Match A flags or transient glitches
+        // from poisoning Match B), falling back to live HUD phase when no gap was recorded.
+        if preserved_live_hud {
+            match prev_post_gap {
+                Some(PostGapHud::FourSurv) => {
+                    self.saw_four_surv_in_epoch = true;
+                }
+                Some(PostGapHud::SingleSurv1v1) => {
+                    self.saw_single_surv_in_epoch = true;
+                }
+                None if !had_gap_or_unfocus => {
+                    self.saw_four_surv_in_epoch = prev_saw_four
+                        && matches!(
+                            self.phase,
+                            MatchPhase::InMatch {
+                                hud_kind: MatchHudKind::StrongFourSurv,
+                                ..
+                            }
+                        );
+                    self.saw_single_surv_in_epoch = !self.saw_four_surv_in_epoch
+                        && (prev_saw_single
+                            || matches!(
+                                self.phase,
+                                MatchPhase::InMatch {
+                                    hud_kind: MatchHudKind::SingleSurv1v1,
+                                    ..
+                                }
+                            ));
+                }
+                None => {}
             }
-        );
+        }
 
         IntroTransition {
             preserve_tp,
@@ -1064,6 +1221,195 @@ mod tests {
         assert!(
             ms.is_new_match_intro(tab_at + Duration::from_secs(2)),
             "delayed Match B map intro after early spawn Tab must still trigger cleanup!"
+        );
+    }
+
+    #[test]
+    fn astra_audit_alt_tab_resets_4v1_streak_delayed_intro_preserves_1v1_and_partial_4v1_promotes() {
+        let t0 = Instant::now();
+        let solo_obs = HudObservation {
+            strong_4v1: false,
+            generic_4v1: false,
+            generic_4v1_portraits: false,
+            killer_1v1: false,
+            single_surv_1v1: true,
+        };
+        let weak_multi = HudObservation {
+            strong_4v1: false,
+            generic_4v1: true,
+            generic_4v1_portraits: true,
+            killer_1v1: false,
+            single_surv_1v1: false,
+        };
+
+        // Bug 8: 2 false 4v1 frames -> Alt-Tab unfocused 2s -> 1 false 4v1 frame after returning
+        // MUST NOT complete streak 3!
+        let mut ms_tab = MatchState::new(None);
+        ms_tab.observe_hud(Some(solo_obs), false, t0);
+        ms_tab.observe_hud(Some(solo_obs), false, t0 + Duration::from_millis(250));
+        assert!(!ms_tab.is_four_surv_match());
+        ms_tab.observe_hud(Some(weak_multi), false, t0 + Duration::from_millis(500));
+        ms_tab.observe_hud(Some(weak_multi), false, t0 + Duration::from_millis(750));
+        ms_tab.on_focus_change(false, t0 + Duration::from_secs(1));
+        ms_tab.on_focus_change(true, t0 + Duration::from_secs(3));
+        ms_tab.observe_hud(Some(HudObservation::strong_4v1()), false, t0 + Duration::from_millis(3250));
+        assert!(
+            !ms_tab.is_four_surv_match(),
+            "Bug 8: 4v1 confirmation streak must reset on Alt-Tab focus change"
+        );
+
+        // Bug 9: Delayed map-intro OCR advancing epoch while Match B already has confirmed solo
+        // 1v1 HUD MUST preserve 1v1 protection (`saw_single_surv_in_epoch = true`) so the very next
+        // isolated glitch (or a pending glitch frame right before intro) cannot latch 4v1!
+        let mut ms_intro = MatchState::new(None);
+        ms_intro.observe_hud(Some(HudObservation::strong_4v1()), false, t0);
+        ms_intro.observe_hud(None, false, t0 + Duration::from_secs(30));
+        // Match B spawns as confirmed 1v1 after 6s gap
+        let spawn_b = t0 + Duration::from_secs(36);
+        ms_intro.observe_hud(Some(solo_obs), false, spawn_b);
+        ms_intro.observe_hud(Some(solo_obs), false, spawn_b + Duration::from_millis(250));
+        ms_intro.confirm_new_map_intro(spawn_b + Duration::from_secs(1));
+        assert!(!ms_intro.is_four_surv_match());
+        // Isolated glitch right after delayed intro MUST NOT latch 4v1 immediately!
+        ms_intro.observe_hud(
+            Some(HudObservation::strong_4v1()),
+            false,
+            spawn_b + Duration::from_millis(1250),
+        );
+        assert!(
+            !ms_intro.is_four_surv_match(),
+            "Bug 9: delayed map-intro OCR must preserve 1v1 protection against an isolated glitch"
+        );
+
+        // Bug 9b: Even if an isolated glitch frame arrived RIGHT BEFORE delayed map-intro OCR,
+        // `confirm_new_map_intro` must NOT latch 4v1 from an unconfirmed glitch!
+        let mut ms_intro2 = MatchState::new(None);
+        ms_intro2.observe_hud(Some(solo_obs), false, t0);
+        ms_intro2.observe_hud(Some(solo_obs), false, t0 + Duration::from_millis(250));
+        ms_intro2.on_focus_change(false, t0 + Duration::from_secs(5));
+        ms_intro2.on_focus_change(true, t0 + Duration::from_secs(12));
+        ms_intro2.observe_hud(Some(HudObservation::strong_4v1()), false, t0 + Duration::from_millis(12_250));
+        assert!(!ms_intro2.is_four_surv_match());
+        ms_intro2.confirm_new_map_intro(t0 + Duration::from_secs(13));
+        assert!(
+            !ms_intro2.is_four_surv_match(),
+            "Bug 9b: pending unconfirmed glitch before delayed intro must NOT latch 4v1 on transition"
+        );
+
+        // Bug 5: Partially recovered 4v1 (initially slot 3 solo -> later slots 0 & 3 both occupied,
+        // so `generic_4v1_portraits = true` even when `single_surv_1v1 = true`!) MUST promote to
+        // 4v1 after 3 consecutive scans!
+        let mut ms_partial = MatchState::new(None);
+        ms_partial.observe_hud(Some(solo_obs), false, t0);
+        ms_partial.observe_hud(Some(solo_obs), false, t0 + Duration::from_millis(250));
+        assert!(!ms_partial.is_four_surv_match());
+        let partial_4v1 = HudObservation {
+            strong_4v1: false,
+            generic_4v1: true,
+            generic_4v1_portraits: true,
+            killer_1v1: false,
+            single_surv_1v1: true,
+        };
+        for i in 1..=2u64 {
+            ms_partial.observe_hud(Some(partial_4v1), false, t0 + Duration::from_millis(250 + i * 250));
+            assert!(!ms_partial.is_four_surv_match());
+        }
+        ms_partial.observe_hud(Some(partial_4v1), false, t0 + Duration::from_millis(1000));
+        assert!(
+            ms_partial.is_four_surv_match(),
+            "Bug 5: 3 consecutive partial 4v1 scans (slots 0 & 3 occupied) must promote out of 1v1 even if single_surv_1v1 is true"
+        );
+    }
+
+    #[test]
+    fn review_audit_cross_match_4v1_to_1v1_gap_and_weak_glitch_before_delayed_intro() {
+        let t0 = Instant::now();
+        let solo_obs = HudObservation {
+            strong_4v1: false,
+            generic_4v1: false,
+            generic_4v1_portraits: false,
+            killer_1v1: false,
+            single_surv_1v1: true,
+        };
+        let weak_multi = HudObservation {
+            strong_4v1: false,
+            generic_4v1: true,
+            generic_4v1_portraits: true,
+            killer_1v1: false,
+            single_surv_1v1: false,
+        };
+
+        // Case C1: Match A confirmed 4v1 -> missed endgame (20s HudAbsent) -> Match B spawns as
+        // confirmed 1v1 (`solo_obs` x2) -> 1 isolated `strong_4v1` glitch -> delayed map intro!
+        // Match B MUST NOT inherit Match A's `saw_four_surv_in_epoch` or latch 4v1 from 1 glitch!
+        let mut ms1 = MatchState::new(None);
+        ms1.observe_hud(Some(HudObservation::strong_4v1()), false, t0);
+        assert!(ms1.is_four_surv_match());
+        ms1.observe_hud(None, false, t0 + Duration::from_secs(30));
+        let spawn_b = t0 + Duration::from_secs(50);
+        ms1.observe_hud(Some(solo_obs), false, spawn_b);
+        ms1.observe_hud(Some(solo_obs), false, spawn_b + Duration::from_millis(240));
+        assert!(
+            !ms1.is_four_surv_match(),
+            "Match B confirmed 1v1 after >=3s gap must not remain stuck in Match A's 4v1 flag"
+        );
+        // Isolated glitch right before delayed intro:
+        ms1.observe_hud(
+            Some(HudObservation::strong_4v1()),
+            false,
+            spawn_b + Duration::from_millis(480),
+        );
+        ms1.confirm_new_map_intro(spawn_b + Duration::from_secs(1));
+        assert!(
+            !ms1.is_four_surv_match(),
+            "Delayed map intro after Match A 4v1 -> Match B 1v1 + 1 glitch must NOT latch 4v1!"
+        );
+        // Isolated glitch right AFTER delayed intro also must NOT latch 4v1!
+        ms1.observe_hud(
+            Some(HudObservation::strong_4v1()),
+            false,
+            spawn_b + Duration::from_millis(1250),
+        );
+        assert!(
+            !ms1.is_four_surv_match(),
+            "Post-intro isolated glitch must remain blocked by preserved Match B 1v1 protection"
+        );
+
+        // Case C2: Match A (1v1) -> >=6s Alt-Tab -> Match B confirms 1v1 (`solo_obs` x2) ->
+        // 1 frame of `weak_multi` (Generic, NOT StrongFourSurv!) -> delayed map intro ->
+        // next isolated `strong_4v1` glitch MUST NOT latch 4v1!
+        let mut ms2 = MatchState::new(None);
+        ms2.observe_hud(Some(solo_obs), false, t0);
+        ms2.observe_hud(Some(solo_obs), false, t0 + Duration::from_millis(240));
+        ms2.on_focus_change(false, t0 + Duration::from_secs(5));
+        ms2.on_focus_change(true, t0 + Duration::from_secs(13));
+        ms2.observe_hud(Some(solo_obs), false, t0 + Duration::from_millis(13_240));
+        ms2.observe_hud(Some(solo_obs), false, t0 + Duration::from_millis(13_480));
+        ms2.observe_hud(Some(weak_multi), false, t0 + Duration::from_millis(13_720));
+        ms2.confirm_new_map_intro(t0 + Duration::from_secs(14));
+        ms2.observe_hud(
+            Some(HudObservation::strong_4v1()),
+            false,
+            t0 + Duration::from_millis(14_250),
+        );
+        assert!(
+            !ms2.is_four_surv_match(),
+            "1 weak_multi frame before delayed map intro must NOT wipe Match B 1v1 protection"
+        );
+
+        // Case C3: Match A (4v1) -> 20s HudAbsent -> Match B confirms partial 4v1 (`weak_multi` x3)
+        // -> delayed map intro MUST preserve `is_four_surv_match() == true`!
+        let mut ms3 = MatchState::new(None);
+        ms3.observe_hud(Some(HudObservation::strong_4v1()), false, t0);
+        ms3.observe_hud(None, false, t0 + Duration::from_secs(30));
+        let sb3 = t0 + Duration::from_secs(50);
+        for i in 0..3u64 {
+            ms3.observe_hud(Some(weak_multi), false, sb3 + Duration::from_millis(i * 240));
+        }
+        ms3.confirm_new_map_intro(sb3 + Duration::from_secs(1));
+        assert!(
+            ms3.is_four_surv_match(),
+            "Confirmed 3-frame partial 4v1 in Match B must survive delayed map intro"
         );
     }
 }

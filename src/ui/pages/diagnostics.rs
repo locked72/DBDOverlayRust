@@ -399,6 +399,7 @@ impl DbdSuiteApp {
         let report = self.ensure_diagnostics_report(&ctx, Duration::from_secs(2), false);
         let mut st = load_diag_state(&ctx);
 
+        let force_open_diag = has_glass_section_request(&ctx, &["diagnostics"]);
         glass_section(ui, "diagnostics");
         section_label(
             ui,
@@ -558,28 +559,9 @@ impl DbdSuiteApp {
                 }
             }
 
-            row_divider(ui);
-            // 3. Session-local compatibility switch (never touches settings.json!)
-            setting_toggle_row(
-                ui,
-                lang.t(
-                    "Режим совместимости (классические слои)",
-                    "Compatibility Mode (Classic Layered Windows)",
-                ),
-                Some(lang.t(
-                    "Временный переключатель только на текущую сессию (настройки не меняются). Помогает, если драйвер GPU/FSO конфликтует с DirectComposition.",
-                    "Session-local switch only (never modifies your saved settings). Useful if a GPU driver or fullscreen mode conflicts with DirectComposition.",
-                )),
-                None,
-                &mut compat_toggle_val,
-            );
-
-            row_divider(ui);
-            // 4. Detected checks & 1-click repair buttons
-            for (idx, check) in report.checks.iter().enumerate() {
-                if idx > 0 {
-                    ui.add_space(6.0);
-                }
+            let draw_check_item = |ui: &mut egui::Ui,
+                                   check: &crate::diagnostics::DiagCheck,
+                                   action_to_run: &mut Option<DiagFixAction>| {
                 let title = if lang.is_en() { &check.title_en } else { &check.title_ru };
                 let detail = if lang.is_en() { &check.detail_en } else { &check.detail_ru };
                 let col = severity_color(check.severity, palette);
@@ -598,11 +580,77 @@ impl DbdSuiteApp {
                             secondary_button(ui, fix.button_label(lang), Vec2::new(0.0, 26.0))
                         };
                         if btn.clicked() {
-                            action_to_run = Some(fix);
+                            *action_to_run = Some(fix);
                         }
                     }
                 });
+            };
+
+            // 3. Surface any actionable warnings/errors immediately; keep routine checks + compat switch cleanly collapsible.
+            let actionable: Vec<&crate::diagnostics::DiagCheck> = report
+                .checks
+                .iter()
+                .filter(|c| matches!(c.severity, DiagSeverity::Warn | DiagSeverity::Error))
+                .collect();
+            let routine: Vec<&crate::diagnostics::DiagCheck> = report
+                .checks
+                .iter()
+                .filter(|c| !matches!(c.severity, DiagSeverity::Warn | DiagSeverity::Error))
+                .collect();
+
+            if !actionable.is_empty() {
+                row_divider(ui);
+                for (idx, check) in actionable.iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(6.0);
+                    }
+                    draw_check_item(ui, check, &mut action_to_run);
+                }
             }
+
+            row_divider(ui);
+            let diag_details_summary = if compat_toggle_val {
+                lang.t("Режим совместимости: Вкл", "Compatibility Mode: On").to_owned()
+            } else if lang.is_en() {
+                format!("{} checks · Compatibility Mode", routine.len())
+            } else {
+                format!("Проверок: {} · режим совместимости", routine.len())
+            };
+            disclosure_row(
+                ui,
+                "diag_routine_and_compat",
+                lang.t(
+                    "Подробные проверки и режим совместимости",
+                    "Detailed checks & compatibility mode",
+                ),
+                Some(&diag_details_summary),
+                compat_toggle_val,
+                force_open_diag,
+                |ui| {
+                    setting_toggle_row(
+                        ui,
+                        lang.t(
+                            "Режим совместимости (классические слои)",
+                            "Compatibility Mode (Classic Layered Windows)",
+                        ),
+                        Some(lang.t(
+                            "Временный переключатель только на текущую сессию (настройки не меняются). Помогает, если драйвер GPU/FSO конфликтует с DirectComposition.",
+                            "Session-local switch only (never modifies your saved settings). Useful if a GPU driver or fullscreen mode conflicts with DirectComposition.",
+                        )),
+                        None,
+                        &mut compat_toggle_val,
+                    );
+                    if !routine.is_empty() {
+                        row_divider(ui);
+                        for (idx, check) in routine.iter().enumerate() {
+                            if idx > 0 {
+                                ui.add_space(6.0);
+                            }
+                            draw_check_item(ui, check, &mut action_to_run);
+                        }
+                    }
+                },
+            );
 
             // 5. Recent automatic self-healing log (expandable, zero clutter by default)
             if !report.host.recent_repairs.is_empty() {

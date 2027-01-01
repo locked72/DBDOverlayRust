@@ -539,8 +539,13 @@ impl DbdSuiteApp {
                     changed = true;
                     ui.ctx().request_repaint();
                 }
-                row_divider(ui);
-                glass_section(ui, "dbd_scale");
+            });
+
+            ui.add_space(12.0);
+            let force_open_general_adv = has_glass_section_request(ui.ctx(), &["obs_capture", "dbd_scale"]);
+            glass_section(ui, "dbd_scale");
+            section_label(ui, lang.t("КАЛИБРОВКА ПОД DBD И СОВМЕСТИМОСТЬ", "DBD CALIBRATION & COMPATIBILITY"));
+            settings_group(ui, |ui| {
                 let dbd_sync_note_id = egui::Id::new("dbd_ini_sync_note");
                 let mut dbd_sync_note: Option<(bool, String)> =
                     ui.ctx().data(|d| d.get_temp(dbd_sync_note_id));
@@ -548,8 +553,8 @@ impl DbdSuiteApp {
                     ui,
                     lang.t("Автокалибровка из DBD", "Auto-Calibrate from DBD"),
                     Some(lang.t(
-                        "Считывает масштаб HUD, UI и разрешение из GameUserSettings.ini (только чтение, Steam / EGS / Game Pass)",
-                        "Reads HUD/UI scale and resolution from GameUserSettings.ini (read-only, Steam / EGS / Game Pass)",
+                        "Считывает масштаб HUD, UI и разрешение из GameUserSettings.ini (Steam / EGS / Game Pass)",
+                        "Reads HUD/UI scale and resolution from GameUserSettings.ini (Steam / EGS / Game Pass)",
                     )),
                     None,
                     |ui| {
@@ -597,7 +602,10 @@ impl DbdSuiteApp {
                 setting_row(
                     ui,
                     lang.t("Масштаб HUD в DBD", "DBD HUD Scale"),
-                    Some(lang.t("Как в настройках DBD (70–100%, синхронизируется из конфига игры)", "Match in-game DBD scale (70–100%, synced from game config)")),
+                    Some(lang.t(
+                        "Как в настройках DBD (70–100%, синхронизируется из конфига игры)",
+                        "Match in-game DBD scale (70–100%, synced from game config)",
+                    )),
                     None,
                     |ui| {
                         changed |= clean_slider(ui, &mut s.cfg.hud_scale_pct, 70..=100, "%", 160.0);
@@ -608,7 +616,10 @@ impl DbdSuiteApp {
                 setting_row(
                     ui,
                     lang.t("Масштаб UI в DBD", "DBD UI Scale"),
-                    Some(lang.t("Для Auto Bloodweb и таблицы Tab (70–105%)", "For Auto Bloodweb and Tab teammate perks (70–105%)")),
+                    Some(lang.t(
+                        "Для Auto Bloodweb и таблицы Tab (70–105%)",
+                        "For Auto Bloodweb and Tab teammate perks (70–105%)",
+                    )),
                     None,
                     |ui| {
                         changed |= clean_slider(ui, &mut s.cfg.ui_scale_pct, 70..=105, "%", 160.0);
@@ -616,114 +627,155 @@ impl DbdSuiteApp {
                     },
                 );
                 row_divider(ui);
-                changed |= setting_toggle_row_reset(
-                    ui,
-                    lang.t("Шрифт Squarefont на цифрах", "Squarefont Digits"),
-                    Some(lang.t("Применяется к цифрам 1v1-таймера и оверлея винстрика", "Applies to 1v1 Timer and Winstreak numeric counters")),
-                    None,
-                    &mut s.cfg.use_square_font,
-                    false,
-                );
-                row_divider(ui);
-                changed |= setting_toggle_row_reset(
-                    ui,
-                    lang.t("Локальный журнал диагностики (Tab и Pablo)", "Local Diagnostics Log (Tab & Pablo)"),
-                    Some(lang.t("Записывает время чтения, число перков, причины отказа и оценки погони без скриншотов и ников (до 128 КБ)", "Logs timing, perk counts, rejection reasons, and chase scores without screenshots or nicknames (up to 128 KB)")),
-                    None,
-                    &mut s.cfg.diag_log_enabled,
-                    false,
-                );
-                row_divider(ui);
-                glass_section(ui, "obs_capture");
-                setting_row(
-                    ui,
-                    lang.t("Совместимость захвата OBS", "OBS Capture Compatibility"),
-                    Some(s.cfg.obs_capture_mode.description(lang)),
-                    None,
-                    |ui| {
-                        if compact_segmented(
-                            ui,
-                            &mut s.cfg.obs_capture_mode,
-                            &[
-                                (ObsCaptureMode::Standard.short_label(lang), ObsCaptureMode::Standard),
-                                (ObsCaptureMode::WindowCapture.short_label(lang), ObsCaptureMode::WindowCapture),
-                                (ObsCaptureMode::MaxVisibility.short_label(lang), ObsCaptureMode::MaxVisibility),
-                            ],
-                        ) | reset_value_button(
-                            ui,
-                            &mut s.cfg.obs_capture_mode,
-                            ObsCaptureMode::Standard,
-                            ObsCaptureMode::Standard.short_label(lang),
-                        ) {
-                            s.overlays_dirty = true;
-                            changed = true;
-                        }
+                let gen_adv_summary = format!(
+                    "OBS: {} · Squarefont: {}",
+                    s.cfg.obs_capture_mode.short_label(lang),
+                    if s.cfg.use_square_font {
+                        lang.t("Вкл", "On")
+                    } else {
+                        lang.t("Выкл", "Off")
                     },
                 );
-                if s.cfg.obs_capture_mode != ObsCaptureMode::Standard && s.cfg.exclude_from_capture {
-                    ui.label(
-                        RichText::new(lang.t(
-                            "Подсказка: включено «Скрыть от OBS» — отключите его в верхней панели, чтобы OBS видел окна оверлеев.",
-                            "Tip: 'Hide from OBS' is currently ON — disable the OBS pill in the top bar so OBS can capture overlay windows.",
-                        ))
-                        .size(11.2)
-                        .color(palette.status_warn),
-                    );
-                }
-                row_divider(ui);
-                let dbd_cfg_note_id = egui::Id::new("dbd_config_folder_note");
-                let mut dbd_cfg_note: Option<(bool, String)> = ui.ctx().data(|d| d.get_temp(dbd_cfg_note_id));
-                setting_row(
+                let obs_conflict_active =
+                    s.cfg.obs_capture_mode != ObsCaptureMode::Standard && s.cfg.exclude_from_capture;
+                let obs_conflict_tip = lang.t(
+                    "Подсказка: включено «Скрыть от OBS» — отключите его в верхней панели, чтобы OBS видел окна оверлеев.",
+                    "Tip: 'Hide from OBS' is currently ON — disable the OBS pill in the top bar so OBS can capture overlay windows.",
+                );
+                let gen_adv_open = disclosure_row(
                     ui,
-                    lang.t("Папка конфигурации DBD", "DBD Config Folder"),
-                    Some(lang.t(
-                        "Быстрый доступ к GameUserSettings.ini (%LOCALAPPDATA%\\DeadByDaylight\\Saved\\Config\\WindowsClient · EGS · WinGDK)",
-                        "Quick access to GameUserSettings.ini (%LOCALAPPDATA%\\DeadByDaylight\\Saved\\Config\\WindowsClient · EGS · WinGDK)",
-                    )),
-                    None,
+                    "settings_general_advanced",
+                    lang.t(
+                        "Дополнительно: OBS, шрифт цифр, журнал и папка DBD",
+                        "Advanced: OBS, digit font, log & DBD config folder",
+                    ),
+                    Some(&gen_adv_summary),
+                    obs_conflict_active,
+                    force_open_general_adv,
                     |ui| {
-                        if secondary_button(
+                        changed |= setting_toggle_row_reset(
                             ui,
-                            lang.t("Открыть папку конфига DBD", "Open DBD Config Folder"),
-                            Vec2::new(0.0, 26.0),
-                        )
-                        .clicked()
-                        {
-                            match super::open_dbd_config_folder() {
-                                Ok(dir) => {
-                                    dbd_cfg_note = Some((false, dir.display().to_string()));
+                            lang.t("Шрифт Squarefont на цифрах", "Squarefont Digits"),
+                            Some(lang.t(
+                                "Применяется к цифрам 1v1-таймера и оверлея винстрика",
+                                "Applies to 1v1 Timer and Winstreak numeric counters",
+                            )),
+                            None,
+                            &mut s.cfg.use_square_font,
+                            false,
+                        );
+                        row_divider(ui);
+                        changed |= setting_toggle_row_reset(
+                            ui,
+                            lang.t(
+                                "Локальный журнал диагностики (Tab и Pablo)",
+                                "Local Diagnostics Log (Tab & Pablo)",
+                            ),
+                            Some(lang.t(
+                                "Записывает время чтения, число перков, причины отказа и оценки погони без скриншотов и ников (до 128 КБ)",
+                                "Logs timing, perk counts, rejection reasons, and chase scores without screenshots or nicknames (up to 128 KB)",
+                            )),
+                            None,
+                            &mut s.cfg.diag_log_enabled,
+                            false,
+                        );
+                        row_divider(ui);
+                        glass_section(ui, "obs_capture");
+                        setting_row(
+                            ui,
+                            lang.t("Совместимость захвата OBS", "OBS Capture Compatibility"),
+                            Some(s.cfg.obs_capture_mode.description(lang)),
+                            None,
+                            |ui| {
+                                if compact_segmented(
+                                    ui,
+                                    &mut s.cfg.obs_capture_mode,
+                                    &[
+                                        (ObsCaptureMode::Standard.short_label(lang), ObsCaptureMode::Standard),
+                                        (ObsCaptureMode::WindowCapture.short_label(lang), ObsCaptureMode::WindowCapture),
+                                        (ObsCaptureMode::MaxVisibility.short_label(lang), ObsCaptureMode::MaxVisibility),
+                                    ],
+                                ) | reset_value_button(
+                                    ui,
+                                    &mut s.cfg.obs_capture_mode,
+                                    ObsCaptureMode::Standard,
+                                    ObsCaptureMode::Standard.short_label(lang),
+                                ) {
+                                    s.overlays_dirty = true;
+                                    changed = true;
                                 }
-                                Err(err) => {
-                                    dbd_cfg_note = Some((true, err));
-                                }
-                            }
-                            if let Some(ref note) = dbd_cfg_note {
-                                ui.ctx().data_mut(|d| d.insert_temp(dbd_cfg_note_id, note.clone()));
-                            }
+                            },
+                        );
+                        if obs_conflict_active {
+                            ui.label(
+                                RichText::new(obs_conflict_tip)
+                                    .size(11.2)
+                                    .color(palette.status_warn),
+                            );
                         }
+                        row_divider(ui);
+                        let dbd_cfg_note_id = egui::Id::new("dbd_config_folder_note");
+                        let mut dbd_cfg_note: Option<(bool, String)> =
+                            ui.ctx().data(|d| d.get_temp(dbd_cfg_note_id));
+                        setting_row(
+                            ui,
+                            lang.t("Папка конфигурации DBD", "DBD Config Folder"),
+                            Some(lang.t(
+                                "Быстрый доступ к GameUserSettings.ini (WindowsClient · EGS · WinGDK)",
+                                "Quick access to GameUserSettings.ini (WindowsClient · EGS · WinGDK)",
+                            )),
+                            None,
+                            |ui| {
+                                if secondary_button(
+                                    ui,
+                                    lang.t("Открыть папку конфига DBD", "Open DBD Config Folder"),
+                                    Vec2::new(0.0, 26.0),
+                                )
+                                .clicked()
+                                {
+                                    match super::open_dbd_config_folder() {
+                                        Ok(dir) => {
+                                            dbd_cfg_note = Some((false, dir.display().to_string()));
+                                        }
+                                        Err(err) => {
+                                            dbd_cfg_note = Some((true, err));
+                                        }
+                                    }
+                                    if let Some(ref note) = dbd_cfg_note {
+                                        ui.ctx().data_mut(|d| {
+                                            d.insert_temp(dbd_cfg_note_id, note.clone());
+                                        });
+                                    }
+                                }
+                            },
+                        );
+                        if let Some((is_err, ref note)) = dbd_cfg_note {
+                            let disp = crate::i18n::localize_status(note, lang);
+                            ui.label(
+                                RichText::new(disp)
+                                    .size(11.0)
+                                    .color(if is_err { palette.danger_text } else { palette.status_ok }),
+                            );
+                        }
+                        row_divider(ui);
+                        ui.label(
+                            RichText::new(lang.t(
+                                "Fullscreen и ReShade: используется DXGI Desktop Duplication (с поддержкой HDR и ReShade) и окна HWND_TOPMOST поверх Borderless и Fullscreen. Если DBD запущена от администратора, перезапуск с правами доступен во вкладке Auto Bloodweb.",
+                                "Fullscreen & ReShade: uses DXGI Desktop Duplication (HDR & ReShade resilient) and HWND_TOPMOST overlays over Borderless and Fullscreen. If DBD runs elevated, one-click Admin relaunch is available in Auto Bloodweb.",
+                            ))
+                            .size(11.3)
+                            .color(palette.muted),
+                        );
                     },
                 );
-                if let Some((is_err, ref note)) = dbd_cfg_note {
-                    let disp = crate::i18n::localize_status(note, lang);
+                if obs_conflict_active && !gen_adv_open {
+                    ui.add_space(4.0);
                     ui.label(
-                        RichText::new(disp)
-                            .size(11.0)
-                            .color(if is_err { palette.danger_text } else { palette.status_ok }),
+                        RichText::new(obs_conflict_tip)
+                            .size(11.2)
+                            .color(palette.status_warn),
                     );
                 }
-                row_divider(ui);
-                ui.label(
-                    RichText::new(lang.t(
-                        "Полноэкранный режим и ReShade: используется DXGI Desktop Duplication (с поддержкой 10-bit/HDR и ReShade-фильтров) \
-                         и нативные окна HWND_TOPMOST — работает поверх Fullscreen (Exclusive, с оптимизацией Windows) и Borderless. \
-                         Если DBD запущена от администратора, кнопка перезапуска с правами доступна прямо во вкладке Auto Bloodweb.",
-                        "Fullscreen & ReShade: uses DXGI Desktop Duplication (with 10-bit/HDR and ReShade filter resilience) \
-                         and native HWND_TOPMOST windows — works over Fullscreen (Exclusive with Windows Fullscreen Optimizations) and Borderless. \
-                         If DBD runs elevated, a one-click Relaunch as Admin button is built into the Auto Bloodweb tab.",
-                    ))
-                    .size(11.5)
-                    .color(palette.muted),
-                );
             });
         }
 
@@ -733,6 +785,7 @@ impl DbdSuiteApp {
         {
             let mut s = self.shared.write_or_recover();
             ui.add_space(12.0);
+            let force_open_res = has_glass_section_request(ui.ctx(), &["resolution"]);
             glass_section(ui, "resolution");
             section_label(ui, lang.t("РАЗРЕШЕНИЕ И ОБЛАСТЬ ИГРЫ", "GAME RESOLUTION & VIEWPORT"));
             settings_group(ui, |ui| {
@@ -773,184 +826,199 @@ impl DbdSuiteApp {
                 });
                 row_divider(ui);
 
-                ui.label(text_medium(
-                    lang.t("Режим соотношения сторон и полос", "Aspect Ratio & Black-Bar Mode"),
-                    13.2,
-                    palette.text,
-                ));
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                    const MODES: [GameViewportMode; 5] = [
-                        GameViewportMode::Auto,
-                        GameViewportMode::Force16x9Bars,
-                        GameViewportMode::NativeFull,
-                        GameViewportMode::Stretched,
-                        GameViewportMode::Custom,
-                    ];
-                    for mode in MODES {
-                        let selected = s.cfg.game_viewport_mode == mode;
-                        let resp = filter_chip(ui, selected, mode.short_label(lang))
-                            .on_hover_text(mode.description(lang));
-                        if resp.clicked() && !selected {
-                            s.cfg.game_viewport_mode = mode;
-                            vp_changed = true;
-                        }
-                    }
-                    if reset_value_button(
-                        ui,
-                        &mut s.cfg.game_viewport_mode,
-                        GameViewportMode::Auto,
-                        GameViewportMode::Auto.short_label(lang),
-                    ) {
-                        vp_changed = true;
-                    }
-                });
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(s.cfg.game_viewport_mode.description(lang))
-                        .size(11.5)
-                        .color(palette.muted),
-                );
-
-                if s.cfg.game_viewport_mode == GameViewportMode::Custom {
-                    row_divider(ui);
-                    setting_row(
-                        ui,
-                        lang.t("Активная область внутри окна DBD", "Active Crop Area Inside DBD Window"),
-                        None,
-                        None,
-                        |ui| {
-                            if secondary_button(ui, lang.t("Сброс", "Reset"), Vec2::new(0.0, 24.0)).clicked() {
-                                s.cfg.game_crop_x = 0;
-                                s.cfg.game_crop_y = 0;
-                                s.cfg.game_crop_w = 0;
-                                s.cfg.game_crop_h = 0;
+                let is_non_auto_vp = s.cfg.game_viewport_mode != GameViewportMode::Auto;
+                let vp_summary = s.cfg.game_viewport_mode.short_label(lang);
+                disclosure_row(
+                    ui,
+                    "settings_resolution_options",
+                    lang.t(
+                        "Настроить соотношение сторон, 4:3 и чёрные полосы",
+                        "Configure aspect ratio, 4:3 & black bars",
+                    ),
+                    Some(vp_summary),
+                    is_non_auto_vp,
+                    force_open_res,
+                    |ui| {
+                        ui.label(text_medium(
+                            lang.t("Режим соотношения сторон и полос", "Aspect Ratio & Black-Bar Mode"),
+                            13.2,
+                            palette.text,
+                        ));
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                            const MODES: [GameViewportMode; 5] = [
+                                GameViewportMode::Auto,
+                                GameViewportMode::Force16x9Bars,
+                                GameViewportMode::NativeFull,
+                                GameViewportMode::Stretched,
+                                GameViewportMode::Custom,
+                            ];
+                            for mode in MODES {
+                                let selected = s.cfg.game_viewport_mode == mode;
+                                let resp = filter_chip(ui, selected, mode.short_label(lang))
+                                    .on_hover_text(mode.description(lang));
+                                if resp.clicked() && !selected {
+                                    s.cfg.game_viewport_mode = mode;
+                                    vp_changed = true;
+                                }
+                            }
+                            if reset_value_button(
+                                ui,
+                                &mut s.cfg.game_viewport_mode,
+                                GameViewportMode::Auto,
+                                GameViewportMode::Auto.short_label(lang),
+                            ) {
                                 vp_changed = true;
                             }
-                            if secondary_button(ui, lang.t("Авто 16:9", "Auto 16:9"), Vec2::new(0.0, 24.0))
-                                .on_hover_text(lang.t(
-                                    "Заполнить центрированную область 16:9 для текущего окна DBD",
-                                    "Fill centered 16:9 area for the detected DBD window",
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(s.cfg.game_viewport_mode.description(lang))
+                                .size(11.5)
+                                .color(palette.muted),
+                        );
+
+                        if s.cfg.game_viewport_mode == GameViewportMode::Custom {
+                            row_divider(ui);
+                            setting_row(
+                                ui,
+                                lang.t("Активная область внутри окна DBD", "Active Crop Area Inside DBD Window"),
+                                None,
+                                None,
+                                |ui| {
+                                    if secondary_button(ui, lang.t("Сброс", "Reset"), Vec2::new(0.0, 24.0)).clicked() {
+                                        s.cfg.game_crop_x = 0;
+                                        s.cfg.game_crop_y = 0;
+                                        s.cfg.game_crop_w = 0;
+                                        s.cfg.game_crop_h = 0;
+                                        vp_changed = true;
+                                    }
+                                    if secondary_button(ui, lang.t("Авто 16:9", "Auto 16:9"), Vec2::new(0.0, 24.0))
+                                        .on_hover_text(lang.t(
+                                            "Заполнить центрированную область 16:9 для текущего окна DBD",
+                                            "Fill centered 16:9 area for the detected DBD window",
+                                        ))
+                                        .clicked()
+                                    {
+                                        let base = detected_win.unwrap_or(WindowRect {
+                                            x: 0,
+                                            y: 0,
+                                            width: 1920,
+                                            height: 1200,
+                                            hwnd: 0,
+                                            pid: 0,
+                                        });
+                                        let c169 = centered_16x9_rect(base);
+                                        s.cfg.game_crop_x = (c169.x - base.x).max(0);
+                                        s.cfg.game_crop_y = (c169.y - base.y).max(0);
+                                        s.cfg.game_crop_w = c169.width;
+                                        s.cfg.game_crop_h = c169.height;
+                                        vp_changed = true;
+                                    }
+                                },
+                            );
+                            ui.label(
+                                RichText::new(lang.t(
+                                    "Смещение X, Y и размер W × H (0 = до края окна). Для 1920×1200 с полосами 16:9: X=0, Y=60, W=1920, H=1080",
+                                    "Offset X, Y and size W × H (0 = full remaining edge). For 1920×1200 with 16:9 bars: X=0, Y=60, W=1920, H=1080",
                                 ))
-                                .clicked()
-                            {
-                                let base = detected_win.unwrap_or(WindowRect {
-                                    x: 0,
-                                    y: 0,
-                                    width: 1920,
-                                    height: 1200,
-                                    hwnd: 0,
-                                    pid: 0,
-                                });
-                                let c169 = centered_16x9_rect(base);
-                                s.cfg.game_crop_x = (c169.x - base.x).max(0);
-                                s.cfg.game_crop_y = (c169.y - base.y).max(0);
-                                s.cfg.game_crop_w = c169.width;
-                                s.cfg.game_crop_h = c169.height;
+                                .size(11.5)
+                                .color(palette.muted),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                ui.label(RichText::new("X:").size(12.0).color(palette.secondary));
+                                if ui.add_sized([62.0, 24.0], egui::DragValue::new(&mut s.cfg.game_crop_x).range(0..=7680).suffix(" px")).changed() {
+                                    vp_changed = true;
+                                }
+                                ui.label(RichText::new("Y:").size(12.0).color(palette.secondary));
+                                if ui.add_sized([62.0, 24.0], egui::DragValue::new(&mut s.cfg.game_crop_y).range(0..=4320).suffix(" px")).changed() {
+                                    vp_changed = true;
+                                }
+                                ui.label(RichText::new("W:").size(12.0).color(palette.secondary));
+                                if ui.add_sized([68.0, 24.0], egui::DragValue::new(&mut s.cfg.game_crop_w).range(0..=7680).suffix(" px")).changed() {
+                                    vp_changed = true;
+                                }
+                                ui.label(RichText::new("H:").size(12.0).color(palette.secondary));
+                                if ui.add_sized([68.0, 24.0], egui::DragValue::new(&mut s.cfg.game_crop_h).range(0..=4320).suffix(" px")).changed() {
+                                    vp_changed = true;
+                                }
+                            });
+                            row_divider(ui);
+                            if setting_toggle_row(
+                                ui,
+                                lang.t("Растянутое разрешение внутри области", "Stretched Resolution Inside Crop"),
+                                None,
+                                None,
+                                &mut s.cfg.game_custom_stretch,
+                            ) {
                                 vp_changed = true;
                             }
-                        },
-                    );
-                    ui.label(
-                        RichText::new(lang.t(
-                            "Смещение X, Y и размер W × H (0 = до края окна). Для 1920×1200 с полосами 16:9: X=0, Y=60, W=1920, H=1080",
-                            "Offset X, Y and size W × H (0 = full remaining edge). For 1920×1200 with 16:9 bars: X=0, Y=60, W=1920, H=1080",
-                        ))
-                        .size(11.5)
-                        .color(palette.muted),
-                    );
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                        ui.label(RichText::new("X:").size(12.0).color(palette.secondary));
-                        if ui.add_sized([62.0, 24.0], egui::DragValue::new(&mut s.cfg.game_crop_x).range(0..=7680).suffix(" px")).changed() {
-                            vp_changed = true;
+                            ui.label(
+                                RichText::new(lang.t(
+                                    "Включите, если внутри заданной области игра дополнительно растянута (например 4:3 поверх 16:9)",
+                                    "Enable if the game is additionally stretched inside the cropped region (e.g. 4:3 stretched inside 16:9)",
+                                ))
+                                .size(11.5)
+                                .color(palette.muted),
+                            );
                         }
-                        ui.label(RichText::new("Y:").size(12.0).color(palette.secondary));
-                        if ui.add_sized([62.0, 24.0], egui::DragValue::new(&mut s.cfg.game_crop_y).range(0..=4320).suffix(" px")).changed() {
-                            vp_changed = true;
-                        }
-                        ui.label(RichText::new("W:").size(12.0).color(palette.secondary));
-                        if ui.add_sized([68.0, 24.0], egui::DragValue::new(&mut s.cfg.game_crop_w).range(0..=7680).suffix(" px")).changed() {
-                            vp_changed = true;
-                        }
-                        ui.label(RichText::new("H:").size(12.0).color(palette.secondary));
-                        if ui.add_sized([68.0, 24.0], egui::DragValue::new(&mut s.cfg.game_crop_h).range(0..=4320).suffix(" px")).changed() {
-                            vp_changed = true;
-                        }
-                    });
-                    row_divider(ui);
-                    if setting_toggle_row(
-                        ui,
-                        lang.t("Растянутое разрешение внутри области", "Stretched Resolution Inside Crop"),
-                        None,
-                        None,
-                        &mut s.cfg.game_custom_stretch,
-                    ) {
-                        vp_changed = true;
-                    }
-                    ui.label(
-                        RichText::new(lang.t(
-                            "Включите, если внутри заданной области игра дополнительно растянута (например 4:3 поверх 16:9)",
-                            "Enable if the game is additionally stretched inside the cropped region (e.g. 4:3 stretched inside 16:9)",
-                        ))
-                        .size(11.5)
-                        .color(palette.muted),
-                    );
-                }
 
-                let show_render_res = s.cfg.game_viewport_mode == GameViewportMode::Stretched
-                    || (s.cfg.game_viewport_mode == GameViewportMode::Custom && s.cfg.game_custom_stretch);
-                if show_render_res {
-                    row_divider(ui);
-                    setting_row(
-                        ui,
-                        lang.t("Внутреннее разрешение игры (W × H)", "In-Game Render Resolution (W × H)"),
-                        None,
-                        None,
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            if ui.add_sized([70.0, 24.0], egui::DragValue::new(&mut s.cfg.game_render_height).range(480..=4320)).changed() {
-                                vp_changed = true;
-                            }
-                            ui.label(RichText::new("×").size(13.0).color(palette.muted));
-                            if ui.add_sized([70.0, 24.0], egui::DragValue::new(&mut s.cfg.game_render_width).range(640..=7680)).changed() {
-                                vp_changed = true;
-                            }
-                        },
-                    );
-                    ui.label(
-                        RichText::new(lang.t(
-                            "Укажите разрешение, которое выставлено в DBD / драйвере (например 1440×1080, 1280×960, 1024×768, 1280×1024)",
-                            "Enter the resolution set in DBD / GPU driver (e.g. 1440×1080, 1280×960, 1024×768, 1280×1024)",
-                        ))
-                        .size(11.5)
-                        .color(palette.muted),
-                    );
-                    ui.add_space(6.0);
-                    const RES_PRESETS: &[(&str, i32, i32)] = &[
-                        ("1920×1080 (16:9)", 1920, 1080),
-                        ("1920×1200 (16:10)", 1920, 1200),
-                        ("1440×1080 (4:3)", 1440, 1080),
-                        ("1280×960 (4:3)", 1280, 960),
-                        ("1024×768 (4:3)", 1024, 768),
-                        ("1600×1200 (4:3)", 1600, 1200),
-                        ("1280×1024 (5:4)", 1280, 1024),
-                        ("1600×1080", 1600, 1080),
-                    ];
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                        for &(label, pw, ph) in RES_PRESETS {
-                            let selected = s.cfg.game_render_width == pw && s.cfg.game_render_height == ph;
-                            if filter_chip(ui, selected, label).clicked() && !selected {
-                                s.cfg.game_render_width = pw;
-                                s.cfg.game_render_height = ph;
-                                vp_changed = true;
-                            }
+                        let show_render_res = s.cfg.game_viewport_mode == GameViewportMode::Stretched
+                            || (s.cfg.game_viewport_mode == GameViewportMode::Custom && s.cfg.game_custom_stretch);
+                        if show_render_res {
+                            row_divider(ui);
+                            setting_row(
+                                ui,
+                                lang.t("Внутреннее разрешение игры (W × H)", "In-Game Render Resolution (W × H)"),
+                                None,
+                                None,
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if ui.add_sized([70.0, 24.0], egui::DragValue::new(&mut s.cfg.game_render_height).range(480..=4320)).changed() {
+                                        vp_changed = true;
+                                    }
+                                    ui.label(RichText::new("×").size(13.0).color(palette.muted));
+                                    if ui.add_sized([70.0, 24.0], egui::DragValue::new(&mut s.cfg.game_render_width).range(640..=7680)).changed() {
+                                        vp_changed = true;
+                                    }
+                                },
+                            );
+                            ui.label(
+                                RichText::new(lang.t(
+                                    "Укажите разрешение, которое выставлено в DBD / драйвере (например 1440×1080, 1280×960, 1024×768, 1280×1024)",
+                                    "Enter the resolution set in DBD / GPU driver (e.g. 1440×1080, 1280×960, 1024×768, 1280×1024)",
+                                ))
+                                .size(11.5)
+                                .color(palette.muted),
+                            );
+                            ui.add_space(6.0);
+                            const RES_PRESETS: &[(&str, i32, i32)] = &[
+                                ("1920×1080 (16:9)", 1920, 1080),
+                                ("1920×1200 (16:10)", 1920, 1200),
+                                ("1440×1080 (4:3)", 1440, 1080),
+                                ("1280×960 (4:3)", 1280, 960),
+                                ("1024×768 (4:3)", 1024, 768),
+                                ("1600×1200 (4:3)", 1600, 1200),
+                                ("1280×1024 (5:4)", 1280, 1024),
+                                ("1600×1080", 1600, 1080),
+                            ];
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                for &(label, pw, ph) in RES_PRESETS {
+                                    let selected = s.cfg.game_render_width == pw && s.cfg.game_render_height == ph;
+                                    if filter_chip(ui, selected, label).clicked() && !selected {
+                                        s.cfg.game_render_width = pw;
+                                        s.cfg.game_render_height = ph;
+                                        vp_changed = true;
+                                    }
+                                }
+                            });
                         }
-                    });
-                }
+                    },
+                );
 
                 if vp_changed {
                     s.cfg.fix();
@@ -961,9 +1029,21 @@ impl DbdSuiteApp {
             });
 
             ui.add_space(14.0);
+            let jumped_hotkeys = has_glass_section_request(ui.ctx(), &["hotkeys"]);
+            let hk_hdr_col = if palette.glass {
+                Color32::from_rgb(196, 212, 236)
+            } else if palette.quiet {
+                palette.secondary
+            } else {
+                Color32::from_rgb(176, 196, 224)
+            };
             ui.horizontal(|ui| {
                 glass_section(ui, "hotkeys");
-                section_label(ui, lang.t("ГОРЯЧИЕ КЛАВИШИ", "HOTKEYS"));
+                ui.label(text_medium(
+                    lang.t("ГОРЯЧИЕ КЛАВИШИ", "HOTKEYS"),
+                    if palette.quiet { 11.6 } else { 11.4 },
+                    hk_hdr_col,
+                ));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if secondary_button(ui, lang.t("Сбросить по умолчанию", "Reset Defaults"), Vec2::new(0.0, 22.0)).clicked() {
                         s.cfg.hotkeys = crate::config::default_hotkeys();
@@ -977,6 +1057,7 @@ impl DbdSuiteApp {
                     }
                 });
             });
+            ui.add_space(if palette.quiet { 5.0 } else { 6.0 });
             settings_group(ui, |ui| {
                 ui.label(
                     RichText::new(lang.t(
@@ -987,27 +1068,130 @@ impl DbdSuiteApp {
                     .color(palette.muted),
                 );
                 ui.add_space(6.0);
+                // Quick category filter + search so 22 hotkeys stay effortless to scan & locate!
+                let hk_filter_id = egui::Id::new("settings_hk_group_filter");
+                let hk_search_id = egui::Id::new("settings_hk_search");
+                let mut hk_filter: u8 = if jumped_hotkeys {
+                    0
+                } else {
+                    ui.ctx().data(|d| d.get_temp(hk_filter_id)).unwrap_or(0)
+                };
+                let mut hk_search: String = if jumped_hotkeys {
+                    String::new()
+                } else {
+                    ui.ctx().data(|d| d.get_temp(hk_search_id)).unwrap_or_default()
+                };
+                let hk_search_resp = ui
+                    .horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        let resp = search_input(
+                            ui,
+                            &mut hk_search,
+                            lang.t("Фильтр биндов…", "Filter keybinds…"),
+                            180.0,
+                        );
+                        for (code, ru, en) in [
+                            (0u8, "Все", "All"),
+                            (1u8, "Общие", "General"),
+                            (2u8, "Bloodweb", "Bloodweb"),
+                            (3u8, "Карта и SWF", "Map & SWF"),
+                            (4u8, "Бой и 1v1", "Match & 1v1"),
+                            (5u8, "Винстрик и прицел", "Streak & Crosshair"),
+                        ] {
+                            if filter_chip(ui, hk_filter == code, lang.t(ru, en)).clicked() {
+                                hk_filter = code;
+                            }
+                        }
+                        resp
+                    })
+                    .inner;
                 let manual_mode_id = egui::Id::new("hk_manual_type_mode");
                 let pending_conflict_id = egui::Id::new("hk_pending_conflict");
                 let mut manual_mode = ui.ctx().data(|d| d.get_temp::<bool>(manual_mode_id).unwrap_or(false));
                 let mut pending_conflict: Option<(String, String)> =
                     ui.ctx().data(|d| d.get_temp::<(String, String)>(pending_conflict_id));
+                let hk_filter_focused = hk_search_resp.has_focus()
+                    || hk_search_resp.gained_focus()
+                    || ui.ctx().memory(|m| m.has_focus(hk_search_resp.id));
+                let hk_filter_active =
+                    hk_filter_focused || hk_search_resp.clicked() || hk_search_resp.changed();
+                let other_text_focused =
+                    !manual_mode && !self.hotkey_just_opened && ui.ctx().wants_keyboard_input();
+                if (hk_filter_active || other_text_focused) && self.editing_hotkey.is_some() {
+                    self.editing_hotkey = None;
+                    self.hotkey_just_opened = false;
+                    manual_mode = false;
+                    pending_conflict = None;
+                }
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(hk_filter_id, hk_filter);
+                    d.insert_temp(hk_search_id, hk_search.clone());
+                });
+                ui.add_space(6.0);
+
+                let hotkey_group = |id: &str| -> u8 {
+                    if matches!(id, "edit" | "profile_next") {
+                        1
+                    } else if id.starts_with("bw_") {
+                        2
+                    } else if id.starts_with("map_") || id == "swf_map_ping" {
+                        3
+                    } else if id.starts_with("ds_") || id.starts_with("tp_") || id.starts_with("t_") {
+                        4
+                    } else {
+                        5
+                    }
+                };
+                let group_title = |grp: u8| -> &'static str {
+                    match grp {
+                        1 => lang.t("ОБЩИЕ", "GENERAL"),
+                        2 => "AUTO BLOODWEB",
+                        3 => lang.t("КАРТА И SWF", "MAP & SWF"),
+                        4 => lang.t("DS, ПЕРКИ И 1V1", "DS, PERKS & 1V1"),
+                        _ => lang.t("ВИНСТРИК И ПРИЦЕЛ", "WINSTREAK & CROSSHAIR"),
+                    }
+                };
                 if pending_conflict
                     .as_ref()
                     .is_some_and(|(pid, _)| self.editing_hotkey.as_deref() != Some(pid.as_str()))
                 {
                     pending_conflict = None;
                 }
-                for (hi, (id, _title, def)) in HOTKEY_LIST.iter().enumerate() {
-                    if hi > 0 {
+                let q_hk = hk_search.trim();
+                let mut rendered_any = false;
+                let mut last_group: Option<u8> = None;
+                for (id, _title, def) in HOTKEY_LIST.iter() {
+                    let grp = hotkey_group(id);
+                    let editing_this = self.editing_hotkey.as_deref() == Some(*id);
+                    let title_loc = crate::i18n::hotkey_title(id, lang);
+                    let cur = s.cfg.hotkeys.get(*id).cloned().unwrap_or_default();
+                    if !editing_this {
+                        if hk_filter != 0 && grp != hk_filter {
+                            continue;
+                        }
+                        if !q_hk.is_empty()
+                            && !search_text_matches_with_layout(title_loc, q_hk)
+                            && !search_text_matches_with_layout(&cur, q_hk)
+                        {
+                            continue;
+                        }
+                    }
+                    if hk_filter == 0 && q_hk.is_empty() && last_group != Some(grp) {
+                        if rendered_any {
+                            ui.add_space(8.0);
+                        }
+                        ui.label(text_medium(group_title(grp), 10.8, palette.muted));
+                        ui.add_space(2.0);
+                        last_group = Some(grp);
+                    } else if rendered_any {
                         row_divider(ui);
                     }
-                    let cur = s.cfg.hotkeys.get(*id).cloned().unwrap_or_default();
+                    rendered_any = true;
                     let cur_valid = KeyCombo::parse(&cur).is_some();
                     let mut row_conflict_banner: Option<(String, Vec<crate::ui::hotkeys::HotkeyConflict>)> = None;
                     ui.horizontal(|ui| {
                         ui.set_min_height(26.0);
-                        ui.label(RichText::new(crate::i18n::hotkey_title(id, lang)).size(12.5).color(palette.text));
+                        ui.label(RichText::new(title_loc).size(12.5).color(palette.text));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if self.editing_hotkey.as_deref() == Some(*id) {
                                 let esc_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
@@ -1144,16 +1328,21 @@ impl DbdSuiteApp {
                                     if !switched_to_manual {
                                         if self.hotkey_just_opened {
                                             self.hotkey_just_opened = false;
-                                        } else if let Some(captured) = capture_hotkey_input(ui.ctx()) {
-                                            let conflicts = find_hotkey_conflicts(&s.cfg, id, &captured, lang);
-                                            if conflicts.is_empty() {
-                                                s.cfg.hotkeys.insert((*id).to_string(), captured);
-                                                self.editing_hotkey = None;
-                                                self.hotkey_just_opened = false;
-                                                changed = true;
-                                            } else {
-                                                pending_conflict = Some(((*id).to_owned(), captured));
-                                                ui.ctx().request_repaint();
+                                        } else if !had_kb_focus
+                                            && !ui.ctx().wants_keyboard_input()
+                                            && !hk_filter_active
+                                        {
+                                            if let Some(captured) = capture_hotkey_input(ui.ctx()) {
+                                                let conflicts = find_hotkey_conflicts(&s.cfg, id, &captured, lang);
+                                                if conflicts.is_empty() {
+                                                    s.cfg.hotkeys.insert((*id).to_string(), captured);
+                                                    self.editing_hotkey = None;
+                                                    self.hotkey_just_opened = false;
+                                                    changed = true;
+                                                } else {
+                                                    pending_conflict = Some(((*id).to_owned(), captured));
+                                                    ui.ctx().request_repaint();
+                                                }
                                             }
                                         }
                                         // Always keep the 24ms repaint alive while recording (even on frame 1)
@@ -1201,6 +1390,11 @@ impl DbdSuiteApp {
                                     resp = resp.on_hover_text(tip);
                                 }
                                 if resp.clicked() {
+                                    ui.memory_mut(|m| {
+                                        if let Some(focused) = m.focused() {
+                                            m.surrender_focus(focused);
+                                        }
+                                    });
                                     self.editing_hotkey = Some((*id).to_string());
                                     self.hotkey_buf = cur.clone();
                                     self.hotkey_just_opened = true;
@@ -1235,6 +1429,17 @@ impl DbdSuiteApp {
                         ui.label(RichText::new(msg).size(11.2).color(palette.status_warn));
                     }
                 }
+                if !rendered_any {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(lang.t(
+                            "По фильтру ничего не найдено.",
+                            "No matching keybinds found.",
+                        ))
+                        .size(12.0)
+                        .color(palette.muted),
+                    );
+                }
                 ui.ctx().data_mut(|d| {
                     d.insert_temp(manual_mode_id, manual_mode);
                     if let Some(pair) = pending_conflict {
@@ -1243,7 +1448,11 @@ impl DbdSuiteApp {
                         d.remove::<(String, String)>(pending_conflict_id);
                     }
                 });
-                s.hotkey_editing = self.editing_hotkey.is_some();
+                let window_focused = ui.ctx().input(|i| i.focused);
+                let settings_text_focused = window_focused
+                    && !self.tutorial.is_open()
+                    && (hk_filter_focused || ui.ctx().wants_keyboard_input());
+                s.hotkey_editing = self.editing_hotkey.is_some() || settings_text_focused;
             });
         }
         if let Some(act) = shortcut_action {

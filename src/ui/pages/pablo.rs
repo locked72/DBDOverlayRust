@@ -24,6 +24,7 @@ impl DbdSuiteApp {
         {
             let mut s = self.shared.write_or_recover();
 
+            let force_open_pablo_app = has_glass_section_request(ui.ctx(), &["pablo_chase"]);
             glass_section(ui, "pablo_chase");
             if palette.quiet {
                 super::overlay_preview::draw_pablo_live_preview(ui, &s, palette, lang);
@@ -139,17 +140,35 @@ impl DbdSuiteApp {
                     }
                 }
                 row_divider(ui);
-                setting_row(ui, lang.t("Масштаб оверлея", "Overlay Scale"), None, None, |ui| {
-                    changed |= clean_slider(ui, &mut s.cfg.chase_timer.scale, 50..=180, "%", 160.0);
-                    changed |= reset_value_button(ui, &mut s.cfg.chase_timer.scale, 100, "100%");
-                });
-                row_divider(ui);
-                setting_row(ui, lang.t("Непрозрачность", "Opacity"), None, None, |ui| {
-                    changed |= clean_slider(ui, &mut s.cfg.chase_timer.opacity, 35..=100, "%", 160.0);
-                    changed |= reset_value_button(ui, &mut s.cfg.chase_timer.opacity, 96, "96%");
-                });
-                row_divider(ui);
-                glass_section(ui, "pablo_hex");
+                let pablo_app_summary = format!(
+                    "{}% · {}%",
+                    s.cfg.chase_timer.scale, s.cfg.chase_timer.opacity
+                );
+                disclosure_row(
+                    ui,
+                    "pablo_chase_appearance",
+                    lang.t("Размер и прозрачность", "Size & opacity"),
+                    Some(&pablo_app_summary),
+                    false,
+                    force_open_pablo_app,
+                    |ui| {
+                        setting_row(ui, lang.t("Масштаб оверлея", "Overlay Scale"), None, None, |ui| {
+                            changed |= clean_slider(ui, &mut s.cfg.chase_timer.scale, 50..=180, "%", 160.0);
+                            changed |= reset_value_button(ui, &mut s.cfg.chase_timer.scale, 100, "100%");
+                        });
+                        row_divider(ui);
+                        setting_row(ui, lang.t("Непрозрачность", "Opacity"), None, None, |ui| {
+                            changed |= clean_slider(ui, &mut s.cfg.chase_timer.opacity, 35..=100, "%", 160.0);
+                            changed |= reset_value_button(ui, &mut s.cfg.chase_timer.opacity, 96, "96%");
+                        });
+                    },
+                );
+            });
+
+            ui.add_space(14.0);
+            glass_section(ui, "pablo_hex");
+            section_label(ui, lang.t("РАСКРЫТЫЕ ПОРЧИ (HEX)", "REVEALED HEXES"));
+            settings_group(ui, |ui| {
                 if setting_toggle_row_recommended(
                     ui,
                     lang.t("Показывать раскрытые порчи", "Show Revealed Hexes"),

@@ -317,12 +317,27 @@ pub(super) const HEX_PERKS_MULTI: &[(&str, &str, &[&str])] = &[
 
 /// Normalizes common OCR confusions (Cyrillic↔Latin homoglyphs, digits for letters, apostrophes).
 fn hex_fold(text: &str) -> String {
-    // Strip apostrophes BEFORE folding so "Fortune's" == "Fortunes" and "n'échappe" == "nechappe".
-    let stripped: String = text
-        .chars()
-        .filter(|&c| !matches!(c, '\'' | '’' | '‘' | '`'))
-        .collect();
-    fold(&stripped)
+    // Repair single-stroke `I`/`i` split by thin dissolve/AA artifacts into `!` or `|`
+    // when sandwiched between two ASCII letters (`RU!N` -> `RUiN`, `UNDY|NG` -> `UNDYiNG`),
+    // and strip apostrophes BEFORE folding so "Fortune's" == "Fortunes".
+    let chars: Vec<char> = text.chars().collect();
+    let mut cleaned = String::with_capacity(text.len());
+    for (i, &c) in chars.iter().enumerate() {
+        if matches!(c, '\'' | '’' | '‘' | '`') {
+            continue;
+        }
+        if (c == '!' || c == '|')
+            && i > 0
+            && i + 1 < chars.len()
+            && chars[i - 1].is_alphabetic()
+            && chars[i + 1].is_alphabetic()
+        {
+            cleaned.push('i');
+        } else {
+            cleaned.push(c);
+        }
+    }
+    fold(&cleaned)
 }
 
 /// Maps Cyrillic lookalikes onto Latin (for when RU WinRT OCR reads an English toast, e.g. `НЕХ: RUIN`).
@@ -330,10 +345,11 @@ fn cyrillic_to_latin_homoglyphs(s: &str) -> String {
     s.chars()
         .map(|c| match c {
             'а' => 'a',
-            'в' => 'b',
+            'в' | '8' => 'b',
             'с' => 'c',
-            'е' => 'e',
+            'е' | '3' => 'e',
             'н' => 'h',
+            'и' => 'n',
             'к' => 'k',
             'м' => 'm',
             'о' | '0' => 'o',
@@ -342,6 +358,7 @@ fn cyrillic_to_latin_homoglyphs(s: &str) -> String {
             'х' => 'x',
             'у' => 'y',
             '1' => 'i',
+            '5' => 's',
             _ => c,
         })
         .collect()
@@ -465,6 +482,13 @@ pub(super) fn is_cursed(text: &str) -> bool {
         return true;
     }
     let lat = cyrillic_to_latin_homoglyphs(&k);
+    let cyr = latin_to_cyrillic_homoglyphs(&k);
+    if matches!(
+        cyr.as_str(),
+        "проклятие" | "проклят" | "проклята" | "прокляття"
+    ) {
+        return true;
+    }
     // Exact "cursed" or leading-noise OCR like "iCURSED"/"SCURSED" (strictly rejects "CURED" from
     // Plague/Wesker/Nemesis HUD, "CURSE", "CAUSED", "CURVED"!).
     lat == "cursed"
@@ -472,10 +496,42 @@ pub(super) fn is_cursed(text: &str) -> bool {
         || (lat.chars().count() == 6 && lat.starts_with("curs") && levenshtein_small(&lat, "cursed") <= 1)
 }
 
+/// Detects localized `EXPOSED` status headers (e.g. NOED, Devour Hope, Haunted Ground).
+pub(super) fn is_exposed_header(text: &str) -> bool {
+    let k = hex_fold(text);
+    let lat = cyrillic_to_latin_homoglyphs(&k);
+    let cyr = latin_to_cyrillic_homoglyphs(&k);
+    let is_exp = |s: &str| {
+        matches!(
+            s,
+            "exposed"
+                | "уязвимость"
+                | "gefahrdung"
+                | "verletzlich"
+                | "expose"
+                | "expuesto"
+                | "esposto"
+                | "exposto"
+                | "narazony"
+                | "savunmasiz"
+                | "無防備"
+                | "약점 노출"
+                | "危险"
+                | "危險"
+        )
+    };
+    if is_exp(&k) || is_exp(&lat) || is_exp(&cyr) {
+        return true;
+    }
+    let lat_len = lat.chars().count();
+    (lat_len <= 9 && lat.contains("exposed"))
+        || (lat_len.abs_diff(7) <= 1 && levenshtein_small(&lat, "exposed") <= 1)
+}
+
 /// Secondary DBD status headers that frequently accompany Hex perk activation toasts
 /// (e.g. NOED/Devour -> Exposed, Plaything -> Oblivious, Third Seal -> Blindness).
-pub(super) fn is_hex_status_header(text: &str) -> bool {
-    if is_cursed(text) {
+pub(crate) fn is_hex_status_header(text: &str) -> bool {
+    if is_cursed(text) || is_exposed_header(text) {
         return true;
     }
     let k = hex_fold(text);
@@ -484,49 +540,45 @@ pub(super) fn is_hex_status_header(text: &str) -> bool {
     let is_hdr = |s: &str| {
         matches!(
             s,
-            "exposed"
-                | "уязвимость"
-                | "oblivious"
+            "oblivious"
                 | "забывчивость"
                 | "blindness"
                 | "blinded"
                 | "слепота"
-                | "gefahrdung"
-                | "verletzlich"
                 | "ahnungslos"
                 | "blindheit"
-                | "expose"
                 | "inconscient"
                 | "aveuglement"
-                | "expuesto"
                 | "inconsciente"
                 | "ceguera"
-                | "esposto"
                 | "impreparato"
                 | "cecita"
-                | "exposto"
                 | "alheio"
                 | "cegueira"
-                | "narazony"
                 | "nieswiadomy"
                 | "slepota"
-                | "savunmasiz"
                 | "habersiz"
                 | "korluk"
-                | "無防備"
                 | "忘却"
                 | "目眩まし"
-                | "약점 노출"
                 | "인지 불가능"
                 | "실명"
-                | "危险"
                 | "浑然不觉"
                 | "障目"
-                | "危險"
                 | "渾然不覺"
         )
     };
-    is_hdr(&k) || is_hdr(&lat) || is_hdr(&cyr)
+    if is_hdr(&k) || is_hdr(&lat) || is_hdr(&cyr) {
+        return true;
+    }
+    // Match leading/trailing OCR noise (`iOBLIVIOUS`) or 1-char typos (`BLlNDNESS`) on
+    // English 9-char Hex status headers while staying far clear of `ESCAPED` / `BROKEN`.
+    let lat_len = lat.chars().count();
+    ["oblivious", "blindness"].iter().any(|&target| {
+        let tlen = target.len();
+        (lat_len <= tlen + 2 && lat.contains(target))
+            || (lat_len.abs_diff(tlen) <= 1 && levenshtein_small(&lat, target) <= 1)
+    })
 }
 
 /// Strips a leading localized Hex prefix (`"HEX: Ruin"`, `"ПОРЧА: Погибель"`, `"呪術：破滅"`, `"厄咒：毁灭"`, etc.).
@@ -537,36 +589,93 @@ fn strip_hex_prefix(text: &str) -> Option<&str> {
     for p in INLINE_PREFIXES {
         if let Some(rest) = trimmed.strip_prefix(p) {
             return Some(rest.trim_start_matches(|c: char| {
-                matches!(c, ':' | '：' | '-' | '–' | '—' | '·' | '|' | '/') || c.is_whitespace()
+                matches!(c, ':' | ';' | '：' | '-' | '–' | '—' | '·' | '|' | '/') || c.is_whitespace()
             }));
         }
     }
-    let sep = |c: char| matches!(c, ':' | '：' | '.' | '-' | '–' | '—' | '·' | '|' | '/') || c.is_whitespace();
+    let sep = |c: char| matches!(c, ':' | ';' | '：' | '.' | '-' | '–' | '—' | '·' | '|' | '/') || c.is_whitespace();
     let idx = trimmed.find(sep).unwrap_or(trimmed.len());
     let (prefix, suffix) = trimmed.split_at(idx);
     if is_hex_prefix_token(prefix) {
+        return Some(suffix.trim_start_matches(sep));
+    }
+    // Colon+space dropped by OCR (e.g. PaddleOCR's `"HEXRUIN"` / `"HEXUNDYING"` / `"ПОРЧАПОГИБЕЛЬ"`):
+    // strip fused `"HEX"` / `"ПОРЧА"` ONLY when the alphabetic remainder resolves in the Hex catalog,
+    // so ordinary words like `"hexagon"` never match.
+    for (prefix_chars, target, is_cyr) in [(3usize, "hex", false), (5usize, "порча", true)] {
+        let Some((split_byte, next_ch)) = trimmed.char_indices().nth(prefix_chars) else {
+            continue;
+        };
+        if !next_ch.is_alphabetic() {
+            continue;
+        }
+        let (head, rest) = trimmed.split_at(split_byte);
+        let folded = hex_fold(head);
+        let norm = if is_cyr {
+            latin_to_cyrillic_homoglyphs(&folded)
+        } else {
+            cyrillic_to_latin_homoglyphs(&folded)
+        };
+        if norm == target && known_title_raw(rest.trim()).is_some() {
+            return Some(rest.trim());
+        }
+    }
+    None
+}
+
+/// Strips a punctuation-delimited 1-edit OCR corruption of `"HEX:"` (`"EX:"`, `"HFX:"`, `"HEK:"`,
+/// `"H3X:"`, `"IEX:"`, `"MEX:"`, `"ЕХ:"`). Callers must require a full catalog `known_title` match
+/// unless accompanied by a confirmed status header!
+fn strip_fuzzy_hex_prefix(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    let sep = |c: char| matches!(c, ':' | ';' | '：' | '.' | '-' | '–' | '—' | '·' | '|' | '/');
+    let idx = trimmed.find(sep)?;
+    let (prefix, suffix) = trimmed.split_at(idx);
+    let lat = cyrillic_to_latin_homoglyphs(&hex_fold(prefix));
+    let len = lat.chars().count();
+    let is_fuzzy_hex = lat == "ex"
+        || (len == 3 && levenshtein_small(&lat, "hex") <= 1)
+        || (len == 4 && (lat.starts_with("hex") || lat.ends_with("hex")));
+    if is_fuzzy_hex {
+        Some(suffix.trim_start_matches(|c: char| sep(c) || c.is_whitespace()))
+    } else {
+        None
+    }
+}
+
+/// Strips a whitespace-delimited fuzzy `"HEX"` prefix (`"NEX "`, `"HFX "`, `"IEX "`, `"NEXC "`,
+/// `"HEXC "`) ONLY when accompanied by a confirmed status header (`CURSED`/`EXPOSED`/etc.).
+fn strip_fuzzy_hex_prefix_ws(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    let sep = |c: char| {
+        matches!(c, ':' | ';' | '：' | '.' | '-' | '–' | '—' | '·' | '|' | '/') || c.is_whitespace()
+    };
+    let idx = trimmed.find(sep)?;
+    let (prefix, suffix) = trimmed.split_at(idx);
+    let lat = cyrillic_to_latin_homoglyphs(&hex_fold(prefix));
+    let len = lat.chars().count();
+    let is_fuzzy_hex = (len == 3
+        && levenshtein_small(&lat, "hex") <= 1
+        && (lat.ends_with('x') || lat.ends_with('k') || lat.starts_with("he")))
+        || (len == 4
+            && (lat.starts_with("hex")
+                || lat.ends_with("hex")
+                || (lat.starts_with("nex")
+                    && matches!(lat.as_bytes().get(3), Some(b'c' | b'i' | b'l' | b'e' | b's')))));
+    if is_fuzzy_hex {
         Some(suffix.trim_start_matches(sep))
     } else {
         None
     }
 }
 
-/// Strips either a normal Hex prefix OR a leading-letter-clipped `"EX:"` / `"ЕХ:"` OCR artifact
-/// ONLY when accompanied by a confirmed status header (`CURSED` / `EXPOSED` / `OBLIVIOUS` / `BLINDNESS`).
+/// Strips either a normal Hex prefix OR a leading-letter-clipped `"EX:"` / `"ЕХ:"` / `"HFX:"` /
+/// whitespace-delimited `"NEX "` / `"NEXC "` OCR artifact ONLY when accompanied by a confirmed
+/// status header (`CURSED` / `EXPOSED` / `OBLIVIOUS` / `BLINDNESS`).
 fn strip_hex_prefix_after_status(text: &str) -> Option<&str> {
-    if let Some(s) = strip_hex_prefix(text) {
-        return Some(s);
-    }
-    let trimmed = text.trim();
-    let sep = |c: char| matches!(c, ':' | '：' | '.' | '-' | '–' | '—' | '·' | '|' | '/');
-    let idx = trimmed.find(sep)?;
-    let (prefix, suffix) = trimmed.split_at(idx);
-    let lat = cyrillic_to_latin_homoglyphs(&hex_fold(prefix));
-    if lat == "ex" {
-        Some(suffix.trim_start_matches(|c: char| sep(c) || c.is_whitespace()))
-    } else {
-        None
-    }
+    strip_hex_prefix(text)
+        .or_else(|| strip_fuzzy_hex_prefix(text))
+        .or_else(|| strip_fuzzy_hex_prefix_ws(text))
 }
 
 /// Matches a raw OCR text fragment against the 23-perk multi-language Hex catalog.
@@ -650,6 +759,19 @@ fn known_title_raw(cleaned: &str) -> Option<&'static str> {
     let key_compact = key.replace(' ', "");
     let lat_compact = key_lat.replace(' ', "");
     let cyr_compact = key_cyr.replace(' ', "");
+    // Trim an isolated trailing 1-char (or 2-char on >= 10-char titles) perk-diamond icon artifact
+    // (`"no one escapes dfath o"` / `"no one escapes dfath iv"` -> `"no one escapes dfath"`).
+    fn strip_tail_n(s: &str, max_tail: usize, min_head: usize) -> Option<&str> {
+        let (head, tail) = s.rsplit_once(' ')?;
+        let tl = tail.chars().count();
+        (tl >= 1 && tl <= max_tail && head.chars().count() >= min_head).then_some(head)
+    }
+    let key_trim1 = strip_tail_n(&key, 1, 5);
+    let lat_trim1 = strip_tail_n(&key_lat, 1, 5);
+    let cyr_trim1 = strip_tail_n(&key_cyr, 1, 5);
+    let key_trim2 = strip_tail_n(&key, 2, 10);
+    let lat_trim2 = strip_tail_n(&key_lat, 2, 10);
+    let cyr_trim2 = strip_tail_n(&key_cyr, 2, 10);
     let key_alnum = key.chars().filter(|c| c.is_alphanumeric()).count();
     // Reject Bloodpoint score events (`+10`, `+50`, `+300`, `+1000`) — no Hex perk in any
     // DBD language contains a standalone multi-digit number!
@@ -685,10 +807,44 @@ fn known_title_raw(cleaned: &str) -> Option<&'static str> {
             continue;
         }
         if entry.char_len >= 6 {
-            let max_d = if entry.char_len >= 10 { 2 } else { 1 };
-            let d = levenshtein_small(&key, &entry.folded)
+            let max_d = if entry.char_len >= 16 {
+                3
+            } else if entry.char_len >= 10 {
+                2
+            } else {
+                1
+            };
+            let mut d = levenshtein_small(&key, &entry.folded)
                 .min(levenshtein_small(&key_lat, &entry.folded))
                 .min(levenshtein_small(&key_cyr, &entry.folded));
+            if let Some(kt) = key_trim1 {
+                d = d.min(levenshtein_small(kt, &entry.folded));
+            }
+            if let Some(lt) = lat_trim1 {
+                d = d.min(levenshtein_small(lt, &entry.folded));
+            }
+            if let Some(ct) = cyr_trim1 {
+                d = d.min(levenshtein_small(ct, &entry.folded));
+            }
+            if entry.char_len >= 12 {
+                if let Some(kt) = key_trim2 {
+                    d = d.min(levenshtein_small(kt, &entry.folded));
+                }
+                if let Some(lt) = lat_trim2 {
+                    d = d.min(levenshtein_small(lt, &entry.folded));
+                }
+                if let Some(ct) = cyr_trim2 {
+                    d = d.min(levenshtein_small(ct, &entry.folded));
+                }
+            }
+            if !entry.is_cjk && entry.compact.chars().count() >= 14 {
+                let dc = levenshtein_small(&key_compact, &entry.compact)
+                    .min(levenshtein_small(&lat_compact, &entry.compact))
+                    .min(levenshtein_small(&cyr_compact, &entry.compact));
+                if dc <= 2 {
+                    d = d.min(dc);
+                }
+            }
             if d <= max_d {
                 let cand = (d, usize::MAX - entry.char_len, entry.canonical);
                 if best.is_none_or(|b| cand < b) {
@@ -705,10 +861,10 @@ fn known_title_raw(cleaned: &str) -> Option<&'static str> {
 /// (and optional status header) but part of the right side of the Hex name was occluded by bright
 /// corn/grass or the perk icon (e.g. `"HEX: PEN T"` -> `Pentimento`, `"HEX: HAUNTED $"` -> `Haunted Ground`).
 /// Matches ONLY if `prefix` uniquely identifies 1 single perk out of all 23 Hex perks!
-fn unique_hex_prefix_match(cleaned: &str) -> Option<&'static str> {
+fn unique_hex_prefix_match_min(cleaned: &str, min_chars: usize) -> Option<&'static str> {
     let key = hex_fold(cleaned);
     let key_compact = key.replace(' ', "");
-    if key_compact.chars().count() < 4 {
+    if key_compact.chars().count() < min_chars {
         return None;
     }
     let lat_compact = cyrillic_to_latin_homoglyphs(&key).replace(' ', "");
@@ -720,7 +876,7 @@ fn unique_hex_prefix_match(cleaned: &str) -> Option<&'static str> {
             continue;
         }
         let entry_chars = entry.compact.chars().count();
-        if entry_chars < 6 {
+        if entry_chars < min_chars.max(6) {
             continue;
         }
         // Check exact/tight prefix match across raw, Latin-homoglyph, and Cyrillic-homoglyph forms
@@ -728,7 +884,7 @@ fn unique_hex_prefix_match(cleaned: &str) -> Option<&'static str> {
         let ok = cands.iter().any(|&cand| {
             let cand_chars = cand.chars().count();
             let prefix_len = cand_chars.min(entry_chars);
-            if prefix_len < 4 {
+            if prefix_len < min_chars {
                 return false;
             }
             let target_prefix: String = entry.compact.chars().take(prefix_len).collect();
@@ -749,8 +905,123 @@ fn unique_hex_prefix_match(cleaned: &str) -> Option<&'static str> {
     found
 }
 
+/// Context-gated fuzzy match for short 4–5 char Hex aliases (`"Ruin"`, `"Кара"`, `"Ruine"`, `"Ruina"`):
+/// - Exact-length 1-substitution (`"HEX RLIN"`, `"NEXC RUIM"`, `"nex euin. S"`, `"CURSED"+"RWIN"`).
+/// - Optional 1-char deletion (`allow_1_del == true`, strictly after a confirmed `HEX`/`ПОРЧА` prefix,
+///   catching `"HEX RIN"`).
+///
+/// Strictly rejects common non-Hex words, multi-digit BP scores, and ambiguous matches.
+fn known_short_hex_fuzzy(cleaned: &str, allow_1_del: bool) -> Option<&'static str> {
+    let key = hex_fold(cleaned);
+    let min_len = if allow_1_del { 3 } else { 4 };
+    if key.chars().count() < min_len
+        || key
+            .split_whitespace()
+            .any(|w| w.len() >= 2 && w.chars().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    let key_lat = cyrillic_to_latin_homoglyphs(&key);
+    let key_cyr = latin_to_cyrillic_homoglyphs(&key);
+    fn trim_tail1(s: &str, min_len: usize) -> Option<&str> {
+        let (head, tail) = s.rsplit_once(' ')?;
+        (tail.chars().count() == 1 && head.chars().count() >= min_len).then_some(head)
+    }
+    let cands: [Option<&str>; 6] = [
+        Some(key.as_str()),
+        Some(key_lat.as_str()),
+        Some(key_cyr.as_str()),
+        trim_tail1(&key, min_len),
+        trim_tail1(&key_lat, min_len),
+        trim_tail1(&key_cyr, min_len),
+    ];
+    let is_common_non_hex = |w: &str| {
+        matches!(
+            w,
+            // Common 3-letter words (guard `allow_1_del`)
+            "run" | "bar" | "car" | "far" | "war" | "bin" | "pin" | "sin" | "tin" | "win"
+                | "fun" | "gun" | "sun" | "red" | "end" | "one" | "two" | "man" | "for"
+                | "the" | "and" | "not" | "out" | "all" | "are" | "but" | "can" | "had"
+                | "her" | "was" | "our" | "day" | "get" | "has" | "him" | "his" | "how"
+                | "its" | "may" | "new" | "now" | "old" | "see" | "way" | "who" | "did"
+                | "let" | "put" | "say" | "she" | "too" | "use" | "кар" | "ара"
+                // Common 4-5 letter words & 1-edit neighbors of ruin/ruine/ruina/кара
+                | "rain" | "rein" | "ruse" | "rune" | "runs" | "rues" | "quin" | "ruins"
+                | "rhine" | "shine" | "brine" | "swine" | "twine" | "urine" | "reine"
+                | "reina" | "china" | "burn" | "bone" | "boon" | "cure" | "pain" | "gain"
+                | "main" | "iron" | "para" | "park" | "aura" | "rare" | "rule" | "ring"
+                | "coin" | "join" | "open" | "turn" | "dark" | "dead" | "down" | "exit"
+                | "gate" | "heal" | "hook" | "hunt" | "kill" | "luck" | "mark" | "mind"
+                | "play" | "safe" | "save" | "seal" | "soul" | "time" | "trap" | "ward"
+                | "work" | "noed" | "node" | "room" | "bold" | "jouer" | "joues" | "jouez"
+                | "jouee"
+                | "пара" | "тара" | "фара" | "шара" | "жара" | "зара" | "мара" | "сара"
+                | "дара" | "нара" | "кора" | "кура" | "кира" | "каша" | "капа" | "каса"
+                | "кама" | "кана" | "кафа" | "каба" | "када" | "карп" | "карт" | "карл"
+                | "каре" | "кары" | "кару" | "кари"
+        )
+    };
+    if cands.iter().flatten().any(|&cand| is_common_non_hex(cand)) {
+        return None;
+    }
+    let mut found: Option<&'static str> = None;
+    for entry in folded_hex_aliases() {
+        if entry.is_cjk || !(4..=5).contains(&entry.char_len) || entry.folded == "noed" {
+            continue;
+        }
+        let hit = cands.iter().flatten().any(|&cand| {
+            let clen = cand.chars().count();
+            let len_ok = clen == entry.char_len
+                || (allow_1_del && clen + 1 == entry.char_len && clen >= 3);
+            len_ok && levenshtein_small(cand, &entry.folded) == 1
+        });
+        if hit {
+            match found {
+                None => found = Some(entry.canonical),
+                Some(prev) if prev == entry.canonical => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    found
+}
+
+fn unique_hex_prefix_match(cleaned: &str) -> Option<&'static str> {
+    if let Some(hit) = unique_hex_prefix_match_min(cleaned, 4) {
+        return Some(hit);
+    }
+    // Confirmed `HEX:`/`ПОРЧА:` multi-word title whose 2nd word was heavily garbled by OCR
+    // (e.g. Built-in PaddleOCR `"HEX: CROWD CTTRO"` on snowy Ormond at 76.500s): if the intact
+    // first word (>= 5 chars) uniquely identifies ONE multi-word Hex alias, resolve it cleanly!
+    let key = hex_fold(cleaned);
+    let (first_word, rest) = key.split_once(' ')?;
+    if first_word.chars().count() < 5 || rest.chars().filter(|c| c.is_alphanumeric()).count() < 3 {
+        return None;
+    }
+    let prefix = format!("{first_word} ");
+    let prefix_lat = format!("{} ", cyrillic_to_latin_homoglyphs(first_word));
+    let prefix_cyr = format!("{} ", latin_to_cyrillic_homoglyphs(first_word));
+    let mut found: Option<&'static str> = None;
+    for entry in folded_hex_aliases() {
+        if entry.is_cjk {
+            continue;
+        }
+        if entry.folded.starts_with(&prefix)
+            || entry.folded.starts_with(&prefix_lat)
+            || entry.folded.starts_with(&prefix_cyr)
+        {
+            match found {
+                None => found = Some(entry.canonical),
+                Some(prev) if prev == entry.canonical => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    found
+}
+
 pub(super) fn parse_reveal(line: &str, next: Option<&str>) -> Option<&'static str> {
-    let punct_sep = |c: char| matches!(c, ':' | '：' | '-' | '–' | '—' | '·' | '|');
+    let punct_sep = |c: char| matches!(c, ':' | ';' | '：' | '-' | '–' | '—' | '·' | '|');
     let separator = |c: char| punct_sep(c) || c.is_whitespace();
     let line = line.trim();
     if line.is_empty() {
@@ -777,14 +1048,16 @@ pub(super) fn parse_reveal(line: &str, next: Option<&str>) -> Option<&'static st
     };
 
     let stripped = strip_hex_prefix(title);
+    let fuzzy_stripped = stripped.is_none().then(|| strip_fuzzy_hex_prefix(title)).flatten();
     let has_prefix = stripped.is_some();
-    if !has_status && !has_prefix {
+    let has_fuzzy_prefix = fuzzy_stripped.is_some();
+    if !has_status && !has_prefix && !has_fuzzy_prefix {
         return None;
     }
 
-    let name = stripped.unwrap_or(title).trim();
+    let name = stripped.or(fuzzy_stripped).unwrap_or(title).trim();
     if !name.is_empty() {
-        // 1. Direct match on the remainder of this line (handles `"HEX: RUIN"`, `"Порча: Погибель"`, `"Проклятие — Погибель"`).
+        // 1. Direct match on the remainder of this line (handles `"HEX: RUIN"`, `"HFX: NO ONE ESCAPES DEATH"`, `"Порча: Погибель"`).
         if let Some(found) = known_title(name) {
             return Some(found);
         }
@@ -795,7 +1068,10 @@ pub(super) fn parse_reveal(line: &str, next: Option<&str>) -> Option<&'static st
                 return Some(found);
             }
         }
-        if has_prefix {
+        if has_prefix || (has_status && has_fuzzy_prefix) {
+            if let Some(found) = known_short_hex_fuzzy(name, has_prefix) {
+                return Some(found);
+            }
             if let Some(found) = unique_hex_prefix_match(name) {
                 return Some(found);
             }
@@ -803,17 +1079,30 @@ pub(super) fn parse_reveal(line: &str, next: Option<&str>) -> Option<&'static st
     }
     // 3. Two-line toast (`"CURSED"` + `"HEX: RUIN"`, `"EXPOSED"` + `"ЕХ: HAUNTEDGROUNDi."`, `"ПОРЧА:"` + `"Игрушка"`).
     if let Some(n) = next {
+        let next_exact_prefix = strip_hex_prefix(n);
         let next_prefixed = if has_status {
-            strip_hex_prefix_after_status(n)
+            next_exact_prefix.or_else(|| strip_hex_prefix_after_status(n))
         } else {
-            strip_hex_prefix(n)
+            next_exact_prefix
         };
         let next_clean = next_prefixed.unwrap_or(n).trim();
         if let Some(found) = known_title(next_clean) {
             return Some(found);
         }
         if next_prefixed.is_some() {
+            if let Some(found) = known_short_hex_fuzzy(next_clean, next_exact_prefix.is_some()) {
+                return Some(found);
+            }
             if let Some(found) = unique_hex_prefix_match(next_clean) {
+                return Some(found);
+            }
+        } else if has_status {
+            if is_cursed(line) {
+                if let Some(found) = known_short_hex_fuzzy(next_clean, false) {
+                    return Some(found);
+                }
+            }
+            if let Some(found) = unique_hex_prefix_match_min(next_clean, 8) {
                 return Some(found);
             }
         }
@@ -837,14 +1126,242 @@ pub fn canonical_hex_name(raw: &str) -> Option<&'static str> {
 
 pub(super) fn adjacent_ocr_line(line: &crate::vision::OcrLine, next: &crate::vision::OcrLine) -> bool {
     let (x1, y1, x2, y2) = line.bounds;
-    let (nx1, ny1, nx2, _) = next.bounds;
-    let height = (y2 - y1).max(1.0);
+    let (nx1, ny1, nx2, ny2) = next.bounds;
+    let height = (y2 - y1).max(ny2 - ny1).max(1.0);
     let mid1 = (x1 + x2) * 0.5;
     let mid2 = (nx1 + nx2) * 0.5;
+    // DBD right-aligns `CURSED`/`EXPOSED` above the perk diamond icon, so the subtitle text ends
+    // ~35–42px (~3.2–4.0× header height) left of `x2` even when it belongs to the same toast.
+    let right_aligned_with_perk_icon =
+        nx2 <= x2 + height * 1.5 && x2 - nx2 <= height * 5.5 && nx2 >= x1 - height * 2.0;
     ny1 > y1
-        && ny1 - y2 <= height * 2.5
+        && ny1 - y2 <= height * 2.8
         && ((x1 - nx1).abs() <= height * 3.0
             || (x2 - nx2).abs() <= height * 3.0
-            || (mid1 - mid2).abs() <= height * 3.0)
+            || (mid1 - mid2).abs() <= height * 3.0
+            || right_aligned_with_perk_icon)
+}
+
+pub(super) fn find_next_adjacent_idx(
+    page: &[crate::vision::OcrLine],
+    idx: usize,
+) -> Option<usize> {
+    let cur = &page[idx];
+    page.iter()
+        .enumerate()
+        .filter(|&(j, cand)| j != idx && adjacent_ocr_line(cur, cand))
+        .min_by(|(_, a), (_, b)| a.bounds.1.total_cmp(&b.bounds.1))
+        .map(|(j, _)| j)
+}
+
+pub(super) struct SameRowCluster<'a> {
+    pub joined: String,
+    pub filtered: Option<String>,
+    pub boxes: Vec<&'a str>,
+    pub has_bp_plus: bool,
+}
+
+fn is_stray_digit_box(t: &str) -> bool {
+    !t.is_empty()
+        && !t.starts_with('+')
+        && t.chars().any(|c| c.is_ascii_digit())
+        && !t.chars().any(|c| c.is_alphabetic())
+}
+
+fn contains_bp_plus_digits(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'+'
+            && s[i + 1..]
+                .trim_start()
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Joins horizontally contiguous OCR boxes on the same visual row as `anchor_idx` (excluding
+/// `skip_idx`). Keeps the joined row, a stray-digit-stripped variant (catching `"11"`, `"11."`,
+/// `"[11]"` icon artifacts), individual boxes longest-first, and a `+NNN` Bloodpoint guard
+/// (covering `"+300"`, embedded `"ПРОКЛЯТЫХ +300"`, and split `["+", "300"]`).
+pub(super) fn join_same_row_variants<'a>(
+    page: &'a [crate::vision::OcrLine],
+    anchor_idx: usize,
+    skip_idx: usize,
+) -> SameRowCluster<'a> {
+    let anchor = &page[anchor_idx];
+    let (ay1, ay2) = (anchor.bounds.1, anchor.bounds.3);
+    let ah = (ay2 - ay1).max(1.0);
+    let mut row_items: Vec<(usize, f32, f32, &'a str)> = Vec::new();
+    for (k, cand) in page.iter().enumerate() {
+        if k == skip_idx {
+            continue;
+        }
+        let (cy1, cy2) = (cand.bounds.1, cand.bounds.3);
+        let ch = (cy2 - cy1).max(1.0);
+        let overlap = (ay2.min(cy2) - ay1.max(cy1)).max(0.0);
+        if overlap >= ah.min(ch) * 0.45 {
+            row_items.push((k, cand.bounds.0, cand.bounds.2, cand.text.trim()));
+        }
+    }
+    if row_items.len() <= 1 {
+        let t = anchor.text.trim();
+        let has_bp_plus = contains_bp_plus_digits(t);
+        return SameRowCluster {
+            joined: t.to_string(),
+            filtered: None,
+            boxes: if t.is_empty() { Vec::new() } else { vec![t] },
+            has_bp_plus,
+        };
+    }
+    row_items.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let Some(pos) = row_items.iter().position(|&(k, _, _, _)| k == anchor_idx) else {
+        let t = anchor.text.trim();
+        let has_bp_plus = contains_bp_plus_digits(t);
+        return SameRowCluster {
+            joined: t.to_string(),
+            filtered: None,
+            boxes: if t.is_empty() { Vec::new() } else { vec![t] },
+            has_bp_plus,
+        };
+    };
+    let max_gap = ah.max(10.0) * 5.0;
+    let mut lo = pos;
+    while lo > 0 && row_items[lo].1 - row_items[lo - 1].2 <= max_gap {
+        lo -= 1;
+    }
+    let mut hi = pos;
+    while hi + 1 < row_items.len() && row_items[hi + 1].1 - row_items[hi].2 <= max_gap {
+        hi += 1;
+    }
+    let cluster = &row_items[lo..=hi];
+    let mut joined = String::new();
+    let mut has_bp_plus = false;
+    let mut has_stray_digits = false;
+    let mut boxes: Vec<&'a str> = Vec::with_capacity(cluster.len());
+    for &(_, _, _, t) in cluster {
+        if t.is_empty() {
+            continue;
+        }
+        if contains_bp_plus_digits(t) {
+            has_bp_plus = true;
+        }
+        if is_stray_digit_box(t) {
+            has_stray_digits = true;
+        }
+        boxes.push(t);
+        if !joined.is_empty() {
+            joined.push(' ');
+        }
+        joined.push_str(t);
+    }
+    if contains_bp_plus_digits(&joined) {
+        has_bp_plus = true;
+    }
+    // Try longest individual box first so a tiny stray icon box with a slightly smaller `y1`
+    // never shadows the real Hex subtitle box!
+    boxes.sort_by_key(|b| std::cmp::Reverse(b.chars().count()));
+    let filtered = if cluster.len() > 1 && has_stray_digits && !has_bp_plus {
+        let mut clean = String::new();
+        for &(_, _, _, t) in cluster {
+            if t.is_empty() || is_stray_digit_box(t) {
+                continue;
+            }
+            if !clean.is_empty() {
+                clean.push(' ');
+            }
+            clean.push_str(t);
+        }
+        (!clean.is_empty() && clean != joined).then_some(clean)
+    } else {
+        None
+    };
+    SameRowCluster {
+        joined,
+        filtered,
+        boxes,
+        has_bp_plus,
+    }
+}
+
+/// Shared Hex reveal resolver used by BOTH `HexTracker` and Stage 2 `detector` so they agree 100%:
+/// tries the joined same-row cluster, stray-digit-stripped cluster, individual cluster boxes
+/// (when no `+NNN` Bloodpoint score box shares the row), and 3-line wrapped subtitles below a status header.
+pub(super) fn resolve_ocr_line_reveal(
+    page: &[crate::vision::OcrLine],
+    idx: usize,
+) -> Option<&'static str> {
+    let line = &page[idx];
+    let next_idx = find_next_adjacent_idx(page, idx);
+    let next_row = next_idx.map(|j| join_same_row_variants(page, j, idx));
+
+    if let Some(found) = parse_reveal(&line.text, next_row.as_ref().map(|r| r.joined.as_str())) {
+        return Some(found);
+    }
+    if let Some(row) = &next_row {
+        if !row.has_bp_plus {
+            if let Some(clean) = row.filtered.as_deref() {
+                if let Some(found) = parse_reveal(&line.text, Some(clean)) {
+                    return Some(found);
+                }
+            }
+            for (bi, &box_txt) in row.boxes.iter().enumerate() {
+                if box_txt != row.joined && row.filtered.as_deref() != Some(box_txt) {
+                    // Never peel an unprefixed short 4-5 char word (e.g. `"КАРА"` out of split
+                    // `"КАРА"` | `"ПРОКЛЯТЫХ"`) when another box on the same horizontal row holds
+                    // a real multi-letter word (>= 4 alphabetic chars), preserving `short_ok`!
+                    let has_prefix = strip_hex_prefix(box_txt).is_some()
+                        || strip_hex_prefix_after_status(box_txt).is_some();
+                    let short_unprefixed =
+                        !has_prefix && hex_fold(box_txt).chars().count() <= 5;
+                    let sibling_word = short_unprefixed
+                        && row.boxes.iter().enumerate().any(|(oj, &other)| {
+                            oj != bi
+                                && other.chars().filter(|c| c.is_alphabetic()).count() >= 4
+                        });
+                    if sibling_word {
+                        continue;
+                    }
+                    if let Some(found) = parse_reveal(&line.text, Some(box_txt)) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+    }
+    // 3-line wrapped subtitle below a status header (e.g. `EXPOSED` + `NO ONE ESCAPES` + `DEATH`).
+    if is_hex_status_header(&line.text) {
+        let ni = next_idx?;
+        let n2i = find_next_adjacent_idx(page, ni)?;
+        let row1_cluster = next_row.as_ref()?;
+        let row2_cluster = join_same_row_variants(page, n2i, ni);
+        let row1 = row1_cluster
+            .filtered
+            .as_deref()
+            .unwrap_or(row1_cluster.joined.as_str());
+        let row2 = row2_cluster
+            .filtered
+            .as_deref()
+            .unwrap_or(row2_cluster.joined.as_str());
+        let combined = format!("{row1} {row2}");
+        if let Some(found) = parse_reveal(&line.text, Some(&combined)) {
+            return Some(found);
+        }
+        if !row1_cluster.has_bp_plus && !row2_cluster.has_bp_plus {
+            let b1 = row1_cluster.boxes.first().copied().unwrap_or(page[ni].text.trim());
+            let b2 = row2_cluster.boxes.first().copied().unwrap_or(page[n2i].text.trim());
+            let combined_primary = format!("{b1} {b2}");
+            if combined_primary != combined {
+                if let Some(found) = parse_reveal(&line.text, Some(&combined_primary)) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
 }
 

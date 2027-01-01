@@ -22,6 +22,8 @@ impl DbdSuiteApp {
                 super::overlay_preview::draw_ds_live_preview(ui, &s, palette, lang);
                 ui.add_space(12.0);
             }
+            let force_open_ds_adv = has_glass_section_request(ui.ctx(), &["ds_appearance"]);
+            glass_section(ui, "ds_appearance");
             section_label(ui, lang.t("ПАРАМЕТРЫ", "SETTINGS"));
             settings_group(ui, |ui| {
                 changed |= setting_toggle_row(
@@ -40,15 +42,6 @@ impl DbdSuiteApp {
                     None,
                     &mut s.cfg.ds_auto_detect,
                     true,
-                );
-                row_divider(ui);
-                changed |= setting_toggle_row_reset(
-                    ui,
-                    lang.t("Показывать слоты всегда", "Always Show All Slots"),
-                    Some(lang.t("Слоты появляются сами только во время отсчёта", "Slots appear automatically only while counting down")),
-                    None,
-                    &mut s.cfg.ds_always_show_slots,
-                    false,
                 );
                 row_divider(ui);
                 setting_row(ui, lang.t("Стиль оверлея", "Overlay Style"), None, None, |ui| {
@@ -89,43 +82,111 @@ impl DbdSuiteApp {
                     },
                 );
                 row_divider(ui);
-                setting_row(
+                let ds_adv_summary = format!(
+                    "{}{} · {}%",
+                    s.cfg.ds_duration_sec,
+                    lang.t(" с", " s"),
+                    s.cfg.ds.scale,
+                );
+                disclosure_row(
                     ui,
-                    lang.t("Длительность", "Duration"),
-                    None,
-                    None,
+                    "ds_advanced_options",
+                    lang.t(
+                        "Длительность, масштаб и отображение слотов",
+                        "Duration, scale & slot visibility",
+                    ),
+                    Some(&ds_adv_summary),
+                    false,
+                    force_open_ds_adv,
                     |ui| {
-                        let dur_changed = clean_slider(ui, &mut s.cfg.ds_duration_sec, 30..=90, lang.t(" с", " s"), 160.0)
-                            | reset_value_button(ui, &mut s.cfg.ds_duration_sec, 60, lang.t("60 с", "60 s"));
-                        if dur_changed {
-                            let next_dur = s.cfg.ds_duration_sec;
-                            s.ds.set_duration_sec(next_dur);
-                            changed = true;
-                        }
+                        setting_row(ui, lang.t("Длительность", "Duration"), None, None, |ui| {
+                            let dur_changed = clean_slider(
+                                ui,
+                                &mut s.cfg.ds_duration_sec,
+                                30..=90,
+                                lang.t(" с", " s"),
+                                160.0,
+                            ) | reset_value_button(
+                                ui,
+                                &mut s.cfg.ds_duration_sec,
+                                60,
+                                lang.t("60 с", "60 s"),
+                            );
+                            if dur_changed {
+                                let next_dur = s.cfg.ds_duration_sec;
+                                s.ds.set_duration_sec(next_dur);
+                                changed = true;
+                            }
+                        });
+                        row_divider(ui);
+                        setting_row(ui, lang.t("Масштаб", "Scale"), None, None, |ui| {
+                            changed |= clean_slider(ui, &mut s.cfg.ds.scale, 60..=160, "%", 160.0);
+                            changed |= reset_value_button(ui, &mut s.cfg.ds.scale, 100, "100%");
+                        });
+                        row_divider(ui);
+                        changed |= setting_toggle_row_reset(
+                            ui,
+                            lang.t("Показывать слоты всегда", "Always Show All Slots"),
+                            Some(lang.t(
+                                "Слоты появляются сами только во время отсчёта",
+                                "Slots appear automatically only while counting down",
+                            )),
+                            None,
+                            &mut s.cfg.ds_always_show_slots,
+                            false,
+                        );
                     },
                 );
-                row_divider(ui);
-                setting_row(ui, lang.t("Масштаб", "Scale"), None, None, |ui| {
-                    changed |= clean_slider(ui, &mut s.cfg.ds.scale, 60..=160, "%", 160.0);
-                    changed |= reset_value_button(ui, &mut s.cfg.ds.scale, 100, "100%");
-                });
-                row_divider(ui);
+            });
+
+            ui.add_space(14.0);
+            let slot_hdr = lang.t("СОСТОЯНИЕ 4 СЛОТОВ ВЫЖИВШИХ", "SURVIVOR SLOT STATUS");
+            let demo_lbl = s.cfg.action_label("ds_test", lang.t("Демо-тест 4 слотов", "Demo 4 Slots"));
+            let reset_lbl = lang.t("Сбросить таймеры", "Reset Timers");
+            let hdr_col = if palette.glass {
+                Color32::from_rgb(196, 212, 236)
+            } else if palette.quiet {
+                palette.secondary
+            } else {
+                Color32::from_rgb(176, 196, 224)
+            };
+            let est_btns_w = (demo_lbl.chars().count() + reset_lbl.chars().count()) as f32 * 6.8 + 72.0;
+            let est_hdr_w = slot_hdr.chars().count() as f32 * 7.2 + 24.0;
+            if ui.available_width() >= est_hdr_w + est_btns_w {
                 ui.horizontal(|ui| {
-                    if secondary_button(ui, &s.cfg.action_label("ds_test", lang.t("Демо-тест 4 слотов", "Demo 4 Slots")), Vec2::new(0.0, 28.0)).clicked() {
+                    ui.label(text_medium(slot_hdr, if palette.quiet { 11.6 } else { 11.4 }, hdr_col));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if secondary_button(ui, reset_lbl, Vec2::new(0.0, 24.0)).clicked() {
+                            s.ds.clear();
+                            s.overlays_dirty = true;
+                        }
+                        if secondary_button(ui, &demo_lbl, Vec2::new(0.0, 24.0)).clicked() {
+                            s.cfg.ds.enabled = true;
+                            s.ds.toggle_demo(dur);
+                            s.overlays_dirty = true;
+                            changed = true;
+                        }
+                    });
+                });
+                ui.add_space(if palette.quiet { 5.0 } else { 6.0 });
+            } else {
+                section_label(ui, slot_hdr);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    if secondary_button(ui, &demo_lbl, Vec2::new(0.0, 24.0)).clicked() {
                         s.cfg.ds.enabled = true;
                         s.ds.toggle_demo(dur);
                         s.overlays_dirty = true;
                         changed = true;
                     }
-                    if secondary_button(ui, lang.t("Сбросить таймеры", "Reset Timers"), Vec2::new(0.0, 28.0)).clicked() {
+                    if secondary_button(ui, reset_lbl, Vec2::new(0.0, 24.0)).clicked() {
                         s.ds.clear();
                         s.overlays_dirty = true;
                     }
                 });
-            });
-
-            ui.add_space(14.0);
-            section_label(ui, lang.t("СОСТОЯНИЕ 4 СЛОТОВ ВЫЖИВШИХ", "SURVIVOR SLOT STATUS"));
+                ui.add_space(6.0);
+            }
             surface_card(ui, |ui| {
                 ui.columns(4, |cols| {
                     for i in 0..4 {

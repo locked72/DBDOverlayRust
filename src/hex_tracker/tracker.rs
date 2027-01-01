@@ -5,8 +5,11 @@ use tiny_skia::Pixmap;
 use crate::config::{HexFontStyle, UiLang, UiTheme};
 
 use super::aliases::{
-    adjacent_ocr_line, canonical_hex_name, display_for_lang, is_cursed, known_title, parse_reveal,
+    canonical_hex_name, display_for_lang, find_next_adjacent_idx, is_cursed,
+    join_same_row_variants, known_title, resolve_ocr_line_reveal,
 };
+#[cfg(test)]
+use super::aliases::parse_reveal;
 use super::render::render_hex_overlay;
 
 /// A negative icon match counts only when the gameplay HUD is independently visible.
@@ -307,18 +310,7 @@ impl HexTracker {
         result: &mut Vec<&'static str>,
     ) {
         for (i, line) in page.iter().enumerate() {
-            // Find nearest adjacent line below (doesn't assume strictly `i + 1` in case
-            // OCR sorted a side badge between the two toast lines).
-            let next = page
-                .iter()
-                .enumerate()
-                .filter(|&(j, cand)| j != i && adjacent_ocr_line(line, cand))
-                .min_by(|(_, a), (_, b)| {
-                    a.bounds.1.partial_cmp(&b.bounds.1).unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .map(|(_, cand)| cand.text.as_str());
-
-            if let Some(name) = parse_reveal(&line.text, next) {
+            if let Some(name) = resolve_ocr_line_reveal(page, i) {
                 if !result.contains(&name) {
                     result.push(name);
                 }
@@ -329,14 +321,33 @@ impl HexTracker {
             } else if signal == HexSignal::Present {
                 // Only match unprefixed catalog Hex names when the Cursed status icon is
                 // actually present (non-Hex EXPOSED/OBLIVIOUS/BLINDNESS headers are handled
-                // strictly on the immediately adjacent line via `parse_reveal` above!).
+                // strictly on the immediately adjacent line via `resolve_ocr_line_reveal` above!).
                 if let Some(name) = known_title(&line.text) {
                     if !result.contains(&name) {
                         result.push(name);
                     }
-                } else if let Some(n) = next {
-                    let combined = format!("{} {}", line.text.trim(), n.trim());
-                    if let Some(name) = known_title(&combined) {
+                } else if let Some(ni) = find_next_adjacent_idx(page, i) {
+                    let row = join_same_row_variants(page, ni, i);
+                    let mut found = known_title(&format!("{} {}", line.text.trim(), row.joined.trim()));
+                    if found.is_none() && !row.has_bp_plus {
+                        found = row
+                            .filtered
+                            .as_deref()
+                            .and_then(|c| known_title(&format!("{} {}", line.text.trim(), c)));
+                        if found.is_none() {
+                            for &box_txt in &row.boxes {
+                                if box_txt != row.joined && row.filtered.as_deref() != Some(box_txt) {
+                                    if let Some(hit) =
+                                        known_title(&format!("{} {}", line.text.trim(), box_txt))
+                                    {
+                                        found = Some(hit);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(name) = found {
                         if !result.contains(&name) {
                             result.push(name);
                         }
@@ -376,14 +387,25 @@ impl HexTracker {
         names.iter().any(|name| !name.is_empty() && !known.contains(name))
     }
 
+    #[cfg(test)]
     pub fn observe_positioned(
         &mut self,
         now: Instant,
         signal: HexSignal,
         pages: Option<&[Vec<crate::vision::OcrLine>]>,
     ) -> bool {
+        self.observe_positioned_with_gap(now, signal, pages, Duration::from_millis(1500))
+    }
+
+    pub fn observe_positioned_with_gap(
+        &mut self,
+        now: Instant,
+        signal: HexSignal,
+        pages: Option<&[Vec<crate::vision::OcrLine>]>,
+        streak_gap: Duration,
+    ) -> bool {
         let notice = pages.map(|p| Self::extract_positioned_notices(signal, p));
-        self.observe_notice(now, signal, notice)
+        self.observe_notice(now, signal, notice, streak_gap)
     }
 
     #[cfg(test)]
@@ -398,7 +420,7 @@ impl HexTracker {
                 })
                 .collect()
         });
-        self.observe_notice(now, signal, notice)
+        self.observe_notice(now, signal, notice, Duration::from_millis(1500))
     }
 
     fn observe_notice(
@@ -406,6 +428,7 @@ impl HexTracker {
         now: Instant,
         signal: HexSignal,
         notice: Option<Vec<&'static str>>,
+        streak_gap: Duration,
     ) -> bool {
         if self.last_sample.is_some_and(|at| now <= at) {
             return false;
@@ -431,12 +454,13 @@ impl HexTracker {
         }
 
         // Track consecutive icon-only confirmation (>= 3 frames spanning >= 500ms) so a 1-frame
-        // red world/UI flicker NEVER pops up a false Hex overlay, while 1500ms gap tolerance
-        // matches `missing` so slow cold-start WinRT/RTen OCR bursts don't reset the streak!
+        // red world/UI flicker NEVER pops up a false Hex overlay, while `eff_gap` bridges blocking
+        // EcoQoS Built-in OCR calls so slow OCR never deadlocks `present_streak` at count=1!
+        let eff_gap = streak_gap.max(Duration::from_millis(1500));
         let confirmed_icon = if signal == HexSignal::Present {
             let (start, count) = self
                 .present_streak
-                .filter(|&(_, last, _)| now.saturating_duration_since(last) <= Duration::from_millis(1500))
+                .filter(|&(_, last, _)| now.saturating_duration_since(last) <= eff_gap)
                 .map_or((now, 1), |(start, _, count)| (start, count.saturating_add(1)));
             self.present_streak = Some((start, now, count));
             self.local_active || (count >= 3 && now.saturating_duration_since(start) >= Duration::from_millis(500))
@@ -464,7 +488,7 @@ impl HexTracker {
             // (e.g. Plaything on a teammate), keep those remote Hexes active until they cleanse!
             let (start, count) = self
                 .missing
-                .filter(|&(_, last, _)| now.saturating_duration_since(last) <= Duration::from_millis(1500))
+                .filter(|&(_, last, _)| now.saturating_duration_since(last) <= eff_gap)
                 .map_or((now, 1), |(start, _, count)| (start, count.saturating_add(1)));
             self.missing = Some((start, now, count));
             let (min_frames, min_dur) = if self.seen_icon {

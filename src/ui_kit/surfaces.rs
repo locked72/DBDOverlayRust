@@ -174,6 +174,210 @@ pub fn row_divider(ui: &mut Ui) {
     ui.add_space(4.5);
 }
 
+/// Click-anywhere progressive disclosure row for secondary/advanced settings inside a `settings_group` or `surface_card`.
+/// Renders a crisp vector chevron, medium title, and optional muted right-aligned summary when collapsed.
+/// Setting `force_open = true` (for example from Feature Search navigation) opens and persists the section.
+pub fn disclosure_row(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    title: &str,
+    summary: Option<&str>,
+    default_open: bool,
+    force_open: bool,
+    add_contents: impl FnOnce(&mut Ui),
+) -> bool {
+    let palette = ui_palette(ui);
+    let state_id = ui.id().with(("ui_kit_disclosure", id_salt));
+    let stored = ui.ctx().data(|d| d.get_temp::<(bool, bool)>(state_id));
+    let (mut open, last_default_open) = match stored {
+        Some((was_open, prev_def)) => {
+            let mut now_open = was_open;
+            if force_open || (!prev_def && default_open) {
+                now_open = true;
+            }
+            (now_open, prev_def)
+        }
+        None => (default_open || force_open, default_open),
+    };
+    if stored.is_none() || open != stored.unwrap().0 || default_open != last_default_open {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(state_id, (open, default_open)));
+    }
+
+    let w = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+    if resp.clicked() {
+        open = !open;
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(state_id, (open, default_open)));
+        ui.ctx().request_repaint();
+    }
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), open, title)
+    });
+
+    let mut truncated = false;
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let pressed = resp.is_pointer_button_down_on();
+        let painter = ui.painter();
+        let fill = if pressed {
+            palette.active
+        } else if hovered {
+            palette.hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        if fill != Color32::TRANSPARENT {
+            painter.rect_filled(rect, CornerRadius::same(R_CONTROL), fill);
+        }
+        if resp.has_focus() {
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(R_CONTROL),
+                Stroke::new(1.0_f32, palette.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        // Vector chevron (right when collapsed, down when expanded)
+        let cx = rect.left() + 10.0;
+        let cy = rect.center().y;
+        let chev_col = if hovered || open {
+            palette.text
+        } else {
+            palette.secondary
+        };
+        let st = Stroke::new(1.5_f32, chev_col);
+        if open {
+            painter.line_segment(
+                [Pos2::new(cx - 3.6, cy - 1.8), Pos2::new(cx, cy + 2.0)],
+                st,
+            );
+            painter.line_segment(
+                [Pos2::new(cx, cy + 2.0), Pos2::new(cx + 3.6, cy - 1.8)],
+                st,
+            );
+        } else {
+            painter.line_segment(
+                [Pos2::new(cx - 1.8, cy - 3.6), Pos2::new(cx + 2.0, cy)],
+                st,
+            );
+            painter.line_segment(
+                [Pos2::new(cx + 2.0, cy), Pos2::new(cx - 1.8, cy + 3.6)],
+                st,
+            );
+        }
+
+        let title_col = if hovered || open {
+            palette.text
+        } else {
+            palette.secondary
+        };
+        let title_x = rect.left() + 22.0;
+        let mut right_limit = rect.right() - 8.0;
+        let full_title_w = painter
+            .layout_no_wrap(title.to_owned(), font_medium(12.8), title_col)
+            .size()
+            .x;
+
+        if !open {
+            if let Some(sum) = summary.filter(|s| !s.trim().is_empty()) {
+                let full_sum_w = painter
+                    .layout_no_wrap(
+                        sum.to_owned(),
+                        egui::FontId::proportional(11.5),
+                        palette.muted,
+                    )
+                    .size()
+                    .x;
+                let avail_for_sum = (right_limit - (title_x + full_title_w + 14.0)).max(0.0);
+                if avail_for_sum >= 36.0 {
+                    if full_sum_w > avail_for_sum + 1.0 {
+                        truncated = true;
+                    }
+                    let mut sum_job = egui::text::LayoutJob::single_section(
+                        sum.to_owned(),
+                        egui::TextFormat::simple(egui::FontId::proportional(11.5), palette.muted),
+                    );
+                    sum_job.wrap = egui::text::TextWrapping::truncate_at_width(avail_for_sum);
+                    let sum_galley = painter.layout_job(sum_job);
+                    let sum_w = sum_galley.size().x.min(avail_for_sum);
+                    let sum_x = (right_limit - sum_w).max(title_x + full_title_w + 14.0);
+                    let sum_clip = Rect::from_min_max(
+                        Pos2::new(sum_x, rect.top()),
+                        Pos2::new(right_limit, rect.bottom()),
+                    );
+                    painter.with_clip_rect(sum_clip).galley(
+                        Pos2::new(sum_x, cy - sum_galley.size().y * 0.5),
+                        sum_galley,
+                        palette.muted,
+                    );
+                    right_limit = (sum_x - 10.0).max(title_x + 24.0);
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+
+        let max_title_w = (right_limit - title_x).max(24.0);
+        if full_title_w > max_title_w + 1.0 {
+            truncated = true;
+        }
+        let mut title_job = egui::text::LayoutJob::single_section(
+            title.to_owned(),
+            egui::TextFormat::simple(font_medium(12.8), title_col),
+        );
+        title_job.wrap = egui::text::TextWrapping::truncate_at_width(max_title_w);
+        let title_galley = painter.layout_job(title_job);
+        let title_clip = Rect::from_min_max(
+            Pos2::new(title_x, rect.top()),
+            Pos2::new(title_x + max_title_w, rect.bottom()),
+        );
+        painter.with_clip_rect(title_clip).galley(
+            Pos2::new(title_x, cy - title_galley.size().y * 0.5),
+            title_galley,
+            title_col,
+        );
+    }
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if truncated {
+        let tip = match summary.filter(|s| !open && !s.trim().is_empty()) {
+            Some(sum) => format!("{title} ({sum})"),
+            None => title.to_owned(),
+        };
+        resp.on_hover_text(tip);
+    }
+
+    if open {
+        ui.add_space(6.0);
+        let orig_spacing_x = ui.spacing().item_spacing.x;
+        let guide_slot = ui.painter().add(egui::Shape::Noop);
+        let body_resp = ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
+                // Restore parent horizontal spacing so child rows/chips/buttons keep standard gaps.
+                ui.spacing_mut().item_spacing.x = orig_spacing_x;
+                ui.set_width(ui.available_width());
+                add_contents(ui);
+            });
+        });
+        let r = body_resp.response.rect;
+        if ui.is_rect_visible(r) && r.height() > 6.0 {
+            let line_x = r.left() + 3.0;
+            ui.painter().set(
+                guide_slot,
+                egui::Shape::line_segment(
+                    [Pos2::new(line_x, r.top() + 2.0), Pos2::new(line_x, r.bottom() - 2.0)],
+                    Stroke::new(2.0_f32, palette.border),
+                ),
+            );
+        }
+    }
+    open
+}
+
 /// Compact keycap badge for hotkeys (e.g. `F8`, `Ctrl+H`)
 pub fn kbd(ui: &mut Ui, text: &str) {
     let palette = ui_palette(ui);

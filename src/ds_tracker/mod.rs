@@ -734,7 +734,7 @@ mod render_tests;
 #[cfg(test)]
 use self::glyphs::*;
 
-pub use glyphs::HudGlyphDetector;
+pub use glyphs::{HudGlyphDetector, HudScanResult};
 pub use render::render_ds_overlay_vp;
 #[cfg(test)]
 pub use render::render_ds_overlay;

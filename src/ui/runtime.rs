@@ -462,8 +462,10 @@ pub struct SharedRuntime {
     pub dbd_foreground: bool,
     pub(in crate::ui) dbd_unfocused_since: Option<Instant>,
     pub ocr_languages: Vec<String>,
+    pub ocr_native_languages: Vec<String>,
     pub ocr_initialized: bool,
     pub ocr_using_builtin: bool,
+    pub ocr_builtin_supplement: bool,
     pub ocr_builtin_status: crate::vision::BuiltinOcrStatus,
     pub ocr_reload_gen: u64,
     pub ocr_status: String,
@@ -564,8 +566,10 @@ impl SharedRuntime {
             dbd_foreground: false,
             dbd_unfocused_since: None,
             ocr_languages: Vec::new(),
+            ocr_native_languages: Vec::new(),
             ocr_initialized: false,
             ocr_using_builtin: false,
+            ocr_builtin_supplement: false,
             ocr_builtin_status: crate::vision::BuiltinOcrStatus::Idle,
             ocr_reload_gen: 0,
             ocr_status: "Готов (Windows WinRT OCR)".into(),
@@ -1565,10 +1569,96 @@ impl SharedRuntime {
         )
     }
 
+    pub(in crate::ui) fn effective_native_ocr_languages(&self) -> &[String] {
+        if !self.ocr_native_languages.is_empty() {
+            &self.ocr_native_languages
+        } else if !self.ocr_using_builtin {
+            &self.ocr_languages
+        } else {
+            &[]
+        }
+    }
+
+    pub(in crate::ui) fn is_generic_ocr_status(status: &str) -> bool {
+        let s = status.trim();
+        s.is_empty()
+            || s == "Готов (Windows WinRT OCR)"
+            || s == "Перепроверяю пакеты Windows OCR..."
+            || s == "Внимание: не найдены языковые пакеты Windows OCR"
+            || s.starts_with("Готов (WinRT")
+            || s.starts_with("Готов (Встроенный OCR")
+            || s.starts_with("Загрузка встроенного OCR")
+            || s.starts_with("Ошибка загрузки встроенного OCR")
+    }
+
     pub(in crate::ui) fn request_ocr_reload(&mut self) {
         self.ocr_reload_gen = self.ocr_reload_gen.wrapping_add(1);
         self.ocr_initialized = false;
         self.ocr_status = "Перепроверяю пакеты Windows OCR...".into();
+    }
+
+    pub(in crate::ui) fn apply_builtin_ocr_status(
+        &mut self,
+        status: crate::vision::BuiltinOcrStatus,
+    ) {
+        self.ocr_builtin_status = status.clone();
+        let native_snapshot: Vec<String> = self.effective_native_ocr_languages().to_vec();
+        let had_native = !native_snapshot.is_empty();
+        let generic_status = Self::is_generic_ocr_status(&self.ocr_status);
+        match status {
+            crate::vision::BuiltinOcrStatus::Downloading { done_bytes, total_bytes } => {
+                if !had_native && generic_status {
+                    let done_mb = done_bytes as f64 / (1024.0 * 1024.0);
+                    let total_mb = total_bytes.max(1) as f64 / (1024.0 * 1024.0);
+                    self.ocr_status = format!(
+                        "Загрузка встроенного OCR (RU+EN): {:.1} / {:.1} МБ…",
+                        done_mb, total_mb
+                    );
+                }
+            }
+            crate::vision::BuiltinOcrStatus::Ready => {
+                self.ocr_using_builtin = !had_native;
+                self.ocr_reload_gen = self.ocr_reload_gen.wrapping_add(1);
+                if had_native {
+                    if self.ocr_native_languages.is_empty() {
+                        self.ocr_native_languages = native_snapshot.clone();
+                    }
+                    let has_ru = native_snapshot
+                        .iter()
+                        .any(|t| t.to_ascii_lowercase().starts_with("ru"));
+                    let has_en = native_snapshot
+                        .iter()
+                        .any(|t| t.to_ascii_lowercase().starts_with("en"));
+                    if !has_ru || !has_en {
+                        self.ocr_builtin_supplement = true;
+                        for tag in ["ru-RU", "en-US"] {
+                            let prefix = &tag[..2];
+                            if !self
+                                .ocr_languages
+                                .iter()
+                                .any(|t| t.to_ascii_lowercase().starts_with(prefix))
+                            {
+                                self.ocr_languages.push(tag.to_string());
+                            }
+                        }
+                        if generic_status {
+                            self.ocr_status = format!(
+                                "Готов (WinRT [{}] + Встроенный [ru, en])",
+                                self.ocr_native_languages.join(", ")
+                            );
+                        }
+                    }
+                } else if generic_status {
+                    self.ocr_status = "Готов (Встроенный OCR: RU + EN)".into();
+                }
+            }
+            crate::vision::BuiltinOcrStatus::Failed(ref err) => {
+                if !had_native && generic_status {
+                    self.ocr_status = format!("Ошибка загрузки встроенного OCR: {err}");
+                }
+            }
+            crate::vision::BuiltinOcrStatus::Idle => {}
+        }
     }
 
     pub(in crate::ui) fn start_builtin_ocr_download_bg(
@@ -1579,28 +1669,7 @@ impl SharedRuntime {
         let shared_cb = Arc::clone(shared);
         let ctx_cb = egui_ctx.clone();
         crate::vision::start_builtin_ocr_download(force_retry, move |status| {
-            let mut s = shared_cb.write_or_recover();
-            s.ocr_builtin_status = status.clone();
-            match status {
-                crate::vision::BuiltinOcrStatus::Downloading { done_bytes, total_bytes } => {
-                    let done_mb = done_bytes as f64 / (1024.0 * 1024.0);
-                    let total_mb = total_bytes.max(1) as f64 / (1024.0 * 1024.0);
-                    s.ocr_status = format!(
-                        "Загрузка встроенного OCR (RU+EN): {:.1} / {:.1} МБ…",
-                        done_mb, total_mb
-                    );
-                }
-                crate::vision::BuiltinOcrStatus::Ready => {
-                    s.ocr_using_builtin = s.ocr_languages.is_empty() || s.ocr_using_builtin;
-                    s.ocr_reload_gen = s.ocr_reload_gen.wrapping_add(1);
-                    s.ocr_status = "Готов (Встроенный OCR: RU + EN)".into();
-                }
-                crate::vision::BuiltinOcrStatus::Failed(ref err) => {
-                    s.ocr_status = format!("Ошибка загрузки встроенного OCR: {err}");
-                }
-                crate::vision::BuiltinOcrStatus::Idle => {}
-            }
-            drop(s);
+            shared_cb.write_or_recover().apply_builtin_ocr_status(status);
             ctx_cb.request_repaint();
         });
     }

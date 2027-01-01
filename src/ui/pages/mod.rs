@@ -22,6 +22,8 @@ pub(in crate::ui) use overlay_preview::{
 #[cfg(test)]
 pub(in crate::ui) use settings::capture_hotkey_input;
 #[cfg(test)]
+pub(in crate::ui) use swf::swf_network_summary;
+#[cfg(test)]
 pub(in crate::ui) use tutorial::{TutorialStage, TUTORIAL_STEP_COUNT};
 pub(in crate::ui) use tutorial::{TutorialAnchors, TutorialState};
 #[cfg(test)]
@@ -264,13 +266,22 @@ pub(super) fn draw_ocr_missing_banner(
     }
 
     let no_packs = s.ocr_languages.is_empty();
-    let missing_en = !no_packs
-        && lang_mode_filter == Some(2)
-        && !s.ocr_languages.iter().any(|t| t.to_ascii_lowercase().starts_with("en"));
-    let missing_ru = !no_packs
-        && lang_mode_filter == Some(3)
-        && !s.ocr_languages.iter().any(|t| t.to_ascii_lowercase().starts_with("ru"));
-    if !no_packs && !missing_en && !missing_ru {
+    let has_en = s
+        .ocr_languages
+        .iter()
+        .any(|t| t.to_ascii_lowercase().starts_with("en"));
+    let has_ru = s
+        .ocr_languages
+        .iter()
+        .any(|t| t.to_ascii_lowercase().starts_with("ru"));
+    let missing_en = !no_packs && lang_mode_filter == Some(2) && !has_en;
+    let missing_ru = !no_packs && lang_mode_filter == Some(3) && !has_ru;
+    let missing_supplement = !no_packs
+        && !missing_en
+        && !missing_ru
+        && (!has_en || !has_ru)
+        && !matches!(s.ocr_builtin_status, BuiltinOcrStatus::Ready);
+    if !no_packs && !missing_en && !missing_ru && !missing_supplement {
         return false;
     }
 
@@ -278,6 +289,85 @@ pub(super) fn draw_ocr_missing_banner(
         BuiltinOcrStatus::Failed(e) => Some(e.as_str()),
         _ => None,
     };
+
+    // Compact non-alarming supplemental banner when native Windows OCR is installed for one
+    // language (e.g. Russian-only Windows) and the offline RU+EN supplement is not loaded yet
+    // (e.g. offline first launch failed) — hidden completely once both RU and EN are available!
+    if missing_supplement {
+        let mut trigger_builtin_dl = false;
+        let title = if !has_en && !has_ru {
+            lang.t(
+                "Нет RU + EN пакетов OCR — можно добавить встроенный OCR",
+                "RU + EN OCR packs missing — built-in offline supplement available",
+            )
+        } else if !has_en {
+            lang.t(
+                "Нет English OCR (en-US) — для английских уведомлений и карт",
+                "English OCR pack missing — needed for English toasts & maps",
+            )
+        } else {
+            lang.t(
+                "Нет русского OCR (ru-RU) — для русских уведомлений и карт",
+                "Russian OCR pack missing — needed for Russian toasts & maps",
+            )
+        };
+        let desc = if let Some(err) = dl_err {
+            format!(
+                "{} ({err})",
+                lang.t(
+                    "Фоновая загрузка дополнения OCR (RU + EN, 9.8 МБ) не удалась. Когда появится интернет, нажмите кнопку ниже.",
+                    "Background OCR supplement download (RU + EN, 9.8 MB) failed. Click below to retry once online.",
+                )
+            )
+        } else {
+            lang.t(
+                "Установите встроенное офлайн-дополнение OCR (RU + EN, 9.8 МБ, без прав администратора), чтобы распознавать уведомления на обоих языках.",
+                "Download the built-in offline OCR supplement (RU + EN, 9.8 MB, no admin rights) to read notifications in both languages.",
+            )
+            .to_string()
+        };
+        let dl_failed = dl_err.is_some();
+        let (fill, stroke) = if palette.quiet {
+            (palette.card, palette.strong_border)
+        } else {
+            (
+                Color32::from_rgba_unmultiplied(59, 130, 246, 14),
+                Color32::from_rgba_unmultiplied(59, 130, 246, 78),
+            )
+        };
+        ui.add_space(6.0);
+        egui::Frame::new()
+            .fill(fill)
+            .stroke(Stroke::new(1.0_f32, stroke))
+            .corner_radius(CornerRadius::same(R_CONTROL))
+            .inner_margin(egui::Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.label(text_semibold(title, 12.0, palette.text));
+                ui.add_space(2.0);
+                ui.label(RichText::new(desc).size(11.2).color(palette.secondary));
+                ui.add_space(5.0);
+                ui.horizontal_wrapped(|ui| {
+                    let dl_lbl = if dl_failed {
+                        lang.t("Повторить загрузку OCR (9.8 МБ)", "Retry OCR Download (9.8 MB)")
+                    } else {
+                        lang.t("Скачать RU+EN OCR (9.8 МБ)", "Download RU+EN OCR (9.8 MB)")
+                    };
+                    if primary_button(ui, dl_lbl, Vec2::new(0.0, 24.0)).clicked() {
+                        trigger_builtin_dl = true;
+                    }
+                    if secondary_button(
+                        ui,
+                        lang.t("Перепроверить OCR", "Re-check OCR"),
+                        Vec2::new(0.0, 24.0),
+                    )
+                    .clicked()
+                    {
+                        s.request_ocr_reload();
+                    }
+                });
+            });
+        return trigger_builtin_dl;
+    }
     let title = if no_packs {
         lang.t(
             "OCR ещё не готов (нет пакетов Windows OCR)",
@@ -310,6 +400,14 @@ pub(super) fn draw_ocr_missing_banner(
             )
             .to_string()
         }
+    } else if let Some(err) = dl_err {
+        format!(
+            "{} ({err})",
+            lang.t(
+                "Не удалось скачать встроенный офлайн OCR (RU + EN, 9.8 МБ). Проверьте интернет и нажмите «Повторить загрузку», либо переключите «Языки OCR» на «Все».",
+                "Could not download built-in offline OCR (RU + EN, 9.8 MB). Check your internet and click 'Retry Download', or switch 'OCR Languages' to 'All'.",
+            )
+        )
     } else {
         lang.t(
             "Скачайте встроенный офлайн OCR (RU + EN, 9.8 МБ, без прав админа) или переключите «Языки OCR» на «Все».",

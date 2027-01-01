@@ -449,6 +449,8 @@ pub fn localize_status(msg: &str, lang: UiLang) -> String {
         ("Ошибка отрисовки оверлея", "Overlay draw error"),
         ("Ошибка сохранения настроек: ", "Failed to save settings: "),
         ("Готов (WinRT OCR: ", "Ready (WinRT OCR: "),
+        ("Готов (WinRT [", "Ready (WinRT ["),
+        (" + Встроенный [ru, en])", " + Built-in [ru, en])"),
         ("Загрузка встроенного OCR (RU+EN): ", "Downloading built-in OCR (RU+EN): "),
         ("Ошибка загрузки встроенного OCR: ", "Built-in OCR download failed: "),
         ("OCR (WinRT): ", "OCR (WinRT): "),
@@ -587,6 +589,7 @@ mod tests {
         for (ru, expected_en_sub) in [
             ("Готов (Windows WinRT OCR)", "Ready (Windows WinRT OCR)"),
             ("Готов (WinRT OCR: ru-RU, en-US)", "Ready (WinRT OCR: ru-RU, en-US)"),
+            ("Готов (WinRT [ru-RU] + Встроенный [ru, en])", "Ready (WinRT [ru-RU] + Built-in [ru, en])"),
             ("Обнаружено лобби", "Lobby detected"),
             ("Перепроверяю пакеты Windows OCR...", "Re-checking Windows OCR packs…"),
             ("Не удалось проверить релизы GitHub (timeout).", "Failed to check GitHub releases (timeout)."),

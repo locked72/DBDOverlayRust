@@ -240,6 +240,19 @@ pub(in crate::ui) const FEATURE_CATALOG: &[FeatureEntry] = &[
         quick_access: true,
     },
     FeatureEntry {
+        id: "map_workspace",
+        title_ru: "Выбор карты, автора схем и поворот",
+        title_en: "Map Picker, Creator & Rotation",
+        subtitle_ru: "Быстрый поиск карты, выбор автора схем (Ctrl+F1) и поворот схемы (Ctrl+R)",
+        subtitle_en: "Search callout maps, switch creator (Ctrl+F1), and rotate preview (Ctrl+R)",
+        category_ru: "Карта",
+        category_en: "Map",
+        keywords: "выбор карты поворот вращение автор схем поиск карты предпросмотр map picker rotate rotation creator hens333 lucafontanot eagerface preview",
+        icon: NavIcon::Map,
+        target: FeatureTarget::Navigate { tab: Tab::Map, section: Some("map_workspace") },
+        quick_access: false,
+    },
+    FeatureEntry {
         id: "map_creators",
         title_ru: "Авторы схем, кэш и своя папка карт",
         title_en: "Map Creators, Cache & Custom Folder",
@@ -262,7 +275,7 @@ pub(in crate::ui) const FEATURE_CATALOG: &[FeatureEntry] = &[
         category_en: "Game Modules",
         keywords: "дс осколок решающий удар крюк снятие туннель таймер слоты ромб капсулы ds decisive strike unhook diamond capsules",
         icon: NavIcon::Shield,
-        target: FeatureTarget::Navigate { tab: Tab::Ds, section: None },
+        target: FeatureTarget::Navigate { tab: Tab::Ds, section: Some("ds_appearance") },
         quick_access: true,
     },
     FeatureEntry {
@@ -327,7 +340,7 @@ pub(in crate::ui) const FEATURE_CATALOG: &[FeatureEntry] = &[
         category_en: "Game Modules",
         keywords: "1v1 1на1 дуэль таймер счёт раунд пауза своп миллисекунды очки акцент градиент timer duel score arm swap accent",
         icon: NavIcon::Timer,
-        target: FeatureTarget::Navigate { tab: Tab::Timer1v1, section: None },
+        target: FeatureTarget::Navigate { tab: Tab::Timer1v1, section: Some("timer_1v1_display") },
         quick_access: false,
     },
     FeatureEntry {
@@ -594,8 +607,8 @@ fn hotkey_action_feature_id(action_id: &str) -> &'static str {
         "edit" => "move_hud",
         "profile_next" => "hotkeys",
         "bw_start_pause" | "bw_stop" | "bw_preview" => "bloodweb",
-        "map_toggle" | "map_rotate" | "map_detect_now" => "map_display",
-        "map_next_creator" => "map_creators",
+        "map_toggle" | "map_detect_now" => "map_display",
+        "map_rotate" | "map_next_creator" => "map_workspace",
         "swf_map_ping" => "swf_map_pins",
         "ds_toggle" | "ds_test" => "ds",
         "tp_toggle" => "teammate_perks",
@@ -614,7 +627,7 @@ fn hotkey_action_feature_id(action_id: &str) -> &'static str {
 
 fn feature_enabled_in_config(entry_id: &str, cfg: &Config) -> bool {
     match entry_id {
-        "map_display" | "map_creators" => cfg.map.enabled,
+        "map_display" | "map_creators" | "map_workspace" => cfg.map.enabled,
         "ds" => cfg.ds.enabled,
         "teammate_perks" => cfg.tp_enabled,
         "timer_1v1" => cfg.timer.enabled,

@@ -27,7 +27,9 @@ use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCES
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const REPO: &str = "https://github.com/locked72/DBDOverlayRust";
 const LATEST: &str = "https://api.github.com/repos/locked72/DBDOverlayRust/releases/latest";
-const RELEASES: &str = "https://api.github.com/repos/locked72/DBDOverlayRust/releases?per_page=100";
+const RELEASES: &str = "https://api.github.com/repos/locked72/DBDOverlayRust/releases";
+const RELEASES_PER_PAGE: usize = 100;
+const MAX_RELEASE_PAGES: usize = 10;
 const MAX_RELEASES_JSON: usize = 4 * 1024 * 1024;
 const ASSET: &str = "DBDOverlaySuite-Portable.zip";
 const MAX_ZIP: u64 = 128 * 1024 * 1024;
@@ -104,6 +106,7 @@ pub struct Updater {
     receiver: Option<mpsc::Receiver<Event>>,
     silent_check: bool,
     active_op: OperationKind,
+    target_version: Option<Version>,
     #[cfg(test)]
     test_skip_helper_spawn: bool,
 }
@@ -118,14 +121,34 @@ impl Updater {
             Status::Error(msg) if msg.starts_with("Откат") => OperationKind::Rollback,
             _ => OperationKind::Update,
         };
+        let target_version = match &status {
+            Status::Available(r) | Status::RollbackAvailable(r) => Some(r.version.clone()),
+            _ => None,
+        };
         Self {
             status,
             receiver: None,
             silent_check: false,
             active_op,
+            target_version,
             #[cfg(test)]
             test_skip_helper_spawn: false,
         }
+    }
+
+    pub fn target_version(&self) -> Option<&Version> {
+        match &self.status {
+            Status::Available(r) | Status::RollbackAvailable(r) => Some(&r.version),
+            Status::Downloading(..) | Status::Restarting | Status::Error(_) => {
+                self.target_version.as_ref()
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_test_target_version(&mut self, version: &str) {
+        self.target_version = Some(Version::parse(version).expect("valid test target semver"));
     }
 
     #[cfg(test)]
@@ -162,6 +185,7 @@ impl Updater {
         }
         self.silent_check = false;
         self.active_op = OperationKind::Update;
+        self.target_version = None;
         self.status = Status::Checking;
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
@@ -181,6 +205,7 @@ impl Updater {
         }
         self.silent_check = true;
         self.active_op = OperationKind::Update;
+        self.target_version = None;
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
         std::thread::spawn(move || {
@@ -197,6 +222,7 @@ impl Updater {
         }
         self.silent_check = false;
         self.active_op = OperationKind::Rollback;
+        self.target_version = None;
         self.status = Status::CheckingRollback;
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
@@ -211,6 +237,7 @@ impl Updater {
         if matches!(self.status, Status::RollbackAvailable(_)) {
             self.status = Status::Idle;
             self.active_op = OperationKind::Update;
+            self.target_version = None;
         }
     }
 
@@ -232,6 +259,7 @@ impl Updater {
 
     fn start_download(&mut self, release: Release, op: OperationKind, context: egui::Context) {
         self.active_op = op;
+        self.target_version = Some(release.version.clone());
         let bytes_read = Arc::new(AtomicU64::new(0));
         self.status = Status::Downloading(bytes_read.clone(), release.size);
         let (tx, rx) = mpsc::channel();
@@ -255,6 +283,9 @@ impl Updater {
             Err(mpsc::TryRecvError::Disconnected) => {
                 let silent = std::mem::take(&mut self.silent_check);
                 self.receiver = None;
+                if matches!(self.status, Status::Checking | Status::CheckingRollback) {
+                    self.target_version = None;
+                }
                 self.status = if silent {
                     Status::Idle
                 } else if self.active_op == OperationKind::Rollback {
@@ -269,15 +300,27 @@ impl Updater {
         self.receiver = None;
         self.status = match event {
             Event::Checked(Ok(Check::NoRelease)) => {
+                self.target_version = None;
                 if silent { Status::Idle } else { Status::NoRelease }
             }
             Event::Checked(Ok(Check::Current)) => {
+                self.target_version = None;
                 if silent { Status::Idle } else { Status::Current }
             }
-            Event::Checked(Ok(Check::Available(release))) => Status::Available(release),
-            Event::Checked(Ok(Check::NoPreviousRelease)) => Status::NoPreviousRelease,
-            Event::Checked(Ok(Check::RollbackAvailable(release))) => Status::RollbackAvailable(release),
+            Event::Checked(Ok(Check::Available(release))) => {
+                self.target_version = Some(release.version.clone());
+                Status::Available(release)
+            }
+            Event::Checked(Ok(Check::NoPreviousRelease)) => {
+                self.target_version = None;
+                Status::NoPreviousRelease
+            }
+            Event::Checked(Ok(Check::RollbackAvailable(release))) => {
+                self.target_version = Some(release.version.clone());
+                Status::RollbackAvailable(release)
+            }
             Event::Checked(Err(error)) => {
+                self.target_version = None;
                 if silent {
                     crate::log_step(&format!("AUTO-UPDATE CHECK: {error}"));
                     Status::Idle
@@ -378,29 +421,38 @@ fn check_release() -> Result<Check, String> {
 }
 
 fn check_previous_release() -> Result<Check, String> {
-    let response = client(Duration::from_secs(15))?
-        .get(RELEASES)
-        .set("Accept", "application/vnd.github+json")
-        .call();
-    let response = match response {
-        Ok(response) => response,
-        Err(ureq::Error::Status(404, _)) => return Ok(Check::NoPreviousRelease),
-        Err(error) => return Err(format!("Не удалось проверить релизы GitHub ({error}).")),
-    };
-    let mut data = Vec::new();
-    response
-        .into_reader()
-        .take(MAX_RELEASES_JSON as u64 + 1)
-        .read_to_end(&mut data)
-        .map_err(|err| err.to_string())?;
-    if data.len() > MAX_RELEASES_JSON {
-        return Err("Ответ GitHub превышает допустимый размер.".into());
-    }
-    let releases: Vec<GitHubRelease> =
-        serde_json::from_slice(&data).map_err(|err| format!("Неверный ответ GitHub ({err})."))?;
-    let candidate = parse_previous_release(
-        releases,
-        &Version::parse(VERSION).expect("Cargo package version"),
+    let agent = client(Duration::from_secs(15))?;
+    let current = Version::parse(VERSION).expect("Cargo package version");
+    let candidate = find_previous_release_paginated(
+        &current,
+        RELEASES_PER_PAGE,
+        MAX_RELEASE_PAGES,
+        |page| {
+            let url = format!("{RELEASES}?per_page={RELEASES_PER_PAGE}&page={page}");
+            let response = match agent
+                .get(&url)
+                .set("Accept", "application/vnd.github+json")
+                .call()
+            {
+                Ok(response) => response,
+                Err(ureq::Error::Status(404, _)) => return Ok(None),
+                Err(error) => {
+                    return Err(format!("Не удалось проверить релизы GitHub ({error})."));
+                }
+            };
+            let mut data = Vec::new();
+            response
+                .into_reader()
+                .take(MAX_RELEASES_JSON as u64 + 1)
+                .read_to_end(&mut data)
+                .map_err(|err| err.to_string())?;
+            if data.len() > MAX_RELEASES_JSON {
+                return Err("Ответ GitHub превышает допустимый размер.".into());
+            }
+            let releases: Vec<GitHubRelease> = serde_json::from_slice(&data)
+                .map_err(|err| format!("Неверный ответ GitHub ({err})."))?;
+            Ok(Some(releases))
+        },
     )?;
     Ok(candidate.map_or(Check::NoPreviousRelease, Check::RollbackAvailable))
 }
@@ -451,14 +503,14 @@ fn parse_release(release: GitHubRelease, current: &Version) -> Result<Option<Rel
     build_release(release, version).map(Some)
 }
 
-fn parse_previous_release(
+fn accumulate_previous_releases(
     releases: Vec<GitHubRelease>,
     current: &Version,
-) -> Result<Option<Release>, String> {
+    best: &mut Option<Release>,
+    saw_invalid_candidate: &mut bool,
+) {
     // Portable updater protocol (`portable-version.txt` + `--updated` readiness handshake) starts at v4.6.0.
     let min_compatible = Version::new(4, 6, 0);
-    let mut best: Option<Release> = None;
-    let mut saw_invalid_candidate = false;
     for release in releases {
         if release.draft || release.prerelease {
             continue;
@@ -476,15 +528,24 @@ fn parse_previous_release(
         }
         match build_release(release, version) {
             Ok(candidate) => {
-                if best.as_ref().is_none_or(|prev| candidate.version > prev.version) {
-                    best = Some(candidate);
+                if best
+                    .as_ref()
+                    .is_none_or(|prev| candidate.version > prev.version)
+                {
+                    *best = Some(candidate);
                 }
             }
             Err(_) => {
-                saw_invalid_candidate = true;
+                *saw_invalid_candidate = true;
             }
         }
     }
+}
+
+fn finalize_previous_release(
+    best: Option<Release>,
+    saw_invalid_candidate: bool,
+) -> Result<Option<Release>, String> {
     if best.is_some() {
         Ok(best)
     } else if saw_invalid_candidate {
@@ -492,6 +553,41 @@ fn parse_previous_release(
     } else {
         Ok(None)
     }
+}
+
+fn find_previous_release_paginated<F>(
+    current: &Version,
+    per_page: usize,
+    max_pages: usize,
+    mut fetch_page: F,
+) -> Result<Option<Release>, String>
+where
+    F: FnMut(usize) -> Result<Option<Vec<GitHubRelease>>, String>,
+{
+    let mut best: Option<Release> = None;
+    let mut saw_invalid_candidate = false;
+    for page in 1..=max_pages {
+        let Some(releases) = fetch_page(page)? else {
+            break;
+        };
+        let count = releases.len();
+        accumulate_previous_releases(releases, current, &mut best, &mut saw_invalid_candidate);
+        if count < per_page {
+            break;
+        }
+    }
+    finalize_previous_release(best, saw_invalid_candidate)
+}
+
+#[cfg(test)]
+fn parse_previous_release(
+    releases: Vec<GitHubRelease>,
+    current: &Version,
+) -> Result<Option<Release>, String> {
+    let mut best = None;
+    let mut saw_invalid = false;
+    accumulate_previous_releases(releases, current, &mut best, &mut saw_invalid);
+    finalize_previous_release(best, saw_invalid)
 }
 
 struct Sha256Hasher(BCRYPT_HASH_HANDLE);
@@ -1486,6 +1582,7 @@ mod tests {
             receiver: Some(rx),
             silent_check: false,
             active_op: OperationKind::Rollback,
+            target_version: Some(Version::new(4, 9, 3)),
             test_skip_helper_spawn: false,
         };
         let mut seen_op = None;
@@ -1569,6 +1666,7 @@ mod tests {
             receiver: None,
             silent_check: false,
             active_op: OperationKind::Rollback,
+            target_version: Some(Version::new(4, 9, 3)),
             test_skip_helper_spawn: false,
         };
         u.check(ctx.clone());
@@ -1664,5 +1762,120 @@ try {
         assert_eq!(fs::read_to_string(root.path().join(VERSION_FILE)).unwrap(), "4.9.4");
         assert_eq!(fs::read(root.path().join(EXE)).unwrap(), b"MZ-4.9.4");
         assert_eq!(fs::read(root.path().join("custom-user.txt")).unwrap(), b"keep-me");
+    }
+
+    #[test]
+    fn updater_tracks_target_version_across_available_downloading_restarting_and_error() {
+        let mut u = Updater::new(Status::Idle);
+        assert_eq!(u.target_version(), None);
+
+        // Checked Available -> records target version.
+        let (tx, rx) = mpsc::channel();
+        tx.send(Event::Checked(Ok(Check::Available(test_release("5.8.0", "Notes", 4096)))))
+            .unwrap();
+        u.receiver = Some(rx);
+        assert!(!u.poll(|_| Ok(())));
+        assert_eq!(u.target_version(), Some(&Version::new(5, 8, 0)));
+
+        // Transitioning into Downloading -> Prepared Ok -> Restarting keeps target version intact!
+        let (tx_p, rx_p) = mpsc::channel();
+        let stage = tempfile::tempdir().unwrap();
+        tx_p.send(Event::Prepared(Ok(stage))).unwrap();
+        u.status = Status::Downloading(Arc::new(AtomicU64::new(2048)), 4096);
+        u.receiver = Some(rx_p);
+        u.test_skip_helper_spawn = true;
+        assert_eq!(u.target_version(), Some(&Version::new(5, 8, 0)));
+        assert!(u.poll(|_| Ok(())));
+        assert!(matches!(u.status, Status::Restarting));
+        assert_eq!(u.target_version(), Some(&Version::new(5, 8, 0)));
+
+        // Download error retains target version so error modal still shows which version failed.
+        let (tx_e, rx_e) = mpsc::channel();
+        tx_e.send(Event::Prepared(Err("network timeout".into()))).unwrap();
+        u.status = Status::Downloading(Arc::new(AtomicU64::new(100)), 4096);
+        u.receiver = Some(rx_e);
+        assert!(!u.poll(|_| Ok(())));
+        assert!(matches!(u.status, Status::Error(_)));
+        assert_eq!(u.target_version(), Some(&Version::new(5, 8, 0)));
+
+        // New check returning Current clears target version cleanly.
+        let (tx_c, rx_c) = mpsc::channel();
+        tx_c.send(Event::Checked(Ok(Check::Current))).unwrap();
+        u.receiver = Some(rx_c);
+        assert!(!u.poll(|_| Ok(())));
+        assert!(matches!(u.status, Status::Current));
+        assert_eq!(u.target_version(), None);
+
+        // cancel_rollback clears RollbackAvailable target version.
+        let mut rb = Updater::new(Status::RollbackAvailable(test_release("5.6.0", "", 1024)));
+        assert_eq!(rb.target_version(), Some(&Version::new(5, 6, 0)));
+        rb.cancel_rollback();
+        assert_eq!(rb.target_version(), None);
+    }
+
+    #[test]
+    fn previous_release_pagination_walks_pages_and_stops_early() {
+        let current = Version::new(4, 9, 4);
+
+        // 1. Page 1 has 100 newer/current releases, Page 2 has older releases (v4.9.1, v4.9.2),
+        //    Page 3 (< 100 releases) has v4.9.3 -> picks strictly highest v4.9.3 and stops after Page 3!
+        let mut seen_pages = Vec::new();
+        let picked = find_previous_release_paginated(&current, 3, 10, |page| {
+            seen_pages.push(page);
+            match page {
+                1 => Ok(Some(vec![release("v5.2.0"), release("v5.1.0"), release("v4.9.4")])),
+                2 => Ok(Some(vec![release("v4.9.2"), release("v4.9.1"), release("v4.8.0")])),
+                3 => Ok(Some(vec![release("v4.9.3"), release("v4.6.0")])), // < per_page -> early stop
+                _ => panic!("pagination must stop early once a page has < per_page releases"),
+            }
+        })
+        .unwrap()
+        .expect("should find compatible predecessor across pages");
+        assert_eq!(seen_pages, vec![1, 2, 3]);
+        assert_eq!(picked.version, Version::new(4, 9, 3));
+
+        // 2. Single partial page (< per_page) stops after page 1.
+        let mut single_pages = Vec::new();
+        let p1 = find_previous_release_paginated(&current, 100, 10, |page| {
+            single_pages.push(page);
+            Ok(Some(vec![release("v4.9.4"), release("v4.9.2")]))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(single_pages, vec![1]);
+        assert_eq!(p1.version, Version::new(4, 9, 2));
+
+        // 3. Respects `max_pages` upper bound when every page is full.
+        let mut bounded_pages = Vec::new();
+        let none = find_previous_release_paginated(&current, 2, 3, |page| {
+            bounded_pages.push(page);
+            Ok(Some(vec![release("v5.0.0"), release("v5.0.1")]))
+        })
+        .unwrap();
+        assert_eq!(bounded_pages, vec![1, 2, 3]);
+        assert!(none.is_none());
+
+        // 4. Invalid older candidate on page 1 is recovered by a valid candidate on page 2,
+        //    while invalid-only older candidates across all pages return Err.
+        let mk_broken_493 = || {
+            let mut r = release("v4.9.3");
+            r.assets[0].digest = None;
+            r
+        };
+        let recovered = find_previous_release_paginated(&current, 2, 5, |page| match page {
+            1 => Ok(Some(vec![release("v4.9.4"), mk_broken_493()])),
+            2 => Ok(Some(vec![release("v4.9.0")])),
+            _ => Ok(None),
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(recovered.version, Version::new(4, 9, 0));
+
+        let invalid_only = find_previous_release_paginated(&current, 2, 5, |page| match page {
+            1 => Ok(Some(vec![release("v4.9.4"), mk_broken_493()])),
+            2 => Ok(Some(vec![release("v4.5.3")])),
+            _ => Ok(None),
+        });
+        assert!(invalid_only.is_err());
     }
 }

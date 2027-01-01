@@ -14,7 +14,8 @@ pub(in crate::ui) use bg_workers::{HexOcrBackend, HexWorkerState};
 #[cfg(test)]
 pub(in crate::ui) use hud::{
     resolve_pablo_slot, should_block_auto_chase_start, should_veto_menu_esc_bar,
-    step_hud_match_observation, step_visual_lobby_bars, step_visual_perks_hide, HudMatchAction,
+    step_hud_match_observation, step_pablo_slot, step_visual_lobby_bars, step_visual_perks_hide,
+    HudMatchAction,
 };
 #[cfg(test)]
 pub(in crate::ui) use input::{
@@ -240,6 +241,7 @@ pub(super) struct EngineState {
     pub(super) prev_hud_visible: bool,
     pub(super) prev_pablo_slot: usize,
     pub(super) prev_pablo_single_surv: bool,
+    pub(super) pablo_slot_switch_streak: u8,
     pub(super) prev_1v1_match_hud: bool,
 
     // OCR, Hex & Map refresh timers
@@ -421,6 +423,7 @@ impl EngineState {
             prev_hud_visible: false,
             prev_pablo_slot: 0,
             prev_pablo_single_surv: false,
+            pablo_slot_switch_streak: 0,
             prev_1v1_match_hud: false,
             last_map_index_refresh: now,
             last_ocr_scan: past,

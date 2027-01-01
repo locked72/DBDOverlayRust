@@ -215,6 +215,10 @@ pub struct ChaseDetector {
     activity_miss_streak: u8,
     activity_since: Option<Instant>,
     prev_activity_mask: Option<[u32; 32]>,
+    obs_bracket_history: Vec<(Instant, i32, i32)>,
+    obs_wide_hits: Vec<Instant>,
+    last_obs_wide_motion_at: Option<Instant>,
+    obs_miss_streak: u8,
 }
 
 impl ChaseDetector {
@@ -277,6 +281,10 @@ impl ChaseDetector {
             activity_miss_streak: 0,
             activity_since: None,
             prev_activity_mask: None,
+            obs_bracket_history: Vec::with_capacity(16),
+            obs_wide_hits: Vec::with_capacity(16),
+            last_obs_wide_motion_at: None,
+            obs_miss_streak: 0,
         }
     }
 
@@ -289,6 +297,7 @@ impl ChaseDetector {
         self.in_chase
             || self.steady_horns.is_some()
             || !self.moving_hits.is_empty()
+            || !self.obs_wide_hits.is_empty()
             || (self.static_hint_streak < 6 && (self.early_horn_hint || self.active_horn_frames > 0))
     }
 
@@ -315,6 +324,10 @@ impl ChaseDetector {
         self.activity_miss_streak = 0;
         self.activity_since = None;
         self.prev_activity_mask = None;
+        self.obs_bracket_history.clear();
+        self.obs_wide_hits.clear();
+        self.last_obs_wide_motion_at = None;
+        self.obs_miss_streak = 0;
         self.clear_horn_history();
         if self.horn_left.is_some() && self.horn_right.is_some() {
             self.set_status_str("Жду HUD выжившего");
@@ -426,6 +439,10 @@ impl ChaseDetector {
         self.activity_miss_streak = 0;
         self.activity_since = None;
         self.prev_activity_mask = None;
+        self.obs_bracket_history.clear();
+        self.obs_wide_hits.clear();
+        self.last_obs_wide_motion_at = None;
+        self.obs_miss_streak = 0;
         result
     }
 
@@ -896,6 +913,120 @@ impl ChaseDetector {
         Some((ls, rs, aligned, aligned_cont, false, false, norm_exact))
     }
 
+    /// Measures bilateral DBD Obsession claw brackets on the normalized 144×144 portrait patch
+    /// (`self.scratch_norm_bgra`). In real DBD Obsession chases, the Obsession's own curved white
+    /// vertical brackets (`y = 46..92`) expand outward from idle `span ≈ 80..86` to `89..106` and
+    /// oscillate symmetrically rather than spawning separate outer horns. Requiring BOTH inward AND
+    /// outward dark contrast within `<= 7px` isolates thin white brackets while rejecting bright
+    /// snow walls and wide moving planks.
+    fn detect_obsession_brackets(&self) -> Option<(i32, i32, i32)> {
+        let buf = &self.scratch_norm_bgra;
+        if buf.len() != 144 * 144 * 4 {
+            return None;
+        }
+        let px_sv = |x: i32, y: i32| -> (u8, u8) {
+            let off = (y as usize * 144 + x as usize) * 4;
+            bgr_sv(buf[off], buf[off + 1], buf[off + 2])
+        };
+        let is_bracket_px = |x: i32, y: i32, is_left: bool| -> u32 {
+            // Exclude upper-right Survivor Activity Circle (`(147, 58), r <= 21, y <= 76`).
+            if !is_left && y <= 76 {
+                let adx = x - 147;
+                let ady = y - 58;
+                if adx * adx + ady * ady <= 21 * 21 {
+                    return 0;
+                }
+            }
+            let (sat, val) = px_sv(x, y);
+            if sat > 145 || val < 152 {
+                return 0;
+            }
+            let in_dir = if is_left { 1 } else { -1 };
+            let mut in_min = 255u8;
+            for step in 1..=7 {
+                let nx = x + in_dir * step;
+                if !(0..144).contains(&nx) {
+                    break;
+                }
+                in_min = in_min.min(px_sv(nx, y).1);
+            }
+            if in_min > 168 || in_min.saturating_add(28) > val {
+                return 0;
+            }
+            let mut out_min = 255u8;
+            for step in 1..=7 {
+                let nx = x - in_dir * step;
+                if !(0..144).contains(&nx) {
+                    break;
+                }
+                out_min = out_min.min(px_sv(nx, y).1);
+            }
+            if out_min > 168 || out_min.saturating_add(24) > val {
+                return 0;
+            }
+            u32::from(val.saturating_sub(in_min.min(out_min)))
+        };
+        let best_side = |x_start: i32, x_end: i32, is_left: bool| -> Option<i32> {
+            let mut best_x = None;
+            let mut best_score = 0u32;
+            for x in x_start..=x_end {
+                let mut upper = 0u32;
+                let mut lower = 0u32;
+                let mut score = 0u32;
+                for y in 46..=92 {
+                    let row_sc = is_bracket_px(x - 1, y, is_left)
+                        .max(is_bracket_px(x, y, is_left))
+                        .max(is_bracket_px(x + 1, y, is_left));
+                    if row_sc > 0 {
+                        score += row_sc;
+                        if y <= 68 {
+                            upper += 1;
+                        } else {
+                            lower += 1;
+                        }
+                    }
+                }
+                if upper >= 8 && lower >= 8 && upper + lower >= 20 && score > best_score {
+                    // Real DBD Obsession brackets terminate above `y = 39` and below `y = 112`;
+                    // reject tall vertical railings, fence posts, doorways, and tree trunks!
+                    let mut above = 0u32;
+                    for y in 24..=39 {
+                        if is_bracket_px(x - 1, y, is_left) > 0
+                            || is_bracket_px(x, y, is_left) > 0
+                            || is_bracket_px(x + 1, y, is_left) > 0
+                        {
+                            above += 1;
+                        }
+                    }
+                    if above > 6 {
+                        continue;
+                    }
+                    let mut below = 0u32;
+                    for y in 112..=125 {
+                        if is_bracket_px(x - 1, y, is_left) > 0
+                            || is_bracket_px(x, y, is_left) > 0
+                            || is_bracket_px(x + 1, y, is_left) > 0
+                        {
+                            below += 1;
+                        }
+                    }
+                    if below > 6 {
+                        continue;
+                    }
+                    best_score = score;
+                    best_x = Some(x);
+                }
+            }
+            best_x
+        };
+        let lx = best_side(15, 37, true)?;
+        let rx = best_side(107, 129, false)?;
+        if ((lx + rx) - 144).abs() > 12 {
+            return None;
+        }
+        Some((lx, rx, rx - lx))
+    }
+
     /// Updates chase detection for the local survivor.
     #[cfg(test)]
     pub fn update(
@@ -988,6 +1119,10 @@ impl ChaseDetector {
             self.active_horn_frames = 0;
             self.unmatched_frames = 0;
             self.early_horn_hint = false;
+            self.obs_bracket_history.clear();
+            self.obs_wide_hits.clear();
+            self.last_obs_wide_motion_at = None;
+            self.obs_miss_streak = 0;
         }
         let since = *self.hud_hidden_since.get_or_insert(now);
         let horns_timed_out = self.in_chase
@@ -1054,6 +1189,10 @@ impl ChaseDetector {
                 self.hud_miss_streak = 0;
                 self.static_hint_streak = 0;
                 self.early_horn_hint = false;
+                self.obs_bracket_history.clear();
+                self.obs_wide_hits.clear();
+                self.last_obs_wide_motion_at = None;
+                self.obs_miss_streak = 0;
             }
             self.set_status_str("Жду кадр игры");
             if self.in_chase && self.last_chase_evidence.is_some_and(|at| now.saturating_duration_since(at) >= Self::HORN_LOSS_TIMEOUT) {
@@ -1077,6 +1216,10 @@ impl ChaseDetector {
             self.activity_miss_streak = 0;
             self.activity_since = None;
             self.prev_activity_mask = None;
+            self.obs_bracket_history.clear();
+            self.obs_wide_hits.clear();
+            self.last_obs_wide_motion_at = None;
+            self.obs_miss_streak = 0;
             if self.in_chase && self.start_health == Some(LocalHealth::Healthy) && self.first_hit_at.is_none() {
                 self.uncertain_mid_chase = true;
             }
@@ -1294,6 +1437,8 @@ impl ChaseDetector {
             self.active_horn_frames = 0;
             self.unmatched_frames = 0;
             self.static_hint_streak = 0;
+            self.obs_wide_hits.clear();
+            self.last_obs_wide_motion_at = None;
         }
 
         let mut event = ChaseEvent::None;
@@ -1406,9 +1551,117 @@ impl ChaseDetector {
             let own_min_sc = left_sc.min(right_sc);
             let own_max_sc = left_sc.max(right_sc);
             let start_blocked = unavailable || activity_active;
-            // Accelerate to fast 60ms polling on the very first fade-in hint of aligned claws so
-            // full-opacity onset frames land immediately instead of waiting on the calm interval!
-            self.early_horn_hint = !start_blocked && aligned && own_min_sc >= 0.24 && own_max_sc >= 0.36;
+
+            // Bilateral Obsession-bracket expansion & oscillation check (catches real DBD
+            // Obsession chases where the Obsession's own claws oscillate outward to span 89..106
+            // rather than spawning separate outer horns).
+            let mut obs_wide_moving = false;
+            let mut obs_continuing = false;
+            let mut obs_start: Option<Instant> = None;
+            let obs_brackets = if hud_visible && !unavailable {
+                self.detect_obsession_brackets()
+            } else {
+                None
+            };
+            if let Some((lx, rx, span)) = obs_brackets {
+                self.obs_miss_streak = 0;
+                self.obs_bracket_history.push((now, lx, rx));
+                self.obs_bracket_history
+                    .retain(|&(t, _, _)| now.saturating_duration_since(t) <= Duration::from_millis(850));
+                if self.obs_bracket_history.len() > 20 {
+                    let excess = self.obs_bracket_history.len() - 20;
+                    self.obs_bracket_history.drain(0..excess);
+                }
+                let mut lx_min = lx;
+                let mut lx_max = lx;
+                let mut rx_min = rx;
+                let mut rx_max = rx;
+                let mut span_min = span;
+                let mut span_max = span;
+                let mut bracket_moved = false;
+                for &(t, old_lx, old_rx) in &self.obs_bracket_history {
+                    let old_span = old_rx - old_lx;
+                    lx_min = lx_min.min(old_lx);
+                    lx_max = lx_max.max(old_lx);
+                    rx_min = rx_min.min(old_rx);
+                    rx_max = rx_max.max(old_rx);
+                    span_min = span_min.min(old_span);
+                    span_max = span_max.max(old_span);
+                    let dt = now.saturating_duration_since(t);
+                    if dt >= Duration::from_millis(60)
+                        && dt <= Duration::from_millis(600)
+                        && span.abs_diff(old_span) >= 3
+                    {
+                        bracket_moved = true;
+                    }
+                }
+                let lx_range = lx_max - lx_min;
+                let rx_range = rx_max - rx_min;
+                let osc_range = span_max - span_min;
+                // Require BOTH sides expanded past idle (`lx <= 29 && rx >= 117`, idle ≈ `31..33, 113..115`)
+                // AND BOTH sides oscillating (`lx_range >= 3 && rx_range >= 3`) so a one-sided
+                // pole/grass blade sliding past an idle Obsession can NEVER false-start a chase!
+                let bilateral_wide = lx <= 29 && rx >= 117 && span >= 89;
+                let obs_osc_moving = !activity_active
+                    && lx <= 30
+                    && rx >= 116
+                    && span >= 89
+                    && osc_range >= 4
+                    && bracket_moved
+                    && lx_range >= 2
+                    && rx_range >= 2;
+                obs_wide_moving = !activity_active && bilateral_wide && osc_range >= 4 && bracket_moved;
+                if obs_wide_moving {
+                    self.obs_wide_hits.push(now);
+                }
+                if obs_osc_moving {
+                    self.last_obs_wide_motion_at = Some(now);
+                }
+                self.obs_wide_hits
+                    .retain(|t| now.saturating_duration_since(*t) <= Duration::from_millis(850));
+                // Bound stationary `span >= 93` continuation to a short 1.3s grace window after
+                // verified bilateral bracket motion so stationary background clutter can NEVER
+                // keep an Obsession (or non-Obsession) chase alive indefinitely!
+                const OBS_STATIONARY_GRACE: Duration = Duration::from_millis(1300);
+                let obs_stationary_grace = span >= 93
+                    && self
+                        .last_obs_wide_motion_at
+                        .is_some_and(|at| now.saturating_duration_since(at) <= OBS_STATIONARY_GRACE);
+                obs_continuing = !activity_active
+                    && lx <= 30
+                    && rx >= 116
+                    && span >= 89
+                    && (obs_osc_moving || obs_stationary_grace);
+                obs_start = (!self.in_chase
+                    && !start_blocked
+                    && obs_wide_moving
+                    && self.obs_wide_hits.len() >= 2
+                    && self.obs_bracket_history.len() >= 3
+                    && lx_range >= 3
+                    && rx_range >= 3
+                    && osc_range >= 5
+                    && span_max >= 91)
+                    .then(|| self.obs_wide_hits.first().copied())
+                    .flatten();
+            } else {
+                self.obs_miss_streak = self.obs_miss_streak.saturating_add(1);
+                if self.obs_miss_streak >= 4 {
+                    self.obs_bracket_history.clear();
+                    self.obs_wide_hits.clear();
+                } else {
+                    self.obs_bracket_history
+                        .retain(|&(t, _, _)| now.saturating_duration_since(t) <= Duration::from_millis(850));
+                    self.obs_wide_hits
+                        .retain(|t| now.saturating_duration_since(*t) <= Duration::from_millis(850));
+                }
+            }
+
+            // Accelerate to fast 60ms polling on the very first fade-in hint of aligned claws (or
+            // bilaterally expanding Obsession brackets) so onset frames land immediately!
+            let obs_expanding_hint = !start_blocked
+                && obs_brackets.is_some_and(|(lx, rx, span)| lx <= 29 && rx >= 117 && span >= 89);
+            self.early_horn_hint = obs_expanding_hint
+                || (!start_blocked && aligned && own_min_sc >= 0.24 && own_max_sc >= 0.36);
             let horns_visible = !unavailable
                 && aligned
                 && (own_min_sc >= 0.41 || (own_min_sc >= 0.39 && left_sc + right_sc >= 0.84));
@@ -1498,13 +1751,17 @@ impl ChaseDetector {
                 && (self.early_horn_hint || self.active_horn_frames > 0)
                 && !horns_moving
                 && !strong_pair
+                && !obs_wide_moving
                 && self.moving_hits.is_empty()
+                && self.obs_wide_hits.is_empty()
                 && motion_frac < 0.06
             {
                 self.static_hint_streak = self.static_hint_streak.saturating_add(1);
             } else if horns_moving
                 || strong_pair
+                || obs_wide_moving
                 || !self.moving_hits.is_empty()
+                || !self.obs_wide_hits.is_empty()
                 || (!self.early_horn_hint && self.active_horn_frames == 0)
             {
                 self.static_hint_streak = 0;
@@ -1519,10 +1776,10 @@ impl ChaseDetector {
                 && self.active_horn_frames >= min_active_frames)
                 .then(|| self.first_horns_at.or_else(|| self.moving_hits.first().copied()))
                 .flatten();
-            let start_at = match (steady_start, motion_start) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            let start_at = [steady_start, motion_start, obs_start]
+                .into_iter()
+                .flatten()
+                .min();
             if let Some(start_at) = start_at.filter(|_| !self.in_chase) {
                 self.in_chase = true;
                 self.chase_started_at = Some(start_at);
@@ -1596,7 +1853,7 @@ impl ChaseDetector {
                             self.last_strong_horns = Some(now);
                             self.last_chase_evidence = Some(now);
                         }
-                    } else if horns_visible {
+                    } else if horns_visible || obs_continuing {
                         self.last_strong_horns = Some(now);
                         self.last_chase_evidence = Some(now);
                     } else if continuing_pair

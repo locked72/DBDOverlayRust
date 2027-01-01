@@ -52,19 +52,19 @@ pub const SUCCESS_TEXT: Color32 = Color32::from_rgb(126, 224, 174);
 
 pub use controls::{
     accent_swatch_grid_2x14, clean_slider, compact_segmented, danger_button,
-    draw_reset_arrow_icon, filter_chip, primary_button, reset_default_button, reset_value_button,
-    secondary_button, segmented, segmented_str, setting_row, setting_row_recommended,
-    setting_toggle_row, setting_toggle_row_recommended, setting_toggle_row_recommended_reset,
-    setting_toggle_row_reset, toggle_switch, topbar_ghost_button, topbar_pill_button,
-    topbar_reset_button, SidebarBtnTone,
+    draw_reset_arrow_icon, filter_chip, primary_button, reset_default_button, reset_icon_button,
+    reset_value_button, secondary_button, segmented, segmented_str, setting_row,
+    setting_row_recommended, setting_toggle_row, setting_toggle_row_recommended,
+    setting_toggle_row_recommended_reset, setting_toggle_row_reset, toggle_switch,
+    topbar_ghost_button, topbar_pill_button, topbar_reset_button, SidebarBtnTone,
 };
 pub use nav_icons::{
     draw_brand_emblem, draw_nav_icon_scaled, sidebar_nav_grouped, NavIcon, SidebarNavItem,
 };
 pub(crate) use surfaces::glass_surface;
 pub use surfaces::{
-    kbd, list_box, list_item_row, page_header, recommended_badge, row_divider, search_input,
-    section_label, settings_group, status_dot, styled_text_input, surface_card,
+    disclosure_row, kbd, list_box, list_item_row, page_header, recommended_badge, row_divider,
+    search_input, section_label, settings_group, status_dot, styled_text_input, surface_card,
 };
 #[cfg(test)]
 pub use theme::current_theme;

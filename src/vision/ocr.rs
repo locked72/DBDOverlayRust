@@ -143,16 +143,26 @@ impl WinOcr {
         Self { engines, builtin, max_dim, apartment }
     }
 
-    pub fn has_native_windows_ocr(&self) -> bool {
-        !self.engines.is_empty()
-    }
-
     pub fn is_using_builtin(&self) -> bool {
         self.engines.is_empty() && self.active_builtin().is_some()
     }
 
     pub fn needs_builtin_download(&self) -> bool {
         self.engines.is_empty() && self.active_builtin().is_none()
+    }
+
+    pub(super) fn wants_builtin_supplement_for(has_ru: bool, has_en: bool, has_builtin: bool) -> bool {
+        !has_builtin && (!has_ru || !has_en)
+    }
+
+    /// True when Built-in offline RU+EN OCR is not yet cached and native WinRT OCR is either
+    /// absent or missing English/Russian (e.g. Russian-only Windows playing DBD in English).
+    pub fn wants_builtin_supplement(&self) -> bool {
+        Self::wants_builtin_supplement_for(
+            self.native_has_prefix("ru"),
+            self.native_has_prefix("en"),
+            self.active_builtin().is_some(),
+        )
     }
 
     fn active_builtin(&self) -> Option<Arc<BuiltinOcrEngine>> {
@@ -184,6 +194,89 @@ impl WinOcr {
             }
         }
         langs
+    }
+
+    /// Returns only the native Windows WinRT OCR language packs (without Built-in RU+EN).
+    pub fn native_languages(&self) -> Vec<String> {
+        self.engines.iter().map(|(t, _)| t.clone()).collect()
+    }
+
+    /// True when native Windows WinRT OCR is active, missing RU or EN, and Built-in RU+EN OCR is
+    /// attached as a hybrid supplement.
+    pub fn uses_builtin_supplement(&self) -> bool {
+        !self.engines.is_empty() && self.native_missing_ru_or_en(0) && self.active_builtin().is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn retain_native_prefix(&mut self, prefix: &str) {
+        self.engines
+            .retain(|(tag, _)| tag.to_ascii_lowercase().starts_with(prefix));
+    }
+
+    /// True when native Pass 1 already proves the frame is solely Bloodpoint score event(s):
+    /// every non-score line is spatially paired with an adjacent `+NNN` score (or ends with
+    /// `+NNN`) and zero Hex status headers exist on the page.
+    pub(super) fn is_pure_bloodpoint_pages(pages: &[Vec<OcrLine>]) -> bool {
+        let is_bp_score = |text: &str| {
+            let t = text.trim();
+            t.starts_with('+')
+                && t[1..].trim().chars().filter(|c| c.is_ascii_digit()).count() >= 2
+                && t[1..].trim().chars().all(|c| c.is_ascii_digit() || c == ',' || c == '.')
+        };
+        let mut saw_any = false;
+        for page in pages {
+            if page.is_empty() {
+                continue;
+            }
+            saw_any = true;
+            let score_bounds: Vec<(f32, f32, f32, f32)> = page
+                .iter()
+                .filter(|l| is_bp_score(&l.text))
+                .map(|l| l.bounds)
+                .collect();
+            let mut has_any_score = !score_bounds.is_empty();
+            let mut non_score_lines = 0usize;
+            for line in page {
+                let t = line.text.trim();
+                if t.is_empty() || is_bp_score(t) {
+                    continue;
+                }
+                if crate::hex_tracker::is_hex_status_header(t) {
+                    return false;
+                }
+                if t.split_whitespace().last().is_some_and(is_bp_score) {
+                    has_any_score = true;
+                    continue;
+                }
+                non_score_lines += 1;
+                let (lx1, ly1, lx2, ly2) = line.bounds;
+                let lh = (ly2 - ly1).max(1.0);
+                let paired = score_bounds.iter().any(|&(sx1, sy1, sx2, sy2)| {
+                    let h = lh.max(sy2 - sy1);
+                    let same_row = (ly2.min(sy2) - ly1.max(sy1)) >= h * 0.35;
+                    let right_below = sy1 > ly1 && sy1 - ly2 <= h * 3.2;
+                    let x_near = sx1 <= lx2 + h * 4.5 && lx1 <= sx2 + h * 4.5;
+                    (same_row || right_below) && x_near
+                });
+                if !paired {
+                    return false;
+                }
+            }
+            if !has_any_score || non_score_lines > score_bounds.len() {
+                return false;
+            }
+        }
+        saw_any
+    }
+
+    /// Decides whether `mask_only` positioned OCR should run one bounded Built-in RU+EN supplement
+    /// pass when native WinRT lacks RU or EN (e.g. white/gold `EXPOSED` on Russian-only Windows).
+    pub(super) fn should_run_builtin_supplement_on_mask_only(
+        native_missing_ru_or_en: bool,
+        has_builtin: bool,
+        pages: &[Vec<OcrLine>],
+    ) -> bool {
+        native_missing_ru_or_en && has_builtin && !Self::is_pure_bloodpoint_pages(pages)
     }
 
     /// `lang_mode`: 0 = All installed (RU+EN+...), 1 = RU + EN only, 2 = EN only, 3 = RU only
@@ -480,6 +573,19 @@ impl WinOcr {
             }
         }
         if mask_only {
+            if Self::should_run_builtin_supplement_on_mask_only(
+                self.native_missing_ru_or_en(0),
+                self.active_builtin().is_some(),
+                &pages,
+            ) {
+                if let Some(builtin) = self.active_builtin() {
+                    let raw_page = builtin.recognize_positioned(frame);
+                    if !raw_page.is_empty() {
+                        let _ = on_page(&raw_page);
+                        pages.push(raw_page);
+                    }
+                }
+            }
             return pages;
         }
         if skip_raw_if_mask_empty {
@@ -490,8 +596,15 @@ impl WinOcr {
                 return pages;
             }
         }
-        // Pass 2: Raw opaque BGRA (upscaled 1.5x if small, downscaled if exceeding max_dim)
-        let desired_raw = if frame.height > 0 && frame.height < 420 { 1.5f32 } else { 1.0f32 };
+        // Pass 2: Raw opaque BGRA (upscaled 2.0x on 720p / 1.5x on 1080p-1440p so 8-10px muted
+        // silver-grey DBD Hex subtitles cross WinRT OCR's ~12px minimum cap height!).
+        let desired_raw = if frame.height > 0 && frame.height < 380 {
+            2.0f32
+        } else if frame.height > 0 && frame.height < 720 {
+            1.5f32
+        } else {
+            1.0f32
+        };
         let (resized_raw, raw_scale) = Self::scale_frame_bounded(frame, desired_raw, self.max_dim);
         let raw_frame = resized_raw.as_ref().unwrap_or(frame);
         if let Some(sb_raw) = Self::frame_to_software_bitmap(raw_frame, false) {
@@ -621,13 +734,24 @@ impl WinOcr {
         Self::build_text_mask_with_scale(frame, false, max_dim).map(|(f, _)| f)
     }
 
-    fn build_text_mask_with_scale(
+    pub(super) fn build_text_mask_with_scale(
         frame: &Frame,
         include_red_headers: bool,
         max_dim: u32,
     ) -> Option<(Frame, f32)> {
-        let upscale = frame.height > 0 && frame.height < if include_red_headers { 380 } else { 90 };
-        let desired = if upscale { 1.5f32 } else { 1.0f32 };
+        let desired = if include_red_headers {
+            if frame.height > 0 && frame.height < 380 {
+                2.0f32
+            } else if frame.height > 0 && frame.height < 720 {
+                1.5f32
+            } else {
+                1.0f32
+            }
+        } else if frame.height > 0 && frame.height < 90 {
+            1.5f32
+        } else {
+            1.0f32
+        };
         let (resized, scale) = Self::scale_frame_bounded(frame, desired, max_dim);
         let src = resized.as_ref().unwrap_or(frame);
         let dw = src.width as usize;
@@ -638,8 +762,19 @@ impl WinOcr {
         }
         let mut out = vec![255u8; total_px * 4];
         let mut ink_px = 0usize;
+        // Vertical background probe offset (~12px@1080p = 2.5% of notice_roi height) clears
+        // DBD's 9-11px muted silver-grey Hex subtitles (`min_c = 108..144`) while rejecting
+        // flat grey walls and sky/ground horizons where `up` or `dn` matches the pixel luma.
+        let dy = if include_red_headers {
+            (dh * 25 / 1000).clamp(5, 28)
+        } else {
+            0
+        };
         for y in 0..dh {
             let srow = src.row_bytes(y as u32);
+            let check_silver = include_red_headers && dy > 0 && y >= dy && y + dy < dh;
+            let row_up = if check_silver { Some(src.row_bytes((y - dy) as u32)) } else { None };
+            let row_dn = if check_silver { Some(src.row_bytes((y + dy) as u32)) } else { None };
             let drow = y * dw;
             for x in 0..dw {
                 let si = x * 4;
@@ -650,12 +785,27 @@ impl WinOcr {
                 let min_c = r.min(g).min(b);
                 // Widened chroma (<= 75) keeps white text crisp under warm/cool ReShade LUTs without pulling fog!
                 let is_white_text = min_c >= 145 && (max_c - min_c) <= 75;
+                let is_silver_subtitle = if !is_white_text
+                    && min_c >= 108
+                    && (max_c - min_c) <= 60
+                {
+                    if let (Some(up), Some(dn)) = (row_up, row_dn) {
+                        let luma = ((u16::from(b) * 29 + u16::from(g) * 150 + u16::from(r) * 77) >> 8) as u8;
+                        let lu = ((u16::from(up[si]) * 29 + u16::from(up[si + 1]) * 150 + u16::from(up[si + 2]) * 77) >> 8) as u8;
+                        let ld = ((u16::from(dn[si]) * 29 + u16::from(dn[si + 1]) * 150 + u16::from(dn[si + 2]) * 77) >> 8) as u8;
+                        luma >= lu.saturating_add(32) && luma >= ld.saturating_add(32)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
                 let is_red_header = include_red_headers
                     && r >= 135
                     && r.saturating_sub(g.max(b)) >= 45
                     && g <= 130
                     && b <= 130;
-                if is_white_text || is_red_header {
+                if is_white_text || is_silver_subtitle || is_red_header {
                     ink_px += 1;
                     let di = (drow + x) * 4;
                     out[di] = 0;

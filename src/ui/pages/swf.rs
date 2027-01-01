@@ -435,6 +435,27 @@ fn redact_report_text(text: &str, room_code: &str) -> String {
     out
 }
 
+pub(in crate::ui) fn swf_network_summary(
+    mode: SwfMode,
+    relay_url: &str,
+    lang: UiLang,
+) -> &'static str {
+    match mode {
+        SwfMode::DirectHost => lang.t("Прямой хост (LAN / VPN)", "Direct Host (LAN / VPN)"),
+        SwfMode::DirectClient => {
+            lang.t("Прямое подключение (LAN / VPN)", "Direct Client (LAN / VPN)")
+        }
+        SwfMode::Relay => lang.t("Свой Relay", "Custom Relay"),
+        SwfMode::Cloud | SwfMode::Disconnected => {
+            if !relay_url.trim().is_empty() {
+                lang.t("Свой Relay указан", "Custom Relay set")
+            } else {
+                lang.t("Встроенное облако E2EE", "Built-in E2EE cloud")
+            }
+        }
+    }
+}
+
 impl DbdSuiteApp {
     pub(in crate::ui) fn ui_swf(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let lang = current_lang(ctx);
@@ -445,7 +466,6 @@ impl DbdSuiteApp {
         let copied_id = egui::Id::new("swf_copied_at");
         let last_copied_code_id = egui::Id::new("swf_last_copied_code");
         let err_id = egui::Id::new("swf_action_err");
-        let adv_id = egui::Id::new("swf_show_advanced");
         let diag_id = egui::Id::new("swf_show_diag");
         let diag_copied_id = egui::Id::new("swf_diag_copied_at");
         let manual_resync_id = egui::Id::new("swf_manual_resync_at");
@@ -462,7 +482,6 @@ impl DbdSuiteApp {
         let mut action_err: Option<String> = ctx
             .data(|d| d.get_temp::<Option<String>>(err_id))
             .flatten();
-        let mut show_advanced: bool = ctx.data(|d| d.get_temp::<bool>(adv_id)).unwrap_or(false);
         let mut show_diag: bool = ctx.data(|d| d.get_temp::<bool>(diag_id)).unwrap_or(false);
 
         page_header(
@@ -608,6 +627,7 @@ impl DbdSuiteApp {
         let active = snap.mode != SwfMode::Disconnected && snap.state != SwfConnState::Error;
 
         // ── Card 1: Room Connection (Balanced Status + Nickname Header + Side-by-Side Pods) ──
+        let force_open_swf_net = has_glass_section_request(ctx, &["swf_room"]);
         glass_section(ui, "swf_room");
         let pod_fill = if palette.glass {
             Color32::from_rgba_premultiplied(8, 11, 17, 138)
@@ -1396,83 +1416,121 @@ impl DbdSuiteApp {
             });
         }
 
-        // ── Card 3: Sync Subsystems & Performance (Economy Mode) ──
+        // ── Card 3: Sync Subsystems & Performance (Compact toggle chip bar + Economy Mode) ──
         ui.add_space(14.0);
         section_label(
             ui,
             lang.t("СИНХРОНИЗАЦИЯ И ПРОИЗВОДИТЕЛЬНОСТЬ", "SYNC & PERFORMANCE"),
         );
         settings_group(ui, |ui| {
-
-            if setting_toggle_row_reset(
-                ui,
-                lang.t("Карта и коллауты", "Map & Callouts"),
-                Some(lang.t(
-                    "Кто первым задетектил карту — открывает её всем (у каждого схема его автора)",
-                    "First teammate to detect the map shares it with everyone (using each player's own creator)",
-                )),
-                None,
-                &mut swf_sync_map,
-                true,
-            ) {
-                changed_cfg = true;
-            }
-            row_divider(ui);
-            if setting_toggle_row_reset(
-                ui,
-                lang.t("Раскрытые порчи (Hex)", "Revealed Hexes"),
-                Some(lang.t(
-                    "Порча, замеченная одним игроком, мгновенно отображается у всей пати",
-                    "Any Hex detected by one teammate appears immediately for the whole party",
-                )),
-                None,
-                &mut swf_sync_hex,
-                true,
-            ) {
-                changed_cfg = true;
-            }
-            row_divider(ui);
-            if setting_toggle_row_reset(
-                ui,
-                lang.t("Перки тиммейтов (Tab)", "Teammate Perks (Tab)"),
-                Some(lang.t(
-                    "Достаточно одному игроку нажать Tab — слоты автоматически разложатся у всех",
-                    "Only one teammate needs to press Tab — perks remap onto everyone's HUD slots",
-                )),
-                None,
-                &mut swf_sync_perks,
-                true,
-            ) {
-                changed_cfg = true;
-            }
-            row_divider(ui);
-            if setting_toggle_row_reset(
-                ui,
-                lang.t("Статус погони пати (Pablo)", "Party Chase Status (Pablo)"),
-                Some(lang.t(
-                    "Отправляет начало/конец вашей погони и показывает, кто сейчас в погоне",
-                    "Shares when your chase starts/ends and displays who is currently being chased",
-                )),
-                None,
-                &mut swf_sync_chase,
-                true,
-            ) {
-                changed_cfg = true;
-            }
-            row_divider(ui);
-            if setting_toggle_row_reset(
-                ui,
-                lang.t("Интерактивные метки на карте", "Interactive Map Pins"),
-                Some(lang.t(
-                    "Мгновенно синхронизирует метки на карте между всеми участниками пати",
-                    "Instantly syncs tactical map pins across all party members",
-                )),
-                None,
-                &mut pin_ui.sync_pins,
-                true,
-            ) {
-                changed_cfg = true;
-            }
+            let all_sync_on = swf_sync_map
+                && swf_sync_hex
+                && swf_sync_perks
+                && swf_sync_chase
+                && pin_ui.sync_pins;
+            ui.horizontal(|ui| {
+                ui.label(text_medium(
+                    lang.t("Что синхронизируется с пати", "Synced with party"),
+                    13.2,
+                    palette.text,
+                ));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !all_sync_on
+                        && reset_icon_button(
+                            ui,
+                            lang.t(
+                                "Включить все 5 каналов синхронизации",
+                                "Enable all 5 sync channels",
+                            ),
+                        )
+                    {
+                        swf_sync_map = true;
+                        swf_sync_hex = true;
+                        swf_sync_perks = true;
+                        swf_sync_chase = true;
+                        pin_ui.sync_pins = true;
+                        changed_cfg = true;
+                    }
+                    let enabled_cnt = [
+                        swf_sync_map,
+                        swf_sync_hex,
+                        swf_sync_perks,
+                        swf_sync_chase,
+                        pin_ui.sync_pins,
+                    ]
+                    .into_iter()
+                    .filter(|&b| b)
+                    .count();
+                    ui.label(
+                        RichText::new(format!("{enabled_cnt}/5"))
+                            .monospace()
+                            .size(11.5)
+                            .color(palette.muted),
+                    );
+                });
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                let sync_items: [(&str, &str, &mut bool); 5] = [
+                    (
+                        lang.t("Карта", "Map"),
+                        lang.t(
+                            "Кто первым задетектил карту — открывает её всем (у каждого схема его автора)",
+                            "First teammate to detect the map shares it with everyone (using each player's own creator)",
+                        ),
+                        &mut swf_sync_map,
+                    ),
+                    (
+                        lang.t("Порчи (Hex)", "Hexes"),
+                        lang.t(
+                            "Порча, замеченная одним игроком, мгновенно отображается у всей пати",
+                            "Any Hex detected by one teammate appears immediately for the whole party",
+                        ),
+                        &mut swf_sync_hex,
+                    ),
+                    (
+                        lang.t("Перки (Tab)", "Perks (Tab)"),
+                        lang.t(
+                            "Достаточно одному игроку нажать Tab — слоты автоматически разложатся у всех",
+                            "Only one teammate needs to press Tab — perks remap onto everyone's HUD slots",
+                        ),
+                        &mut swf_sync_perks,
+                    ),
+                    (
+                        lang.t("Погони (Pablo)", "Chases (Pablo)"),
+                        lang.t(
+                            "Отправляет начало/конец вашей погони и показывает, кто сейчас в погоне",
+                            "Shares when your chase starts/ends and displays who is currently being chased",
+                        ),
+                        &mut swf_sync_chase,
+                    ),
+                    (
+                        lang.t("Метки на карте", "Map Pins"),
+                        lang.t(
+                            "Мгновенно синхронизирует метки на карте между всеми участниками пати",
+                            "Instantly syncs tactical map pins across all party members",
+                        ),
+                        &mut pin_ui.sync_pins,
+                    ),
+                ];
+                for (name, tip, val) in sync_items {
+                    let lbl = if *val {
+                        format!("✓ {name}")
+                    } else {
+                        name.to_owned()
+                    };
+                    let full_tip = if *val {
+                        tip.to_owned()
+                    } else {
+                        format!("{tip}{}", lang.t(" · По умолчанию: Вкл", " · Default: On"))
+                    };
+                    if filter_chip(ui, *val, &lbl).on_hover_text(full_tip).clicked() {
+                        *val = !*val;
+                        changed_cfg = true;
+                    }
+                }
+            });
             row_divider(ui);
             if setting_toggle_row_reset(
                 ui,
@@ -1481,8 +1539,8 @@ impl DbdSuiteApp {
                     "Guest Economy Mode (Reduced Map & Hex OCR)",
                 ),
                 Some(lang.t(
-                    "Пропускает OCR карты и фоновый OCR порч, пока сканирует тиммейт; персональные порчи на вашем экране всё равно определяются и синхронизируются",
-                    "Skips Map OCR and idle Hex OCR while a teammate scans; personal Hexes shown only on your screen are still detected and synced",
+                    "Пропускает фоновый OCR карты и порч, пока сканирует тиммейт; личные порчи всё равно определяются",
+                    "Skips background Map & Hex OCR while a teammate scans; personal Hexes are still detected",
                 )),
                 None,
                 &mut swf_economy_mode,
@@ -1561,6 +1619,7 @@ impl DbdSuiteApp {
 
         // ── Card 4: Party Mini-Overlay Settings ──
         ui.add_space(14.0);
+        let force_open_swf_ov = has_glass_section_request(ctx, &["swf_overlay"]);
         glass_section(ui, "swf_overlay");
         section_label(ui, lang.t("МИНИ-ОВЕРЛЕЙ ПАТИ", "PARTY MINI-OVERLAY"));
         settings_group(ui, |ui| {
@@ -1571,7 +1630,7 @@ impl DbdSuiteApp {
                     "Show Party mini-overlay over game",
                 ),
                 Some(lang.t(
-                    "Компактная плашка пати и погонь тиммейтов (перетаскивается в «Позиции» и «Редактор HUD»)",
+                    "Компактная плашка пати и погонь тиммейтов (двигается в «Позиции» и «Редактор HUD»)",
                     "Compact party status & live chase pill (draggable in Move HUD / HUD Editor)",
                 )),
                 None,
@@ -1580,24 +1639,6 @@ impl DbdSuiteApp {
                 overlays_dirty = true;
                 changed_cfg = true;
             }
-            row_divider(ui);
-            setting_row(ui, lang.t("Масштаб", "Scale"), None, None, |ui| {
-                if clean_slider(ui, &mut swf_party_scale, 70..=160, "%", 160.0)
-                    | reset_value_button(ui, &mut swf_party_scale, 100, "100%")
-                {
-                    overlays_dirty = true;
-                    changed_cfg = true;
-                }
-            });
-            row_divider(ui);
-            setting_row(ui, lang.t("Прозрачность", "Opacity"), None, None, |ui| {
-                if clean_slider(ui, &mut swf_party_opacity, 35..=100, "%", 160.0)
-                    | reset_value_button(ui, &mut swf_party_opacity, 95, "95%")
-                {
-                    overlays_dirty = true;
-                    changed_cfg = true;
-                }
-            });
             row_divider(ui);
             let (swf_pos_custom, show_swf_undo) = {
                 let s = self.shared.read_or_recover();
@@ -1668,10 +1709,40 @@ impl DbdSuiteApp {
                     }
                 },
             );
+            row_divider(ui);
+            let swf_ov_summary = format!("{swf_party_scale}% · {swf_party_opacity}%");
+            disclosure_row(
+                ui,
+                "swf_party_appearance",
+                lang.t("Масштаб и прозрачность", "Scale & opacity"),
+                Some(&swf_ov_summary),
+                false,
+                force_open_swf_ov,
+                |ui| {
+                    setting_row(ui, lang.t("Масштаб", "Scale"), None, None, |ui| {
+                        if clean_slider(ui, &mut swf_party_scale, 70..=160, "%", 160.0)
+                            | reset_value_button(ui, &mut swf_party_scale, 100, "100%")
+                        {
+                            overlays_dirty = true;
+                            changed_cfg = true;
+                        }
+                    });
+                    row_divider(ui);
+                    setting_row(ui, lang.t("Прозрачность", "Opacity"), None, None, |ui| {
+                        if clean_slider(ui, &mut swf_party_opacity, 35..=100, "%", 160.0)
+                            | reset_value_button(ui, &mut swf_party_opacity, 95, "95%")
+                        {
+                            overlays_dirty = true;
+                            changed_cfg = true;
+                        }
+                    });
+                },
+            );
         });
 
         // ── Card 5: Interactive Tactical Map Pins ──
         ui.add_space(14.0);
+        let force_open_swf_pins = has_glass_section_request(ctx, &["swf_map_pins"]);
         glass_section(ui, "swf_map_pins");
         section_label(
             ui,
@@ -1679,8 +1750,8 @@ impl DbdSuiteApp {
         );
         settings_group(ui, |ui| {
             let preview_hint = lang.t(
-                "Открывает полупрозрачную карту для установки меток (предпросмотр работает без запущенной игры). Esc или повторный бинд мгновенно закрывают карту.",
-                "Opens a semi-transparent tactical map to place pins (preview works without the game running). Esc or pressing the bind again closes it immediately.",
+                "Открывает карту для установки меток (предпросмотр работает и без игры). Esc закрывает карту.",
+                "Opens a tactical map to place pins (preview works without the game). Esc closes it.",
             );
             setting_row(
                 ui,
@@ -1731,8 +1802,8 @@ impl DbdSuiteApp {
             row_divider(ui);
             ui.label(
                 RichText::new(lang.t(
-                    "Типы меток (переключение клавишами 1–7 или колесом мыши)",
-                    "Marker types (switch with keys 1–7 or mouse wheel)",
+                    "Типы меток (клавиши 1–7 или колесо мыши)",
+                    "Marker types (keys 1–7 or mouse wheel)",
                 ))
                 .size(11.8)
                 .color(palette.secondary),
@@ -1749,21 +1820,20 @@ impl DbdSuiteApp {
                 }
             });
             row_divider(ui);
-            let mode_hint = if pin_ui.hold_mode {
-                lang.t(
-                    "Карта открыта, пока зажат бинд — отпускание клавиши или Esc мгновенно закрывают её",
-                    "Map stays open while holding the key — releasing the key or pressing Esc closes it immediately",
-                )
-            } else {
-                lang.t(
-                    "Нажатие бинда открывает карту; повторное нажатие, Esc или Space мгновенно закрывают её",
-                    "Press key to open; pressing again, Esc, or Space closes it immediately",
-                )
-            };
             setting_row(
                 ui,
                 lang.t("Режим клавиши", "Hotkey Mode"),
-                Some(mode_hint),
+                Some(if pin_ui.hold_mode {
+                    lang.t(
+                        "Карта открыта, пока зажата клавиша",
+                        "Map stays open while holding the key",
+                    )
+                } else {
+                    lang.t(
+                        "Повторное нажатие или Esc закрывают карту",
+                        "Press again or Esc to close",
+                    )
+                }),
                 None,
                 |ui| {
                     if segmented(
@@ -1791,8 +1861,8 @@ impl DbdSuiteApp {
                     "Close map right after placing a pin",
                 ),
                 Some(lang.t(
-                    "Выкл. (по умолчанию) — можно поставить несколько меток подряд; Вкл. — карта сразу закроется после клика (переключается и под картой)",
-                    "Off (default) — place multiple pins without reopening; On — closes immediately after one click (also toggleable under the map)",
+                    "Выкл. — можно ставить несколько меток подряд; Вкл. — закрывает после клика",
+                    "Off — place multiple pins; On — closes right after one click",
                 )),
                 None,
                 &mut pin_ui.close_on_place,
@@ -1808,8 +1878,8 @@ impl DbdSuiteApp {
                     "Clear own pins immediately when opening map",
                 ),
                 Some(lang.t(
-                    "Как только нажат бинд и появилась карта, ваши прошлые метки удаляются автоматически (метки тиммейтов остаются; также доступно кнопкой «Очистить свои» под картой)",
-                    "Automatically clears your previous pins the moment you press the bind to open the map (teammate pins stay; also available via 'Clear mine' under the map)",
+                    "Удаляет ваши прошлые метки при нажатии бинда (метки тиммейтов остаются)",
+                    "Clears your previous pins on open (teammate pins stay)",
                 )),
                 None,
                 &mut pin_ui.clear_on_open,
@@ -1818,21 +1888,20 @@ impl DbdSuiteApp {
                 changed_cfg = true;
             }
             row_divider(ui);
-            let dur_hint = if pin_ui.permanent {
-                lang.t(
-                    "Метки остаются на карте до ручной очистки (ПКМ по метке, кнопка «Очистить свои» или конец матча)",
-                    "Pins stay on the map until cleared manually (RMB on pin, 'Clear mine', or match end)",
-                )
-            } else {
-                lang.t(
-                    "Метки исчезают автоматически по таймеру ниже (переключается и прямо под картой)",
-                    "Pins expire automatically after the timer below (also switchable right under the map)",
-                )
-            };
             setting_row(
                 ui,
                 lang.t("Длительность новых меток", "New Pin Lifetime Mode"),
-                Some(dur_hint),
+                Some(if pin_ui.permanent {
+                    lang.t(
+                        "Метки остаются до конца матча или ручной очистки (ПКМ по метке или «Очистить свои»)",
+                        "Pins stay until match end or manual clear (RMB on pin or 'Clear mine')",
+                    )
+                } else {
+                    lang.t(
+                        "Исчезают по таймеру (переключается и под картой)",
+                        "Expire after timer (also switchable under the map)",
+                    )
+                }),
                 None,
                 |ui| {
                     if segmented(
@@ -1852,222 +1921,238 @@ impl DbdSuiteApp {
                     }
                 },
             );
-            row_divider(ui);
             let sec_suffix = lang.t(" с", " s");
             let def_ttl_i32 = i32::from(DEFAULT_MAP_PIN_TTL_SEC);
             let def_ttl_lbl = lang.t("15 с", "15 s");
-            let ttl_hint = if pin_ui.permanent {
-                Some(lang.t(
-                    "Используется, когда выбран режим «Временная»",
-                    "Used when 'Temporary' mode is selected",
-                ))
-            } else {
-                None
-            };
-            setting_row(
+            if !pin_ui.permanent {
+                row_divider(ui);
+                setting_row(
+                    ui,
+                    lang.t("Таймер временных меток", "Temporary Pin Timer"),
+                    None,
+                    None,
+                    |ui| {
+                        if clean_slider(ui, &mut pin_ui.ttl_sec, 5..=120, sec_suffix, 160.0)
+                            | reset_value_button(ui, &mut pin_ui.ttl_sec, def_ttl_i32, def_ttl_lbl)
+                        {
+                            overlays_dirty = true;
+                            changed_cfg = true;
+                        }
+                    },
+                );
+            }
+            row_divider(ui);
+            let pins_adv_summary = format!(
+                "{}% · {}: {}% · {}: {}",
+                pin_ui.height_pct,
+                lang.t("Прозр.", "Opacity"),
+                pin_ui.opacity,
+                lang.t("Мини-карта", "Mini-map"),
+                if pin_ui.show_mini {
+                    lang.t("Вкл", "On")
+                } else {
+                    lang.t("Выкл", "Off")
+                },
+            );
+            disclosure_row(
                 ui,
-                lang.t("Таймер временных меток", "Temporary Pin Timer"),
-                ttl_hint,
-                None,
+                "swf_pins_advanced",
+                lang.t("Размер, прозрачность и мини-карта", "Size, opacity & mini-map pins"),
+                Some(&pins_adv_summary),
+                false,
+                force_open_swf_pins,
                 |ui| {
-                    if clean_slider(ui, &mut pin_ui.ttl_sec, 5..=120, sec_suffix, 160.0)
-                        | reset_value_button(ui, &mut pin_ui.ttl_sec, def_ttl_i32, def_ttl_lbl)
-                    {
+                    if pin_ui.permanent {
+                        setting_row(
+                            ui,
+                            lang.t("Таймер временных меток", "Temporary Pin Timer"),
+                            Some(lang.t(
+                                "Используется, когда выбран режим «Временная»",
+                                "Used when 'Temporary' mode is selected",
+                            )),
+                            None,
+                            |ui| {
+                                if clean_slider(ui, &mut pin_ui.ttl_sec, 5..=120, sec_suffix, 160.0)
+                                    | reset_value_button(ui, &mut pin_ui.ttl_sec, def_ttl_i32, def_ttl_lbl)
+                                {
+                                    overlays_dirty = true;
+                                    changed_cfg = true;
+                                }
+                            },
+                        );
+                        row_divider(ui);
+                    }
+                    setting_row(
+                        ui,
+                        lang.t("Размер карты (высота экрана)", "Map Size (Screen Height)"),
+                        None,
+                        None,
+                        |ui| {
+                            if clean_slider(ui, &mut pin_ui.height_pct, 50..=95, "%", 160.0)
+                                | reset_value_button(ui, &mut pin_ui.height_pct, 80, "80%")
+                            {
+                                changed_cfg = true;
+                            }
+                        },
+                    );
+                    row_divider(ui);
+                    setting_row(
+                        ui,
+                        lang.t("Прозрачность карты", "Map Opacity"),
+                        Some(lang.t(
+                            "65% по умолчанию — чтобы замечать скиллчеки и убийцу",
+                            "65% default — keeps skill checks and killer visible",
+                        )),
+                        None,
+                        |ui| {
+                            if clean_slider(ui, &mut pin_ui.opacity, 25..=100, "%", 160.0)
+                                | reset_value_button(ui, &mut pin_ui.opacity, 65, "65%")
+                            {
+                                changed_cfg = true;
+                            }
+                        },
+                    );
+                    row_divider(ui);
+                    if setting_toggle_row_reset(
+                        ui,
+                        lang.t(
+                            "Показывать метки на мини-оверлее карты",
+                            "Show Pins on Mini Map Overlay",
+                        ),
+                        Some(lang.t(
+                            "Отображает активные метки пати на мини-оверлее карты с учётом поворота",
+                            "Renders active party pins on the mini map overlay matching your rotation",
+                        )),
+                        None,
+                        &mut pin_ui.show_mini,
+                        true,
+                    ) {
                         overlays_dirty = true;
                         changed_cfg = true;
                     }
                 },
             );
-            row_divider(ui);
-            setting_row(
-                ui,
-                lang.t("Размер карты (высота экрана)", "Map Size (Screen Height)"),
-                None,
-                None,
-                |ui| {
-                    if clean_slider(ui, &mut pin_ui.height_pct, 50..=95, "%", 160.0)
-                        | reset_value_button(ui, &mut pin_ui.height_pct, 80, "80%")
-                    {
-                        changed_cfg = true;
-                    }
-                },
-            );
-            row_divider(ui);
-            setting_row(
-                ui,
-                lang.t("Прозрачность карты", "Map Opacity"),
-                Some(lang.t(
-                    "65% по умолчанию — карта остаётся полупрозрачной, чтобы замечать скиллчеки и убийцу",
-                    "65% default — semi-transparent so skill checks and killer movement stay visible",
-                )),
-                None,
-                |ui| {
-                    if clean_slider(ui, &mut pin_ui.opacity, 25..=100, "%", 160.0)
-                        | reset_value_button(ui, &mut pin_ui.opacity, 65, "65%")
-                    {
-                        changed_cfg = true;
-                    }
-                },
-            );
-            row_divider(ui);
-            if setting_toggle_row_reset(
-                ui,
-                lang.t(
-                    "Показывать метки на мини-оверлее карты",
-                    "Show Pins on Mini Map Overlay",
-                ),
-                Some(lang.t(
-                    "Отображает активные метки пати на обычном мини-оверлее карты с учётом поворота",
-                    "Renders active party pins on the regular mini map overlay matching your map rotation",
-                )),
-                None,
-                &mut pin_ui.show_mini,
-                true,
-            ) {
-                overlays_dirty = true;
-                changed_cfg = true;
-            }
         });
 
         // ── Card 6: Optional Advanced Settings (Custom Relay / Direct LAN Host) ──
         ui.add_space(14.0);
-        surface_card(ui, |ui| {
-            let adv_cap_col = if palette.glass {
-                Color32::from_rgb(196, 212, 236)
-            } else if palette.quiet {
-                palette.muted
-            } else {
-                Color32::from_rgb(176, 196, 224)
-            };
-            ui.allocate_ui_with_layout(
-                Vec2::new(ui.available_width(), 24.0),
-                egui::Layout::left_to_right(egui::Align::Center),
+        settings_group(ui, |ui| {
+            let adv_summary = swf_network_summary(snap.mode, &swf_relay_url, lang);
+            disclosure_row(
+                ui,
+                "swf_advanced_network",
+                lang.t(
+                    "Дополнительно: свой Relay или прямой хост (LAN / VPN)",
+                    "Advanced: custom Relay or Direct Host (LAN / VPN)",
+                ),
+                Some(adv_summary),
+                !swf_relay_url.trim().is_empty() || snap.mode == SwfMode::DirectHost,
+                force_open_swf_net,
                 |ui| {
-                    ui.label(text_medium(
-                        lang.t(
-                            "ДОПОЛНИТЕЛЬНО (СВОЙ RELAY ИЛИ ПРЯМОЙ ХОСТ)",
-                            "ADVANCED (CUSTOM RELAY OR DIRECT HOST)",
-                        ),
-                        11.4,
-                        adv_cap_col,
-                    ));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let toggle_lbl = if show_advanced {
-                            lang.t("Свернуть", "Hide")
-                        } else {
-                            lang.t("Развернуть", "Expand")
-                        };
-                        if secondary_button(ui, toggle_lbl, Vec2::new(0.0, 24.0)).clicked() {
-                            show_advanced = !show_advanced;
-                        }
-                    });
-                },
-            );
-            if show_advanced {
-                row_divider(ui);
-                ui.label(
-                    RichText::new(lang.t(
-                        "По умолчанию комнаты работают автоматически через встроенный зашифрованный облачный канал (E2EE) по 6-значному коду — ничего настраивать не нужно.",
-                        "By default rooms work automatically via built-in E2EE cloud sync using a 6-char code — zero setup required.",
-                    ))
-                    .size(11.0)
-                    .color(palette.muted),
-                );
-                ui.add_space(8.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), 30.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
+                    ui.label(
+                        RichText::new(lang.t(
+                            "По умолчанию комнаты работают автоматически через встроенный зашифрованный облачный канал (E2EE) по 6-значному коду — ничего настраивать не нужно.",
+                            "By default rooms work automatically via built-in E2EE cloud sync using a 6-char code — zero setup required.",
+                        ))
+                        .size(11.2)
+                        .color(palette.muted),
+                    );
+                    ui.add_space(8.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width(), 30.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(text_medium(
+                                lang.t("Свой Relay URL (опционально):", "Custom Relay URL (optional):"),
+                                12.0,
+                                palette.secondary,
+                            ));
+                            let field_w = ui.available_width().max(160.0);
+                            if styled_text_input(
+                                ui,
+                                &mut swf_relay_url,
+                                "wss://dbd-swf-relay.your-name.workers.dev",
+                                field_w,
+                                30.0,
+                                true,
+                                None,
+                            )
+                            .changed()
+                            {
+                                changed_cfg = true;
+                            }
+                        },
+                    );
+                    ui.add_space(8.0);
+                    let mut local_ips: Vec<LocalIpCandidate> = ctx
+                        .data(|d| d.get_temp::<Vec<LocalIpCandidate>>(ips_id))
+                        .unwrap_or_else(|| {
+                            let detected = detect_local_ips();
+                            ctx.data_mut(|d| d.insert_temp(ips_id, detected.clone()));
+                            detected
+                        });
+                    let mut selected_ip_idx: usize = ctx
+                        .data(|d| d.get_temp::<usize>(ip_idx_id))
+                        .unwrap_or(0)
+                        .min(local_ips.len().saturating_sub(1));
+
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(text_medium(
-                            lang.t("Свой Relay URL (опционально):", "Custom Relay URL (optional):"),
+                            lang.t("Локальный TCP порт:", "Direct TCP Port:"),
                             12.0,
                             palette.secondary,
                         ));
-                        let field_w = ui.available_width().max(160.0);
-                        if styled_text_input(
-                            ui,
-                            &mut swf_relay_url,
-                            "wss://dbd-swf-relay.your-name.workers.dev",
-                            field_w,
-                            30.0,
-                            true,
-                            None,
-                        )
-                        .changed()
+                        let mut port_val = swf_direct_port as i32;
+                        if ui
+                            .add(egui::DragValue::new(&mut port_val).range(1024..=65535))
+                            .changed()
                         {
+                            swf_direct_port = port_val.clamp(1024, 65535) as u16;
                             changed_cfg = true;
                         }
-                    },
-                );
-                ui.add_space(8.0);
-                let mut local_ips: Vec<LocalIpCandidate> = ctx
-                    .data(|d| d.get_temp::<Vec<LocalIpCandidate>>(ips_id))
-                    .unwrap_or_else(|| {
-                        let detected = detect_local_ips();
-                        ctx.data_mut(|d| d.insert_temp(ips_id, detected.clone()));
-                        detected
-                    });
-                let mut selected_ip_idx: usize = ctx
-                    .data(|d| d.get_temp::<usize>(ip_idx_id))
-                    .unwrap_or(0)
-                    .min(local_ips.len().saturating_sub(1));
-
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(text_medium(
-                        lang.t("Локальный TCP порт:", "Direct TCP Port:"),
-                        12.0,
-                        palette.secondary,
-                    ));
-                    let mut port_val = swf_direct_port as i32;
-                    if ui
-                        .add(egui::DragValue::new(&mut port_val).range(1024..=65535))
-                        .changed()
-                    {
-                        swf_direct_port = port_val.clamp(1024, 65535) as u16;
-                        changed_cfg = true;
-                    }
-                    if secondary_button(ui, lang.t("По умолчанию", "Default"), Vec2::new(0.0, 24.0))
+                        if secondary_button(ui, lang.t("По умолчанию", "Default"), Vec2::new(0.0, 24.0))
+                            .clicked()
+                        {
+                            swf_direct_port = SWF_DEFAULT_PORT;
+                            changed_cfg = true;
+                        }
+                        if secondary_button(
+                            ui,
+                            lang.t("Прямой хост (Radmin / LAN)", "Start Direct Host (VPN / LAN)"),
+                            Vec2::new(0.0, 24.0),
+                        )
                         .clicked()
-                    {
-                        swf_direct_port = SWF_DEFAULT_PORT;
-                        changed_cfg = true;
-                    }
-                    if secondary_button(
-                        ui,
-                        lang.t("Прямой хост (Radmin / LAN)", "Start Direct Host (VPN / LAN)"),
-                        Vec2::new(0.0, 24.0),
-                    )
-                    .clicked()
-                    {
-                        let adv_ip = local_ips
-                            .get(selected_ip_idx)
-                            .map(|c| c.ip.clone())
-                            .unwrap_or_else(|| "127.0.0.1".to_string());
-                        pending_action = Some(SwfUiAction::StartDirectHost { adv_ip });
-                    }
-                    if secondary_button(ui, lang.t("Обновить IP", "Refresh IPs"), Vec2::new(0.0, 24.0))
-                        .clicked()
-                    {
-                        local_ips = detect_local_ips();
-                        selected_ip_idx = selected_ip_idx.min(local_ips.len().saturating_sub(1));
-                        ctx.data_mut(|d| d.insert_temp(ips_id, local_ips.clone()));
-                    }
-                });
-                if snap.mode == SwfMode::DirectHost && !local_ips.is_empty() {
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for (idx, cand) in local_ips.iter().enumerate() {
-                            let lbl = format!("{} ({})", lang.t(cand.label_ru, cand.label_en), cand.ip);
-                            if filter_chip(ui, idx == selected_ip_idx, &lbl).clicked() {
-                                selected_ip_idx = idx;
-                                pending_action = Some(SwfUiAction::SetAdvertisedIp(cand.ip.clone()));
-                                ctx.data_mut(|d| d.insert_temp(ip_idx_id, idx));
-                            }
+                        {
+                            let adv_ip = local_ips
+                                .get(selected_ip_idx)
+                                .map(|c| c.ip.clone())
+                                .unwrap_or_else(|| "127.0.0.1".to_string());
+                            pending_action = Some(SwfUiAction::StartDirectHost { adv_ip });
+                        }
+                        if secondary_button(ui, lang.t("Обновить IP", "Refresh IPs"), Vec2::new(0.0, 24.0))
+                            .clicked()
+                        {
+                            local_ips = detect_local_ips();
+                            selected_ip_idx = selected_ip_idx.min(local_ips.len().saturating_sub(1));
+                            ctx.data_mut(|d| d.insert_temp(ips_id, local_ips.clone()));
                         }
                     });
-                }
-                ctx.data_mut(|d| d.insert_temp(ip_idx_id, selected_ip_idx));
-            }
+                    if snap.mode == SwfMode::DirectHost && !local_ips.is_empty() {
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for (idx, cand) in local_ips.iter().enumerate() {
+                                let lbl = format!("{} ({})", lang.t(cand.label_ru, cand.label_en), cand.ip);
+                                if filter_chip(ui, idx == selected_ip_idx, &lbl).clicked() {
+                                    selected_ip_idx = idx;
+                                    pending_action = Some(SwfUiAction::SetAdvertisedIp(cand.ip.clone()));
+                                    ctx.data_mut(|d| d.insert_temp(ip_idx_id, idx));
+                                }
+                            }
+                        });
+                    }
+                    ctx.data_mut(|d| d.insert_temp(ip_idx_id, selected_ip_idx));
+                },
+            );
         });
 
         let mut clipboard_copy: Option<(String, bool)> = None;
@@ -2210,7 +2295,6 @@ impl DbdSuiteApp {
         }
         ctx.data_mut(|d| {
             d.insert_temp(err_id, action_err);
-            d.insert_temp(adv_id, show_advanced);
             d.insert_temp(diag_id, show_diag);
         });
         if changed_cfg {

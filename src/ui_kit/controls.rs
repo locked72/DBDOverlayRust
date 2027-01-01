@@ -532,11 +532,9 @@ fn draw_reset_arrow_icon_sized(painter: &egui::Painter, center: Pos2, color: Col
     painter.line_segment([tip, wing(-0.85)], stroke);
 }
 
-/// Quiet compact `↺` reset button for an individual modified setting.
-/// Hovering shows the setting's default value in the active UI language.
-pub fn reset_default_button(ui: &mut Ui, default_display: &str) -> bool {
+/// Quiet compact `↺` icon reset button with a custom tooltip.
+pub fn reset_icon_button(ui: &mut Ui, tooltip: &str) -> bool {
     let palette = ui_palette(ui);
-    let lang = current_lang(ui.ctx());
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let hovered = resp.hovered();
@@ -559,14 +557,21 @@ pub fn reset_default_button(ui: &mut Ui, default_display: &str) -> bool {
         };
         draw_reset_arrow_icon_sized(ui.painter(), rect.center(), icon_col, 3.8);
     }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+        .clicked()
+}
+
+/// Quiet compact `↺` reset button for an individual modified setting.
+/// Hovering shows the setting's default value in the active UI language.
+pub fn reset_default_button(ui: &mut Ui, default_display: &str) -> bool {
+    let lang = current_lang(ui.ctx());
     let tip = if lang.is_en() {
         format!("Reset to default ({default_display})")
     } else {
         format!("Сбросить к стандартному ({default_display})")
     };
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(tip)
-        .clicked()
+    reset_icon_button(ui, &tip)
 }
 
 /// Shows a compact `↺` button strictly when `*val != default_val`; clicking restores `default_val`.

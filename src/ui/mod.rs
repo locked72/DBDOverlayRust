@@ -69,9 +69,10 @@ use crate::teammate_perks::{
 use crate::teammate_perks::analyze_tab_scoreboard;
 use crate::ui_kit::{
     accent_swatch_grid_2x14, clean_slider, compact_segmented, configure_theme, configured_theme,
-    current_lang, danger_button, draw_brand_emblem, filter_chip, font_medium, kbd,
+    current_lang, danger_button, disclosure_row, draw_brand_emblem, filter_chip, font_medium, kbd,
     list_box, list_item_row, page_header, primary_button, recommended_badge, reset_default_button,
-    reset_value_button, row_divider, search_input, secondary_button, section_label, segmented,
+    reset_icon_button, reset_value_button, row_divider, search_input, secondary_button,
+    section_label, segmented,
     segmented_str, set_lang, set_show_recommendations, setting_row, setting_row_recommended,
     setting_toggle_row, setting_toggle_row_recommended, setting_toggle_row_recommended_reset,
     setting_toggle_row_reset, settings_group, show_recommendations, sidebar_nav_grouped,
@@ -230,6 +231,13 @@ pub(crate) fn notify_ui_repaint_if_visible() {
             }
         }
     }
+}
+
+pub(in crate::ui) fn has_glass_section_request(ctx: &egui::Context, keys: &[&'static str]) -> bool {
+    ctx.data(|data| {
+        data.get_temp::<&'static str>(egui::Id::new("glass-section-request"))
+            .is_some_and(|req| keys.contains(&req))
+    })
 }
 
 pub(in crate::ui) fn glass_section(ui: &mut egui::Ui, key: &'static str) {

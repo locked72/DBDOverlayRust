@@ -3181,3 +3181,377 @@ use super::timer::{ChaseBreakdown, ChaseEvent, ChaseResult, ChaseTimerState};
         }
         assert!(failures.is_empty(), "Pablo activity failures:\n{}", failures.join("\n"));
     }
+
+    #[test]
+    fn obsession_expanding_oscillating_brackets_start_continue_and_end_cleanly() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+        // Helper: renders a 460x1080 portrait patch at `slot` with realistic curved white DBD
+        // Obsession brackets (`y = 46..92` in normalized 144x144 coords) flanking the portrait
+        // with tight dark drop-shadow outlines, centered around `x = 72` at exact `span = rx - lx`.
+        let make_obsession_frame = |slot: usize, span: Option<i32>, bg_luma: u8| -> Frame {
+            let (w, h) = (460usize, 1080usize);
+            let mut f = Frame::from_bgra(w as u32, h as u32, [bg_luma, bg_luma, bg_luma, 255].repeat(w * h));
+            let cx = REF_PORTRAIT_X as i32;
+            let cy = REF_PORTRAIT_Y[slot] as i32;
+            let raw = f.bgra_mut();
+            // Dark circular survivor portrait (`r <= 28`)
+            for dy in -28..=28 {
+                for dx in -28..=28 {
+                    let r2 = dx * dx + dy * dy;
+                    if r2 <= 28 * 28 {
+                        let off = ((cy + dy) as usize * w + (cx + dx) as usize) * 4;
+                        let v = if r2 >= 24 * 24 { 26 } else if dx > 0 { 150 } else { 72 };
+                        raw[off..off + 3].fill(v);
+                    }
+                }
+            }
+            if let Some(sp) = span {
+                let half_sp = sp / 2;
+                let left_peak = cx - half_sp;
+                let right_peak = cx + (sp - half_sp);
+                // Curved Obsession brackets spanning y_rel = -26..=+20 (normalized y = 46..92)
+                for dy in -26i32..=20 {
+                    // Gently curves inward at top & bottom like real DBD Obsession bone claws
+                    let curve = ((dy + 3).abs() * (dy + 3).abs()) / 150;
+                    for &(base_x, sign) in &[(left_peak + curve, 1i32), (right_peak - curve, -1i32)] {
+                        // 2px dark drop shadow flanking both sides of the 4px white claw stroke
+                        for ox in -4i32..=4 {
+                            let x = base_x + ox * sign;
+                            let y = cy + dy;
+                            if (0..w as i32).contains(&x) && (0..h as i32).contains(&y) {
+                                let off = (y as usize * w + x as usize) * 4;
+                                let v = if ox.abs() <= 1 { 238u8 } else { 32u8 };
+                                raw[off..off + 3].fill(v);
+                            }
+                        }
+                    }
+                }
+            }
+            f
+        };
+
+        for slot in [0usize, 3usize] {
+            let mut det = ChaseDetector::load(root);
+            let t0 = Instant::now();
+
+            // 1. Static idle Obsession brackets (`span = 83`) over dark & bright snow background:
+            //    MUST NEVER false-start!
+            for step in 0..15u64 {
+                let bg = if step % 4 < 2 { 195u8 } else { 52u8 };
+                let f = make_obsession_frame(slot, Some(83), bg);
+                let (ev, diag) = det.update_with_health_slot(
+                    &f,
+                    slot,
+                    100,
+                    true,
+                    SurvivorHudStatus::Other,
+                    t0 + Duration::from_millis(step * 100),
+                );
+                assert_eq!(ev, ChaseEvent::None, "slot {slot} idle Obsession false-started at step {step}: {diag:?}");
+            }
+
+            // 2. Real Obsession chase (brackets expand outward and oscillate `83 -> 89 -> 94 -> 98 -> 96 -> 102 -> 93 -> 104`):
+            //    MUST start cleanly and stay in chase!
+            let chase_spans = [89, 94, 98, 96, 102, 100, 93, 92, 104, 98];
+            let mut started_at = None;
+            for (i, &sp) in chase_spans.iter().enumerate() {
+                let ts = t0 + Duration::from_millis(1_500 + i as u64 * 100);
+                let bg = if i % 3 == 0 { 195u8 } else { 68u8 };
+                let f = make_obsession_frame(slot, Some(sp), bg);
+                let (ev, _) = det.update_with_health_slot(&f, slot, 100, true, SurvivorHudStatus::Other, ts);
+                if ev == ChaseEvent::Started {
+                    started_at = Some(i);
+                }
+            }
+            assert!(
+                started_at.is_some() && det.in_chase,
+                "slot {slot}: real expanding/oscillating Obsession chase brackets must start Pablo cleanly!"
+            );
+
+            // 3. Escape: brackets snap back to static idle `span = 83` -> chase MUST end after 10s timeout!
+            let mut ended = false;
+            for step in 1..=120u64 {
+                let ts = t0 + Duration::from_millis(2_500 + step * 100);
+                let f = make_obsession_frame(slot, Some(83), 185);
+                let (ev, _) = det.update_with_health_slot(&f, slot, 100, true, SurvivorHudStatus::Other, ts);
+                if matches!(ev, ChaseEvent::Ended(_)) {
+                    ended = true;
+                    break;
+                }
+            }
+            assert!(ended, "slot {slot}: static idle Obsession brackets (span=83) must NOT keep ended chase alive forever");
+        }
+
+        // 4. Non-Obsession portrait over bright shifting snow wall (NO brackets at all):
+        //    MUST NEVER false-start!
+        let mut det_snow = ChaseDetector::load(root);
+        let t_s = Instant::now();
+        for step in 0..20u64 {
+            let bg = if step % 2 == 0 { 222u8 } else { 188u8 };
+            let f = make_obsession_frame(0, None, bg);
+            let (ev, diag) = det_snow.update_with_health_slot(
+                &f,
+                0,
+                100,
+                true,
+                SurvivorHudStatus::Other,
+                t_s + Duration::from_millis(step * 100),
+            );
+            assert_eq!(ev, ChaseEvent::None, "bright snow wall without brackets false-started at step {step}: {diag:?}");
+        }
+
+        // 5. Tall vertical railings/tree trunks (y=20..120) on non-Obsession AND one-sided
+        //    vertical pole sliding past an idle Obsession MUST NEVER false-start!
+        let make_bar_frame = |with_idle_obs: bool, left_bar_x: Option<i32>, right_bar_x: Option<i32>| -> Frame {
+            let (w, h) = (460usize, 1080usize);
+            let mut f = Frame::from_bgra(w as u32, h as u32, [60u8, 60, 60, 255].repeat(w * h));
+            let cx = REF_PORTRAIT_X as i32;
+            let cy = REF_PORTRAIT_Y[0] as i32;
+            let raw = f.bgra_mut();
+            for dy in -28..=28 {
+                for dx in -28..=28 {
+                    let r2 = dx * dx + dy * dy;
+                    if r2 <= 28 * 28 {
+                        let off = ((cy + dy) as usize * w + (cx + dx) as usize) * 4;
+                        let v = if r2 >= 24 * 24 { 26 } else if dx > 0 { 160 } else { 80 };
+                        raw[off..off + 3].fill(v);
+                    }
+                }
+            }
+            if with_idle_obs {
+                for y in 46..=92i32 {
+                    let dy = y - 72;
+                    for (side_x, dir) in [(30i32, -1i32), (114i32, 1i32)] {
+                        let curve = ((dy * dy) as f32 / 240.0).round() as i32;
+                        let bx = cx - 72 + side_x - dir * curve;
+                        for ddx in -1..=1 {
+                            let off = ((cy - 72 + y) as usize * w + (bx + ddx) as usize) * 4;
+                            let v = if ddx == 0 { 225 } else { 22 };
+                            raw[off..off + 3].fill(v);
+                        }
+                    }
+                }
+            }
+            for bar_x in [left_bar_x, right_bar_x].into_iter().flatten() {
+                for y in 20..=120i32 {
+                    let gx = cx - 72 + bar_x;
+                    for ddx in -2..=2 {
+                        let off = ((cy - 72 + y) as usize * w + (gx + ddx) as usize) * 4;
+                        let v = if ddx.abs() <= 1 { 245 } else { 15 };
+                        raw[off..off + 3].fill(v);
+                    }
+                }
+            }
+            f
+        };
+        let mut det_bars = ChaseDetector::load(root);
+        let t_b = Instant::now();
+        for (i, &(lx, rx)) in [(25, 118), (22, 116), (19, 114), (24, 120), (20, 116), (17, 113), (23, 121), (18, 117)]
+            .iter()
+            .enumerate()
+        {
+            let f = make_bar_frame(false, Some(lx), Some(rx));
+            let (ev, diag) = det_bars.update_with_health_slot(
+                &f,
+                0,
+                100,
+                true,
+                SurvivorHudStatus::Other,
+                t_b + Duration::from_millis(i as u64 * 100),
+            );
+            assert_eq!(ev, ChaseEvent::None, "non-Obsession vertical railings false-started at step {i}: {diag:?}");
+        }
+        let mut det_one_side = ChaseDetector::load(root);
+        for (i, &bar_x) in [22, 18, 24, 17, 21, 16, 23, 18].iter().enumerate() {
+            let f = make_bar_frame(true, Some(bar_x), None);
+            let (ev, diag) = det_one_side.update_with_health_slot(
+                &f,
+                0,
+                100,
+                true,
+                SurvivorHudStatus::Other,
+                t_b + Duration::from_millis(i as u64 * 100),
+            );
+            assert_eq!(ev, ChaseEvent::None, "idle Obsession + one-sided vertical pole false-started at step {i}: {diag:?}");
+        }
+
+        // 6. Warm/orange ReShade-tinted Obsession chase brackets (`sat ~ 132`) MUST still detect cleanly!
+        let mut det_rs = ChaseDetector::load(root);
+        let t_rs = Instant::now();
+        let mut rs_started = false;
+        for (i, &sp) in [83, 83, 89, 94, 98, 96, 102, 95].iter().enumerate() {
+            let mut f = make_obsession_frame(0, Some(sp), 64);
+            for px in f.bgra_mut().chunks_exact_mut(4) {
+                // Apply warm orange ReShade tint to bright bracket strokes (`sat ~ 130`)
+                if px[0] >= 200 && px[1] >= 200 && px[2] >= 200 {
+                    px[0] = 114; // B
+                    px[1] = 186; // G
+                    px[2] = 236; // R
+                }
+            }
+            let (ev, _) = det_rs.update_with_health_slot(
+                &f,
+                0,
+                100,
+                true,
+                SurvivorHudStatus::Other,
+                t_rs + Duration::from_millis(i as u64 * 100),
+            );
+            if ev == ChaseEvent::Started {
+                rs_started = true;
+            }
+        }
+        assert!(rs_started && det_rs.in_chase, "warm ReShade-tinted Obsession brackets must still start Pablo chase");
+    }
+
+    #[test]
+    fn astra_audit_obsession_stationary_clutter_backdating_and_three_miss_onset() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+
+        // Helper: renders curved white brackets at explicit `(lx, rx)` in normalized 144x144 coords.
+        let make_obs_lr = |slot: usize, lr: Option<(i32, i32)>, bg_luma: u8| -> Frame {
+            let (w, h) = (460usize, 1080usize);
+            let mut f = Frame::from_bgra(w as u32, h as u32, [bg_luma, bg_luma, bg_luma, 255].repeat(w * h));
+            let cx = REF_PORTRAIT_X as i32;
+            let cy = REF_PORTRAIT_Y[slot] as i32;
+            let raw = f.bgra_mut();
+            for dy in -28..=28 {
+                for dx in -28..=28 {
+                    let r2 = dx * dx + dy * dy;
+                    if r2 <= 28 * 28 {
+                        let off = ((cy + dy) as usize * w + (cx + dx) as usize) * 4;
+                        let v = if r2 >= 24 * 24 { 26 } else if dx > 0 { 150 } else { 72 };
+                        raw[off..off + 3].fill(v);
+                    }
+                }
+            }
+            if let Some((lx, rx)) = lr {
+                let left_peak = cx - 72 + lx;
+                let right_peak = cx - 72 + rx;
+                for dy in -26i32..=20 {
+                    let curve = ((dy + 3).abs() * (dy + 3).abs()) / 150;
+                    for &(base_x, sign) in &[(left_peak + curve, 1i32), (right_peak - curve, -1i32)] {
+                        for ox in -4i32..=4 {
+                            let x = base_x + ox * sign;
+                            let y = cy + dy;
+                            if (0..w as i32).contains(&x) && (0..h as i32).contains(&y) {
+                                let off = (y as usize * w + x as usize) * 4;
+                                let v = if ox.abs() <= 1 { 238u8 } else { 32u8 };
+                                raw[off..off + 3].fill(v);
+                            }
+                        }
+                    }
+                }
+            }
+            f
+        };
+
+        // Bug 3: Stationary background clutter producing `(lx, rx, span) = (21, 122, 101)` must NOT
+        // keep an active chase alive indefinitely (both after an Obsession chase AND after a normal
+        // non-Obsession chase)!
+        {
+            let mut det = ChaseDetector::load(root);
+            let t0 = Instant::now();
+            // Start an Obsession chase via oscillating brackets.
+            let onset = [(28, 117), (25, 119), (22, 121), (24, 120), (20, 122), (25, 118)];
+            for (i, &lr) in onset.iter().enumerate() {
+                let _ = det.update_with_health_slot(
+                    &make_obs_lr(0, Some(lr), 68),
+                    0,
+                    100,
+                    true,
+                    SurvivorHudStatus::Other,
+                    t0 + Duration::from_millis(i as u64 * 100),
+                );
+            }
+            assert!(det.in_chase, "precondition: oscillating Obsession brackets must start chase");
+
+            // Hold stationary `(21, 122)` (span=101, zero motion) for 15 seconds -> chase MUST end!
+            let static_clutter = make_obs_lr(0, Some((21, 122)), 68);
+            let mut ended = false;
+            for step in 1..=150u64 {
+                let ts = t0 + Duration::from_millis(600 + step * 100);
+                let (ev, _) = det.update_with_health_slot(
+                    &static_clutter,
+                    0,
+                    100,
+                    true,
+                    SurvivorHudStatus::Other,
+                    ts,
+                );
+                if matches!(ev, ChaseEvent::Ended(_)) {
+                    ended = true;
+                    break;
+                }
+            }
+            assert!(
+                ended && !det.in_chase,
+                "Bug 3: stationary (21, 122, span=101) background clutter must NOT keep chase alive indefinitely"
+            );
+        }
+
+        // Bug 10: One-sided alternation `(24, 118)` / `(24, 123)` every 100ms for 5s followed by
+        // bilateral `(20, 123)` must NEVER backdate `chase_started_at` beyond the 850ms window!
+        {
+            let mut det = ChaseDetector::load(root);
+            let t0 = Instant::now();
+            let f_a = make_obs_lr(0, Some((24, 118)), 68);
+            let f_b = make_obs_lr(0, Some((24, 123)), 68);
+            for step in 0..50u64 {
+                let ts = t0 + Duration::from_millis(step * 100);
+                let f = if step % 2 == 0 { &f_a } else { &f_b };
+                let (ev, _) = det.update_with_health_slot(f, 0, 100, true, SurvivorHudStatus::Other, ts);
+                assert_eq!(ev, ChaseEvent::None, "one-sided alternation must not start chase at step {step}");
+            }
+            let trigger_at = t0 + Duration::from_millis(5_000);
+            let f_c = make_obs_lr(0, Some((20, 123)), 68);
+            let (ev, _) = det.update_with_health_slot(&f_c, 0, 100, true, SurvivorHudStatus::Other, trigger_at);
+            if ev == ChaseEvent::Started {
+                let started = det.chase_started_at.expect("chase_started_at must be set");
+                let backdate = trigger_at.saturating_duration_since(started);
+                assert!(
+                    backdate <= Duration::from_millis(850),
+                    "Bug 10: Obsession chase onset backdated by {backdate:?} (> 850ms window!)"
+                );
+            }
+        }
+
+        // Bug 11: Two missed bracket samples right after 2 wide onset samples (as at 90% HUD scale
+        // around 67.600s-68.000s) must NOT erase onset history before the 3rd valid sample lands!
+        {
+            let mut det = ChaseDetector::load(root);
+            let t0 = Instant::now();
+            let f_miss = make_obs_lr(0, None, 190);
+            let seq: [(u64, Option<(i32, i32)>); 6] = [
+                (0, Some((24, 117))),   // span 93
+                (100, Some((21, 120))), // span 99 (wide moving #1)
+                (200, None),            // miss #1
+                (300, None),            // miss #2
+                (400, Some((26, 118))), // span 92 (oscillates back -> wide moving #2!)
+                (500, Some((20, 122))), // span 102
+            ];
+            let mut started = false;
+            for (ms, lr) in seq {
+                let f = match lr {
+                    Some(pair) => make_obs_lr(0, Some(pair), 68),
+                    None => f_miss.clone(),
+                };
+                let (ev, _) = det.update_with_health_slot(
+                    &f,
+                    0,
+                    100,
+                    true,
+                    SurvivorHudStatus::Other,
+                    t0 + Duration::from_millis(ms),
+                );
+                if ev == ChaseEvent::Started {
+                    started = true;
+                }
+            }
+            assert!(
+                started && det.in_chase,
+                "Bug 11: 2 consecutive missed bracket samples within 850ms must NOT erase valid Obsession chase onset"
+            );
+        }
+    }

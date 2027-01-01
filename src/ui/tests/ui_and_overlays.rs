@@ -4087,7 +4087,7 @@ fn recommended_and_setting_rows_never_overlap_or_bloat_at_min_860w() {
     let tall_min_w = egui::vec2(860.0, 1900.0);
     let min_size = egui::vec2(860.0, 580.0);
 
-    for theme in [UiTheme::Graphite, UiTheme::LiquidGlass] {
+    for theme in [UiTheme::QuietGraphite, UiTheme::Graphite, UiTheme::LiquidGlass] {
         for lang in [UiLang::Ru, UiLang::En] {
             {
                 let mut s = app.shared.write_or_recover();
@@ -4184,6 +4184,9 @@ fn recommended_and_setting_rows_never_overlap_or_bloat_at_min_860w() {
                         }
                     }
                 }
+            }
+            if theme == UiTheme::QuietGraphite {
+                continue;
             }
 
             // Helper: check a hint text does not overlap a right-side control's outer frame on the same row.
@@ -11573,5 +11576,453 @@ fn swf_map_pins_audit_regressions_decoupled_map_session_ttl_diagram_cache_and_re
                 "request_map to a different map while loaded_map==None must prune stale previous-map pins"
             );
         }
+    }
+}
+
+#[test]
+fn update_modal_shows_target_version_not_old_version_while_downloading_and_restarting() {
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let mut app = new_test_ui_app(Config::default(), Tab::Bloodweb);
+    app.tutorial = TutorialState::inactive();
+    app.update_prompt_deferred = false;
+    app.update_modal_downloading = true;
+    app.updater.set_test_target_version("5.8.0");
+    app.updater.status = crate::updater::Status::Downloading(
+        Arc::new(std::sync::atomic::AtomicU64::new(38 * 1024 * 1024)),
+        43 * 1024 * 1024,
+    );
+    let mut frame = eframe::Frame::_new_kittest();
+    let size = egui::vec2(1040.0, 680.0);
+
+    let run = |ctx: &egui::Context, app: &mut DbdSuiteApp, frame: &mut eframe::Frame| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+    };
+
+    let current_ver = crate::updater::VERSION
+        .split('-')
+        .next()
+        .unwrap_or(crate::updater::VERSION);
+    let stale_old_label = format!("DBDOverlaySuite · v{current_ver}");
+
+    let collect_texts = |out: &egui::FullOutput| -> Vec<String> {
+        out.shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Downloading state with known target version: shows target `v5.8.0` transition pill,
+    //    never `DBDOverlaySuite · v{current_ver}`!
+    let _ = run(&ctx, &mut app, &mut frame);
+    let dl_texts = collect_texts(&run(&ctx, &mut app, &mut frame));
+    assert!(
+        dl_texts.iter().any(|t| t.contains("Загрузка обновления")),
+        "update modal must be rendered in Downloading state"
+    );
+    assert!(
+        dl_texts.iter().any(|t| t == "v5.8.0"),
+        "Downloading update modal must display the NEW target version `v5.8.0`, got: {dl_texts:?}"
+    );
+    assert!(
+        !dl_texts.iter().any(|t| t == &stale_old_label),
+        "Downloading update modal must NEVER display old version as `{stale_old_label}`, got: {dl_texts:?}"
+    );
+
+    // 2. Restarting state: still displays target `v5.8.0`, never `DBDOverlaySuite · v{current_ver}`!
+    app.updater.status = crate::updater::Status::Restarting;
+    let rs_texts = collect_texts(&run(&ctx, &mut app, &mut frame));
+    assert!(
+        rs_texts.iter().any(|t| t.contains("Установка обновления")),
+        "update modal must render in Restarting state"
+    );
+    assert!(
+        rs_texts.iter().any(|t| t == "v5.8.0"),
+        "Restarting update modal must display target version `v5.8.0`, got: {rs_texts:?}"
+    );
+    assert!(!rs_texts.iter().any(|t| t == &stale_old_label));
+
+    // 3. Error state after failed download: displays target `v5.8.0`, never `DBDOverlaySuite · v{current_ver}`!
+    app.updater.status = crate::updater::Status::Error("network error".into());
+    let err_texts = collect_texts(&run(&ctx, &mut app, &mut frame));
+    assert!(err_texts.iter().any(|t| t == "v5.8.0"));
+    assert!(!err_texts.iter().any(|t| t == &stale_old_label));
+
+    // 4. Even when target_version is unavailable (None), fallback label must be plain
+    //    `DBDOverlaySuite` without the misleading old `v{current_ver}`!
+    let mut app_no_target = new_test_ui_app(Config::default(), Tab::Bloodweb);
+    app_no_target.tutorial = TutorialState::inactive();
+    app_no_target.update_prompt_deferred = false;
+    app_no_target.update_modal_downloading = true;
+    app_no_target.updater.status = crate::updater::Status::Downloading(
+        Arc::new(std::sync::atomic::AtomicU64::new(10)),
+        100,
+    );
+    let _ = run(&ctx, &mut app_no_target, &mut frame);
+    let nt_texts = collect_texts(&run(&ctx, &mut app_no_target, &mut frame));
+    assert!(
+        nt_texts.iter().any(|t| t == "DBDOverlaySuite"),
+        "fallback subtitle without target version should be plain `DBDOverlaySuite`"
+    );
+    assert!(!nt_texts.iter().any(|t| t == &stale_old_label));
+
+    // 5. Inline Settings -> Updates section at minimum 860x580 across RU & EN must show target
+    //    version cleanly during Downloading and Restarting (for both forward update & rollback)!
+    let min_size = egui::vec2(860.0, 580.0);
+    let run_860 = |ctx: &egui::Context, app: &mut DbdSuiteApp, frame: &mut eframe::Frame| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, min_size)),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+    };
+    let mut cfg = Config::default();
+    cfg.tutorial_prompt_seen = true;
+    let mut settings_app = new_test_ui_app(cfg, Tab::Settings);
+    settings_app.tutorial = TutorialState::inactive();
+    settings_app.update_prompt_deferred = true;
+    settings_app.update_modal_downloading = false;
+
+    for lang in [UiLang::Ru, UiLang::En] {
+        settings_app.shared.write_or_recover().cfg.ui_lang = lang;
+
+        // Forward update Downloading & Restarting
+        settings_app.updater = crate::updater::Updater::new(crate::updater::Status::Available(
+            crate::updater::test_release("5.8.0", "", 43 * 1024 * 1024),
+        ));
+        settings_app.updater.status = crate::updater::Status::Downloading(
+            Arc::new(std::sync::atomic::AtomicU64::new(10 * 1024 * 1024)),
+            43 * 1024 * 1024,
+        );
+        let _ = run_860(&ctx, &mut settings_app, &mut frame);
+        let out_dl = run_860(&ctx, &mut settings_app, &mut frame);
+        let texts_dl = collect_texts(&out_dl);
+        assert!(
+            texts_dl.iter().any(|t| t.contains("v5.8.0")),
+            "Settings inline Downloading ({lang:?}) must show target v5.8.0, got: {texts_dl:?}"
+        );
+
+        settings_app.updater.status = crate::updater::Status::Restarting;
+        let out_rs = run_860(&ctx, &mut settings_app, &mut frame);
+        let texts_rs = collect_texts(&out_rs);
+        assert!(
+            texts_rs.iter().any(|t| t.contains("v5.8.0")),
+            "Settings inline Restarting ({lang:?}) must show target v5.8.0, got: {texts_rs:?}"
+        );
+
+        // Rollback Downloading & Restarting
+        settings_app.updater =
+            crate::updater::Updater::new(crate::updater::Status::RollbackAvailable(
+                crate::updater::test_release("5.6.0", "", 41 * 1024 * 1024),
+            ));
+        settings_app.updater.status = crate::updater::Status::Downloading(
+            Arc::new(std::sync::atomic::AtomicU64::new(41 * 1024 * 1024)),
+            41 * 1024 * 1024,
+        );
+        let _ = run_860(&ctx, &mut settings_app, &mut frame);
+        let out_rb_dl = run_860(&ctx, &mut settings_app, &mut frame);
+        let texts_rb_dl = collect_texts(&out_rb_dl);
+        assert!(
+            texts_rb_dl.iter().any(|t| t.contains("v5.6.0")),
+            "Settings inline rollback verifying ({lang:?}) must show target v5.6.0, got: {texts_rb_dl:?}"
+        );
+
+        settings_app.updater.status = crate::updater::Status::Restarting;
+        let out_rb_rs = run_860(&ctx, &mut settings_app, &mut frame);
+        let texts_rb_rs = collect_texts(&out_rb_rs);
+        assert!(
+            texts_rb_rs.iter().any(|t| t.contains("v5.6.0")),
+            "Settings inline rollback Restarting ({lang:?}) must show target v5.6.0, got: {texts_rb_rs:?}"
+        );
+
+        // Forward update Error with target_version -> must display `v{VERSION} → v5.8.0` alongside error!
+        let cur_full = crate::updater::VERSION;
+        settings_app.updater = crate::updater::Updater::new(crate::updater::Status::Available(
+            crate::updater::test_release("5.8.0", "", 43 * 1024 * 1024),
+        ));
+        settings_app.updater.status =
+            crate::updater::Status::Error("Не удалось скачать обновление (timeout).".into());
+        let out_err = run_860(&ctx, &mut settings_app, &mut frame);
+        let texts_err = collect_texts(&out_err);
+        let expected_fwd = format!("v{cur_full} → v5.8.0");
+        assert!(
+            texts_err.iter().any(|t| t.contains(&expected_fwd)),
+            "Settings inline update Error ({lang:?}) must display `{expected_fwd}`, got: {texts_err:?}"
+        );
+
+        // Rollback Error with target_version -> must display `v{VERSION} → v5.6.0` alongside error!
+        settings_app.updater =
+            crate::updater::Updater::new(crate::updater::Status::RollbackAvailable(
+                crate::updater::test_release("5.6.0", "", 41 * 1024 * 1024),
+            ));
+        settings_app.updater.status =
+            crate::updater::Status::Error("Не удалось скачать предыдущую версию (timeout).".into());
+        let out_rb_err = run_860(&ctx, &mut settings_app, &mut frame);
+        let texts_rb_err = collect_texts(&out_rb_err);
+        let expected_rb = format!("v{cur_full} → v5.6.0");
+        assert!(
+            texts_rb_err.iter().any(|t| t.contains(&expected_rb)),
+            "Settings inline rollback Error ({lang:?}) must display `{expected_rb}`, got: {texts_rb_err:?}"
+        );
+
+        // Error without target_version (e.g. check failure) -> must NOT render dangling `→` arrow!
+        settings_app.updater =
+            crate::updater::Updater::new(crate::updater::Status::Error("network error".into()));
+        let out_no_ver_err = run_860(&ctx, &mut settings_app, &mut frame);
+        let texts_no_ver_err = collect_texts(&out_no_ver_err);
+        assert!(
+            !texts_no_ver_err
+                .iter()
+                .any(|t| t.contains(&format!("v{cur_full} →"))),
+            "Settings inline Error without target_version ({lang:?}) must not show target arrow, got: {texts_no_ver_err:?}"
+        );
+    }
+}
+
+#[test]
+fn hybrid_ocr_supplement_retry_banner_and_status_preservation() {
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::Graphite);
+    let mut cfg = Config::default();
+    cfg.tutorial_prompt_seen = true;
+    cfg.pablo_hex_tracker = true;
+    let mut app = new_test_ui_app(cfg, Tab::Pablo);
+    let mut frame = eframe::Frame::_new_kittest();
+    let size = egui::vec2(860.0, 780.0);
+
+    let run = |ctx: &egui::Context, app: &mut DbdSuiteApp, frame: &mut eframe::Frame| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.0);
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+    };
+    let collect_texts = |out: &egui::FullOutput| -> Vec<String> {
+        out.shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Item 8: Offline first launch on Russian-only Windows (`ru-RU` native, Built-in Failed("offline")):
+    //    Pablo -> Revealed Hexes MUST show a visible supplemental retry button in both RU & EN!
+    for lang in [UiLang::Ru, UiLang::En] {
+        {
+            let mut s = app.shared.write_or_recover();
+            s.cfg.ui_lang = lang;
+            s.ocr_initialized = true;
+            s.ocr_languages = vec!["ru-RU".into()];
+            s.ocr_using_builtin = false;
+            s.ocr_builtin_status = crate::vision::BuiltinOcrStatus::Failed("offline".into());
+        }
+        app.tab = Tab::Pablo;
+        let _ = run(&ctx, &mut app, &mut frame);
+        let texts = collect_texts(&run(&ctx, &mut app, &mut frame));
+        let expected_btn = lang.t(
+            "Повторить загрузку OCR (9.8 МБ)",
+            "Retry OCR Download (9.8 MB)",
+        );
+        assert!(
+            texts.iter().any(|t| t == expected_btn),
+            "Pablo Hex section ({lang:?}) must show supplemental OCR retry button `{expected_btn}` when ru-RU only and offline failed, got: {texts:?}"
+        );
+
+        // Once both RU and EN are available (supplement Ready), banner MUST be completely hidden!
+        {
+            let mut s = app.shared.write_or_recover();
+            s.ocr_languages = vec!["ru-RU".into(), "en-US".into()];
+            s.ocr_native_languages = vec!["ru-RU".into()];
+            s.ocr_builtin_supplement = true;
+            s.ocr_builtin_status = crate::vision::BuiltinOcrStatus::Ready;
+        }
+        let texts_ready = collect_texts(&run(&ctx, &mut app, &mut frame));
+        assert!(
+            !texts_ready.iter().any(|t| t.contains("9.8 МБ") || t.contains("9.8 MB")),
+            "Supplemental OCR banner ({lang:?}) must disappear once both RU and EN are available, got: {texts_ready:?}"
+        );
+
+        // Idle (not loaded yet) with Russian-only native WinRT also exposes the download button on Map & Pablo!
+        {
+            let mut s = app.shared.write_or_recover();
+            s.ocr_languages = vec!["ru-RU".into()];
+            s.ocr_native_languages = vec!["ru-RU".into()];
+            s.ocr_builtin_supplement = false;
+            s.ocr_builtin_status = crate::vision::BuiltinOcrStatus::Idle;
+        }
+        app.tab = Tab::Map;
+        let _ = run(&ctx, &mut app, &mut frame);
+        let map_idle_texts = collect_texts(&run(&ctx, &mut app, &mut frame));
+        let expected_dl_btn = lang.t("Скачать RU+EN OCR (9.8 МБ)", "Download RU+EN OCR (9.8 MB)");
+        assert!(
+            map_idle_texts.iter().any(|t| t == expected_dl_btn),
+            "Map page ({lang:?}) must expose `{expected_dl_btn}` when supplement is Idle on ru-RU only, got: {map_idle_texts:?}"
+        );
+    }
+
+    // 2. Item 9: Automatic supplemental reload preserves active map recognition results in `ocr_status`,
+    //    updates generic statuses cleanly, and Map page distinguishes WinRT native vs Built-in supplement!
+    {
+        let mut s = app.shared.write_or_recover();
+        s.ocr_status = "OCR: найдена карта Coal Tower (Hens333)".into();
+        crate::ui::workers::apply_ocr_init_state(
+            &mut s,
+            vec!["ru-RU".into()],
+            vec!["ru-RU".into(), "en-US".into()],
+            false,
+            true,
+            crate::vision::BuiltinOcrStatus::Ready,
+        );
+        assert_eq!(
+            s.ocr_status, "OCR: найдена карта Coal Tower (Hens333)",
+            "automatic supplemental reload must NEVER overwrite an active map recognition result"
+        );
+        assert_eq!(s.ocr_native_languages, vec!["ru-RU".to_string()]);
+        assert_eq!(s.ocr_languages, vec!["ru-RU".to_string(), "en-US".to_string()]);
+        assert!(s.ocr_builtin_supplement);
+        assert!(!s.ocr_using_builtin);
+
+        // Generic ready status updates to explicit native + supplement label.
+        s.ocr_status = "Готов (WinRT OCR: ru-RU)".into();
+        crate::ui::workers::apply_ocr_init_state(
+            &mut s,
+            vec!["ru-RU".into()],
+            vec!["ru-RU".into(), "en-US".into()],
+            false,
+            true,
+            crate::vision::BuiltinOcrStatus::Ready,
+        );
+        assert_eq!(s.ocr_status, "Готов (WinRT [ru-RU] + Встроенный [ru, en])");
+        assert_eq!(
+            crate::i18n::localize_status(&s.ocr_status, UiLang::En),
+            "Ready (WinRT [ru-RU] + Built-in [ru, en])"
+        );
+    }
+
+    app.tab = Tab::Map;
+    for (lang, expected_badge) in [
+        (UiLang::Ru, "WinRT [ru-RU] + Встроенный [ru, en]"),
+        (UiLang::En, "WinRT [ru-RU] + Built-in [ru, en]"),
+    ] {
+        app.shared.write_or_recover().cfg.ui_lang = lang;
+        let _ = run(&ctx, &mut app, &mut frame);
+        let texts = collect_texts(&run(&ctx, &mut app, &mut frame));
+        assert!(
+            texts.iter().any(|t| t.contains(expected_badge)),
+            "Map page ({lang:?}) must show `{expected_badge}`, got: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.matches(expected_badge).count() > 1),
+            "Map page ({lang:?}) must NOT duplicate `{expected_badge}` twice on the same status line: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("Windows OCR: [ru-RU, en-US]")),
+            "Map page ({lang:?}) must NOT misreport Built-in EN supplement as native Windows OCR: {texts:?}"
+        );
+    }
+
+    // 3. `apply_builtin_ocr_status(Ready)` immediately reflects hybrid supplement without flicker
+    //    AND preserves active map recognition status; real async `OcrJob::Reload` on the worker
+    //    thread ALSO preserves active map recognition status!
+    {
+        let mut s = app.shared.write_or_recover();
+        s.ocr_native_languages = vec!["ru-RU".into()];
+        s.ocr_languages = vec!["ru-RU".into()];
+        s.ocr_using_builtin = false;
+        s.ocr_builtin_supplement = false;
+        s.ocr_builtin_status = crate::vision::BuiltinOcrStatus::Downloading {
+            done_bytes: 5_000_000,
+            total_bytes: 10_000_000,
+        };
+        s.ocr_status = "OCR: найдена карта Midwich Elementary School (Hens333)".into();
+        let gen_before = s.ocr_reload_gen;
+        s.apply_builtin_ocr_status(crate::vision::BuiltinOcrStatus::Ready);
+        assert_eq!(s.ocr_reload_gen, gen_before.wrapping_add(1));
+        assert!(s.ocr_builtin_supplement);
+        assert_eq!(s.ocr_native_languages, vec!["ru-RU".to_string()]);
+        assert_eq!(s.ocr_languages, vec!["ru-RU".to_string(), "en-US".to_string()]);
+        assert_eq!(
+            s.ocr_status, "OCR: найдена карта Midwich Elementary School (Hens333)",
+            "apply_builtin_ocr_status(Ready) must preserve active map result"
+        );
+    }
+    {
+        let worker_shared = Arc::clone(&app.shared);
+        let reload_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reload_count_bg = Arc::clone(&reload_count);
+        let tx = crate::ui::workers::spawn_ocr_worker_reloadable(
+            Arc::clone(&worker_shared),
+            ctx.clone(),
+            move |shared, _ctx| {
+                let n = reload_count_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let mut s = shared.write_or_recover();
+                crate::ui::workers::apply_ocr_init_state(
+                    &mut s,
+                    vec!["ru-RU".into()],
+                    if n >= 2 {
+                        vec!["ru-RU".into(), "en-US".into()]
+                    } else {
+                        vec!["ru-RU".into()]
+                    },
+                    false,
+                    n >= 2,
+                    if n >= 2 {
+                        crate::vision::BuiltinOcrStatus::Ready
+                    } else {
+                        crate::vision::BuiltinOcrStatus::Idle
+                    },
+                );
+                |_frame: &crate::capture::Frame, _mode: i32| Vec::new()
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while reload_count.load(std::sync::atomic::Ordering::SeqCst) < 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(reload_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        worker_shared.write_or_recover().ocr_status =
+            "OCR: найдена карта Coal Tower (Hens333)".into();
+        tx.send(crate::ui::workers::OcrJob::Reload).unwrap();
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while reload_count.load(std::sync::atomic::Ordering::SeqCst) < 2 && Instant::now() < deadline2 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            reload_count.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "OcrJob::Reload must re-run recognizer initialization on the worker thread"
+        );
+        let s = worker_shared.read_or_recover();
+        assert_eq!(
+            s.ocr_status, "OCR: найдена карта Coal Tower (Hens333)",
+            "async OcrJob::Reload must NEVER clobber active map recognition result"
+        );
+        assert!(s.ocr_builtin_supplement);
+        assert_eq!(s.ocr_native_languages, vec!["ru-RU".to_string()]);
+        assert_eq!(s.ocr_languages, vec!["ru-RU".to_string(), "en-US".to_string()]);
     }
 }

@@ -1760,4 +1760,405 @@ fn four_surv_match_never_hijacks_pablo_onto_slot3_teammate_while_preserving_1v1_
         !ms.is_four_surv_match(),
         "rejected Lobby noise frame must NOT poison is_four_surv_match() and break 1v1 slot-3 tracking!"
     );
+
+    // 5. Snowy Ormond 1v1: noisy bright snow across empty slots 0..2 can set weak `hud_vis=true`
+    //    while `portrait_slots=1`, `is_four_surv_match=false`, and `one_surv_slot_for_1v1=Some(3)`.
+    //    `resolve_pablo_slot` MUST still track slot 3 instead of resetting to empty slot 0!
+    assert_eq!(
+        resolve_pablo_slot(
+            0,
+            false,
+            false,
+            false,
+            false,
+            true,
+            1,
+            [SurvivorHudStatus::Other; 4],
+            Some(3),
+        ),
+        (3, true),
+        "1v1 Ormond frame with weak snow hud_vis=true, portrait_slots=1, and one_surv_slot_for_1v1=Some(3) must track slot 3"
+    );
+    // Once anchored at slot 3 in 1v1, a 1-frame bright-snow dip (`portrait_slots=0`, `one_surv=None`)
+    // OR an isolated snowy `portrait_slots=2` glitch (`one_surv != Some(0)`, `statuses[0] == Other`)
+    // MUST stay on `(3, true)` instead of flapping `3 -> 0 -> 3` mid-chase!
+    assert_eq!(
+        resolve_pablo_slot(
+            3,
+            true,
+            true,
+            false,
+            false,
+            true,
+            0,
+            [SurvivorHudStatus::Other; 4],
+            None,
+        ),
+        (3, true),
+        "established 1v1 slot 3 must survive transient 1-frame snow dip without flapping to slot 0"
+    );
+    assert_eq!(
+        resolve_pablo_slot(
+            3,
+            true,
+            true,
+            false,
+            false,
+            true,
+            2,
+            [SurvivorHudStatus::Other; 4],
+            Some(3),
+        ),
+        (3, true),
+        "established 1v1 slot 3 must survive isolated snowy portrait_slots=2 frame mid-chase"
+    );
+
+    // 6. Confirmed 1v1 Survivor match (`SingleSurv1v1`) receiving 1-2 isolated Alt-Tab/snow
+    //    `strong_4v1` or `generic_4v1_portraits` glitch frames MUST NOT permanently poison
+    //    `is_four_surv_match()`; 3 consecutive genuine 4v1 frames STILL promote cleanly!
+    let mut ms_1v1 = MatchState::new(None);
+    let solo_obs = HudObservation {
+        strong_4v1: false,
+        generic_4v1: false,
+        generic_4v1_portraits: false,
+        killer_1v1: false,
+        single_surv_1v1: true,
+    };
+    ms_1v1.observe_hud(Some(solo_obs), false, t0);
+    ms_1v1.observe_hud(Some(solo_obs), false, t0 + Duration::from_millis(250));
+    assert!(!ms_1v1.is_four_surv_match());
+    // Isolated 1-frame snow glitch (`strong_4v1 = true`), followed by normal 1v1 frame:
+    ms_1v1.observe_hud(Some(HudObservation::strong_4v1()), false, t0 + Duration::from_millis(500));
+    assert!(
+        !ms_1v1.is_four_surv_match(),
+        "single isolated strong_4v1 snow glitch during confirmed 1v1 must NOT poison is_four_surv_match()"
+    );
+    ms_1v1.observe_hud(Some(solo_obs), false, t0 + Duration::from_millis(750));
+    // 2 consecutive weak Alt-Tab transition frames also must NOT poison:
+    let weak_alt = HudObservation {
+        strong_4v1: false,
+        generic_4v1: true,
+        generic_4v1_portraits: true,
+        killer_1v1: false,
+        single_surv_1v1: false,
+    };
+    ms_1v1.observe_hud(Some(weak_alt), false, t0 + Duration::from_millis(1000));
+    ms_1v1.observe_hud(Some(weak_alt), false, t0 + Duration::from_millis(1250));
+    assert!(
+        !ms_1v1.is_four_surv_match(),
+        "2 weak Alt-Tab transition frames must NOT poison is_four_surv_match()"
+    );
+    // 3rd consecutive 4v1 frame confirms genuine 4v1 match cleanly:
+    ms_1v1.observe_hud(Some(HudObservation::strong_4v1()), false, t0 + Duration::from_millis(1500));
+    assert!(
+        ms_1v1.is_four_surv_match(),
+        "3 consecutive genuine 4v1 frames must still promote is_four_surv_match()"
+    );
+}
+
+#[test]
+fn astra_audit_slot0_occupancy_1v1_glyph_debounce_and_partial_4v1_recovery() {
+    use crate::ds_tracker::{HudGlyphDetector, REF_PORTRAIT_X, REF_PORTRAIT_Y};
+    use crate::ui::engine::step_pablo_slot;
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let glyphs = HudGlyphDetector::load(&root.join("assets"));
+    let t0 = Instant::now();
+
+    let draw_portrait_and_name = |raw: &mut [u8], w: usize, slot: usize| {
+        let py = REF_PORTRAIT_Y[slot] as i32;
+        for dy in -28..=28 {
+            for dx in -28..=28 {
+                let r2 = dx * dx + dy * dy;
+                if r2 <= 28 * 28 {
+                    let x = (REF_PORTRAIT_X as i32 + dx) as usize;
+                    let y = (py + dy) as usize;
+                    let off = (y * w + x) * 4;
+                    let v = if r2 >= 24 * 24 { 26 } else if dx > 0 { 168 } else { 78 };
+                    raw[off..off + 3].fill(v);
+                }
+            }
+        }
+        let ny = py + 13;
+        for x in (188..258).step_by(3) {
+            for dy in -2i32..=2 {
+                let off = ((ny + dy) as usize * w + x as usize) * 4;
+                let v = if dy == 0 { 242 } else { 28 };
+                raw[off..off + 3].fill(v);
+            }
+        }
+    };
+    let draw_gen_counter = |raw: &mut [u8], w: usize| {
+        for y in (812..844usize).step_by(8) {
+            for x in (80..170usize).step_by(3) {
+                for dy in -3i32..=3 {
+                    let off = ((y as i32 + dy) as usize * w + x) * 4;
+                    let v = if dy == 0 { 242 } else { 32 };
+                    raw[off..off + 3].fill(v);
+                }
+            }
+        }
+    };
+
+    // Bug 1: 3 consecutive frames where ONLY empty slot 1 + real slot 3 look like portraits
+    // (slot 0 is empty!) MUST NOT set `multi_surv_4v1` / `strong_4v1`, MUST NOT latch 4v1,
+    // and MUST keep Pablo on slot 3!
+    let mut slot1_and_3_frame = Frame::from_bgra(460, 1080, vec![35u8; 460 * 1080 * 4]);
+    {
+        let raw = slot1_and_3_frame.bgra_mut();
+        draw_portrait_and_name(raw, 460, 1);
+        draw_portrait_and_name(raw, 460, 3);
+        draw_gen_counter(raw, 460);
+    }
+    let scan13 = glyphs.scan_frame_detailed(&slot1_and_3_frame, 100, &[], [false; 4]);
+    assert!(
+        !scan13.multi_surv_4v1 && !scan13.strong_4v1,
+        "Bug 1: slot 1 + slot 3 without slot 0 must NOT report multi_surv_4v1 or strong_4v1: {scan13:?}"
+    );
+    let solo_mask13 = glyphs.single_survivor_hud_slot_mask(&slot1_and_3_frame, 100, &[]);
+    assert_eq!(solo_mask13, 1 << 3, "Bug 1: solo detector must still find real slot 3");
+    let mut ms1 = MatchState::new(None);
+    let mut slot = 3usize;
+    let mut single = true;
+    let mut streak = 0u8;
+    for i in 0..5u64 {
+        let obs = HudObservation {
+            strong_4v1: scan13.strong_4v1,
+            generic_4v1: scan13.hud_visible,
+            generic_4v1_portraits: scan13.multi_surv_4v1,
+            killer_1v1: false,
+            single_surv_1v1: solo_mask13 != 0,
+        };
+        ms1.observe_hud(Some(obs), false, t0 + Duration::from_millis(i * 233));
+        (slot, single) = step_pablo_slot(
+            slot,
+            single,
+            &mut streak,
+            true,
+            ms1.is_confirmed_lobby(),
+            ms1.is_four_surv_match(),
+            scan13.hud_visible,
+            scan13.portrait_slots,
+            scan13.occupied_mask,
+            scan13.statuses,
+            solo_mask13,
+        );
+    }
+    assert!(!ms1.is_four_surv_match(), "Bug 1: empty slot 0 + slot 1 + slot 3 must NEVER latch 4v1");
+    assert_eq!((slot, single), (3, true), "Bug 1: Pablo must stay on slot 3");
+
+    // Bug 2: Genuine 1v1 match where slot 3 displays Dying, Carried, or Hooked for 4+ full scans
+    // MUST keep `InMatch` + `has_strong_match_hud()`, MUST NEVER promote to 4v1, and MUST stay
+    // on slot 3 both during the down/carry/hook AND after recovery!
+    for glyph_name in ["dying", "carried", "hooked"] {
+        let glyph_png = image::open(root.join(format!("assets/ui/killer_hud/{glyph_name}.png")))
+            .unwrap()
+            .to_luma8();
+        let mut f_glyph = Frame::from_bgra(460, 1080, vec![35u8; 460 * 1080 * 4]);
+        {
+            let raw = f_glyph.bgra_mut();
+            let py = REF_PORTRAIT_Y[3] as i32;
+            let x0 = REF_PORTRAIT_X as i32 - glyph_png.width() as i32 / 2;
+            let y0 = py - glyph_png.height() as i32 / 2;
+            for (gx, gy, p) in glyph_png.enumerate_pixels() {
+                if p[0] != 0 {
+                    let off = ((y0 + gy as i32) as usize * 460 + (x0 + gx as i32) as usize) * 4;
+                    raw[off..off + 3].fill(255);
+                }
+            }
+        }
+        let sc_g = glyphs.scan_frame_detailed(&f_glyph, 100, &[], [false; 4]);
+        assert!(sc_g.hud_visible && sc_g.strong_hud, "Bug 2 ({glyph_name}): slot 3 glyph must keep strong_hud");
+        assert!(
+            !sc_g.multi_surv_4v1 && !sc_g.strong_4v1,
+            "Bug 2 ({glyph_name}): single slot-3 glyph must NEVER set multi_surv_4v1 or strong_4v1: {sc_g:?}"
+        );
+        let mut ms2 = MatchState::new(None);
+        let solo_obs = HudObservation { single_surv_1v1: true, ..Default::default() };
+        ms2.observe_hud(Some(solo_obs), false, t0);
+        ms2.observe_hud(Some(solo_obs), false, t0 + Duration::from_millis(233));
+        let mut s2_slot = 3usize;
+        let mut s2_single = true;
+        let mut s2_streak = 0u8;
+        for step in 1..=5u64 {
+            let solo_glyph = sc_g.is_solo_glyph_1v1();
+            let obs = HudObservation {
+                strong_4v1: sc_g.strong_4v1,
+                generic_4v1: sc_g.hud_visible,
+                generic_4v1_portraits: sc_g.multi_surv_4v1,
+                killer_1v1: false,
+                single_surv_1v1: solo_glyph,
+            };
+            ms2.observe_hud(Some(obs), false, t0 + Duration::from_millis(233 + step * 233));
+            assert!(ms2.in_match_hud_visible() && ms2.has_strong_match_hud());
+            (s2_slot, s2_single) = step_pablo_slot(
+                s2_slot,
+                s2_single,
+                &mut s2_streak,
+                true,
+                ms2.is_confirmed_lobby(),
+                ms2.is_four_surv_match(),
+                sc_g.hud_visible,
+                sc_g.portrait_slots,
+                sc_g.occupied_mask,
+                sc_g.statuses,
+                0,
+            );
+            assert_eq!((s2_slot, s2_single), (3, true), "Bug 2 ({glyph_name}): must stay on slot 3 at step {step}");
+        }
+        assert!(
+            !ms2.is_four_surv_match(),
+            "Bug 2 ({glyph_name}): 5 scans of 1v1 slot-3 glyph must NEVER promote match to 4v1"
+        );
+    }
+
+    // Bug 4: Isolated false slot-0 portrait while real slot 3 remains visible MUST NOT displace
+    // established slot 3 (even BEFORE epoch confirms SingleSurv1v1!), while Bug 5: 3 consecutive
+    // genuine scans with BOTH slot 0 and slot 3 occupied MUST promote to 4v1 slot 0!
+    let mut slot0_and_3_frame = Frame::from_bgra(460, 1080, vec![35u8; 460 * 1080 * 4]);
+    {
+        let raw = slot0_and_3_frame.bgra_mut();
+        draw_portrait_and_name(raw, 460, 0);
+        draw_portrait_and_name(raw, 460, 3);
+        draw_gen_counter(raw, 460);
+    }
+    let scan03 = glyphs.scan_frame_detailed(&slot0_and_3_frame, 100, &[], [false; 4]);
+    let solo_mask03 = glyphs.single_survivor_hud_slot_mask(&slot0_and_3_frame, 100, &[]);
+    assert!(scan03.multi_surv_4v1, "Bug 5: slots 0 & 3 occupied must set multi_surv_4v1");
+    assert_eq!(solo_mask03, (1 << 0) | (1 << 3), "Bug 4: solo mask must report BOTH slot 0 and slot 3");
+
+    // Isolated 1-frame glitch right after 1 single frame of slot 3 (BEFORE epoch confirmation!):
+    let mut ms4 = MatchState::new(None);
+    let mut s4_slot = 3usize;
+    let mut s4_single = true;
+    let mut s4_streak = 0u8;
+    ms4.observe_hud(Some(HudObservation { single_surv_1v1: true, ..Default::default() }), false, t0);
+    let obs03 = HudObservation {
+        strong_4v1: scan03.strong_4v1,
+        generic_4v1: scan03.hud_visible,
+        generic_4v1_portraits: scan03.multi_surv_4v1,
+        killer_1v1: false,
+        single_surv_1v1: solo_mask03 != 0,
+    };
+    ms4.observe_hud(Some(obs03), false, t0 + Duration::from_millis(233));
+    (s4_slot, s4_single) = step_pablo_slot(
+        s4_slot,
+        s4_single,
+        &mut s4_streak,
+        true,
+        ms4.is_confirmed_lobby(),
+        ms4.is_four_surv_match(),
+        scan03.hud_visible,
+        scan03.portrait_slots,
+        scan03.occupied_mask,
+        scan03.statuses,
+        solo_mask03,
+    );
+    assert!(!ms4.is_four_surv_match(), "Bug 4: 1 isolated slot-0+3 frame must not latch 4v1 before epoch confirmation");
+    assert_eq!((s4_slot, s4_single), (3, true), "Bug 4: 1 isolated slot-0 glitch must NOT displace established slot 3");
+
+    // Now feed 2 more consecutive genuine slot-0+3 scans (total 3 consecutive) -> Bug 5 promotes cleanly!
+    for step in 2..=3u64 {
+        ms4.observe_hud(Some(obs03), false, t0 + Duration::from_millis(step * 233));
+        (s4_slot, s4_single) = step_pablo_slot(
+            s4_slot,
+            s4_single,
+            &mut s4_streak,
+            true,
+            ms4.is_confirmed_lobby(),
+            ms4.is_four_surv_match(),
+            scan03.hud_visible,
+            scan03.portrait_slots,
+            scan03.occupied_mask,
+            scan03.statuses,
+            solo_mask03,
+        );
+    }
+    assert!(ms4.is_four_surv_match(), "Bug 5: 3 consecutive scans with slots 0 & 3 occupied must latch 4v1");
+    assert_eq!((s4_slot, s4_single), (0, false), "Bug 5: confirmed 4v1 must move Pablo cleanly to slot 0");
+}
+
+#[test]
+fn review_audit_slot12_glyphs_and_slot3_glyph_plus_slot0_flash_not_immediate_strong_4v1() {
+    use crate::ds_tracker::{HudGlyphDetector, REF_PORTRAIT_X, REF_PORTRAIT_Y};
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let glyphs = HudGlyphDetector::load(&root.join("assets"));
+    let hooked_png = image::open(root.join("assets/ui/killer_hud/hooked.png"))
+        .unwrap()
+        .to_luma8();
+
+    let stamp_hooked = |raw: &mut [u8], w: usize, slot: usize| {
+        let py = REF_PORTRAIT_Y[slot] as i32;
+        let x0 = REF_PORTRAIT_X as i32 - hooked_png.width() as i32 / 2;
+        let y0 = py - hooked_png.height() as i32 / 2;
+        for (gx, gy, p) in hooked_png.enumerate_pixels() {
+            if p[0] != 0 {
+                let off = ((y0 + gy as i32) as usize * w + (x0 + gx as i32) as usize) * 4;
+                raw[off..off + 3].fill(255);
+            }
+        }
+    };
+    let draw_portrait_and_name = |raw: &mut [u8], w: usize, slot: usize| {
+        let py = REF_PORTRAIT_Y[slot] as i32;
+        for dy in -28..=28 {
+            for dx in -28..=28 {
+                let r2 = dx * dx + dy * dy;
+                if r2 <= 28 * 28 {
+                    let x = (REF_PORTRAIT_X as i32 + dx) as usize;
+                    let y = (py + dy) as usize;
+                    let off = (y * w + x) * 4;
+                    let v = if r2 >= 24 * 24 { 26 } else if dx > 0 { 168 } else { 78 };
+                    raw[off..off + 3].fill(v);
+                }
+            }
+        }
+        let ny = py + 13;
+        for x in (188..258).step_by(3) {
+            for dy in -2i32..=2 {
+                let off = ((ny + dy) as usize * w + x as usize) * 4;
+                let v = if dy == 0 { 242 } else { 28 };
+                raw[off..off + 3].fill(v);
+            }
+        }
+    };
+
+    // Case B1: Two Hooked teammates on slots 1 & 2 (slot 0 obscured) MUST set multi_surv_4v1 & strong_4v1!
+    let mut f_hook12 = Frame::from_bgra(460, 1080, vec![35u8; 460 * 1080 * 4]);
+    {
+        let raw = f_hook12.bgra_mut();
+        stamp_hooked(raw, 460, 1);
+        stamp_hooked(raw, 460, 2);
+    }
+    let sc12 = glyphs.scan_frame_detailed(&f_hook12, 100, &[], [false; 4]);
+    assert!(
+        sc12.multi_surv_4v1 && sc12.strong_4v1 && !sc12.is_solo_glyph_1v1(),
+        "2 Hooked glyphs on slots 1 & 2 must be classified as confirmed multi_surv_4v1 & strong_4v1: {sc12:?}"
+    );
+
+    // Case B1b: Single Hooked teammate on slot 1 alone (slot 0 snow-obscured) MUST NOT set
+    // `is_solo_glyph_1v1()` because 1v1 solo survivor never occupies slot 1 or slot 2!
+    let mut f_hook1 = Frame::from_bgra(460, 1080, vec![35u8; 460 * 1080 * 4]);
+    stamp_hooked(f_hook1.bgra_mut(), 460, 1);
+    let sc1 = glyphs.scan_frame_detailed(&f_hook1, 100, &[], [false; 4]);
+    assert!(sc1.strong_hud && !sc1.multi_surv_4v1);
+    assert!(
+        !sc1.is_solo_glyph_1v1(),
+        "single Hooked glyph on slot 1 must NOT be classified as 1v1 solo glyph: {sc1:?}"
+    );
+
+    // Case B2: 1v1 slot 3 Hooked + 1 isolated snow portrait+name flash on empty slot 0
+    // MUST keep strong_hud & multi_surv_4v1, while strong_4v1 stays FALSE (requiring 3 consecutive scans)!
+    let mut f_slot3_hook_slot0_flash = Frame::from_bgra(460, 1080, vec![35u8; 460 * 1080 * 4]);
+    {
+        let raw = f_slot3_hook_slot0_flash.bgra_mut();
+        draw_portrait_and_name(raw, 460, 0);
+        stamp_hooked(raw, 460, 3);
+    }
+    let sc03 = glyphs.scan_frame_detailed(&f_slot3_hook_slot0_flash, 100, &[], [false; 4]);
+    assert!(sc03.strong_hud && sc03.multi_surv_4v1, "expected strong_hud & multi_surv_4v1: {sc03:?}");
+    assert!(
+        !sc03.strong_4v1,
+        "1v1 slot-3 glyph + single slot-0 portrait flash (non_glyph_portraits=1) must NOT set 1-frame strong_4v1: {sc03:?}"
+    );
 }

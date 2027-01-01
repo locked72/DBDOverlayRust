@@ -173,7 +173,8 @@ pub(in crate::ui) fn draw_bloodweb_elevation_strip(
 }
 
 impl DbdSuiteApp {
-    pub(in crate::ui) fn ui_bloodweb(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+    pub(in crate::ui) fn ui_bloodweb(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, viewport_h: f32) {
+        let page_top = ui.cursor().top();
         let palette = ui_palette(ui);
         let lang = current_lang(ctx);
         let (start_label, stop_label) = {
@@ -389,15 +390,20 @@ impl DbdSuiteApp {
 
                 row_divider(ui);
 
-                // Row 2: Compact inline toggles — put the 2 recommended core automation toggles on line 1
-                // and optional/debug toggles on line 2 below ~1120px card width so nothing clips at 860px
-                // or strands a single orphan toggle at ~1280px window widths.
+                // Row 2: Compact inline toggles — keep the 2 recommended core automation toggles
+                // together on line 1 (tightening spacing/font slightly on narrow RU viewports so
+                // Card 2 never widens past Card 1 even with a scrollbar) and balance the 3 optional
+                // toggles on line 2 below ~1120px card width.
                 let show_rec = s.cfg.show_recommendations;
-                let split_toggles = ui.available_width() < 1120.0;
+                let row2_w = ui.available_width();
+                let compact_row2 = row2_w < 620.0;
+                let rec_lbl_sz = if compact_row2 && show_rec && !lang.is_en() { 11.4 } else { 12.0 };
+                let rec_inner_gap = if compact_row2 && show_rec && !lang.is_en() { 4.0 } else { 6.0 };
+                let split_toggles = row2_w < 1120.0;
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui.spacing_mut().item_spacing.x = if compact_row2 { 6.0 } else { 12.0 };
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spacing_mut().item_spacing.x = rec_inner_gap;
                         changed |= crate::ui_kit::toggle_switch(ui, &mut s.cfg.bw_use_center_node).changed();
                         let tip = if show_rec {
                             lang.t(
@@ -410,14 +416,14 @@ impl DbdSuiteApp {
                                 "Clicks DBD's center auto-purchase button once no priority items remain on the web",
                             )
                         };
-                        ui.label(RichText::new(lang.t("Авто-покупка через центр", "Center Auto-Buy")).size(12.0).color(palette.text))
+                        ui.label(RichText::new(lang.t("Авто-покупка через центр", "Center Auto-Buy")).size(rec_lbl_sz).color(palette.text))
                             .on_hover_text(tip);
                         if show_rec {
                             recommended_badge(ui, lang.t("Рекомендуется", "Recommended")).on_hover_text(tip);
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spacing_mut().item_spacing.x = rec_inner_gap;
                         changed |= crate::ui_kit::toggle_switch(ui, &mut s.cfg.bw_auto_prestige).changed();
                         let tip = if show_rec {
                             lang.t(
@@ -430,7 +436,7 @@ impl DbdSuiteApp {
                                 "Automatically holds the Prestige button at level 50 for uninterrupted AFK leveling",
                             )
                         };
-                        ui.label(RichText::new(lang.t("Авто-Престиж (ур. 50)", "Auto-Prestige (Lv 50)")).size(12.0).color(palette.text))
+                        ui.label(RichText::new(lang.t("Авто-Престиж (ур. 50)", "Auto-Prestige (Lv 50)")).size(rec_lbl_sz).color(palette.text))
                             .on_hover_text(tip);
                         if show_rec {
                             recommended_badge(ui, lang.t("Рекомендуется", "Recommended")).on_hover_text(tip);
@@ -484,42 +490,81 @@ impl DbdSuiteApp {
 
                 row_divider(ui);
 
-                // Row 3: Level limit + Click hold slider on one compact line
-                let hold_track_w = if ui.available_width() < 620.0 { 110.0 } else { 150.0 };
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(lang.t("Лимит уровней (0 = без лимита):", "Level limit (0 = unlimited):")).size(12.0).color(palette.secondary))
-                        .on_hover_text(lang.t(
-                            "Остановит бота после указанного числа закрытых паутин (0 — пока не кончатся БП)",
-                            "Stops the bot after completing this many Bloodwebs (0 = run until out of BP)",
-                        ));
-                    let dv = egui::DragValue::new(&mut s.cfg.bw_stop_after_levels).range(0..=100);
-                    if ui.add_sized([54.0, 24.0], dv).changed() {
-                        changed = true;
-                    }
-                    changed |= reset_value_button(ui, &mut s.cfg.bw_stop_after_levels, 0, "0");
-                    ui.add_space(10.0);
-                    ui.label(RichText::new(lang.t("Удержание клика:", "Click hold:")).size(12.0).color(palette.secondary))
-                        .on_hover_text(lang.t(
-                            "Длительность зажатия ЛКМ при покупке узла (рекомендуется ~420 мс; увеличьте, если игра не успевает засчитать клик)",
-                            "How long LMB is held to buy a node (recommended: ~420 ms; raise if DBD misses purchases)",
-                        ));
-                    let mut h = s.cfg.bw_hold_ms as i32;
-                    if clean_slider(ui, &mut h, 180..=750, lang.t(" мс", " ms"), hold_track_w)
-                        | reset_value_button(ui, &mut h, 420, lang.t("420 мс", "420 ms"))
-                    {
-                        s.cfg.bw_hold_ms = h as u64;
-                        changed = true;
-                    }
-                });
+                // Row 3: Fine-tuning parameters (level limit + click hold) cleanly collapsible by default
+                let limit_str = if s.cfg.bw_stop_after_levels == 0 {
+                    lang.t("Лимит: ∞", "Limit: ∞").to_owned()
+                } else if lang.is_en() {
+                    format!("Limit: {} lv", s.cfg.bw_stop_after_levels)
+                } else {
+                    format!("Лимит: {} ур.", s.cfg.bw_stop_after_levels)
+                };
+                let bw_timing_summary = format!(
+                    "{limit_str} · {}{}",
+                    s.cfg.bw_hold_ms,
+                    lang.t(" мс", " ms"),
+                );
+                disclosure_row(
+                    ui,
+                    "bw_timing_options",
+                    lang.t("Лимит уровней и длительность клика", "Level limit & click hold timing"),
+                    Some(&bw_timing_summary),
+                    s.cfg.bw_stop_after_levels > 0 || s.cfg.bw_hold_ms != 420,
+                    false,
+                    |ui| {
+                        let timing_w = ui.available_width();
+                        let split_timing = timing_w < if lang.is_en() { 515.0 } else { 585.0 };
+                        let hold_track_w = if split_timing {
+                            150.0
+                        } else if timing_w < 640.0 {
+                            110.0
+                        } else {
+                            150.0
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(lang.t("Лимит уровней (0 = без лимита):", "Level limit (0 = unlimited):")).size(12.0).color(palette.secondary))
+                                .on_hover_text(lang.t(
+                                    "Остановит бота после указанного числа закрытых паутин (0 — пока не кончатся БП)",
+                                    "Stops the bot after completing this many Bloodwebs (0 = run until out of BP)",
+                                ));
+                            let dv = egui::DragValue::new(&mut s.cfg.bw_stop_after_levels).range(0..=100);
+                            if ui.add_sized([54.0, 24.0], dv).changed() {
+                                changed = true;
+                            }
+                            changed |= reset_value_button(ui, &mut s.cfg.bw_stop_after_levels, 0, "0");
+                            if split_timing {
+                                ui.end_row();
+                            } else {
+                                ui.add_space(10.0);
+                            }
+                            ui.label(RichText::new(lang.t("Удержание клика:", "Click hold:")).size(12.0).color(palette.secondary))
+                                .on_hover_text(lang.t(
+                                    "Длительность зажатия ЛКМ при покупке узла (рекомендуется ~420 мс; увеличьте, если игра не успевает засчитать клик)",
+                                    "How long LMB is held to buy a node (recommended: ~420 ms; raise if DBD misses purchases)",
+                                ));
+                            let mut h = s.cfg.bw_hold_ms as i32;
+                            if clean_slider(ui, &mut h, 180..=750, lang.t(" мс", " ms"), hold_track_w)
+                                | reset_value_button(ui, &mut h, 420, lang.t("420 мс", "420 ms"))
+                            {
+                                s.cfg.bw_hold_ms = h as u64;
+                                changed = true;
+                            }
+                        });
+                    },
+                );
             });
             (s.cfg.bw_role.clone(), s.cfg.bw_character.clone(), s.cfg.current_priorities())
         };
 
         ui.add_space(10.0);
 
-        // Full-height 2-pane workspace: 40% Drag-and-Drop Priority Queue | 60% Icon Library
+        // Full-height 2-pane workspace: 40% Drag-and-Drop Priority Queue | 60% Icon Library.
+        // Fill exact remaining viewport height when tall (zero outer overflow / zero nested scroll),
+        // and fall back to a comfortable 280px workspace with outer vertical scroll when tight (e.g. 860x640).
         let avail_w = ui.available_width();
-        let avail_h = ui.available_height().max(260.0);
+        let used_above = (ui.cursor().top() - page_top).max(0.0);
+        let remaining_h = (viewport_h - used_above - 2.0).max(0.0);
+        let avail_h = remaining_h.max(280.0);
+        let card_inner_h = (avail_h - 26.0).max(180.0);
         let gap = 10.0;
         let left_w = ((avail_w - gap) * 0.40).clamp(240.0, 520.0);
         let right_w = (avail_w - gap - left_w).max(300.0);
@@ -546,8 +591,9 @@ impl DbdSuiteApp {
                             if palette.glass {
                                 left_glass = Some(ui.painter().add(egui::Shape::Noop));
                             }
+                            let card_inner_top = ui.cursor().top();
                             ui.set_width(ui.available_width());
-                            ui.set_min_height((avail_h - 24.0).max(200.0));
+                            ui.set_min_height(card_inner_h);
 
                             ui.horizontal(|ui| {
                                 let prio_title = if lang.is_en() {
@@ -578,7 +624,8 @@ impl DbdSuiteApp {
                             );
                             ui.add_space(6.0);
 
-                            let list_h = (ui.available_height() - 12.0).max(160.0);
+                            let used_in_left = (ui.cursor().top() - card_inner_top).max(0.0);
+                            let list_h = (card_inner_h - used_in_left - 14.0).max(110.0);
                             let mut remove_idx: Option<usize> = None;
                             let mut commit_reorder: Option<(usize, usize)> = None;
 
@@ -1045,8 +1092,9 @@ impl DbdSuiteApp {
                             if palette.glass {
                                 right_glass = Some(ui.painter().add(egui::Shape::Noop));
                             }
+                            let card_inner_top = ui.cursor().top();
                             ui.set_width(ui.available_width());
-                            ui.set_min_height((avail_h - 24.0).max(200.0));
+                            ui.set_min_height(card_inner_h);
 
                             let token_groups: Vec<Vec<String>> = self
                                 .bw_search
@@ -1113,7 +1161,8 @@ impl DbdSuiteApp {
                             });
                             ui.add_space(8.0);
 
-                            let grid_h = (ui.available_height() - 12.0).max(160.0);
+                            let used_in_right = (ui.cursor().top() - card_inner_top).max(0.0);
+                            let grid_h = (card_inner_h - used_in_right - 14.0).max(110.0);
                             let mut toggle_id: Option<String> = None;
                             let prio_ranks: HashMap<&str, usize> = current_prios
                                 .iter()

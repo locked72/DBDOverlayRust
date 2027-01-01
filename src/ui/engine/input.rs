@@ -348,9 +348,9 @@ impl EngineState {
         }
         let alt_recent = alt_down
             || self.last_alt_down_at.is_some_and(|t| t.elapsed() < Duration::from_millis(120));
-        if self.prev_alt_recent && !alt_recent && self.tab_hides_perks {
-            // Releasing Alt after holding it over/after Match Details triggers an immediate HUD
-            // scan so visibility restores promptly once positive gameplay HUD is verified.
+        if self.prev_alt_recent && !alt_recent && dbd_fg {
+            // Releasing Alt after Alt+Tab or holding it over Match Details triggers an immediate
+            // HUD + paired Hex scan instead of waiting out a full 240ms throttle window.
             let past = Instant::now() - Duration::from_secs(1);
             self.last_hud_scan = past;
             self.last_full_hud_scan = past;
@@ -1104,6 +1104,7 @@ impl EngineState {
                 }
                 if vision_ctx_changed {
                     s.match_state.on_focus_change(dbd_fg_for_overlays, Instant::now());
+                    self.pablo_slot_switch_streak = 0;
                     s.hud_self_occluded = false;
                     s.hex.interrupt_observation();
                     s.invalidate_vision();

@@ -44,6 +44,253 @@ fn with_normalized_patch<R>(patch_raw: &Frame, f: impl FnOnce(PatchView<'_>) -> 
     })
 }
 
+/// Verifies that an 88×88 normalized portrait patch contains a genuine DBD survivor portrait:
+/// balanced left/right contrast AND (when unmasked) the circular dark portrait vignette border
+/// (`r = 25..28`) surrounding a brighter interior (`r <= 22`). Rejects snowy Ormond grass/foliage
+/// and off-center lobby sidebar icons while preserving all real & synthetic DBD portraits.
+fn patch_has_survivor_portrait(
+    patch: PatchView<'_>,
+    mask_opt: Option<&[bool]>,
+    min_side_std: f64,
+) -> bool {
+    let mut p_sum = 0.0f64;
+    let mut p_sq = 0.0f64;
+    let mut p_cnt = 0u32;
+    let mut l_sum = 0.0f64;
+    let mut l_sq = 0.0f64;
+    let mut l_cnt = 0u32;
+    let mut r_sum = 0.0f64;
+    let mut r_sq = 0.0f64;
+    let mut r_cnt = 0u32;
+    let mut p_min = 255u8;
+    let mut p_max = 0u8;
+    for sy in (8..PATCH_SIZE.saturating_sub(8)).step_by(4) {
+        for sx in (8..PATCH_SIZE.saturating_sub(8)).step_by(4) {
+            let idx = (sy as usize) * PATCH_SIDE + sx as usize;
+            if let Some(m) = mask_opt {
+                if !m[idx] {
+                    continue;
+                }
+            }
+            let (b, g, r) = patch.pixel_bgr(sx, sy);
+            let luma = ((u16::from(b) * 29 + u16::from(g) * 150 + u16::from(r) * 77) >> 8) as u8;
+            p_min = p_min.min(luma);
+            p_max = p_max.max(luma);
+            let lf = f64::from(luma);
+            p_sum += lf;
+            p_sq += lf * lf;
+            p_cnt += 1;
+            if sx < PATCH_SIZE / 2 {
+                l_sum += lf;
+                l_sq += lf * lf;
+                l_cnt += 1;
+            } else {
+                r_sum += lf;
+                r_sq += lf * lf;
+                r_cnt += 1;
+            }
+        }
+    }
+    if p_cnt < 16 {
+        return false;
+    }
+    let mean = p_sum / f64::from(p_cnt);
+    let std = (p_sq / f64::from(p_cnt) - mean * mean).max(0.0).sqrt();
+    if !(std >= 18.0 && p_min <= 145 && p_max >= 90) {
+        return false;
+    }
+    if l_cnt < 8 || r_cnt < 8 {
+        return false;
+    }
+    let lm = l_sum / f64::from(l_cnt);
+    let ls = (l_sq / f64::from(l_cnt) - lm * lm).max(0.0).sqrt();
+    let rm = r_sum / f64::from(r_cnt);
+    let rs = (r_sq / f64::from(r_cnt) - rm * rm).max(0.0).sqrt();
+    if !(ls >= min_side_std && rs >= min_side_std) {
+        return false;
+    }
+    // Relative radial vignette check: interior (`r <= 22`) brighter than both the portrait rim
+    // (`r = 25..28`) and the surrounding dark shadow halo (`r = 31..37`, or a crisp dark rim
+    // `<= 72` in synthetic tests), across >= 3/4 quadrants, with an adaptive ring-darkness ceiling
+    // supporting BOTH stock DBD (`ring_mean <= 100`) and lifted-gamma ReShade (`patch_min >= 46`
+    // with `out_mean <= patch_min + 52`). Runs on remaining unmasked pixels even when an overlay
+    // touches the outer edge of the patch, and uses the 5th percentile of interior/rim luma for
+    // `dark_cut` so a single dark pixel inside an injured portrait never drops detection!
+    let mut in_sum = 0u32;
+    let mut in_cnt = 0u32;
+    let mut ring_sum = 0u32;
+    let mut ring_cnt = 0u32;
+    let mut out_sum = 0u32;
+    let mut out_cnt = 0u32;
+    let mut q_ring_sum = [0u32; 4];
+    let mut q_ring_cnt = [0u32; 4];
+    let mut q_out_sum = [0u32; 4];
+    let mut q_out_cnt = [0u32; 4];
+    let mut patch_min = 255u32;
+    let mut core_hist = [0u16; 256];
+    let mut core_cnt = 0u32;
+    let mut ring_lumas = [0u8; 256];
+    let mut ring_len = 0usize;
+    for sy in (6..PATCH_SIZE.saturating_sub(6)).step_by(2) {
+        let dy = sy as i32 - PATCH_HALF;
+        let dy2 = dy * dy;
+        let row_base = (sy as usize) * PATCH_SIDE;
+        for sx in (6..PATCH_SIZE.saturating_sub(6)).step_by(2) {
+            if let Some(m) = mask_opt {
+                if !m[row_base + sx as usize] {
+                    continue;
+                }
+            }
+            let dx = sx as i32 - PATCH_HALF;
+            let r2 = dx * dx + dy2;
+            if r2 > 37 * 37
+                || (r2 > 22 * 22 && r2 < 25 * 25)
+                || (r2 > 28 * 28 && r2 < 31 * 31)
+            {
+                continue;
+            }
+            let (b, g, r) = patch.pixel_bgr(sx, sy);
+            let luma = (u32::from(b) * 29 + u32::from(g) * 150 + u32::from(r) * 77) >> 8;
+            if r2 <= 28 * 28 {
+                patch_min = patch_min.min(luma);
+                core_hist[luma as usize] += 1;
+                core_cnt += 1;
+            }
+            let q = usize::from(dx >= 0) + usize::from(dy >= 0) * 2;
+            if r2 <= 22 * 22 {
+                in_sum += luma;
+                in_cnt += 1;
+            } else if r2 <= 28 * 28 {
+                ring_sum += luma;
+                ring_cnt += 1;
+                if ring_len < ring_lumas.len() {
+                    ring_lumas[ring_len] = luma as u8;
+                    ring_len += 1;
+                }
+                q_ring_sum[q] += luma;
+                q_ring_cnt[q] += 1;
+            } else {
+                out_sum += luma;
+                out_cnt += 1;
+                q_out_sum[q] += luma;
+                q_out_cnt[q] += 1;
+            }
+        }
+    }
+    if in_cnt < 40 || ring_cnt < 20 || out_cnt < 20 || core_cnt == 0 {
+        return false;
+    }
+    let target_p05 = (core_cnt * 5 / 100).max(1);
+    let mut hist_acc = 0u32;
+    let mut patch_p05 = patch_min;
+    for (v, &c) in core_hist.iter().enumerate() {
+        hist_acc += u32::from(c);
+        if hist_acc >= target_p05 {
+            patch_p05 = v as u32;
+            break;
+        }
+    }
+    let in_mean = f64::from(in_sum) / f64::from(in_cnt);
+    let ring_mean = f64::from(ring_sum) / f64::from(ring_cnt);
+    let out_mean = f64::from(out_sum) / f64::from(out_cnt);
+    let ring_dark_ok = (ring_mean <= 100.0 && ring_mean.min(out_mean) <= 88.0)
+        || (patch_min >= 46
+            && ring_mean <= 148.0
+            && out_mean <= f64::from(patch_min) + 52.0
+            && ring_mean <= f64::from(patch_min) + 82.0);
+    if !ring_dark_ok {
+        return false;
+    }
+    let dark_cut = (patch_p05 + 62).clamp(80, 155) as u8;
+    let ring_dark_px = ring_lumas[..ring_len]
+        .iter()
+        .filter(|&&v| v <= dark_cut)
+        .count();
+    if ring_dark_px * 100 < ring_len * 44 {
+        return false;
+    }
+    let dark_quads = (0..4)
+        .filter(|&q| {
+            let qr_ok = q_ring_cnt[q] >= 4;
+            let qo_ok = q_out_cnt[q] >= 8;
+            if !qr_ok && !qo_ok {
+                return false;
+            }
+            let qr = if qr_ok {
+                f64::from(q_ring_sum[q]) / f64::from(q_ring_cnt[q])
+            } else {
+                255.0
+            };
+            let qo = if qo_ok {
+                f64::from(q_out_sum[q]) / f64::from(q_out_cnt[q])
+            } else {
+                255.0
+            };
+            qr.min(qo) <= in_mean - 10.0
+        })
+        .count();
+    in_mean >= ring_mean + 8.0
+        && in_mean >= ring_mean.min(out_mean) + 15.0
+        && (ring_mean <= 72.0 || out_mean <= ring_mean + 4.0)
+        && dark_quads >= 3
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HudScanResult {
+    pub statuses: [SurvivorHudStatus; 4],
+    pub scores: [f32; 4],
+    pub slot_occluded: [bool; 4],
+    pub hud_visible: bool,
+    /// Strong live gameplay HUD (keeps `InMatch` and vetoes menu/lobby false bars, including
+    /// single-slot 1v1 Dying/Carried/Hooked/Dead glyphs).
+    pub strong_hud: bool,
+    /// Strong multi-survivor (4v1) HUD backed by verified slot-0 occupancy alongside other
+    /// distinct occupied slots (never triggered by a single 1v1 slot-3 glyph or empty slot 0).
+    pub strong_4v1: bool,
+    /// Verified multi-survivor (4v1) slot occupancy (`>= 2` distinct occupied slots with slot 0
+    /// occupied, or slot 0 overlay-occluded alongside `>= 3` occupied slots).
+    pub multi_surv_4v1: bool,
+    pub portrait_slots: u8,
+    /// 4-bit mask of verified occupied slots (status glyph OR portrait + nickname/occluded strip).
+    pub occupied_mask: u8,
+    pub hud_occluded_inconclusive: bool,
+}
+
+impl HudScanResult {
+    /// True only when `strong_hud` comes from a single 1v1-compatible status glyph (slot 3 or
+    /// slot 0 alone, never slot 1/2 or multi-survivor 4v1).
+    pub fn is_solo_glyph_1v1(&self) -> bool {
+        let solo_slot = (self.statuses[3] != SurvivorHudStatus::Other
+            && self.statuses[0..3].iter().all(|&st| st == SurvivorHudStatus::Other))
+            || (self.statuses[0] != SurvivorHudStatus::Other
+                && self.statuses[1..4].iter().all(|&st| st == SurvivorHudStatus::Other));
+        self.strong_hud && !self.multi_surv_4v1 && solo_slot
+    }
+}
+
+impl Default for HudScanResult {
+    fn default() -> Self {
+        Self {
+            statuses: [SurvivorHudStatus::Other; 4],
+            scores: [0.0; 4],
+            slot_occluded: [false; 4],
+            hud_visible: false,
+            strong_hud: false,
+            strong_4v1: false,
+            multi_surv_4v1: false,
+            portrait_slots: 0,
+            occupied_mask: 0,
+            hud_occluded_inconclusive: false,
+        }
+    }
+}
+
+enum PatchOcclusion {
+    Unoccluded,
+    Masked(Vec<bool>),
+    CoreOccluded,
+}
+
 pub struct HudGlyphDetector {
     pub(super) templates: [(SurvivorHudStatus, Option<GlyphTemplate>); 4],
     pub(super) inside_circle: Vec<bool>,
@@ -320,19 +567,71 @@ impl HudGlyphDetector {
         select_obsession_slot(scores)
     }
 
+    fn patch_occlusion_mask(
+        &self,
+        patch_raw: &Frame,
+        frame: &Frame,
+        excluded_rects: &[(i32, i32, i32, i32)],
+    ) -> PatchOcclusion {
+        let p_ox = patch_raw.origin_x - frame.origin_x;
+        let p_oy = patch_raw.origin_y - frame.origin_y;
+        let p_w = patch_raw.width;
+        let p_h = patch_raw.height;
+        let patch_has_occ = excluded_rects.iter().any(|&(rx, ry, rw, rh)| {
+            p_ox < rx + rw && p_ox + p_w as i32 > rx && p_oy < ry + rh && p_oy + p_h as i32 > ry
+        });
+        if !patch_has_occ {
+            return PatchOcclusion::Unoccluded;
+        }
+        let mut allowed = vec![false; PATCH_SIDE * PATCH_SIDE];
+        let sx_k = p_w as f32 / PATCH_SIZE as f32;
+        let sy_k = p_h as f32 / PATCH_SIZE as f32;
+        let mut core_total = 0u32;
+        let mut core_excluded = 0u32;
+        for sy in 0..PATCH_SIDE {
+            let dy = sy as i32 - PATCH_HALF;
+            let fy = p_oy + ((sy as f32 + 0.5) * sy_k) as i32;
+            let row_base = sy * PATCH_SIDE;
+            for sx in 0..PATCH_SIDE {
+                let idx = row_base + sx;
+                if !self.inside_circle[idx] {
+                    continue;
+                }
+                let dx = sx as i32 - PATCH_HALF;
+                let in_core = dx * dx + dy * dy <= 26 * 26;
+                let fx = p_ox + ((sx as f32 + 0.5) * sx_k) as i32;
+                let excl = excluded_rects
+                    .iter()
+                    .any(|&(rx, ry, rw, rh)| fx >= rx && fx < rx + rw && fy >= ry && fy < ry + rh);
+                if in_core {
+                    core_total += 1;
+                    if excl {
+                        core_excluded += 1;
+                    }
+                }
+                allowed[idx] = !excl;
+            }
+        }
+        if core_total > 0 && core_excluded * 4 > core_total {
+            PatchOcclusion::CoreOccluded
+        } else {
+            PatchOcclusion::Masked(allowed)
+        }
+    }
+
     /// Detects a live 1-survivor match HUD (1v1 as Survivor, where only 1 survivor portrait exists so the
     /// 3-slot public-match quorum never triggers): DBD anchors a lone survivor at the bottom HUD slot
     /// (`REF_PORTRAIT_Y[3]`, right above the generator counter), with fallback to `REF_PORTRAIT_Y[0]`.
     /// Requires balanced portrait contrast + nickname text strokes AND bottom-left generator/objective counter strokes.
-    /// Returns the matched HUD slot index (`Some(3)` or `Some(0)`).
-    pub fn single_survivor_hud_slot(
+    /// Returns a 4-bit mask with bit 0 and/or bit 3 set for each solo-matched slot.
+    pub fn single_survivor_hud_slot_mask(
         &self,
         frame: &Frame,
         hud_scale_pct: i32,
         excluded_rects: &[(i32, i32, i32, i32)],
-    ) -> Option<usize> {
+    ) -> u8 {
         if !frame.is_valid() {
-            return None;
+            return 0;
         }
         let is_excluded = |fx: i32, fy: i32| -> bool {
             excluded_rects
@@ -346,56 +645,29 @@ impl HudGlyphDetector {
         let px = (REF_PORTRAIT_X * h_scale).round() as i32;
         let v_step = (3.0 * h_scale).round().clamp(2.0, 5.0) as u32;
 
-        // 1 + 2. Check slot 0 BEFORE slot 3: in a real 1v1 Survivor match anchored at bottom slot 3,
-        //    slot 0 is empty so slot 3 matches cleanly; in a 4v1 match where multi-slot HUD dipped on
-        //    bright snow/fog, checking slot 0 first prevents hijacking Teammate #4's chase at slot 3!
-        let matched_slot = [0usize, 3usize].into_iter().find(|&slot| {
+        // Evaluate BOTH slot 0 and slot 3 so callers know whether an established slot 3 is still
+        // valid even on a frame where snowy foliage briefly passes slot 0!
+        let mut matched_mask = 0u8;
+        for slot in [0usize, 3usize] {
             let py_f = frame.hud_y_px(REF_PORTRAIT_Y[slot], hud_scale_pct);
             let py = py_f.round() as i32;
             let patch_raw = frame.crop(px - half, py - half, half * 2, half * 2);
             if !patch_raw.is_valid() {
-                return false;
+                continue;
             }
-            let patch = if patch_raw.width != PATCH_SIZE || patch_raw.height != PATCH_SIZE {
-                resize_bgra(&patch_raw, PATCH_SIZE, PATCH_SIZE)
-            } else {
-                patch_raw
+            let portrait_ok = match self.patch_occlusion_mask(&patch_raw, frame, excluded_rects) {
+                PatchOcclusion::CoreOccluded => false,
+                PatchOcclusion::Unoccluded => with_normalized_patch(&patch_raw, |patch| {
+                    patch_has_survivor_portrait(patch, None, 13.0)
+                })
+                .unwrap_or(false),
+                PatchOcclusion::Masked(mask) => with_normalized_patch(&patch_raw, |patch| {
+                    patch_has_survivor_portrait(patch, Some(&mask), 13.0)
+                })
+                .unwrap_or(false),
             };
-            let (mut p_sum, mut p_sq, mut p_cnt, mut p_min, mut p_max) = (0.0f64, 0.0f64, 0u32, 255u8, 0u8);
-            let (mut l_sum, mut l_sq, mut l_cnt) = (0.0f64, 0.0f64, 0u32);
-            let (mut r_sum, mut r_sq, mut r_cnt) = (0.0f64, 0.0f64, 0u32);
-            for sy in (8..PATCH_SIZE.saturating_sub(8)).step_by(4) {
-                for sx in (8..PATCH_SIZE.saturating_sub(8)).step_by(4) {
-                    let (b, g, r) = patch.pixel_bgr(sx, sy);
-                    let luma = ((u16::from(b) * 29 + u16::from(g) * 150 + u16::from(r) * 77) >> 8) as u8;
-                    p_min = p_min.min(luma);
-                    p_max = p_max.max(luma);
-                    let lf = f64::from(luma);
-                    p_sum += lf;
-                    p_sq += lf * lf;
-                    p_cnt += 1;
-                    if sx < PATCH_SIZE / 2 {
-                        l_sum += lf;
-                        l_sq += lf * lf;
-                        l_cnt += 1;
-                    } else {
-                        r_sum += lf;
-                        r_sq += lf * lf;
-                        r_cnt += 1;
-                    }
-                }
-            }
-            if p_cnt < 16 || l_cnt < 8 || r_cnt < 8 {
-                return false;
-            }
-            let p_mean = p_sum / f64::from(p_cnt);
-            let p_std = (p_sq / f64::from(p_cnt) - p_mean * p_mean).max(0.0).sqrt();
-            let l_mean = l_sum / f64::from(l_cnt);
-            let l_std = (l_sq / f64::from(l_cnt) - l_mean * l_mean).max(0.0).sqrt();
-            let r_mean = r_sum / f64::from(r_cnt);
-            let r_std = (r_sq / f64::from(r_cnt) - r_mean * r_mean).max(0.0).sqrt();
-            if !(p_std >= 18.0 && l_std >= 13.0 && r_std >= 13.0 && p_min <= 145 && p_max >= 90) {
-                return false;
+            if !portrait_ok {
+                continue;
             }
 
             let nx0 = (178.0 * h_scale).round() as i32;
@@ -404,7 +676,7 @@ impl HudGlyphDetector {
             let nh = (26.0 * h_scale).round().max(8.0) as i32;
             let strip = frame.crop(nx0, ny - nh / 2, nw, nh);
             if !strip.is_valid() {
-                return false;
+                continue;
             }
             let s_x0 = strip.origin_x - frame.origin_x;
             let s_y0 = strip.origin_y - frame.origin_y;
@@ -449,17 +721,23 @@ impl HudGlyphDetector {
                 }
             }
             if unmasked_px < 40 {
-                return false;
+                continue;
             }
             let denom = unmasked_px as f32;
             let b_frac = bright_px as f32 / denom;
             let g_frac = (bright_px + gray_px) as f32 / denom;
             let d_frac = dark_px as f32 / denom;
             let e_frac = edge_px as f32 / denom;
-            (0.003..=0.38).contains(&e_frac)
+            let name_ok = (0.003..=0.38).contains(&e_frac)
                 && (((0.004..=0.65).contains(&b_frac) && (d_frac >= 0.06 || e_frac >= 0.005))
-                    || ((0.008..=0.55).contains(&g_frac) && (0.14..=0.98).contains(&d_frac)))
-        })?;
+                    || ((0.008..=0.55).contains(&g_frac) && (0.14..=0.98).contains(&d_frac)));
+            if name_ok {
+                matched_mask |= 1 << slot;
+            }
+        }
+        if matched_mask == 0 {
+            return 0;
+        }
 
         // 3. Bottom-left generator objective counter strip (anchored identically to Killer hook counter
         //    at `x = 65..195, y = 788..868` in 1080p) must exhibit crisp HUD icon/digit strokes!
@@ -469,7 +747,7 @@ impl HudGlyphDetector {
         let gh = (76.0 * h_scale).round().max(24.0) as i32;
         let gen_roi = frame.crop(gx0, gy - gh / 2, gw, gh);
         if !gen_roi.is_valid() {
-            return None;
+            return 0;
         }
         let mut g_edges = 0u32;
         let mut g_total = 0u32;
@@ -497,8 +775,29 @@ impl HudGlyphDetector {
                 }
             }
         }
-        (g_total >= 100 && (0.008..=0.42).contains(&(g_edges as f32 / g_total as f32)))
-            .then_some(matched_slot)
+        if g_total >= 100 && (0.008..=0.42).contains(&(g_edges as f32 / g_total as f32)) {
+            matched_mask
+        } else {
+            0
+        }
+    }
+
+    /// Returns the first solo-matched HUD slot (`Some(0)` if slot 0 matched, else `Some(3)`).
+    #[cfg(test)]
+    pub fn single_survivor_hud_slot(
+        &self,
+        frame: &Frame,
+        hud_scale_pct: i32,
+        excluded_rects: &[(i32, i32, i32, i32)],
+    ) -> Option<usize> {
+        let mask = self.single_survivor_hud_slot_mask(frame, hud_scale_pct, excluded_rects);
+        if (mask & (1 << 0)) != 0 {
+            Some(0)
+        } else if (mask & (1 << 3)) != 0 {
+            Some(3)
+        } else {
+            None
+        }
     }
 
     #[cfg(test)]
@@ -519,9 +818,8 @@ impl HudGlyphDetector {
         hud_scale_pct: i32,
         excluded_rects: &[(i32, i32, i32, i32)],
     ) -> ([SurvivorHudStatus; 4], [f32; 4], bool, bool) {
-        let (statuses, scores, _occluded, hud_visible, strong_in_match_hud, _, _, _) =
-            self.scan_frame_metrics(frame, hud_scale_pct, excluded_rects, [false; 4]);
-        (statuses, scores, hud_visible, strong_in_match_hud)
+        let (res, _) = self.scan_frame_metrics(frame, hud_scale_pct, excluded_rects, [false; 4]);
+        (res.statuses, res.scores, res.hud_visible, res.strong_hud)
     }
 
     #[cfg(test)]
@@ -532,9 +830,8 @@ impl HudGlyphDetector {
         excluded_rects: &[(i32, i32, i32, i32)],
         prev_hooked: [bool; 4],
     ) -> ([SurvivorHudStatus; 4], [f32; 4], [bool; 4], bool, bool) {
-        let (statuses, scores, occluded, hud_visible, strong_in_match_hud, _, _, _) =
-            self.scan_frame_metrics(frame, hud_scale_pct, excluded_rects, prev_hooked);
-        (statuses, scores, occluded, hud_visible, strong_in_match_hud)
+        let (res, _) = self.scan_frame_metrics(frame, hud_scale_pct, excluded_rects, prev_hooked);
+        (res.statuses, res.scores, res.slot_occluded, res.hud_visible, res.strong_hud)
     }
 
     #[allow(dead_code)]
@@ -545,9 +842,27 @@ impl HudGlyphDetector {
         excluded_rects: &[(i32, i32, i32, i32)],
         prev_hooked: [bool; 4],
     ) -> ([SurvivorHudStatus; 4], [f32; 4], [bool; 4], bool, bool, u8) {
-        let (statuses, scores, occluded, hud_visible, strong_in_match_hud, _, portrait_slots, _) =
-            self.scan_frame_metrics(frame, hud_scale_pct, excluded_rects, prev_hooked);
-        (statuses, scores, occluded, hud_visible, strong_in_match_hud, portrait_slots)
+        let (res, _) = self.scan_frame_metrics(frame, hud_scale_pct, excluded_rects, prev_hooked);
+        (
+            res.statuses,
+            res.scores,
+            res.slot_occluded,
+            res.hud_visible,
+            res.strong_hud,
+            res.portrait_slots,
+        )
+    }
+
+    /// Full HUD scan returning structured per-slot occupancy, multi-survivor (4v1) evidence,
+    /// strong HUD visibility, and self-occlusion status.
+    pub fn scan_frame_detailed(
+        &self,
+        frame: &Frame,
+        hud_scale_pct: i32,
+        excluded_rects: &[(i32, i32, i32, i32)],
+        prev_hooked: [bool; 4],
+    ) -> HudScanResult {
+        self.scan_frame_metrics(frame, hud_scale_pct, excluded_rects, prev_hooked).0
     }
 
     /// Full HUD scan returning `(statuses, scores, slot_occluded, hud_visible, strong_hud,
@@ -556,6 +871,7 @@ impl HudGlyphDetector {
     /// while our own capture-included overlays (`excluded_rects`) materially obscured >= 2 survivor
     /// HUD slots (portrait core or >= 25% of nickname strip), preventing self-occlusion blink loops.
     #[allow(clippy::type_complexity)]
+    #[cfg(test)]
     pub fn scan_frame_with_occlusion_masked_ex(
         &self,
         frame: &Frame,
@@ -563,24 +879,15 @@ impl HudGlyphDetector {
         excluded_rects: &[(i32, i32, i32, i32)],
         prev_hooked: [bool; 4],
     ) -> ([SurvivorHudStatus; 4], [f32; 4], [bool; 4], bool, bool, u8, bool) {
-        let (
-            statuses,
-            scores,
-            occluded,
-            hud_visible,
-            strong_in_match_hud,
-            _,
-            portrait_slots,
-            hud_occluded_inconclusive,
-        ) = self.scan_frame_metrics(frame, hud_scale_pct, excluded_rects, prev_hooked);
+        let (res, _) = self.scan_frame_metrics(frame, hud_scale_pct, excluded_rects, prev_hooked);
         (
-            statuses,
-            scores,
-            occluded,
-            hud_visible,
-            strong_in_match_hud,
-            portrait_slots,
-            hud_occluded_inconclusive,
+            res.statuses,
+            res.scores,
+            res.slot_occluded,
+            res.hud_visible,
+            res.strong_hud,
+            res.portrait_slots,
+            res.hud_occluded_inconclusive,
         )
     }
 
@@ -849,44 +1156,20 @@ impl HudGlyphDetector {
         for slot in 0..4 {
             let py = frame.hud_y_px(REF_PORTRAIT_Y[slot], hud_scale_pct).round() as i32;
             let patch_raw = frame.crop(px - half, py - half, half * 2, half * 2);
-            let matched = with_normalized_patch(&patch_raw, |patch| {
-                let (mut p_sum, mut p_sq, mut p_cnt, mut p_min, mut p_max) =
-                    (0.0f64, 0.0f64, 0u32, 255u8, 0u8);
-                let (mut l_sum, mut l_sq, mut l_cnt) = (0.0f64, 0.0f64, 0u32);
-                let (mut r_sum, mut r_sq, mut r_cnt) = (0.0f64, 0.0f64, 0u32);
-                for sy in (8..PATCH_SIZE.saturating_sub(8)).step_by(4) {
-                    for sx in (8..PATCH_SIZE.saturating_sub(8)).step_by(4) {
-                        let (b, g, r) = patch.pixel_bgr(sx, sy);
-                        let luma = ((u16::from(b) * 29 + u16::from(g) * 150 + u16::from(r) * 77) >> 8) as u8;
-                        p_min = p_min.min(luma);
-                        p_max = p_max.max(luma);
-                        let lf = f64::from(luma);
-                        p_sum += lf;
-                        p_sq += lf * lf;
-                        p_cnt += 1;
-                        if sx < PATCH_SIZE / 2 {
-                            l_sum += lf;
-                            l_sq += lf * lf;
-                            l_cnt += 1;
-                        } else {
-                            r_sum += lf;
-                            r_sq += lf * lf;
-                            r_cnt += 1;
-                        }
-                    }
-                }
-                if p_cnt < 16 || l_cnt < 8 || r_cnt < 8 {
-                    return false;
-                }
-                let mean = p_sum / f64::from(p_cnt);
-                let std = (p_sq / f64::from(p_cnt) - mean * mean).max(0.0).sqrt();
-                let lm = l_sum / f64::from(l_cnt);
-                let ls = (l_sq / f64::from(l_cnt) - lm * lm).max(0.0).sqrt();
-                let rm = r_sum / f64::from(r_cnt);
-                let rs = (r_sq / f64::from(r_cnt) - rm * rm).max(0.0).sqrt();
-                std >= 18.0 && ls >= 12.0 && rs >= 12.0 && p_min <= 145 && p_max >= 90
-            })
-            .unwrap_or(false);
+            if !patch_raw.is_valid() {
+                continue;
+            }
+            let matched = match self.patch_occlusion_mask(&patch_raw, frame, excluded_rects) {
+                PatchOcclusion::CoreOccluded => false,
+                PatchOcclusion::Unoccluded => with_normalized_patch(&patch_raw, |patch| {
+                    patch_has_survivor_portrait(patch, None, 12.0)
+                })
+                .unwrap_or(false),
+                PatchOcclusion::Masked(mask) => with_normalized_patch(&patch_raw, |patch| {
+                    patch_has_survivor_portrait(patch, Some(&mask), 12.0)
+                })
+                .unwrap_or(false),
+            };
             if matched {
                 portrait_slots += 1;
             }
@@ -895,19 +1178,18 @@ impl HudGlyphDetector {
             && (bright_names >= 1 || gray_names >= 1 || edge_names >= 2 || occluded_name_strips >= 2)
     }
 
-    #[allow(clippy::type_complexity)]
     pub(super) fn scan_frame_metrics(
         &self,
         frame: &Frame,
         hud_scale_pct: i32,
         excluded_rects: &[(i32, i32, i32, i32)],
         prev_hooked: [bool; 4],
-    ) -> ([SurvivorHudStatus; 4], [f32; 4], [bool; 4], bool, bool, u8, u8, bool) {
+    ) -> (HudScanResult, u8) {
         let mut statuses = [SurvivorHudStatus::Other; 4];
         let mut scores = [0.0f32; 4];
         let mut slot_occluded = [false; 4];
         if !frame.is_valid() {
-            return (statuses, scores, slot_occluded, false, false, 0, 0, false);
+            return (HudScanResult::default(), 0);
         }
         let is_excluded = |fx: i32, fy: i32| -> bool {
             excluded_rects
@@ -933,6 +1215,8 @@ impl HudGlyphDetector {
         let mut occluded_name_strips = 0u8;
         let mut occluded_hud_slots = 0u8;
         let mut portrait_slots = 0u8;
+        let mut portrait_mask = 0u8;
+        let mut occupied_mask = 0u8;
         let v_step = (3.0 * h_scale).round().clamp(2.0, 5.0) as u32;
         for slot in 0..4 {
             let py_f = frame.hud_y_px(REF_PORTRAIT_Y[slot], hud_scale_pct);
@@ -940,130 +1224,50 @@ impl HudGlyphDetector {
             let patch_x0 = px - half;
             let patch_y0 = py - half;
             let patch_raw = frame.crop(patch_x0, patch_y0, half * 2, half * 2);
+            let mut slot_portrait = false;
             if patch_raw.is_valid() {
-                let p_ox = patch_raw.origin_x - frame.origin_x;
-                let p_oy = patch_raw.origin_y - frame.origin_y;
-                let p_w = patch_raw.width;
-                let p_h = patch_raw.height;
-                let patch_has_occ = rect_overlaps_excluded(p_ox, p_oy, p_w as i32, p_h as i32);
-                let mut allowed_vec: Option<Vec<bool>> = None;
-                let mut core_total = 0u32;
-                let mut core_excluded = 0u32;
-                if patch_has_occ {
-                    let mut allowed = vec![false; PATCH_SIDE * PATCH_SIDE];
-                    let sx_k = p_w as f32 / PATCH_SIZE as f32;
-                    let sy_k = p_h as f32 / PATCH_SIZE as f32;
-                    for sy in 0..PATCH_SIDE {
-                        let dy = sy as i32 - PATCH_HALF;
-                        let fy = p_oy + ((sy as f32 + 0.5) * sy_k) as i32;
-                        let row_base = sy * PATCH_SIDE;
-                        for sx in 0..PATCH_SIDE {
-                            let idx = row_base + sx;
-                            if !self.inside_circle[idx] {
-                                continue;
-                            }
-                            let dx = sx as i32 - PATCH_HALF;
-                            let in_core = dx * dx + dy * dy <= 26 * 26;
-                            let fx = p_ox + ((sx as f32 + 0.5) * sx_k) as i32;
-                            let excl = is_excluded(fx, fy);
-                            if in_core {
-                                core_total += 1;
-                                if excl {
-                                    core_excluded += 1;
-                                }
-                            }
-                            allowed[idx] = !excl;
-                        }
+                match self.patch_occlusion_mask(&patch_raw, frame, excluded_rects) {
+                    PatchOcclusion::CoreOccluded => {
+                        // > 25% of the inner glyph core is genuinely occluded by our own overlay!
+                        slot_occluded[slot] = true;
                     }
-                    allowed_vec = Some(allowed);
-                }
-                if patch_has_occ && core_total > 0 && core_excluded * 4 > core_total {
-                    // > 25% of the inner glyph core is genuinely occluded by our own overlay!
-                    slot_occluded[slot] = true;
-                } else {
-                    let mask_opt = allowed_vec.as_deref();
-                    with_normalized_patch(&patch_raw, |patch| {
-                        // Quick centered portrait contrast check: real survivor portraits have facial/ring
-                        // contrast on BOTH left & right halves centered at `x = 128`, rejecting off-center
-                        // DBD Lobby sidebar icons (`x = 55..112`) that only clip the left 25% of the patch!
-                        let mut p_sum = 0.0f64;
-                        let mut p_sq = 0.0f64;
-                        let mut p_cnt = 0u32;
-                        let mut l_sum = 0.0f64;
-                        let mut l_sq = 0.0f64;
-                        let mut l_cnt = 0u32;
-                        let mut r_sum = 0.0f64;
-                        let mut r_sq = 0.0f64;
-                        let mut r_cnt = 0u32;
-                        let mut p_min = 255u8;
-                        let mut p_max = 0u8;
-                        for sy in (8..PATCH_SIZE.saturating_sub(8)).step_by(4) {
-                            for sx in (8..PATCH_SIZE.saturating_sub(8)).step_by(4) {
-                                let idx = (sy as usize) * PATCH_SIDE + sx as usize;
-                                if let Some(m) = mask_opt {
-                                    if !m[idx] {
-                                        continue;
-                                    }
-                                }
-                                let (b, g, r) = patch.pixel_bgr(sx, sy);
-                                let luma = ((u16::from(b) * 29 + u16::from(g) * 150 + u16::from(r) * 77) >> 8) as u8;
-                                p_min = p_min.min(luma);
-                                p_max = p_max.max(luma);
-                                let lf = f64::from(luma);
-                                p_sum += lf;
-                                p_sq += lf * lf;
-                                p_cnt += 1;
-                                if sx < PATCH_SIZE / 2 {
-                                    l_sum += lf;
-                                    l_sq += lf * lf;
-                                    l_cnt += 1;
-                                } else {
-                                    r_sum += lf;
-                                    r_sq += lf * lf;
-                                    r_cnt += 1;
-                                }
-                            }
-                        }
-                        if p_cnt >= 16 {
-                            let mean = p_sum / f64::from(p_cnt);
-                            let std = (p_sq / f64::from(p_cnt) - mean * mean).max(0.0).sqrt();
-                            let balanced = if mask_opt.is_none() && l_cnt >= 8 && r_cnt >= 8 {
-                                let lm = l_sum / f64::from(l_cnt);
-                                let ls = (l_sq / f64::from(l_cnt) - lm * lm).max(0.0).sqrt();
-                                let rm = r_sum / f64::from(r_cnt);
-                                let rs = (r_sq / f64::from(r_cnt) - rm * rm).max(0.0).sqrt();
-                                ls >= 12.0 && rs >= 12.0
-                            } else {
-                                true
-                            };
-                            if std >= 18.0 && balanced && p_min <= 145 && p_max >= 90 {
+                    occ => {
+                        let allowed_vec = match occ {
+                            PatchOcclusion::Masked(v) => Some(v),
+                            _ => None,
+                        };
+                        let mask_opt = allowed_vec.as_deref();
+                        with_normalized_patch(&patch_raw, |patch| {
+                            if patch_has_survivor_portrait(patch, mask_opt, 12.0) {
                                 portrait_slots += 1;
+                                portrait_mask |= 1 << slot;
+                                slot_portrait = true;
                             }
-                        }
 
-                        let (mut st, mut sc, mut hooked_sc) =
-                            self.classify_patch_view_masked_with_floor(patch, mask_opt, 0.27);
-                        if st == SurvivorHudStatus::Other {
-                            let (rst, rsc, rhook) = self.classify_patch_view_reshade_fallback_masked(
-                                patch,
-                                mask_opt,
-                                sc >= 0.30 || hooked_sc >= 0.28 || prev_hooked[slot],
-                            );
-                            hooked_sc = hooked_sc.max(rhook);
-                            if rst != SurvivorHudStatus::Other {
-                                st = rst;
-                                sc = rsc;
+                            let (mut st, mut sc, mut hooked_sc) =
+                                self.classify_patch_view_masked_with_floor(patch, mask_opt, 0.27);
+                            if st == SurvivorHudStatus::Other {
+                                let (rst, rsc, rhook) = self.classify_patch_view_reshade_fallback_masked(
+                                    patch,
+                                    mask_opt,
+                                    sc >= 0.30 || hooked_sc >= 0.28 || prev_hooked[slot],
+                                );
+                                hooked_sc = hooked_sc.max(rhook);
+                                if rst != SurvivorHudStatus::Other {
+                                    st = rst;
+                                    sc = rsc;
+                                }
                             }
-                        }
-                        // Hooked hold hysteresis: during Stage-2 Entity claws/flashes `hooked.png` briefly
-                        // dips from ~0.68 to 0.49..0.57; hold Hooked while the hook glyph is still clearly present!
-                        if st == SurvivorHudStatus::Other && prev_hooked[slot] && hooked_sc >= HOOKED_HOLD_THRESHOLD {
-                            st = SurvivorHudStatus::Hooked;
-                            sc = hooked_sc;
-                        }
-                        statuses[slot] = st;
-                        scores[slot] = sc;
-                    });
+                            // Hooked hold hysteresis: during Stage-2 Entity claws/flashes `hooked.png` briefly
+                            // dips from ~0.68 to 0.49..0.57; hold Hooked while the hook glyph is still clearly present!
+                            if st == SurvivorHudStatus::Other && prev_hooked[slot] && hooked_sc >= HOOKED_HOLD_THRESHOLD {
+                                st = SurvivorHudStatus::Hooked;
+                                sc = hooked_sc;
+                            }
+                            statuses[slot] = st;
+                            scores[slot] = sc;
+                        });
+                    }
                 }
             }
 
@@ -1076,6 +1280,7 @@ impl HudGlyphDetector {
             let ny0 = ny - nh / 2;
             let strip = frame.crop(nx0, ny0, nw, nh);
             let mut strip_meaningfully_occluded = false;
+            let mut slot_name_ok = false;
             if strip.is_valid() {
                 let strip_x0 = strip.origin_x - frame.origin_x;
                 let strip_y0 = strip.origin_y - frame.origin_y;
@@ -1169,63 +1374,106 @@ impl HudGlyphDetector {
                 }
                 if unmasked_px * 4 < total {
                     occluded_name_strips += 1;
-                    if slot_occluded[slot] || strip_meaningfully_occluded {
-                        occluded_hud_slots += 1;
+                    slot_name_ok = true;
+                } else {
+                    let denom = unmasked_px as f32;
+                    let frac = bright_px as f32 / denom;
+                    let gray_frac = (bright_px + gray_px) as f32 / denom;
+                    let stroke_frac = stroke_px as f32 / denom;
+                    let edge_frac = text_edge_px as f32 / denom;
+                    let dark_frac = dark_px as f32 / denom;
+                    let has_text_edges = (0.003..=0.38).contains(&edge_frac);
+                    let has_bright = ((0.004..=0.65).contains(&frac) && (dark_frac >= 0.06 || has_text_edges))
+                        || (frac > 0.65 && (0.002..=0.45).contains(&dark_frac));
+                    let has_gray = (0.008..=0.55).contains(&gray_frac) && (0.14..=0.98).contains(&dark_frac);
+                    let has_stroke = (0.0035..=0.35).contains(&stroke_frac) && dark_frac >= 0.16;
+                    if has_text_edges {
+                        edge_names += 1;
                     }
-                    continue;
+                    // Reject flat sunlit desert sand/stone (`bright_px` with neither dark backdrop nor text edges).
+                    if has_bright {
+                        bright_names += 1;
+                    }
+                    if has_gray {
+                        gray_names += 1;
+                    }
+                    if has_stroke {
+                        stroke_names += 1;
+                    }
+                    slot_name_ok = (has_text_edges && (has_bright || has_gray)) || has_stroke;
                 }
-                let denom = unmasked_px as f32;
-                let frac = bright_px as f32 / denom;
-                let gray_frac = (bright_px + gray_px) as f32 / denom;
-                let stroke_frac = stroke_px as f32 / denom;
-                let edge_frac = text_edge_px as f32 / denom;
-                let dark_frac = dark_px as f32 / denom;
-                let has_text_edges = (0.003..=0.38).contains(&edge_frac);
-                if has_text_edges {
-                    edge_names += 1;
-                }
-                // Reject flat sunlit desert sand/stone (`bright_px` with neither dark backdrop nor text edges).
-                if ((0.004..=0.65).contains(&frac) && (dark_frac >= 0.06 || has_text_edges))
-                    || (frac > 0.65 && (0.002..=0.45).contains(&dark_frac))
-                {
-                    bright_names += 1;
-                }
-                if (0.008..=0.55).contains(&gray_frac) && (0.14..=0.98).contains(&dark_frac) {
-                    gray_names += 1;
-                }
-                if (0.0035..=0.35).contains(&stroke_frac) && dark_frac >= 0.16 {
-                    stroke_names += 1;
-                }
+            }
+            if statuses[slot] != SurvivorHudStatus::Other || (slot_portrait && slot_name_ok) {
+                occupied_mask |= 1 << slot;
             }
             if slot_occluded[slot] || strip_meaningfully_occluded {
                 occluded_hud_slots += 1;
             }
         }
 
-        let any_glyph = statuses.iter().any(|&s| s != SurvivorHudStatus::Other);
+        let mut glyph_mask = 0u8;
+        for (slot, &st) in statuses.iter().enumerate() {
+            if st != SurvivorHudStatus::Other {
+                glyph_mask |= 1 << slot;
+            }
+        }
+        let glyph_count = glyph_mask.count_ones() as u8;
+        let any_glyph = glyph_count > 0;
+        let non_glyph_portraits = (portrait_mask & !glyph_mask).count_ones() as u8;
+        let occupied_count = occupied_mask.count_ones() as u8;
+        let slot0_occupied = (occupied_mask & 1) != 0;
+        let slot0_portrait_in_full = (portrait_mask & 1) != 0 && portrait_slots >= 3;
+        // Multi-survivor (4v1) evidence requires >= 2 distinct occupied slots WITH slot 0 occupied
+        // (or slot 0 overlay-occluded alongside >= 3 occupied slots, or >= 2 confirmed status
+        // glyphs which cannot exist in 1v1). A single 1v1 slot-3 glyph OR empty-slot-1 + real-slot-3
+        // on Ormond snow NEVER counts as 4v1!
+        let multi_surv_4v1 = (slot0_occupied && occupied_count >= 2)
+            || (slot0_portrait_in_full && occupied_count >= 2)
+            || (slot_occluded[0] && occupied_count >= 3)
+            || glyph_count >= 2;
         let occluded_names_hud = occluded_name_strips >= 2 && portrait_slots >= 3;
         // Require multi-slot or portrait-backed evidence so DBD lobby/Bloodweb/Scoreboard screens
         // (which can touch 1 strip or 2 low-contrast boxes) NEVER spoof a live match HUD!
         let hud_visible = any_glyph
+            || multi_surv_4v1
             || bright_names >= 2
             || stroke_names >= 2
             || (portrait_slots >= 3 && (bright_names >= 1 || gray_names >= 1 || edge_names >= 2))
             || (gray_names >= 3 && edge_names >= 2)
             || occluded_names_hud;
-        let strong_in_match_hud = any_glyph
-            || (portrait_slots >= 3 && edge_names >= 2 && (bright_names >= 2 || gray_names >= 2 || stroke_names >= 2))
-            || ((portrait_slots >= 2 || occluded_name_strips >= 2) && edge_names >= 3 && stroke_names >= 2)
+        let strong_4v1_layout = (portrait_slots >= 3
+            && edge_names >= 2
+            && (bright_names >= 2 || gray_names >= 2 || stroke_names >= 2))
+            || (occluded_name_strips >= 2 && portrait_slots >= 3)
             || (occluded_name_strips >= 3 && portrait_slots >= 4);
+        // Never allow a single slot-3 glyph + 1 isolated slot-0 snow flash (`non_glyph_portraits == 1`,
+        // `occupied_count == 2`) to fire 1-frame `strong_4v1`: require >= 2 glyphs, a slot-0 glyph,
+        // >= 2 non-glyph portraits, >= 3 occupied slots, or a full 3+ portrait 4v1 layout!
+        let strong_4v1 = multi_surv_4v1
+            && (glyph_count >= 2
+                || (any_glyph
+                    && (statuses[0] != SurvivorHudStatus::Other
+                        || non_glyph_portraits >= 2
+                        || occupied_count >= 3))
+                || strong_4v1_layout);
+        // Strong HUD visibility stays true on ANY confirmed status glyph (including 1v1 slot 3
+        // Dying/Carried/Hooked/Dead) OR confirmed strong 4v1 HUD, cleanly separated from `strong_4v1`!
+        let strong_hud = any_glyph || strong_4v1;
         let hud_occluded_inconclusive = !hud_visible && occluded_hud_slots >= 2;
         (
-            statuses,
-            scores,
-            slot_occluded,
-            hud_visible,
-            strong_in_match_hud,
+            HudScanResult {
+                statuses,
+                scores,
+                slot_occluded,
+                hud_visible,
+                strong_hud,
+                strong_4v1,
+                multi_surv_4v1,
+                portrait_slots,
+                occupied_mask,
+                hud_occluded_inconclusive,
+            },
             edge_names,
-            portrait_slots,
-            hud_occluded_inconclusive,
         )
     }
 
@@ -1239,16 +1487,16 @@ impl HudGlyphDetector {
         frame: &Frame,
         preferred_scale: i32,
     ) -> Option<(i32, [SurvivorHudStatus; 4], [f32; 4], bool)> {
-        self.probe_alternate_hud_scale_masked(frame, preferred_scale, &[])
-            .map(|(scale, st, sc, _occ, strong)| (scale, st, sc, strong))
+        self.probe_alternate_hud_scale_detailed(frame, preferred_scale, &[])
+            .map(|(scale, res)| (scale, res.statuses, res.scores, res.strong_hud))
     }
 
-    pub fn probe_alternate_hud_scale_masked(
+    pub fn probe_alternate_hud_scale_detailed(
         &self,
         frame: &Frame,
         preferred_scale: i32,
         excluded_rects: &[(i32, i32, i32, i32)],
-    ) -> Option<(i32, [SurvivorHudStatus; 4], [f32; 4], [bool; 4], bool)> {
+    ) -> Option<(i32, HudScanResult)> {
         if !frame.is_valid() {
             return None;
         }
@@ -1256,56 +1504,66 @@ impl HudGlyphDetector {
         // If preferred scale only has partial overlap (e.g. configured at 75% while live HUD is 100%,
         // where 75%'s nickname strip x=133 clips 100%'s bottom portraits), allow recovery ONLY when
         // an alternate scale beats preferred by a decisive margin across >= 3 confirmed slots!
-        let (pref_st, pref_sc, _, _, pref_strong, pref_edges, pref_portraits, _) =
+        let (pref, pref_edges) =
             self.scan_frame_metrics(frame, preferred_scale, excluded_rects, [false; 4]);
-        let pref_glyphs = pref_st.iter().filter(|&&s| s != SurvivorHudStatus::Other).count();
-        if pref_strong && (pref_glyphs >= 1 || (pref_edges == 4 && pref_portraits == 4)) {
+        let pref_glyphs = pref
+            .statuses
+            .iter()
+            .filter(|&&s| s != SurvivorHudStatus::Other)
+            .count();
+        if pref.strong_hud && (pref_glyphs >= 1 || (pref_edges == 4 && pref.portrait_slots == 4)) {
             return None;
         }
-        let pref_score_sum: f32 = pref_st
+        let pref_score_sum: f32 = pref
+            .statuses
             .iter()
-            .zip(pref_sc.iter())
+            .zip(pref.scores.iter())
             .filter_map(|(&s, &c)| (s != SurvivorHudStatus::Other).then_some(c))
             .sum();
         let pref_rank = pref_glyphs as f32 * 3.0
             + pref_score_sum
             + f32::from(pref_edges) * 0.6
-            + f32::from(pref_portraits) * 0.35;
+            + f32::from(pref.portrait_slots) * 0.35;
         const CANDIDATES: [i32; 7] = [100, 90, 80, 70, 95, 85, 75];
-        let mut best: Option<(f32, i32, [SurvivorHudStatus; 4], [f32; 4], [bool; 4], bool)> = None;
+        let mut best: Option<(f32, i32, HudScanResult)> = None;
         for scale in CANDIDATES {
             if (scale - preferred_scale).abs() <= 2 {
                 continue;
             }
-            let (st, sc, occ, vis, strong, edge_names, portrait_slots, _) =
+            let (cand, edge_names) =
                 self.scan_frame_metrics(frame, scale, excluded_rects, [false; 4]);
-            if !vis || !strong {
+            if !cand.hud_visible || !cand.strong_hud {
                 continue;
             }
-            let glyph_hits = st.iter().filter(|&&s| s != SurvivorHudStatus::Other).count();
-            let confirmed = (glyph_hits >= 1 && (edge_names >= 1 || portrait_slots >= 2))
-                || (edge_names == 4 && portrait_slots == 4)
-                || (pref_edges < 2 && edge_names >= 3 && portrait_slots >= 3);
+            let glyph_hits = cand
+                .statuses
+                .iter()
+                .filter(|&&s| s != SurvivorHudStatus::Other)
+                .count();
+            let confirmed = (glyph_hits >= 1 && (edge_names >= 1 || cand.portrait_slots >= 2))
+                || (edge_names == 4 && cand.portrait_slots == 4)
+                || (pref_edges < 2 && edge_names >= 3 && cand.portrait_slots >= 3);
             if !confirmed {
                 continue;
             }
-            let score_sum: f32 = st
+            let score_sum: f32 = cand
+                .statuses
                 .iter()
-                .zip(sc.iter())
+                .zip(cand.scores.iter())
                 .filter_map(|(&s, &c)| (s != SurvivorHudStatus::Other).then_some(c))
                 .sum();
             let rank = glyph_hits as f32 * 3.0
                 + score_sum
                 + f32::from(edge_names) * 0.6
-                + f32::from(portrait_slots) * 0.35;
+                + f32::from(cand.portrait_slots) * 0.35;
             if rank < pref_rank + 0.9 {
                 continue;
             }
             if best.as_ref().is_none_or(|b| rank > b.0) {
-                best = Some((rank, scale, st, sc, occ, strong));
+                best = Some((rank, scale, cand));
             }
         }
-        best.map(|(_, scale, st, sc, occ, strong)| (scale, st, sc, occ, strong))
+        best.map(|(_, scale, res)| (scale, res))
     }
 
     /// ReShade-resilient adaptive-luma fallback for tinted LUTs or lifted-gamma presets

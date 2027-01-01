@@ -785,13 +785,18 @@ impl eframe::App for DbdSuiteApp {
             self.topbar_tools.close_popovers();
             self.sync_ui_search_open_flag();
         }
-        if (minimized || unfocused) && self.editing_hotkey.is_some() {
-            self.editing_hotkey = None;
-            self.hotkey_just_opened = false;
-            self.shared.write_or_recover().hotkey_editing = false;
-            ctx.data_mut(|d| {
-                d.remove::<(String, String)>(egui::Id::new("hk_pending_conflict"));
-            });
+        if minimized || unfocused {
+            if self.editing_hotkey.is_some() {
+                self.editing_hotkey = None;
+                self.hotkey_just_opened = false;
+                ctx.data_mut(|d| {
+                    d.insert_temp(egui::Id::new("hk_manual_type_mode"), false);
+                    d.remove::<(String, String)>(egui::Id::new("hk_pending_conflict"));
+                });
+            }
+            if self.shared.read_or_recover().hotkey_editing {
+                self.shared.write_or_recover().hotkey_editing = false;
+            }
         }
         if minimized {
             crate::glass_scene::save_normal_window_geometry_if_dirty();
@@ -1880,26 +1885,22 @@ impl eframe::App for DbdSuiteApp {
                         }
                     }
                 }
-                if self.tab == Tab::Bloodweb {
-                    // Bloodweb uses its own full-height 2-pane ScrollAreas (no nested scroll lockup!)
-                    self.ui_bloodweb(ctx, ui);
-                } else {
-                    egui::ScrollArea::vertical()
-                        .id_salt(self.tab as u8)
-                        .auto_shrink([false; 2])
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-                        .show(ui, |ui| match self.tab {
-                            Tab::Bloodweb => {}
-                            Tab::Timer1v1 => self.ui_timer(ui),
-                            Tab::Map => self.ui_map(ctx, ui),
-                            Tab::Ds => self.ui_ds(ui),
-                            Tab::TeammatePerks => self.ui_teammate_perks(ui),
-                            Tab::Swf => self.ui_swf(ctx, ui),
-                            Tab::StreakCrosshair => self.ui_streak_crosshair(ui),
-                            Tab::Pablo => self.ui_pablo(ui),
-                            Tab::Settings => self.ui_settings(ui),
-                        });
-                }
+                let central_inner_h = ui.available_height();
+                egui::ScrollArea::vertical()
+                    .id_salt(self.tab as u8)
+                    .auto_shrink([false; 2])
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                    .show(ui, |ui| match self.tab {
+                        Tab::Bloodweb => self.ui_bloodweb(ctx, ui, central_inner_h),
+                        Tab::Timer1v1 => self.ui_timer(ui),
+                        Tab::Map => self.ui_map(ctx, ui),
+                        Tab::Ds => self.ui_ds(ui),
+                        Tab::TeammatePerks => self.ui_teammate_perks(ui),
+                        Tab::Swf => self.ui_swf(ctx, ui),
+                        Tab::StreakCrosshair => self.ui_streak_crosshair(ui),
+                        Tab::Pablo => self.ui_pablo(ui),
+                        Tab::Settings => self.ui_settings(ui),
+                    });
             });
         tutorial_anchors.central_canvas = Some(central_resp.response.rect);
         if !modal_active {
@@ -1943,6 +1944,8 @@ impl DbdSuiteApp {
         self.topbar_tools.pending_reset_confirm = None;
         if self.editing_hotkey.take().is_some() {
             self.hotkey_just_opened = false;
+        }
+        if self.shared.read_or_recover().hotkey_editing {
             self.shared.write_or_recover().hotkey_editing = false;
         }
         self.tab = tab;

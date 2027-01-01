@@ -138,12 +138,88 @@ pub(in crate::ui) fn step_hud_match_observation(
     HudMatchAction::ObserveHud
 }
 
-/// Pure resolver for the local survivor HUD slot tracked by Pablo ChaseDetector (`0` or `3`):
-/// - In confirmed Lobby: resets to `(0, false)`.
-/// - Once a 4v1 multi-survivor match has been observed in this epoch (or `portrait_slots >= 2`),
-///   ALWAYS stays locked on slot `0` (local survivor) so a transient 4v1 HUD dip on bright maps
-///   can NEVER hijack Pablo onto Teammate #4's chase in slot `3` while you repair a generator!
-/// - Preserves genuine 1v1 Survivor matches where the lone survivor is anchored at bottom slot `3`.
+/// Debounced stateful resolver for the local survivor HUD slot tracked by Pablo (`0` or `3`):
+/// - In confirmed Lobby or confirmed 4v1 match (`is_four_surv_match`): resets to `(0, false)`.
+/// - Once established on bottom 1v1 slot `3` (`prev_slot == 3 && prev_single`), requires 3
+///   consecutive frames claiming slot `0` (or confirmed `is_four_surv_match`) before switching away,
+///   so isolated false slot-0 portraits on snowy Ormond (24.633s, 26.633s, 65.067s) or empty
+///   slot-1 + real slot-3 frames (25.500s–25.967s) never displace established slot 3!
+/// - Preserves genuine 1v1 Survivor Dying/Carried/Hooked/Dead glyphs at slot 3.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::ui) fn step_pablo_slot(
+    prev_slot: usize,
+    prev_single: bool,
+    switch_streak: &mut u8,
+    prev_hud_visible: bool,
+    is_confirmed_lobby: bool,
+    is_four_surv_match: bool,
+    hud_vis: bool,
+    portrait_slots: u8,
+    occupied_mask: u8,
+    statuses: [SurvivorHudStatus; 4],
+    one_surv_slot_mask: u8,
+) -> (usize, bool) {
+    if is_confirmed_lobby || is_four_surv_match {
+        *switch_streak = 0;
+        return (0, false);
+    }
+    let slot0_solo = (one_surv_slot_mask & (1 << 0)) != 0;
+    let slot3_solo = (one_surv_slot_mask & (1 << 3)) != 0;
+    let slot0_occupied = (occupied_mask & (1 << 0)) != 0 || statuses[0] != SurvivorHudStatus::Other;
+    let slot3_occupied =
+        (occupied_mask & (1 << 3)) != 0 || statuses[3] != SurvivorHudStatus::Other || slot3_solo;
+    let multi_with_slot0 = slot0_occupied && (occupied_mask.count_ones() >= 2 || slot3_occupied);
+
+    if prev_slot == 3 && prev_single {
+        let claims_slot0 =
+            slot0_solo || multi_with_slot0 || statuses[0] != SurvivorHudStatus::Other;
+        if claims_slot0 {
+            *switch_streak = switch_streak.saturating_add(1);
+            if *switch_streak >= 3 {
+                *switch_streak = 0;
+                return (0, !multi_with_slot0 && slot0_solo && !slot3_occupied);
+            }
+            return (3, true);
+        }
+        *switch_streak = 0;
+        return (3, true);
+    }
+
+    *switch_streak = 0;
+    if multi_with_slot0 {
+        return (0, false);
+    }
+    // In a 1v1 Survivor match anchored at bottom slot 3, Dying/Carried/Hooked/Dead
+    // sets `any_glyph = true` -> `hud_vis = true` while `one_surv_slot_mask` is skipped:
+    // preserve slot 3 so Pablo sees the Down!
+    let slot3_only_glyph = hud_vis
+        && portrait_slots <= 1
+        && statuses[3] != SurvivorHudStatus::Other
+        && statuses[0..3].iter().all(|&st| st == SurvivorHudStatus::Other)
+        && (prev_slot == 3 || !prev_hud_visible);
+    let slot3_solo_only = slot3_solo
+        && !slot0_solo
+        && !slot0_occupied
+        && statuses[0] == SurvivorHudStatus::Other;
+    if slot3_only_glyph || slot3_solo_only {
+        (3, true)
+    } else if hud_vis {
+        let keep_single = prev_single
+            && portrait_slots <= 1
+            && statuses[0] != SurvivorHudStatus::Other
+            && statuses[1..4].iter().all(|&st| st == SurvivorHudStatus::Other);
+        (0, keep_single)
+    } else if slot0_solo {
+        (0, true)
+    } else if slot3_solo {
+        (3, true)
+    } else {
+        (prev_slot, prev_single)
+    }
+}
+
+/// Single-frame test wrapper over `step_pablo_slot` preserving legacy 9-argument unit test callers.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::ui) fn resolve_pablo_slot(
     prev_slot: usize,
@@ -156,30 +232,22 @@ pub(in crate::ui) fn resolve_pablo_slot(
     statuses: [SurvivorHudStatus; 4],
     one_surv_slot_for_1v1: Option<usize>,
 ) -> (usize, bool) {
-    if is_confirmed_lobby || is_four_surv_match || portrait_slots >= 2 {
-        return (0, false);
-    }
-    // In a 1v1 Survivor match anchored at bottom slot 3, Dying/Carried/Hooked/Dead
-    // sets `any_glyph = true` -> `hud_vis = true` while `one_surv_slot_for_1v1` is skipped:
-    // preserve slot 3 so Pablo sees the Down!
-    let slot3_only_glyph = hud_vis
-        && portrait_slots <= 1
-        && statuses[3] != SurvivorHudStatus::Other
-        && statuses[0..3].iter().all(|&st| st == SurvivorHudStatus::Other)
-        && (prev_slot == 3 || !prev_hud_visible);
-    if slot3_only_glyph {
-        (3, true)
-    } else if hud_vis {
-        let keep_single = prev_single
-            && portrait_slots <= 1
-            && statuses[0] != SurvivorHudStatus::Other
-            && statuses[1..4].iter().all(|&st| st == SurvivorHudStatus::Other);
-        (0, keep_single)
-    } else if let Some(slot) = one_surv_slot_for_1v1 {
-        (slot, true)
-    } else {
-        (prev_slot, prev_single)
-    }
+    let mut streak = 0u8;
+    let occupied_mask = if portrait_slots >= 2 { 0b1001 } else { 0 };
+    let one_surv_slot_mask = one_surv_slot_for_1v1.map_or(0, |s| 1u8 << s);
+    step_pablo_slot(
+        prev_slot,
+        prev_single,
+        &mut streak,
+        prev_hud_visible,
+        is_confirmed_lobby,
+        is_four_surv_match,
+        hud_vis,
+        portrait_slots,
+        occupied_mask,
+        statuses,
+        one_surv_slot_mask,
+    )
 }
 
 pub(super) struct HudScanContext {
@@ -734,9 +802,12 @@ impl EngineState {
                 let live_strip_hud = if check_live_strip {
                     slot_status != SurvivorHudStatus::Other
                         || if self.prev_pablo_single_surv || pablo_slot == 3 {
-                            self.hud_det
-                                .single_survivor_hud_slot(&frame, hud_scale, &own_occluders)
-                                .is_some()
+                            let solo_mask = self.hud_det.single_survivor_hud_slot_mask(
+                                &frame,
+                                hud_scale,
+                                &own_occluders,
+                            );
+                            (solo_mask & (1 << pablo_slot)) != 0
                         } else {
                             self.hud_det
                                 .quick_hud_visible_on_strip(&frame, hud_scale, &own_occluders)
@@ -899,40 +970,24 @@ impl EngineState {
                     }
                 }
                 let mut menu_or_lobby = menu_esc_bar || lobby_play_bar || post_match_continue_bar;
-                let (
-                    mut statuses,
-                    mut scores,
-                    mut slot_occluded,
-                    mut hud_vis,
-                    mut strong_hud,
-                    mut portrait_slots,
-                    mut hud_occluded_inconclusive,
-                ) = if new_hud_sample && (!menu_or_lobby || !in_confirmed_lobby) {
-                    self.hud_det.scan_frame_with_occlusion_masked_ex(
+                let mut scan = if new_hud_sample && (!menu_or_lobby || !in_confirmed_lobby) {
+                    self.hud_det.scan_frame_detailed(
                         &frame,
                         hud_scale,
                         &own_occluders,
                         prev_hooked,
                     )
                 } else {
-                    (
-                        [SurvivorHudStatus::Other; 4],
-                        [0.0; 4],
-                        [false; 4],
-                        false,
-                        false,
-                        0,
-                        false,
-                    )
+                    crate::ds_tracker::HudScanResult::default()
                 };
                 // Live-HUD veto: genuine gameplay HUD NEVER coexists with the Lobby PLAY/READY
                 // bar, Post-Match CONTINUE | bar, or Pause/Main Menu `< BACK [ESC]` bar.
                 // - Verified `strong_hud` vetoes all three bars (e.g. Cenobite Chain Hunt).
-                // - Portrait-backed 4v1 HUD (`hud_vis && portrait_slots >= 2`, including when
+                // - Portrait-backed 4v1 HUD (`hud_visible && multi_surv_4v1`, including when
                 //   `TeammatePerks` occludes name strips) and verified 1v1 HUD veto standalone
                 //   `menu_esc_bar` so red addons/Borgo VFX can NEVER blink Teammate Perks!
                 let menu_esc_only = menu_esc_bar && !lobby_play_bar && !post_match_continue_bar;
-                if menu_or_lobby && !in_confirmed_lobby && strong_hud {
+                if menu_or_lobby && !in_confirmed_lobby && scan.strong_hud {
                     menu_esc_bar = false;
                     lobby_play_bar = false;
                     post_match_continue_bar = false;
@@ -942,7 +997,7 @@ impl EngineState {
                 } else if should_veto_menu_esc_bar(
                     menu_esc_only,
                     in_confirmed_lobby,
-                    hud_vis && portrait_slots >= 2,
+                    scan.hud_visible && (scan.multi_surv_4v1 || scan.portrait_slots >= 2),
                 ) {
                     menu_esc_bar = false;
                     menu_or_lobby = false;
@@ -958,74 +1013,68 @@ impl EngineState {
                             && !post_match_continue_bar
                             && !in_confirmed_lobby));
                 let mut killer_hud_for_1v1 = allow_1v1_check
-                    && !hud_vis
+                    && !scan.hud_visible
                     && killer_match_hud_visible(&frame, hud_scale);
+                let any_glyph_now = scan
+                    .statuses
+                    .iter()
+                    .any(|&st| st != SurvivorHudStatus::Other);
                 // 1v1 as Survivor has only 1 survivor portrait (bottom slot `REF_PORTRAIT_Y[3]` or slot 0)
                 // and no killer hook counter: confirm via portrait + nickname + bottom-left generator counter!
-                let mut one_surv_slot_for_1v1 = if allow_1v1_check
-                    && !strong_hud
+                // Do NOT let empty-slot-0 snow frames suppress solo detection — only confirmed strong 4v1
+                // or active status glyphs skip the solo check.
+                let mut one_surv_slot_mask = if allow_1v1_check
+                    && !scan.strong_4v1
+                    && !any_glyph_now
                     && !killer_hud_for_1v1
                 {
                     self.hud_det
-                        .single_survivor_hud_slot(&frame, hud_scale, &own_occluders)
+                        .single_survivor_hud_slot_mask(&frame, hud_scale, &own_occluders)
                 } else {
-                    None
+                    0
                 };
                 if should_veto_menu_esc_bar(
                     menu_esc_bar && !lobby_play_bar && !post_match_continue_bar,
                     in_confirmed_lobby,
-                    killer_hud_for_1v1 || one_surv_slot_for_1v1.is_some(),
+                    killer_hud_for_1v1 || one_surv_slot_mask != 0,
                 ) {
                     menu_esc_bar = false;
                     menu_or_lobby = false;
                     self.prev_menu_esc_bar = false;
                     cached_left_hud = None;
                 } else if menu_or_lobby {
-                    statuses = [SurvivorHudStatus::Other; 4];
-                    scores = [0.0; 4];
-                    slot_occluded = [false; 4];
-                    hud_vis = false;
-                    strong_hud = false;
-                    portrait_slots = 0;
-                    hud_occluded_inconclusive = false;
+                    scan = crate::ds_tracker::HudScanResult::default();
                     killer_hud_for_1v1 = false;
-                    one_surv_slot_for_1v1 = None;
+                    one_surv_slot_mask = 0;
                 }
                 let mut auto_detected_scale: Option<i32> = None;
                 if new_hud_sample && !menu_or_lobby {
                     if has_scale_override && self.last_pref_scale_recheck.elapsed() >= Duration::from_secs(5) {
                         self.last_pref_scale_recheck = Instant::now();
-                        let (pref_st, pref_sc, pref_occ, pref_vis, pref_strong, pref_portraits, _) =
-                            self.hud_det.scan_frame_with_occlusion_masked_ex(
-                                &frame,
-                                cfg_hud_scale,
-                                &own_occluders,
-                                prev_hooked,
-                            );
-                        if pref_vis && pref_strong {
+                        let pref_scan = self.hud_det.scan_frame_detailed(
+                            &frame,
+                            cfg_hud_scale,
+                            &own_occluders,
+                            prev_hooked,
+                        );
+                        if pref_scan.hud_visible && pref_scan.strong_hud {
                             hud_scale = cfg_hud_scale;
-                            statuses = pref_st;
-                            scores = pref_sc;
-                            slot_occluded = pref_occ;
-                            hud_vis = true;
-                            strong_hud = true;
-                            portrait_slots = pref_portraits;
-                            hud_occluded_inconclusive = false;
+                            scan = pref_scan;
                             self.hud_miss_since = None;
                             self.weak_hud_since = None;
                             auto_detected_scale = Some(cfg_hud_scale);
                         }
                     }
-                    if (hud_vis && strong_hud)
-                        || one_surv_slot_for_1v1.is_some()
+                    if (scan.hud_visible && scan.strong_hud)
+                        || one_surv_slot_mask != 0
                         || killer_hud_for_1v1
-                        || hud_occluded_inconclusive
+                        || scan.hud_occluded_inconclusive
                     {
                         self.hud_miss_since = None;
                         self.weak_hud_since = None;
                     } else {
                         let probe_now = Instant::now();
-                        if hud_vis {
+                        if scan.hud_visible {
                             self.hud_miss_since = None;
                             self.weak_hud_since.get_or_insert(probe_now);
                         } else {
@@ -1047,27 +1096,33 @@ impl EngineState {
                         };
                         if (miss_ready || weak_ready) && self.last_scale_probe.elapsed() >= scale_probe_cd {
                             self.last_scale_probe = probe_now;
-                            if let Some((alt_scale, alt_st, alt_sc, alt_occ, alt_strong)) = self
+                            if let Some((alt_scale, alt_scan)) = self
                                 .hud_det
-                                .probe_alternate_hud_scale_masked(&frame, hud_scale, &own_occluders)
+                                .probe_alternate_hud_scale_detailed(&frame, hud_scale, &own_occluders)
                             {
                                 hud_scale = alt_scale;
-                                statuses = alt_st;
-                                scores = alt_sc;
-                                slot_occluded = alt_occ;
-                                hud_vis = true;
-                                strong_hud = alt_strong;
-                                hud_occluded_inconclusive = false;
+                                scan = alt_scan;
                                 self.hud_miss_since = None;
                                 self.weak_hud_since = None;
                                 auto_detected_scale = Some(alt_scale);
                                 killer_hud_for_1v1 = false;
-                                one_surv_slot_for_1v1 = None;
+                                one_surv_slot_mask = 0;
                             }
                         }
                     }
                 }
-                let one_surv_hud_for_1v1 = one_surv_slot_for_1v1.is_some();
+                let statuses = scan.statuses;
+                let scores = scan.scores;
+                let slot_occluded = scan.slot_occluded;
+                let hud_vis = scan.hud_visible;
+                let strong_hud = scan.strong_hud;
+                let strong_4v1 = scan.strong_4v1;
+                let multi_surv_4v1 = scan.multi_surv_4v1;
+                let portrait_slots = scan.portrait_slots;
+                let occupied_mask = scan.occupied_mask;
+                let hud_occluded_inconclusive = scan.hud_occluded_inconclusive;
+                let solo_glyph_1v1 = scan.is_solo_glyph_1v1();
+                let one_surv_hud_for_1v1 = one_surv_slot_mask != 0;
                 let match_hud_surv = hud_vis || one_surv_hud_for_1v1;
                 let match_hud = match_hud_surv || killer_hud_for_1v1;
                 let tp_needs_obs = need_tp && self.shared.read_or_recover().tp.has_unresolved_ambiguous_rows();
@@ -1162,11 +1217,11 @@ impl EngineState {
                         }
                         HudMatchAction::ObserveHud => {
                             let obs = match_hud.then_some(HudObservation {
-                                strong_4v1: strong_hud,
+                                strong_4v1,
                                 generic_4v1: hud_vis,
-                                generic_4v1_portraits: portrait_slots >= 2,
+                                generic_4v1_portraits: multi_surv_4v1,
                                 killer_1v1: killer_hud_for_1v1,
-                                single_surv_1v1: one_surv_hud_for_1v1,
+                                single_surv_1v1: one_surv_hud_for_1v1 || solo_glyph_1v1,
                             });
                             let tr = s.match_state.observe_hud(
                                 obs,
@@ -1436,19 +1491,22 @@ impl EngineState {
                         }
                     }
 
+                    let prev_hud_visible = self.prev_hud_visible;
                     if !self_occluded_unknown {
                         self.prev_hud_visible = match_hud_surv;
                     }
-                    let (next_pablo_slot, next_pablo_single) = resolve_pablo_slot(
+                    let (next_pablo_slot, next_pablo_single) = step_pablo_slot(
                         self.prev_pablo_slot,
                         self.prev_pablo_single_surv,
-                        self.prev_hud_visible,
+                        &mut self.pablo_slot_switch_streak,
+                        prev_hud_visible,
                         s.match_state.is_confirmed_lobby(),
                         s.match_state.is_four_surv_match(),
                         hud_vis,
                         portrait_slots,
+                        occupied_mask,
                         statuses,
-                        one_surv_slot_for_1v1,
+                        one_surv_slot_mask,
                     );
                     self.prev_pablo_slot = next_pablo_slot;
                     self.prev_pablo_single_surv = next_pablo_single;
