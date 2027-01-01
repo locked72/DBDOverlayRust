@@ -21,7 +21,9 @@ pub use ocr::{
 };
 #[cfg(test)]
 pub(self) use ocr::split_tab_realm_and_title;
+#[cfg(test)]
 pub(crate) use render::apply_transparent_cutout;
+pub(crate) use render::prepare_map_image;
 pub use render::{
     composite_map_overlay_pins, diagram_key_for_loaded_map, render_map_base_overlay,
     LoadedMapImage, MiniMapBaseFrame,

@@ -25,9 +25,9 @@
 
 ## Showcase
 
-### New Design (Beta) — v5.7.2
+### New Design (Beta) — v5.7.3
 
-![DBD Overlay Suite v5.7.2 Quiet Graphite Beta theme, Feature Search Ctrl+K, and Quick Reset](docs/media/quiet-graphite-beta-en.jpg)
+![DBD Overlay Suite v5.7.3 Quiet Graphite Beta theme, Feature Search Ctrl+K, and Quick Reset](docs/media/quiet-graphite-beta-en.jpg)
 
 ***Quiet Graphite** is an optional new monochrome design currently in **Beta** — switch anytime in **Settings & Keybinds → UI Theme** (**Google UI** remains the default).*
 
@@ -161,4 +161,4 @@ Open **Settings & Binds → Diagnostics & Auto-Repair**. Click **Test Overlay (6
 DBD Overlay Suite is an independent fan project. Dead by Daylight and all game assets belong to Behaviour Interactive Inc.
 
 ---
-*Latest release: **v5.7.2** — built in Rust with Google Antigravity (Gemini).*
+*Latest release: **v5.7.3** — built in Rust with Google Antigravity (Gemini).*

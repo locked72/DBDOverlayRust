@@ -138,6 +138,50 @@ pub(in crate::ui) fn step_hud_match_observation(
     HudMatchAction::ObserveHud
 }
 
+/// Pure resolver for the local survivor HUD slot tracked by Pablo ChaseDetector (`0` or `3`):
+/// - In confirmed Lobby: resets to `(0, false)`.
+/// - Once a 4v1 multi-survivor match has been observed in this epoch (or `portrait_slots >= 2`),
+///   ALWAYS stays locked on slot `0` (local survivor) so a transient 4v1 HUD dip on bright maps
+///   can NEVER hijack Pablo onto Teammate #4's chase in slot `3` while you repair a generator!
+/// - Preserves genuine 1v1 Survivor matches where the lone survivor is anchored at bottom slot `3`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::ui) fn resolve_pablo_slot(
+    prev_slot: usize,
+    prev_single: bool,
+    prev_hud_visible: bool,
+    is_confirmed_lobby: bool,
+    is_four_surv_match: bool,
+    hud_vis: bool,
+    portrait_slots: u8,
+    statuses: [SurvivorHudStatus; 4],
+    one_surv_slot_for_1v1: Option<usize>,
+) -> (usize, bool) {
+    if is_confirmed_lobby || is_four_surv_match || portrait_slots >= 2 {
+        return (0, false);
+    }
+    // In a 1v1 Survivor match anchored at bottom slot 3, Dying/Carried/Hooked/Dead
+    // sets `any_glyph = true` -> `hud_vis = true` while `one_surv_slot_for_1v1` is skipped:
+    // preserve slot 3 so Pablo sees the Down!
+    let slot3_only_glyph = hud_vis
+        && portrait_slots <= 1
+        && statuses[3] != SurvivorHudStatus::Other
+        && statuses[0..3].iter().all(|&st| st == SurvivorHudStatus::Other)
+        && (prev_slot == 3 || !prev_hud_visible);
+    if slot3_only_glyph {
+        (3, true)
+    } else if hud_vis {
+        let keep_single = prev_single
+            && portrait_slots <= 1
+            && statuses[0] != SurvivorHudStatus::Other
+            && statuses[1..4].iter().all(|&st| st == SurvivorHudStatus::Other);
+        (0, keep_single)
+    } else if let Some(slot) = one_surv_slot_for_1v1 {
+        (slot, true)
+    } else {
+        (prev_slot, prev_single)
+    }
+}
+
 pub(super) struct HudScanContext {
     pub(super) need_1v1: bool,
     pub(super) in_confirmed_lobby: bool,
@@ -1395,32 +1439,19 @@ impl EngineState {
                     if !self_occluded_unknown {
                         self.prev_hud_visible = match_hud_surv;
                     }
-                    if s.match_state.is_confirmed_lobby() {
-                        self.prev_pablo_slot = 0;
-                        self.prev_pablo_single_surv = false;
-                    } else {
-                        // In a 1v1 Survivor match anchored at bottom slot 3, Dying/Carried/Hooked/Dead
-                        // sets `any_glyph = true` -> `hud_vis = true` & `strong_hud = true` while
-                        // `one_surv_slot_for_1v1` is skipped: preserve slot 3 so Pablo sees the Down!
-                        let slot3_only_glyph = hud_vis
-                            && portrait_slots <= 1
-                            && statuses[3] != SurvivorHudStatus::Other
-                            && statuses[0..3].iter().all(|&st| st == SurvivorHudStatus::Other)
-                            && (self.prev_pablo_slot == 3 || !self.prev_hud_visible);
-                        if slot3_only_glyph {
-                            self.prev_pablo_slot = 3;
-                            self.prev_pablo_single_surv = true;
-                        } else if hud_vis {
-                            self.prev_pablo_slot = 0;
-                            self.prev_pablo_single_surv = self.prev_pablo_single_surv
-                                && portrait_slots <= 1
-                                && statuses[0] != SurvivorHudStatus::Other
-                                && statuses[1..4].iter().all(|&st| st == SurvivorHudStatus::Other);
-                        } else if let Some(slot) = one_surv_slot_for_1v1 {
-                            self.prev_pablo_slot = slot;
-                            self.prev_pablo_single_surv = true;
-                        }
-                    }
+                    let (next_pablo_slot, next_pablo_single) = resolve_pablo_slot(
+                        self.prev_pablo_slot,
+                        self.prev_pablo_single_surv,
+                        self.prev_hud_visible,
+                        s.match_state.is_confirmed_lobby(),
+                        s.match_state.is_four_surv_match(),
+                        hud_vis,
+                        portrait_slots,
+                        statuses,
+                        one_surv_slot_for_1v1,
+                    );
+                    self.prev_pablo_slot = next_pablo_slot;
+                    self.prev_pablo_single_surv = next_pablo_single;
                     self.prev_1v1_match_hud = strict_match_hud && !lobby_play_bar;
                 }
                 if tick.fast_chase_scan && !frame.is_valid() {

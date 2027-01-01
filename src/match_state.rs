@@ -147,6 +147,9 @@ pub struct MatchState {
     menu_paused_since: Option<Instant>,
     /// `(left_at, until)` for the 12s post-Alt-Tab intro window; cleared once a map is observed `>= left_at`.
     post_unfocus_probe: Option<(Instant, Instant)>,
+    /// True once a multi-survivor 4v1 HUD has been confirmed during the current match epoch.
+    /// Prevents transient single-slot fallbacks from hijacking Pablo from slot 0 onto Teammate #4 (slot 3).
+    saw_four_surv_in_epoch: bool,
 }
 
 impl MatchState {
@@ -177,7 +180,13 @@ impl MatchState {
             unfocused_since: None,
             menu_paused_since: None,
             post_unfocus_probe: None,
+            saw_four_surv_in_epoch: false,
         }
+    }
+
+    /// True once 4v1 multi-survivor HUD has been seen during the current match epoch.
+    pub fn is_four_surv_match(&self) -> bool {
+        self.saw_four_surv_in_epoch
     }
 
     pub fn is_confirmed_lobby(&self) -> bool {
@@ -328,11 +337,15 @@ impl MatchState {
         let sustained_generic_lobby =
             obs.generic_4v1 && obs.generic_4v1_portraits && self.consecutive_hud_returns >= 5;
         let sustained_generic_absent = obs.generic_4v1 && self.consecutive_hud_returns >= 3;
+        let is_four_surv_obs = obs.strong_4v1 || (obs.generic_4v1 && obs.generic_4v1_portraits);
 
         match self.phase {
             MatchPhase::Lobby { .. } => {
                 if !can_restore_strict && !sustained_generic_lobby {
                     return HudTransition::default();
+                }
+                if is_four_surv_obs {
+                    self.saw_four_surv_in_epoch = true;
                 }
                 self.post_unfocus_probe = None;
                 self.phase = MatchPhase::InMatch {
@@ -352,6 +365,9 @@ impl MatchState {
                     // cleanup on a frame containing live gameplay HUD!
                     return HudTransition::default();
                 }
+                if is_four_surv_obs {
+                    self.saw_four_surv_in_epoch = true;
+                }
                 let gap = (now.saturating_duration_since(absent_since) >= Self::MIN_HUD_GAP)
                     .then_some((absent_since, now));
                 self.phase = MatchPhase::InMatch {
@@ -365,6 +381,9 @@ impl MatchState {
                 }
             }
             MatchPhase::Unknown => {
+                if is_four_surv_obs {
+                    self.saw_four_surv_in_epoch = true;
+                }
                 self.phase = MatchPhase::InMatch {
                     entered_at: now,
                     hud_kind,
@@ -380,6 +399,9 @@ impl MatchState {
                 recent_gap,
                 ..
             } => {
+                if is_four_surv_obs {
+                    self.saw_four_surv_in_epoch = true;
+                }
                 self.phase = MatchPhase::InMatch {
                     entered_at,
                     hud_kind,
@@ -405,6 +427,7 @@ impl MatchState {
         self.consecutive_hud_returns = 0;
         self.menu_paused_since = None;
         self.post_unfocus_probe = None;
+        self.saw_four_surv_in_epoch = false;
 
         if was_already_lobby && !has_match_artifacts {
             return LobbyTransition::AlreadyInLobby;
@@ -440,6 +463,7 @@ impl MatchState {
         self.tp_last_tab_at = None;
         self.tab_intro_grace = None;
         self.post_unfocus_probe = None;
+        self.saw_four_surv_in_epoch = false;
     }
 
     /// Handles DBD focus / window-geometry transitions WITHOUT blindly wiping `HudAbsent`!
@@ -641,6 +665,7 @@ impl MatchState {
         self.lobby_ocr_clear_at = None;
         self.menu_paused_since = None;
         self.post_unfocus_probe = None;
+        self.saw_four_surv_in_epoch = false;
         if !preserve_tp {
             self.tp_last_tab_at = None;
         }
@@ -658,6 +683,13 @@ impl MatchState {
             },
             _ => MatchPhase::Unknown,
         };
+        self.saw_four_surv_in_epoch = matches!(
+            self.phase,
+            MatchPhase::InMatch {
+                hud_kind: MatchHudKind::StrongFourSurv,
+                ..
+            }
+        );
 
         IntroTransition {
             preserve_tp,

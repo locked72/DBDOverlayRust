@@ -552,17 +552,13 @@ impl DbdSuiteApp {
                             }
                         }
                         if let Some(rgba) = rebuild_rgba {
-                            // Downscale to <=340px FIRST, then rotate (20-40x faster on 2000px maps!).
-                            let small = image::DynamicImage::ImageRgba8(rgba).thumbnail(340, 340).to_rgba8();
-                            let mut thumb = match rot {
-                                90 => image::imageops::rotate90(&small),
-                                180 => image::imageops::rotate180(&small),
-                                270 => image::imageops::rotate270(&small),
-                                _ => small,
-                            };
-                            if transp {
-                                crate::map_overlay::apply_transparent_cutout(&mut thumb);
-                            }
+                            // Preserve aspect ratio within 340x340 using the same cutout-first + premultiplied
+                            // downscale pipeline as the live Mini-Map and Tactical Map overlays.
+                            let (sw, sh) = (rgba.width().max(1), rgba.height().max(1));
+                            let k = (340.0 / sw as f32).min(340.0 / sh as f32).min(1.0);
+                            let tw = ((sw as f32 * k).round() as u32).max(1);
+                            let th = ((sh as f32 * k).round() as u32).max(1);
+                            let thumb = crate::map_overlay::prepare_map_image(&rgba, tw, th, rot, transp);
                             let ci = ColorImage::from_rgba_unmultiplied(
                                 [thumb.width() as usize, thumb.height() as usize],
                                 thumb.as_raw(),

@@ -181,6 +181,7 @@ pub struct ChaseDetector {
     scratch_bg_sum: Vec<u32>,
     scratch_bg_cnt: Vec<u32>,
     scratch_val_map: Vec<u8>,
+    scratch_activity_bgra: Vec<u8>,
     prev_was_obsession: bool,
     pub in_chase: bool,
     pub chase_started_at: Option<Instant>,
@@ -210,6 +211,10 @@ pub struct ChaseDetector {
     currently_healthy_in_chase: bool,
     had_hit_or_down: bool,
     last_ended_had_hit_or_down: bool,
+    activity_streak: u8,
+    activity_miss_streak: u8,
+    activity_since: Option<Instant>,
+    prev_activity_mask: Option<[u32; 32]>,
 }
 
 impl ChaseDetector {
@@ -238,6 +243,7 @@ impl ChaseDetector {
             scratch_bg_sum: vec![0u32; 145 * 145],
             scratch_bg_cnt: vec![0u32; 145 * 145],
             scratch_val_map: vec![0u8; 144 * 144],
+            scratch_activity_bgra: vec![0u8; 48 * 48 * 4],
             prev_was_obsession: false,
             in_chase: false,
             chase_started_at: None,
@@ -267,6 +273,10 @@ impl ChaseDetector {
             currently_healthy_in_chase: false,
             had_hit_or_down: false,
             last_ended_had_hit_or_down: false,
+            activity_streak: 0,
+            activity_miss_streak: 0,
+            activity_since: None,
+            prev_activity_mask: None,
         }
     }
 
@@ -301,6 +311,10 @@ impl ChaseDetector {
         self.static_hint_streak = 0;
         self.prev_was_obsession = false;
         self.health.pending = None;
+        self.activity_streak = 0;
+        self.activity_miss_streak = 0;
+        self.activity_since = None;
+        self.prev_activity_mask = None;
         self.clear_horn_history();
         if self.horn_left.is_some() && self.horn_right.is_some() {
             self.set_status_str("Жду HUD выжившего");
@@ -352,6 +366,10 @@ impl ChaseDetector {
         self.last_health_geometry = None;
         self.last_confirmed_healthy_at = None;
         self.recent_hit = None;
+        self.activity_streak = 0;
+        self.activity_miss_streak = 0;
+        self.activity_since = None;
+        self.prev_activity_mask = None;
         if self.horn_left.is_some() && self.horn_right.is_some() {
             self.set_status_str("Детектор погони готов");
         }
@@ -404,6 +422,10 @@ impl ChaseDetector {
         self.currently_healthy_in_chase = false;
         self.had_hit_or_down = false;
         self.recent_hit = None;
+        self.activity_streak = 0;
+        self.activity_miss_streak = 0;
+        self.activity_since = None;
+        self.prev_activity_mask = None;
         result
     }
 
@@ -421,6 +443,180 @@ impl ChaseDetector {
     const STEADY_HORNS_MIN_AGE: Duration = Duration::from_millis(140);
     const STEADY_HORNS_MAX_GAP: Duration = Duration::from_millis(450);
     const WEAK_HORNS_GRACE: Duration = Duration::from_millis(900);
+    const ACTIVITY_STOP_TIMEOUT: Duration = Duration::from_millis(1500);
+    const ACTIVITY_CIRCLE_DX: f32 = 75.5;
+    const ACTIVITY_CIRCLE_DY: f32 = -14.0;
+
+    /// Detects an active DBD Survivor Activity Icon + circular progress badge (repairing a
+    /// generator, healing, cleansing/blessing, opening an exit gate, searching a chest) right next
+    /// to the local survivor's portrait (`dx = +75.5, dy = -14` in 1080p).
+    /// Uses local percentile contrast (`bg_p30`) inside the circle so translucent dark backing over
+    /// bright snow/sand (Ormond/Eyrie), warm/cool ReShade LUTs (`sat <= 155`), and 720p/low HUD
+    /// scales all detect reliably while keeping empty circles at 0% false positives.
+    /// Returns the inner-icon bitmask in patch-fixed `32x32` coordinates (`x=8..40, y=8..40`) so
+    /// HUD-pinned icons stay bit-locked across consecutive frames even if the matched center jitters.
+    pub(super) fn detect_local_activity_icon(
+        &mut self,
+        frame: &Frame,
+        slot: usize,
+        hud_scale_pct: i32,
+        k: f32,
+    ) -> Option<[u32; 32]> {
+        let acx = ((REF_PORTRAIT_X + Self::ACTIVITY_CIRCLE_DX) * k).round() as i32;
+        let acy = (frame
+            .hud_y_px(REF_PORTRAIT_Y[slot.min(3)], hud_scale_pct)
+            + Self::ACTIVITY_CIRCLE_DY * k)
+            .round() as i32;
+        let half = (24.0 * k).round().max(10.0) as i32;
+        let patch = frame.crop(acx - half, acy - half, half * 2, half * 2);
+        if patch.width as i32 != half * 2 || patch.height as i32 != half * 2 || !patch.is_valid() {
+            return None;
+        }
+        if !resize_bgra_into(&patch, 48, 48, &mut self.scratch_activity_bgra) {
+            return None;
+        }
+        let buf = &self.scratch_activity_bgra;
+        let mut val = [0u8; 48 * 48];
+        let mut sat = [0u8; 48 * 48];
+        for (i, px) in buf.as_chunks::<4>().0.iter().enumerate() {
+            let (s, v) = bgr_sv(px[0], px[1], px[2]);
+            val[i] = v;
+            sat[i] = s;
+        }
+        // At low effective scale (e.g. 720p + 75% HUD, `k < 0.72`), bilinear upscaling to 48x48
+        // smears 1px icon edges over 2px; sampling a 2px step recovers full crisp edge contrast.
+        let edge_step: usize = if k < 0.72 { 2 } else { 1 };
+        let edge_thr: u8 = if k < 0.72 { 36 } else { 40 };
+
+        // Check exact center first, then +-3px offsets to tolerate minor aspect/scale rounding.
+        for (ox, oy) in [(0i32, 0i32), (-3, 0), (3, 0), (0, -3), (0, 3)] {
+            let cx = 24 + ox;
+            let cy = 24 + oy;
+            // First pass over inner disc (`r <= 13`): estimate the translucent circle backing `bg_p30`.
+            let mut hist = [0u32; 256];
+            let mut in_total = 0u32;
+            for dy in -13i32..=13 {
+                let y = cy + dy;
+                if !(1..47).contains(&y) {
+                    continue;
+                }
+                let row = y as usize * 48;
+                for dx in -13i32..=13 {
+                    if dx * dx + dy * dy > 13 * 13 {
+                        continue;
+                    }
+                    let x = cx + dx;
+                    if !(1..47).contains(&x) {
+                        continue;
+                    }
+                    hist[val[row + x as usize] as usize] += 1;
+                    in_total += 1;
+                }
+            }
+            if in_total < 300 {
+                continue;
+            }
+            let bg_p30 = crate::cv_util::hist_percentile(&hist, in_total * 30 / 100, 128);
+            // Solid bright white wall / flash has no translucent dark backing at all.
+            if bg_p30 > 175 {
+                continue;
+            }
+            let icon_thr = bg_p30.saturating_add(44).max(152);
+            let bg_ceil = bg_p30.saturating_add(28).clamp(125, 182);
+
+            let mut in_bright = 0u32;
+            let mut in_dark = 0u32;
+            let mut in_edges = 0u32;
+            let mut in_quads = [0u32; 4];
+            let mut moat_tot = 0u32;
+            let mut moat_bright = 0u32;
+            let mut icon_mask = [0u32; 32];
+            let mut r_dark = 0u32;
+            let mut r_arc = 0u32;
+            let mut r_quad_tot = [0u32; 4];
+            let mut r_quad_hit = [0u32; 4];
+
+            for dy in -21i32..=21 {
+                let y = cy + dy;
+                if !(1..47).contains(&y) {
+                    continue;
+                }
+                let row = y as usize * 48;
+                for dx in -21i32..=21 {
+                    let x = cx + dx;
+                    if !(1..47).contains(&x) {
+                        continue;
+                    }
+                    let r2 = dx * dx + dy * dy;
+                    let idx = row + x as usize;
+                    let v = val[idx];
+                    let s = sat[idx];
+                    let q = usize::from(dx >= 0) + usize::from(dy >= 0) * 2;
+                    if (145..=240).contains(&r2) {
+                        // Inner moat (`12 < r <= 15.5`) between a centered HUD icon and the outer
+                        // progress ring stays predominantly dark; a half-plane bright snowbank /
+                        // sunlit wall edge stays ~50% bright across the moat and is rejected.
+                        moat_tot += 1;
+                        if v >= icon_thr && s <= 155 {
+                            moat_bright += 1;
+                        }
+                    }
+                    if r2 <= 13 * 13 {
+                        if v >= icon_thr && s <= 155 {
+                            in_bright += 1;
+                            in_quads[q] += 1;
+                            if (8..40).contains(&x) && (8..40).contains(&y) {
+                                icon_mask[(y - 8) as usize] |= 1u32 << (x - 8);
+                            }
+                        }
+                        if v <= bg_ceil {
+                            in_dark += 1;
+                        }
+                        if x + edge_step as i32 <= 46 && v.abs_diff(val[idx + edge_step]) >= edge_thr {
+                            in_edges += 1;
+                        }
+                        if y + edge_step as i32 <= 46 && v.abs_diff(val[idx + 48 * edge_step]) >= edge_thr {
+                            in_edges += 1;
+                        }
+                    } else if (15 * 15..=21 * 21).contains(&r2) {
+                        r_quad_tot[q] += 1;
+                        let off = idx * 4;
+                        let (b, g, r) = (buf[off], buf[off + 1], buf[off + 2]);
+                        let is_dark = v <= bg_ceil;
+                        let is_arc = (v >= icon_thr && s <= 155)
+                            || (r >= 155 && g >= 110 && r.saturating_sub(b) >= 40)
+                            || (r >= 145 && r.saturating_sub(g.max(b)) >= 45);
+                        if is_dark {
+                            r_dark += 1;
+                        }
+                        if is_arc {
+                            r_arc += 1;
+                        }
+                        if is_dark || is_arc {
+                            r_quad_hit[q] += 1;
+                        }
+                    }
+                }
+            }
+
+            let icon_quads = in_quads.iter().filter(|&&c| c >= 4).count();
+            let ring_quads = (0..4)
+                .filter(|&q| r_quad_tot[q] > 0 && r_quad_hit[q] * 100 >= r_quad_tot[q] * 35)
+                .count();
+            let icon_contained = moat_tot > 0 && moat_bright * 100 <= moat_tot * 28;
+            if (30..=320).contains(&in_bright)
+                && in_dark >= 130
+                && icon_quads >= 3
+                && icon_contained
+                && in_edges >= 34
+                && ring_quads >= 3
+                && (r_dark >= 150 || r_arc >= 20)
+            {
+                return Some(icon_mask);
+            }
+        }
+        None
+    }
 
     #[cfg(test)]
     pub(super) fn sample_own_horns(
@@ -559,11 +755,16 @@ impl ChaseDetector {
                     let search_right = (origin + tpl_w + right_pad).min(144) as u32;
                     for x in search_left..search_right {
                         let dx = x as i32 - 72;
-                        // Mask out inner portrait + Ghost Face stalk / inner hexagon ring (`r < 38`)
-                        // AND the start of the local survivor's nickname (`x >= 133, y = 74..94`),
-                        // preserving outer Obsession chase horns at `x = 112..131`!
+                        // Mask out inner portrait + Ghost Face stalk / inner hexagon ring (`r < 38`),
+                        // the start of the local survivor's nickname (`x >= 133, y = 74..94`),
+                        // AND the upper-right Survivor Activity Circle (generator repair / heal /
+                        // totem progress ring at `(148, 58)`, `r <= 21`, strictly `y <= 76`) while
+                        // preserving outer Obsession chase horns at `x = 112..131, y >= 77`!
+                        let adx = x as i32 - 147;
+                        let ady = y as i32 - 58;
                         if dx * dx + dy * dy < Self::PORTRAIT_RING_MASK_R2
                             || (x >= 133 && (74..=94).contains(&y))
+                            || (y <= 76 && adx * adx + ady * ady <= 21 * 21)
                         {
                             continue;
                         }
@@ -722,6 +923,10 @@ impl ChaseDetector {
     pub fn observe_hud_hidden(&mut self, now: Instant) -> (ChaseEvent, PabloDiagSample) {
         self.health.observe(None, now);
         self.static_hint_streak = 0;
+        self.activity_streak = 0;
+        self.activity_miss_streak = 0;
+        self.activity_since = None;
+        self.prev_activity_mask = None;
         if !self.in_chase {
             self.clear_pending_start();
             return (ChaseEvent::None, self.unsampled_diag(false, PabloOutcome::RejectedHudHidden));
@@ -868,6 +1073,10 @@ impl ChaseDetector {
             self.last_confirmed_healthy_at = None;
             self.recent_hit = None;
             self.currently_healthy_in_chase = false;
+            self.activity_streak = 0;
+            self.activity_miss_streak = 0;
+            self.activity_since = None;
+            self.prev_activity_mask = None;
             if self.in_chase && self.start_health == Some(LocalHealth::Healthy) && self.first_hit_at.is_none() {
                 self.uncertain_mid_chase = true;
             }
@@ -1038,6 +1247,54 @@ impl ChaseDetector {
         let unavailable = (confirmed_health.is_some_and(LocalHealth::out_of_chase)
             && (health.is_some_and(LocalHealth::out_of_chase) || !strong_geometry))
             || (recently_out_of_chase && health.is_some_and(LocalHealth::out_of_chase));
+        let activity_mask = if !unavailable {
+            self.detect_local_activity_icon(frame, slot, hud_scale_pct, res_k * hud_s)
+        } else {
+            None
+        };
+        if let Some(curr_mask) = activity_mask {
+            self.activity_miss_streak = 0;
+            let static_lock = self.prev_activity_mask.is_some_and(|prev| {
+                let mut inter = 0u32;
+                let mut union = 0u32;
+                for (&a, &b) in curr_mask.iter().zip(prev.iter()) {
+                    inter += (a & b).count_ones();
+                    union += (a | b).count_ones();
+                }
+                union > 0 && inter * 100 >= union * 62
+            });
+            self.prev_activity_mask = Some(curr_mask);
+            if static_lock {
+                self.activity_streak = self.activity_streak.saturating_add(1).max(2);
+                self.activity_since.get_or_insert(now);
+            } else {
+                // First appearance (or shifted moving background): wait for a matching static lock.
+                self.activity_streak = 1;
+                self.activity_since = None;
+            }
+        } else if self.in_chase && self.activity_streak >= 2 && self.activity_miss_streak == 0 {
+            // While settling onto a gen after escaping a chase, tolerate a single 65ms spark/flash
+            // frame without resetting the 1.5s settle clock (still resets at 0ms when not in chase!).
+            self.activity_miss_streak = 1;
+        } else {
+            // Reset immediately on the first non-activity frame outside chase so letting go of a
+            // generator to sprint into a chase has 0ms onset delay.
+            self.activity_streak = 0;
+            self.activity_miss_streak = 0;
+            self.activity_since = None;
+            self.prev_activity_mask = None;
+        }
+        let activity_active = self.activity_streak >= 2;
+        if activity_active && !self.in_chase {
+            self.early_horn_hint = false;
+            self.steady_horns = None;
+            self.last_continuing_at = None;
+            self.first_horns_at = None;
+            self.moving_hits.clear();
+            self.active_horn_frames = 0;
+            self.unmatched_frames = 0;
+            self.static_hint_streak = 0;
+        }
 
         let mut event = ChaseEvent::None;
 
@@ -1148,16 +1405,18 @@ impl ChaseDetector {
 
             let own_min_sc = left_sc.min(right_sc);
             let own_max_sc = left_sc.max(right_sc);
+            let start_blocked = unavailable || activity_active;
             // Accelerate to fast 60ms polling on the very first fade-in hint of aligned claws so
             // full-opacity onset frames land immediately instead of waiting on the calm interval!
-            self.early_horn_hint = !unavailable && aligned && own_min_sc >= 0.24 && own_max_sc >= 0.36;
+            self.early_horn_hint = !start_blocked && aligned && own_min_sc >= 0.24 && own_max_sc >= 0.36;
             let horns_visible = !unavailable
                 && aligned
                 && (own_min_sc >= 0.41 || (own_min_sc >= 0.39 && left_sc + right_sc >= 0.84));
             // One claw can blend into the portrait or background while the other
             // is clear. Confirm such starts through the same repeated motion checks.
-            let start_horns_visible = horns_visible
-                || (!unavailable && aligned && own_min_sc >= 0.31 && own_max_sc >= 0.52);
+            let start_horns_visible = !activity_active
+                && (horns_visible
+                    || (!unavailable && aligned && own_min_sc >= 0.31 && own_max_sc >= 0.52));
             // Continuation hysteresis: once a chase is confirmed, keep it alive across bright walls,
             // blood/wound splashes, and wide claw oscillation when sustained across consecutive frames!
             let horns_continuing = !unavailable
@@ -1219,7 +1478,7 @@ impl ChaseDetector {
             if horns_moving { self.moving_hits.push(now); }
             self.moving_hits.retain(|t| now.saturating_duration_since(*t) <= Duration::from_millis(850));
             let min_steady_score = if hud_visible { 0.66 } else { 0.68 };
-            let strong_pair = horns_visible && own_min_sc >= min_steady_score;
+            let strong_pair = !activity_active && horns_visible && own_min_sc >= min_steady_score;
             self.steady_horns = if strong_pair {
                 let first = self.steady_horns
                     .filter(|&(_, last)| now.saturating_duration_since(last) <= Self::STEADY_HORNS_MAX_GAP)
@@ -1305,17 +1564,39 @@ impl ChaseDetector {
             } else if self.in_chase {
                 // Check expiration BEFORE updating `last_chase_evidence` so a long Tab/Alt-Tab pause
                 // cannot merge an expired chase with fresh horns from a later chase!
-                let gone = self
+                // Also end promptly once the survivor has been continuously repairing/interacting
+                // (>= 1.5s) with no chase horns (>= 1.5s) so sitting down on a gen after escaping
+                // or passing a killer does not keep the live timer ticking for 10 full seconds.
+                let horns_timed_out = self
                     .last_chase_evidence
                     .is_none_or(|t| now.saturating_duration_since(t) > Self::HORN_LOSS_TIMEOUT);
-                if gone {
+                let settled_on_activity = activity_active
+                    && self
+                        .activity_since
+                        .is_some_and(|s| now.saturating_duration_since(s) >= Self::ACTIVITY_STOP_TIMEOUT)
+                    && self
+                        .last_chase_evidence
+                        .is_none_or(|t| now.saturating_duration_since(t) >= Self::ACTIVITY_STOP_TIMEOUT);
+                if horns_timed_out || settled_on_activity {
                     let result = self.stop_chase(None).unwrap();
                     self.status.clear();
                     let _ = write!(&mut self.status, "Погоня завершена ({:.1}с)", result.total_sec);
                     event = ChaseEvent::Ended(result);
                     outcome = PabloOutcome::EndedHornsLost;
                 } else {
-                    if horns_visible {
+                    if activity_active {
+                        // While actively on a generator/heal/totem, only strong moving bilateral
+                        // chase claws may refresh chase evidence (never static/weak noise).
+                        let strong_moving_on_gen = horns_visible
+                            && own_min_sc >= 0.45
+                            && both_frames_have_horns
+                            && motion_frac >= min_start_motion
+                            && motion_frac < 0.985;
+                        if strong_moving_on_gen {
+                            self.last_strong_horns = Some(now);
+                            self.last_chase_evidence = Some(now);
+                        }
+                    } else if horns_visible {
                         self.last_strong_horns = Some(now);
                         self.last_chase_evidence = Some(now);
                     } else if continuing_pair
@@ -1329,7 +1610,7 @@ impl ChaseDetector {
                     }
                     outcome = PabloOutcome::Continuing;
                 }
-            } else if unavailable {
+            } else if unavailable || activity_active {
                 outcome = PabloOutcome::RejectedSurvivorState;
             } else if !aligned && own_min_sc >= 0.40 {
                 outcome = PabloOutcome::RejectedUnalignedHorns;

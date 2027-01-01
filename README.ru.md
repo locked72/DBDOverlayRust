@@ -25,9 +25,9 @@
 
 ## Демонстрация
 
-### Новый дизайн (Beta) — v5.7.2
+### Новый дизайн (Beta) — v5.7.3
 
-![DBD Overlay Suite v5.7.2 Тихий Графит Beta, поиск функций Ctrl+K и быстрый сброс позиций](docs/media/quiet-graphite-beta-ru.jpg)
+![DBD Overlay Suite v5.7.3 Тихий Графит Beta, поиск функций Ctrl+K и быстрый сброс позиций](docs/media/quiet-graphite-beta-ru.jpg)
 
 *Тема **«Тихий Графит»** — новый опциональный монохромный дизайн в статусе **Beta**. Переключить можно в любой момент в **Настройках → Тема интерфейса** (по умолчанию остаётся **Google UI**).*
 
@@ -161,4 +161,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 DBD Overlay Suite — независимый фанатский проект. Dead by Daylight и игровые ассеты принадлежат Behaviour Interactive Inc.
 
 ---
-*Последний релиз: **v5.7.2** — создано на Rust с помощью Google Antigravity (Gemini).*
+*Последний релиз: **v5.7.3** — создано на Rust с помощью Google Antigravity (Gemini).*

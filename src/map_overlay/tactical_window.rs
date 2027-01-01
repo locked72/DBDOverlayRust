@@ -44,7 +44,7 @@ use super::pins_render::{
     draw_diagram_mismatch_badge, draw_map_pins, draw_pin_icon, fill_circle, hit_test_own_pin,
     stroke_circle,
 };
-use super::render::{apply_transparent_cutout, LoadedMapImage};
+use super::render::{prepare_map_image, LoadedMapImage};
 
 #[derive(Clone)]
 pub struct TacticalMapState {
@@ -421,21 +421,7 @@ impl BaseMapCache {
             let src = loaded.picture.frame(frame);
             let swapped = matches!(rotation, 90 | 270);
             let (pre_w, pre_h) = if swapped { (dh, dw) } else { (dw, dh) };
-            let resized = image::imageops::resize(
-                src,
-                pre_w.max(1),
-                pre_h.max(1),
-                image::imageops::FilterType::Triangle,
-            );
-            let mut oriented = match rotation {
-                90 => image::imageops::rotate90(&resized),
-                180 => image::imageops::rotate180(&resized),
-                270 => image::imageops::rotate270(&resized),
-                _ => resized,
-            };
-            if transparent_style {
-                apply_transparent_cutout(&mut oriented);
-            }
+            let oriented = prepare_map_image(src, pre_w, pre_h, rotation, transparent_style);
             self.key = Some(key);
             self.rgba = Some(oriented);
         }

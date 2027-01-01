@@ -346,8 +346,10 @@ impl HudGlyphDetector {
         let px = (REF_PORTRAIT_X * h_scale).round() as i32;
         let v_step = (3.0 * h_scale).round().clamp(2.0, 5.0) as u32;
 
-        // 1 + 2. Check bottom-anchored lone-survivor slot (`REF_PORTRAIT_Y[3]`) first, then `REF_PORTRAIT_Y[0]`.
-        let matched_slot = [3usize, 0usize].into_iter().find(|&slot| {
+        // 1 + 2. Check slot 0 BEFORE slot 3: in a real 1v1 Survivor match anchored at bottom slot 3,
+        //    slot 0 is empty so slot 3 matches cleanly; in a 4v1 match where multi-slot HUD dipped on
+        //    bright snow/fog, checking slot 0 first prevents hijacking Teammate #4's chase at slot 3!
+        let matched_slot = [0usize, 3usize].into_iter().find(|&slot| {
             let py_f = frame.hud_y_px(REF_PORTRAIT_Y[slot], hud_scale_pct);
             let py = py_f.round() as i32;
             let patch_raw = frame.crop(px - half, py - half, half * 2, half * 2);

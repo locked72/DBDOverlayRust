@@ -1051,7 +1051,7 @@ use super::timer::{ChaseBreakdown, ChaseEvent, ChaseResult, ChaseTimerState};
                 let stride = dst.width as usize * 4;
                 let bgra = dst.bgra_mut();
                 for (dy, row) in patch.rows().enumerate() {
-                    for (dx, src) in row.chunks_exact(4).enumerate() {
+                    for (dx, src) in row.as_chunks::<4>().0.iter().enumerate() {
                         if src[0] <= 112 {
                             continue;
                         }
@@ -2627,4 +2627,557 @@ use super::timer::{ChaseBreakdown, ChaseEvent, ChaseResult, ChaseTimerState};
             let seq2 = timer.session_seq();
             assert_ne!(seq1, seq2, "consecutive chase after rejection must carry a distinct session_seq");
         }
+    }
+
+    #[test]
+    fn pablo_generator_repair_and_obsession_camera_pan_never_false_start_or_stick_in_chase() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let load_cropped_hud = |name: &str, canvas_w: u32, ox: usize, oy: usize| -> Frame {
+            let png = image::open(root.join("tests/fixtures/teammate-perks").join(name))
+                .unwrap()
+                .to_rgba8();
+            let (pw, ph) = png.dimensions();
+            let mut bgra = vec![0u8; canvas_w as usize * 1080 * 4];
+            for y in 0..ph as usize {
+                for x in 0..pw as usize {
+                    let p = png.get_pixel(x as u32, y as u32).0;
+                    let dx = ox + x;
+                    let dy = oy + y;
+                    if dx < canvas_w as usize && dy < 1080 {
+                        let off = (dy * canvas_w as usize + dx) * 4;
+                        bgra[off] = p[2];
+                        bgra[off + 1] = p[1];
+                        bgra[off + 2] = p[0];
+                        bgra[off + 3] = 255;
+                    }
+                }
+            }
+            Frame::from_bgra(canvas_w, 1080, bgra)
+        };
+
+        let mut det = ChaseDetector::load(root);
+        // 1. Real static Obsession HUD fixtures must never produce aligned strong chase scores.
+        for (name, cw, ox) in [
+            ("judgment-hud-exits.png", 1920u32, 0usize),
+            ("judgment-hud-cheryl-frame.png", 1920, 0),
+            ("judgment-hud-lara-frame.png", 1920, 0),
+        ] {
+            let f = load_cropped_hud(name, cw, ox, 395);
+            let (ls, rs, aligned, _, _, _) = det.sample_own_horns(&f, 100, 1.0).unwrap();
+            assert!(
+                !aligned || ls.min(rs) < 0.35,
+                "static Obsession on {name} must stay well below chase threshold (L={ls:.3} R={rs:.3})"
+            );
+        }
+        // Aligned real active-chase frame (`judgment-hud-nea-frame.png`, cropped 9px from left edge)
+        // must remain strongly matched after masking the upper-right Activity Circle!
+        let nea_aligned = load_cropped_hud("judgment-hud-nea-frame.png", 1920, 9, 395);
+        let (nls, nrs, n_aligned, n_cont, _, _) = det.sample_own_horns(&nea_aligned, 100, 1.0).unwrap();
+        assert!(
+            (n_aligned || n_cont) && nls.min(nrs) >= 0.45,
+            "real chase claws on judgment-hud-nea-frame must remain strongly matched (L={nls:.3} R={nrs:.3} aligned={n_aligned} cont={n_cont})"
+        );
+
+        // 2. Real static Obsession HUD (`judgment-hud-exits.png`) with camera lighting shift
+        //    (dark -> bright -> dark while sitting on a generator looking around!)
+        //    MUST NEVER start a false chase!
+        det.reset();
+        let t0 = Instant::now();
+        let obs_exits = load_cropped_hud("judgment-hud-exits.png", 1920, 0, 395);
+        for step in 0..30u64 {
+            let mut f = obs_exits.clone();
+            // Simulate panning camera on a gen between dark wall and sunlit area/sparks
+            let phase = ((step as f32 * 0.45).sin() * 48.0) as i16;
+            let raw = f.bgra_mut();
+            for y in 382..526usize {
+                for x in 56..200usize {
+                    let dx = x as i32 - 128;
+                    let dy = y as i32 - 454;
+                    if dx * dx + dy * dy < 36 * 36 {
+                        continue;
+                    }
+                    let off = (y * 1920 + x) * 4;
+                    let mx = raw[off].max(raw[off + 1]).max(raw[off + 2]);
+                    if mx >= 150 {
+                        continue; // preserve Obsession brackets
+                    }
+                    for c in 0..3 {
+                        raw[off + c] = (raw[off + c] as i16 + phase).clamp(15, 220) as u8;
+                    }
+                }
+            }
+            let (ev, diag) = det.update_with_health(
+                &f,
+                100,
+                true,
+                SurvivorHudStatus::Other,
+                t0 + Duration::from_millis(step * 65),
+            );
+            assert_eq!(
+                ev,
+                ChaseEvent::None,
+                "static Obsession panning camera on gen false-started at step {step}: {diag:?}"
+            );
+        }
+
+        // 3. Real active chase on Obsession ends -> static Obsession claws remain while sitting on gen:
+        //    chase MUST end cleanly after HORN_LOSS_TIMEOUT instead of staying stuck in chase forever!
+        det.reset();
+        let horn_pngs = ["left", "right"].map(|side| {
+            let png = image::open(root.join(format!("assets/ui/hud/chase_horn_{side}.png")))
+                .unwrap()
+                .to_luma8();
+            let data = png.pixels().flat_map(|p| [108 + p[0] / 2; 4]).collect();
+            Frame::from_bgra(png.width(), png.height(), data)
+        });
+        let make_obs_chase = |shift: usize| -> Frame {
+            let mut f = obs_exits.clone();
+            let stride = f.width as usize * 4;
+            let bgra = f.bgra_mut();
+            for (patch, px) in [(&horn_pngs[0], 69 - shift), (&horn_pngs[1], 158 + shift)] {
+                for (dy, row) in patch.rows().enumerate() {
+                    for (dx, src) in row.as_chunks::<4>().0.iter().enumerate() {
+                        if src[0] <= 112 { continue; }
+                        let off = (448 + dy) * stride + (px + dx) * 4;
+                        for c in 0..3 {
+                            bgra[off + c] = bgra[off + c].max(src[c]);
+                        }
+                    }
+                }
+            }
+            f
+        };
+        assert_eq!(det.update_with_health(&make_obs_chase(5), 100, true, SurvivorHudStatus::Other, t0).0, ChaseEvent::None);
+        assert_eq!(det.update_with_health(&make_obs_chase(9), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(65)).0, ChaseEvent::None);
+        assert_eq!(det.update_with_health(&make_obs_chase(5), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(130)).0, ChaseEvent::Started);
+        // Now chase claws vanish; player sits on gen with static Obsession claws for 12s
+        let mut ended = false;
+        for step in 1..=200u64 {
+            let (ev, _) = det.update_with_health(
+                &obs_exits,
+                100,
+                true,
+                SurvivorHudStatus::Other,
+                t0 + Duration::from_millis(130 + step * 65),
+            );
+            if matches!(ev, ChaseEvent::Ended(_)) {
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended, "Obsession chase must end once chase claws disappear (static Obsession claws must not keep chase alive forever!)");
+
+        // 4. Repairing a generator: active Activity Circle (white generator icon + filling progress ring
+        //    at dx=+76, dy=-14, r=19..21) + moving high-contrast background behind portrait MUST NOT false-start!
+        det.reset();
+        let healthy = hud_fixture(root, "live-hudslice-injured.png");
+        let cheryl = load_cropped_hud("judgment-hud-cheryl-frame.png", 1920, 0, 395);
+        // Extract real DBD activity circle badge from cheryl slot 3 (centered at 204, 705)
+        let real_activity_badge = cheryl.crop(204 - 23, 705 - 23, 46, 46);
+        let t_gen = Instant::now();
+        for step in 0..40u64 {
+            let mut f = Frame::from_bgra(460, 1080, vec![75; 460 * 1080 * 4]);
+            paste_hud_patch(&mut f, &healthy.crop(100, 426, 56, 56), 100, 426);
+            // Paste real DBD Activity Circle right next to slot 0 at (204-23, 440-23) = (181, 417)
+            paste_hud_patch(&mut f, &real_activity_badge, 181, 417);
+            // Draw advancing circular yellow/white progress arc around (204, 440) r=17..20
+            let progress_deg = (step as f32 / 40.0) * 360.0;
+            let raw = f.bgra_mut();
+            for dy in -21i32..=21 {
+                for dx in -21i32..=21 {
+                    let r2 = dx * dx + dy * dy;
+                    if (16 * 16..=20 * 20).contains(&r2) {
+                        let ang = (dx as f32).atan2(-dy as f32).to_degrees().rem_euclid(360.0);
+                        if ang <= progress_deg {
+                            let off = ((440 + dy) as usize * 460 + (204 + dx) as usize) * 4;
+                            raw[off] = 240;
+                            raw[off + 1] = 245;
+                            raw[off + 2] = 250;
+                            raw[off + 3] = 255;
+                        }
+                    }
+                }
+            }
+            // Add moving bright/dark clutter (like snow/generator pipes) on left side of portrait
+            let shift = (step % 5) as usize;
+            paste_hud_patch(&mut f, &horn_pngs[0], 69 - shift, 448);
+            // Also weak noisy shape on right side while gen icon is active
+            let mut weak_right = horn_pngs[1].clone();
+            for px in weak_right.bgra_mut().as_chunks_mut::<4>().0 {
+                for ch in &mut px[..3] {
+                    *ch = 75 + (ch.saturating_sub(108)) / 2;
+                }
+            }
+            paste_hud_patch(&mut f, &weak_right, 158 + shift, 448);
+            let (ev, diag) = det.update_with_health(
+                &f,
+                100,
+                true,
+                SurvivorHudStatus::Other,
+                t_gen + Duration::from_millis(step * 65),
+            );
+            assert_eq!(
+                ev,
+                ChaseEvent::None,
+                "active generator repair Activity Icon must prevent false chase start at step {step}: {diag:?}"
+            );
+        }
+
+        // 5. Direct Activity Icon verification across ALL real DBD HUD fixtures:
+        //    - Active healing (cheryl slot 3) and active recovery (nea slot 3) MUST detect Some(...)
+        //    - Empty circles (cheryl/lara/exits slots 0..2, exits slot 3 over BRIGHT SNOW, nea slot 0 in REAL CHASE!) MUST return None!
+        {
+            let exits = load_cropped_hud("judgment-hud-exits.png", 1920, 0, 395);
+            let lara = load_cropped_hud("judgment-hud-lara-frame.png", 1920, 0, 395);
+            let nea = load_cropped_hud("judgment-hud-nea-frame.png", 1920, 9, 395);
+            for slot in 0..4 {
+                assert!(
+                    det.detect_local_activity_icon(&exits, slot, 100, 1.0).is_none(),
+                    "empty activity circle on exits slot {slot} (including bright snow!) must not false-trigger"
+                );
+                assert!(
+                    det.detect_local_activity_icon(&lara, slot, 100, 1.0).is_none(),
+                    "empty activity circle on lara slot {slot} must not false-trigger"
+                );
+            }
+            for slot in 0..3 {
+                assert!(
+                    det.detect_local_activity_icon(&cheryl, slot, 100, 1.0).is_none(),
+                    "empty activity circle on cheryl slot {slot} must not false-trigger"
+                );
+                assert!(
+                    det.detect_local_activity_icon(&nea, slot, 100, 1.0).is_none(),
+                    "nea slot {slot} (slot 0 = real live chase!) must not false-trigger activity icon"
+                );
+            }
+            assert!(
+                det.detect_local_activity_icon(&cheryl, 3, 100, 1.0).is_some(),
+                "real active DBD healing icon on cheryl slot 3 must be detected"
+            );
+            assert!(
+                det.detect_local_activity_icon(&nea, 3, 100, 1.0).is_some(),
+                "real active DBD recovery icon on nea slot 3 must be detected"
+            );
+        }
+
+        // 6. Instant 0ms recovery when letting go of a generator to sprint into a chase
+        //    (preserving Healthy -> ambush Injured tracking across the gen-to-chase transition!).
+        {
+            det.reset();
+            let mut gen_frame = Frame::from_bgra(460, 1080, vec![75; 460 * 1080 * 4]);
+            paste_hud_patch(&mut gen_frame, &healthy.crop(100, 426, 56, 56), 100, 426);
+            paste_hud_patch(&mut gen_frame, &real_activity_badge, 181, 417);
+            let t1 = Instant::now();
+            // Sitting on gen for 10 frames: confirmed Healthy AND activity_active == true
+            for step in 0..10u64 {
+                assert_eq!(
+                    det.update_with_health(
+                        &gen_frame,
+                        100,
+                        true,
+                        SurvivorHudStatus::Other,
+                        t1 + Duration::from_millis(step * 65),
+                    )
+                    .0,
+                    ChaseEvent::None
+                );
+            }
+            // Player lets go of gen (activity circle disappears!) and real chase starts immediately!
+            let make_clean_chase = |shift: usize| -> Frame {
+                let mut f = Frame::from_bgra(460, 1080, vec![75; 460 * 1080 * 4]);
+                paste_hud_patch(&mut f, &healthy.crop(100, 426, 56, 56), 100, 426);
+                paste_hud_patch(&mut f, &horn_pngs[0], 69 - shift, 448);
+                paste_hud_patch(&mut f, &horn_pngs[1], 158 + shift, 448);
+                f
+            };
+            let leave_at = t1 + Duration::from_millis(700);
+            assert_eq!(det.update_with_health(&make_clean_chase(0), 100, true, SurvivorHudStatus::Other, leave_at).0, ChaseEvent::None);
+            assert_eq!(det.update_with_health(&make_clean_chase(4), 100, true, SurvivorHudStatus::Other, leave_at + Duration::from_millis(65)).0, ChaseEvent::None);
+            let (ev_s, diag_s) = det.update_with_health(&make_clean_chase(0), 100, true, SurvivorHudStatus::Other, leave_at + Duration::from_millis(130));
+            assert_eq!(ev_s, ChaseEvent::Started, "leaving gen into real chase must start in 130ms with 0ms lag: {diag_s:?}");
+            assert_eq!(det.chase_started_at, Some(leave_at));
+
+            // 7. After escaping the chase at +6.0s and sitting down on a generator (activity icon active,
+            //    no chase claws), the chase ends promptly after ~1.5s on the gen (NOT 10s!) and records
+            //    exact 6.0s chase duration (NOT inflated by the 1.5s gen repair time!).
+            assert_eq!(
+                det.update_with_health(&make_clean_chase(4), 100, true, SurvivorHudStatus::Other, leave_at + Duration::from_millis(6_000)).0,
+                ChaseEvent::None
+            );
+            let mut ended_res = None;
+            for step in 0..35u64 {
+                let ts = leave_at + Duration::from_millis(6_100 + step * 65);
+                let (ev, _) = det.update_with_health(&gen_frame, 100, true, SurvivorHudStatus::Other, ts);
+                if let ChaseEvent::Ended(res) = ev {
+                    ended_res = Some((ts.duration_since(leave_at).as_millis(), res));
+                    break;
+                }
+            }
+            let (ended_ms, res) = ended_res.expect("sitting on gen with no chase claws must end chase promptly (~1.5s)");
+            assert!(
+                ended_ms < 8_500,
+                "chase must end promptly on gen (~7.6s) rather than waiting 10s HORN_LOSS_TIMEOUT, got {ended_ms}ms"
+            );
+            assert!(
+                (5.9..=6.1).contains(&res.total_sec),
+                "chase duration must reflect exact last_chase_evidence (6.0s), not gen time, got {res:?}"
+            );
+        }
+
+        // 8. Moving speckled snow/foliage behind empty Activity Circle during a real chase
+        //    must NEVER lock `activity_active` (static IoU rejects moving background) or block chase!
+        {
+            det.reset();
+            let t2 = Instant::now();
+            let mut started = false;
+            for step in 0..10u64 {
+                let shift = (step % 2 * 4) as usize;
+                let mut f = Frame::from_bgra(460, 1080, vec![75; 460 * 1080 * 4]);
+                paste_hud_patch(&mut f, &healthy.crop(100, 426, 56, 56), 100, 426);
+                paste_hud_patch(&mut f, &horn_pngs[0], 69 - shift, 448);
+                paste_hud_patch(&mut f, &horn_pngs[1], 158 + shift, 448);
+                // Moving high-contrast snow+grass stripes scrolling rapidly across (204, 440)
+                let raw = f.bgra_mut();
+                let scroll = (step * 9) as i32;
+                for dy in -21i32..=21 {
+                    for dx in -21i32..=21 {
+                        let pat = ((dx + scroll).rem_euclid(7) < 2) ^ ((dy + scroll).rem_euclid(7) < 2);
+                        let v = if pat { 225u8 } else { 42u8 };
+                        let off = ((440 + dy) as usize * 460 + (204 + dx) as usize) * 4;
+                        raw[off..off + 3].fill(v);
+                    }
+                }
+                let (ev, _) = det.update_with_health(
+                    &f,
+                    100,
+                    true,
+                    SurvivorHudStatus::Other,
+                    t2 + Duration::from_millis(step * 65),
+                );
+                if ev == ChaseEvent::Started {
+                    started = true;
+                    break;
+                }
+            }
+            assert!(started, "moving high-contrast foliage behind empty Activity Circle must not block a real chase");
+        }
+    }
+
+    #[test]
+    fn pablo_activity_icon_works_on_bright_snow_reshade_low_hud_scale_720p_and_camera_pan() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let load_cropped_hud = |name: &str, canvas_w: u32, ox: usize, oy: usize| -> Frame {
+            let png = image::open(root.join("tests/fixtures/teammate-perks").join(name))
+                .unwrap()
+                .to_rgba8();
+            let (pw, ph) = png.dimensions();
+            let mut bgra = vec![0u8; canvas_w as usize * 1080 * 4];
+            for y in 0..ph as usize {
+                for x in 0..pw as usize {
+                    let p = png.get_pixel(x as u32, y as u32).0;
+                    let dx = ox + x;
+                    let dy = oy + y;
+                    if dx < canvas_w as usize && dy < 1080 {
+                        let off = (dy * canvas_w as usize + dx) * 4;
+                        bgra[off] = p[2];
+                        bgra[off + 1] = p[1];
+                        bgra[off + 2] = p[0];
+                        bgra[off + 3] = 255;
+                    }
+                }
+            }
+            Frame::from_bgra(canvas_w, 1080, bgra)
+        };
+
+        // Helper: draws a realistic DBD Generator Activity Circle at (acx, acy) over arbitrary background:
+        // - Semi-transparent dark circle backing (alpha = 0.35 over background -> on bright snow v=220, backing v=143!)
+        // - Crisp white (or ReShade-tinted) generator silhouette inside r <= 11
+        // - Optional progress arc (white / yellow toolbox / red debuff) at r = 16..20
+        let draw_gen_activity = |f: &mut Frame,
+                                 acx: i32,
+                                 acy: i32,
+                                 scale: f32,
+                                 icon_bgr: [u8; 3],
+                                 ring_bgr: [u8; 3],
+                                 progress_deg: f32| {
+            let w = f.width as i32;
+            let h = f.height as i32;
+            let raw = f.bgra_mut();
+            let rad = (22.0 * scale).ceil() as i32;
+            for dy in -rad..=rad {
+                let y = acy + dy;
+                if !(0..h).contains(&y) {
+                    continue;
+                }
+                for dx in -rad..=rad {
+                    let x = acx + dx;
+                    if !(0..w).contains(&x) {
+                        continue;
+                    }
+                    let nx = dx as f32 / scale;
+                    let ny = dy as f32 / scale;
+                    let r = (nx * nx + ny * ny).sqrt();
+                    let off = (y as usize * w as usize + x as usize) * 4;
+                    if r <= 20.5 {
+                        // Semi-transparent dark backing (40% dark overlay, like real DBD HUD)
+                        for c in 0..3 {
+                            raw[off + c] = ((raw[off + c] as f32) * 0.62 + 8.0).round() as u8;
+                        }
+                    }
+                    if (16.5..=20.2).contains(&r) {
+                        let ang = nx.atan2(-ny).to_degrees().rem_euclid(360.0);
+                        if ang <= progress_deg {
+                            raw[off] = ring_bgr[0];
+                            raw[off + 1] = ring_bgr[1];
+                            raw[off + 2] = ring_bgr[2];
+                            raw[off + 3] = 255;
+                        } else {
+                            // Subtle dark rim around unfilled track
+                            for c in 0..3 {
+                                raw[off + c] = ((raw[off + c] as f32) * 0.72).round() as u8;
+                            }
+                        }
+                    }
+                    // Realistic compact DBD Generator icon (base chassis + 3 vertical pistons + side lever)
+                    let in_base = (-8.5..=8.5).contains(&nx) && (1.0..=7.5).contains(&ny);
+                    let in_left_piston = (-7.0..=-4.0).contains(&nx) && (-7.5..=1.5).contains(&ny);
+                    let in_mid_piston = (-1.5..=1.5).contains(&nx) && (-8.5..=1.5).contains(&ny);
+                    let in_right_piston = (4.0..=7.0).contains(&nx) && (-6.5..=1.5).contains(&ny);
+                    let in_top_bar = (-7.5..=7.5).contains(&nx) && (-5.5..=-3.5).contains(&ny);
+                    if in_base || in_left_piston || in_mid_piston || in_right_piston || in_top_bar {
+                        raw[off] = icon_bgr[0];
+                        raw[off + 1] = icon_bgr[1];
+                        raw[off + 2] = icon_bgr[2];
+                        raw[off + 3] = 255;
+                    }
+                }
+            }
+        };
+
+        let mut det = ChaseDetector::load(root);
+        let mut failures: Vec<String> = Vec::new();
+
+        // 1. Bright snow background (Ormond / Eyrie, bg=225 -> translucent backing v=148 > 125!)
+        //    with fresh 5% progress generator icon MUST be detected!
+        {
+            let mut f = Frame::from_bgra(460, 1080, vec![225u8; 460 * 1080 * 4]);
+            draw_gen_activity(&mut f, 204, 440, 1.0, [248, 248, 250], [248, 248, 250], 18.0);
+            if det.detect_local_activity_icon(&f, 0, 100, 1.0).is_none() {
+                failures.push("case1: bright snow (backing v~148 > 125) at 5% progress missed".into());
+            }
+        }
+
+        // 2. Warm ReShade LUT (sat=135 on white icon, matching sample_own_horns_internal's sat<148!)
+        //    with yellow Toolbox progress bar MUST be detected!
+        {
+            let mut f = Frame::from_bgra(460, 1080, vec![65u8; 460 * 1080 * 4]);
+            draw_gen_activity(&mut f, 204, 440, 1.0, [115, 195, 245], [50, 210, 245], 120.0);
+            if det.detect_local_activity_icon(&f, 0, 100, 1.0).is_none() {
+                failures.push("case2: warm ReShade LUT (sat=135) missed".into());
+            }
+        }
+
+        // 3. 75% HUD scale at 720p (1280x720, k = 0.6667 * 0.75 = 0.50 -> 2x bilinear upscale to 48x48!)
+        //    even over a mid-bright background (bg=165 -> lower icon-to-backing contrast!)
+        {
+            let mut f = Frame::from_bgra(320, 720, vec![165u8; 320 * 720 * 4]);
+            let k = f.ui_ref_scale() * 0.75;
+            let acx = ((128.0 + 75.5) * k).round() as i32;
+            let acy = (f.hud_y_px(454.0, 75) - 14.0 * k).round() as i32;
+            draw_gen_activity(&mut f, acx, acy, k, [226, 228, 232], [226, 228, 232], 35.0);
+            if det.detect_local_activity_icon(&f, 0, 75, k).is_none() {
+                failures.push("case3: 720p + 75% HUD scale (k=0.50, mid-bright bg) missed".into());
+            }
+        }
+
+        // 3b. Native 16:10 (1920x1200, matching live diag log!) generator repair MUST be detected!
+        {
+            let mut f = Frame::from_bgra(460, 1200, vec![190u8; 460 * 1200 * 4]);
+            let k = f.ui_ref_scale();
+            let acx = ((128.0 + 75.5) * k).round() as i32;
+            let acy = (f.hud_y_px(454.0, 100) - 14.0 * k).round() as i32;
+            draw_gen_activity(&mut f, acx, acy, k, [244, 246, 250], [50, 200, 245], 60.0);
+            if det.detect_local_activity_icon(&f, 0, 100, k).is_none() {
+                failures.push("case3b: 1920x1200 (16:10) generator icon missed".into());
+            }
+        }
+
+        // 4. Real `judgment-hud-exits.png` (empty circle over bright snow!) and `judgment-hud-nea-frame.png`
+        {
+            let exits = load_cropped_hud("judgment-hud-exits.png", 1920, 0, 395);
+            let nea = load_cropped_hud("judgment-hud-nea-frame.png", 1920, 9, 395);
+            for slot in 0..4 {
+                if det.detect_local_activity_icon(&exits, slot, 100, 1.0).is_some() {
+                    failures.push(format!("case4: exits slot {slot} false-triggered"));
+                }
+            }
+            if det.detect_local_activity_icon(&nea, 0, 100, 1.0).is_some() {
+                failures.push("case4: nea slot 0 chase false-triggered".into());
+            }
+            if det.detect_local_activity_icon(&nea, 3, 100, 1.0).is_none() {
+                failures.push("case4: nea slot 3 recovery missed".into());
+            }
+            // Static diagonal bright-snow / dark-rock 3D wall edge cutting across an EMPTY Activity Circle
+            // MUST NOT falsely look like a centered HUD icon!
+            let mut wall_edge = Frame::from_bgra(460, 1080, vec![42u8; 460 * 1080 * 4]);
+            {
+                let raw = wall_edge.bgra_mut();
+                for dy in -28i32..=28 {
+                    for dx in -28i32..=28 {
+                        if dx + dy >= 1 {
+                            let off = ((440 + dy) as usize * 460 + (204 + dx) as usize) * 4;
+                            raw[off..off + 3].fill(218);
+                        }
+                    }
+                }
+            }
+            if det.detect_local_activity_icon(&wall_edge, 0, 100, 1.0).is_some() {
+                failures.push("case4b: static diagonal snow/rock wall edge falsely triggered activity icon!".into());
+            }
+        }
+
+        // 5. Post-chase gen settle with dark<->snow camera pan + 1-frame spark dip
+        {
+            det.reset();
+            let healthy = hud_fixture(root, "live-hudslice-injured.png");
+            let horn_pngs = ["left", "right"].map(|side| {
+                let png = image::open(root.join(format!("assets/ui/hud/chase_horn_{side}.png")))
+                    .unwrap()
+                    .to_luma8();
+                let data = png.pixels().flat_map(|p| [108 + p[0] / 2; 4]).collect();
+                Frame::from_bgra(png.width(), png.height(), data)
+            });
+            let make_chase = |shift: usize| -> Frame {
+                let mut f = Frame::from_bgra(460, 1080, vec![75; 460 * 1080 * 4]);
+                paste_hud_patch(&mut f, &healthy.crop(100, 426, 56, 56), 100, 426);
+                paste_hud_patch(&mut f, &horn_pngs[0], 69 - shift, 448);
+                paste_hud_patch(&mut f, &horn_pngs[1], 158 + shift, 448);
+                f
+            };
+            let t0 = Instant::now();
+            assert_eq!(det.update_with_health(&make_chase(0), 100, true, SurvivorHudStatus::Other, t0).0, ChaseEvent::None);
+            assert_eq!(det.update_with_health(&make_chase(4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(65)).0, ChaseEvent::None);
+            assert_eq!(det.update_with_health(&make_chase(0), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(130)).0, ChaseEvent::Started);
+            assert_eq!(det.update_with_health(&make_chase(4), 100, true, SurvivorHudStatus::Other, t0 + Duration::from_millis(6_000)).0, ChaseEvent::None);
+
+            let mut ended_at_ms = None;
+            for step in 0..35u64 {
+                let ts = t0 + Duration::from_millis(6_100 + step * 65);
+                let bg_v = if step % 6 < 3 { 220u8 } else { 55u8 };
+                let mut f = Frame::from_bgra(460, 1080, vec![bg_v; 460 * 1080 * 4]);
+                paste_hud_patch(&mut f, &healthy.crop(100, 426, 56, 56), 100, 426);
+                if step != 15 {
+                    draw_gen_activity(&mut f, 204, 440, 1.0, [245, 246, 250], [245, 246, 250], (step as f32) * 8.0);
+                }
+                let (ev, _) = det.update_with_health(&f, 100, true, SurvivorHudStatus::Other, ts);
+                if matches!(ev, ChaseEvent::Ended(_)) {
+                    ended_at_ms = Some(ts.duration_since(t0).as_millis());
+                    break;
+                }
+            }
+            if !ended_at_ms.is_some_and(|ms| ms < 8_200) {
+                failures.push(format!("case5: dark<->snow pan + 1-frame spark dip ended_at_ms={ended_at_ms:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "Pablo activity failures:\n{}", failures.join("\n"));
     }

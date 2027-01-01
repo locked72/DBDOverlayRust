@@ -825,3 +825,594 @@ fn mini_map_overlay_renders_pins_across_all_rotations_and_respects_toggle() {
         assert_eq!(base.data(), hidden.data());
     }
 }
+
+#[test]
+fn transparent_cutout_removes_patterned_plus_crosses_and_title_counters_while_preserving_map() {
+    use image::{Rgba, RgbaImage};
+
+    // Build a realistic Hens333-style map (Sanctum of Wrath / Ormond):
+    // - Dark navy canvas (38, 42, 72) tiled with tilted slate-blue '+' crosses (84, 94, 130)
+    //   including crosses in the corners, floating in margins, touching the map border,
+    //   and touching the floating white title letters!
+    // - Crisp dark-bordered blue map polygon (142, 156, 232) with interior black rooms (M/S/P)
+    //   and white callout marks.
+    // - Floating outlined white title box at top with an 'O' counter hole of dark navy.
+    let w = 400u32;
+    let h = 420u32;
+    let bg = Rgba([38, 42, 72, 255]);
+    let cross = Rgba([84, 94, 130, 255]);
+    let map_fill = Rgba([142, 156, 232, 255]);
+    let black = Rgba([12, 14, 18, 255]);
+    let white = Rgba([250, 252, 255, 255]);
+
+    let mut img = RgbaImage::from_pixel(w, h, bg);
+    let draw_cross = |im: &mut RgbaImage, cx: i32, cy: i32| {
+        for d in -11i32..=11 {
+            for t in -2i32..=2 {
+                // Slightly tilted '+' cross (like Hens333 callouts)
+                let pts = [
+                    (cx + d, cy + t + d / 6),
+                    (cx + t - d / 6, cy + d),
+                ];
+                for (px, py) in pts {
+                    if px >= 0 && py >= 0 && (px as u32) < im.width() && (py as u32) < im.height() {
+                        im.put_pixel(px as u32, py as u32, cross);
+                    }
+                }
+            }
+        }
+    };
+    // Tile crosses across the entire canvas (including top-left corner (1,1)!)
+    draw_cross(&mut img, 2, 2);
+    for gy in (24..410).step_by(56) {
+        for gx in (24..390).step_by(62) {
+            draw_cross(&mut img, gx + (gy / 28) % 2 * 18, gy);
+        }
+    }
+
+    // Draw T-shaped Sanctum-like blue map polygon with 2px crisp dark border
+    let in_map = |x: u32, y: u32| -> bool {
+        ((60..340).contains(&x) && (60..200).contains(&y))
+            || ((110..260).contains(&x) && (200..260).contains(&y))
+            || ((20..300).contains(&x) && (260..380).contains(&y))
+    };
+    for y in 0..h {
+        for x in 0..w {
+            if in_map(x, y) {
+                let border = x == 0
+                    || y == 0
+                    || !in_map(x - 1, y)
+                    || !in_map(x + 1, y)
+                    || !in_map(x, y - 1)
+                    || !in_map(x, y + 1);
+                img.put_pixel(x, y, if border { black } else { map_fill });
+            }
+        }
+    }
+    // Interior black main building 'M' + white 'M' glyph inside
+    for y in 165..250 {
+        for x in 150..215 {
+            img.put_pixel(x, y, black);
+        }
+    }
+    for y in 190..225 {
+        for x in 172..192 {
+            img.put_pixel(x, y, white);
+        }
+    }
+    // Floating outlined white 'O' title letter at top (x=170..202, y=14..42) with dark-navy counter hole!
+    for y in 14..=42 {
+        for x in 170..=202 {
+            let outer_edge = x == 170 || x == 202 || y == 14 || y == 42;
+            let in_hole = (178..=194).contains(&x) && (22..=34).contains(&y);
+            let inner_edge = !in_hole
+                && ((177..=195).contains(&x) && (21..=35).contains(&y));
+            if in_hole {
+                img.put_pixel(x, y, bg);
+            } else if outer_edge || inner_edge {
+                img.put_pixel(x, y, black);
+            } else {
+                img.put_pixel(x, y, white);
+            }
+        }
+    }
+
+    let mut cut = img.clone();
+    super::apply_transparent_cutout(&mut cut);
+
+    // 1. Every floating '+' cross and margin pixel outside map & title must be transparent!
+    let mut stray_outer_opaque = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            let is_map_or_pad = in_map(x, y)
+                || (x > 0 && in_map(x - 1, y))
+                || (x + 1 < w && in_map(x + 1, y))
+                || (y > 0 && in_map(x, y - 1))
+                || (y + 1 < h && in_map(x, y + 1));
+            let is_title = (169..=203).contains(&x) && (13..=43).contains(&y);
+            if !is_map_or_pad && !is_title && cut.get_pixel(x, y)[3] > 24 {
+                stray_outer_opaque += 1;
+            }
+        }
+    }
+    assert_eq!(
+        stray_outer_opaque, 0,
+        "patterned '+' crosses in outer margin must be completely removed, left {stray_outer_opaque} opaque px"
+    );
+
+    // 2. The dark-navy hole inside the floating title letter 'O' must also become transparent!
+    assert!(
+        cut.get_pixel(186, 28)[3] < 24,
+        "enclosed background counter inside floating title letter 'O' must be transparent, got {:?}",
+        cut.get_pixel(186, 28)
+    );
+
+    // 3. The white title strokes, blue map interior, and black interior 'M' room must stay fully opaque!
+    assert_eq!(cut.get_pixel(174, 28)[3], 255, "floating white title stroke must stay opaque");
+    assert_eq!(cut.get_pixel(100, 120)[3], 255, "map interior fill must stay opaque");
+    assert_eq!(cut.get_pixel(160, 180)[3], 255, "interior black room M must stay opaque");
+    assert_eq!(cut.get_pixel(182, 205)[3], 255, "white glyph inside black room M must stay opaque");
+
+    // 4. Real Hens333 Midwich fixture: outer corners, margins (including '+' crosses), and title counters clean!
+    let midwich = decode_map(include_bytes!(
+        "../../tests/fixtures/map-ocr/hens-midwich.webp"
+    ))
+    .unwrap();
+    let mut mid_cut = midwich.frame(0).clone();
+    let (mw, mh) = mid_cut.dimensions();
+    super::apply_transparent_cutout(&mut mid_cut);
+    let mut mid_margin_opaque = 0usize;
+    for y in (mh / 4)..(mh * 3 / 4) {
+        for x in 0..(mw / 30) {
+            if mid_cut.get_pixel(x, y)[3] > 24 {
+                mid_margin_opaque += 1;
+            }
+        }
+    }
+    assert_eq!(
+        mid_margin_opaque, 0,
+        "real Hens Midwich left margin (with '+' crosses) must have 0 opaque pixels, got {mid_margin_opaque}"
+    );
+    assert_eq!(
+        mid_cut.get_pixel(mw / 2, mh / 2)[3],
+        255,
+        "real Hens Midwich interior must stay fully opaque"
+    );
+
+    // 5. Hens333 Dark patterned '+' crosses (dark charcoal canvas + lighter slate crosses + black corner room 'S'):
+    //    crosses must vanish while dark-slate map fill AND pure-black corner room stay 100% opaque!
+    {
+        let dark_bg = Rgba([26, 28, 34, 255]);
+        let dark_cross = Rgba([62, 66, 78, 255]);
+        let dark_map = Rgba([92, 98, 114, 255]);
+        let pure_black = Rgba([0, 0, 0, 255]);
+        let mut dark_img = RgbaImage::from_pixel(320, 320, dark_bg);
+        for gy in (20..305).step_by(52) {
+            for gx in (20..305).step_by(56) {
+                draw_cross(&mut dark_img, gx, gy);
+            }
+        }
+        // Recolor crosses to dark_cross
+        for px in dark_img.pixels_mut() {
+            if *px == cross {
+                *px = dark_cross;
+            }
+        }
+        // Draw bordered dark-slate map polygon (70..250, 70..250) + black corner room S inside border
+        for y in 70..=250 {
+            for x in 70..=250 {
+                let border = x == 70 || x == 250 || y == 70 || y == 250;
+                dark_img.put_pixel(x, y, if border { pure_black } else { dark_map });
+            }
+        }
+        for y in 205..248 {
+            for x in 205..248 {
+                dark_img.put_pixel(x, y, pure_black);
+            }
+        }
+        super::apply_transparent_cutout(&mut dark_img);
+        let mut stray = 0usize;
+        for y in 0..320 {
+            for x in 0..320 {
+                if !((69..=251).contains(&x) && (69..=251).contains(&y)) && dark_img.get_pixel(x, y)[3] > 24 {
+                    stray += 1;
+                }
+            }
+        }
+        assert_eq!(stray, 0, "Hens333 Dark '+' crosses must be completely removed, left {stray} px");
+        assert_eq!(dark_img.get_pixel(150, 150)[3], 255, "dark map interior must stay opaque");
+        assert_eq!(dark_img.get_pixel(225, 225)[3], 255, "pure-black interior room S must stay opaque");
+    }
+
+    // 6. Subtle radial vignette + JPEG-like backdrop & light/white canvas with gray crosses:
+    {
+        let mut vig = RgbaImage::new(260, 260);
+        for y in 0..260u32 {
+            for x in 0..260u32 {
+                let dx = (x as f32 - 130.0) / 130.0;
+                let dy = (y as f32 - 130.0) / 130.0;
+                let dist = (dx * dx + dy * dy).sqrt().min(1.0);
+                let lift = ((1.0 - dist) * 32.0).round() as u8;
+                vig.put_pixel(x, y, Rgba([22 + lift, 24 + lift, 32 + lift, 255]));
+            }
+        }
+        for y in 65..195 {
+            for x in 65..195 {
+                vig.put_pixel(x, y, Rgba([160, 175, 220, 255]));
+            }
+        }
+        super::apply_transparent_cutout(&mut vig);
+        assert!(vig.get_pixel(10, 10)[3] == 0 && vig.get_pixel(55, 130)[3] == 0, "vignette backdrop must clear cleanly");
+        assert_eq!(vig.get_pixel(130, 130)[3], 255, "map interior inside vignette must stay opaque");
+
+        // Light/white backdrop with subtle gray '+' crosses and dark floating title stroke
+        let mut light = RgbaImage::from_pixel(280, 280, Rgba([244, 245, 248, 255]));
+        for gy in (24..260).step_by(54) {
+            for gx in (24..260).step_by(54) {
+                draw_cross(&mut light, gx, gy);
+            }
+        }
+        for px in light.pixels_mut() {
+            if *px == cross {
+                *px = Rgba([202, 206, 214, 255]);
+            }
+        }
+        for y in 75..225 {
+            for x in 65..215 {
+                light.put_pixel(x, y, Rgba([115, 140, 210, 255]));
+            }
+        }
+        // Dark floating title bar at top
+        for y in 18..34 {
+            for x in 95..185 {
+                light.put_pixel(x, y, Rgba([22, 24, 30, 255]));
+            }
+        }
+        super::apply_transparent_cutout(&mut light);
+        assert_eq!(light.get_pixel(24, 24)[3], 0, "light-canvas '+' cross must be cleared");
+        assert_eq!(light.get_pixel(140, 26)[3], 255, "dark floating title on light canvas must stay opaque");
+        assert_eq!(light.get_pixel(140, 150)[3], 255, "map on light canvas must stay opaque");
+    }
+
+    // 7. Already-transparent PNG & full-bleed map (no backdrop) must remain untouched!
+    {
+        let mut already = RgbaImage::from_pixel(120, 120, Rgba([0, 0, 0, 0]));
+        for y in 25..95 {
+            for x in 25..95 {
+                already.put_pixel(x, y, Rgba([130, 150, 220, 255]));
+            }
+        }
+        let before = already.clone();
+        super::apply_transparent_cutout(&mut already);
+        assert_eq!(already.as_raw(), before.as_raw(), "already-transparent PNG must not be altered");
+
+        let mut full_bleed = RgbaImage::new(120, 120);
+        for y in 0..120u32 {
+            for x in 0..120u32 {
+                full_bleed.put_pixel(x, y, Rgba([(x * 2) as u8, (y * 2) as u8, 120, 255]));
+            }
+        }
+        let fb_before = full_bleed.clone();
+        super::apply_transparent_cutout(&mut full_bleed);
+        assert_eq!(full_bleed.as_raw(), fb_before.as_raw(), "full-bleed map without backdrop must not be altered");
+    }
+
+    // 8. prepare_map_image downscales with cutout-first + premultiplied alpha across all 4 rotations
+    //    preserving exact output dimensions and preventing dark-navy halos around floating white text!
+    for rot in [0, 90, 180, 270] {
+        let (pw, ph) = (200u32, 210u32);
+        let prepared = super::prepare_map_image(&img, pw, ph, rot, true);
+        let expected = if matches!(rot, 90 | 270) { (ph, pw) } else { (pw, ph) };
+        assert_eq!(prepared.dimensions(), expected, "prepare_map_image must preserve exact pin dimensions at {rot}°");
+        // Corner pixel (was a '+' cross at (2,2)) must be cleanly transparent at every rotation!
+        assert_eq!(prepared.get_pixel(1, 1)[3], 0, "corner '+' cross must stay transparent after prepare_map_image at {rot}°");
+    }
+    // Verify premultiplied resize produces bright white anti-aliased edge (no black RGB bleed!)
+    let mut white_on_navy = RgbaImage::from_pixel(160, 160, bg);
+    for y in 40..120 {
+        for x in 40..120 {
+            white_on_navy.put_pixel(x, y, white);
+        }
+    }
+    let scaled_white = super::prepare_map_image(&white_on_navy, 65, 65, 0, true);
+    let mut semi_edge_checked = 0usize;
+    for px in scaled_white.pixels() {
+        if (20..=235).contains(&px[3]) {
+            semi_edge_checked += 1;
+            assert!(
+                px[0] >= 220 && px[1] >= 220 && px[2] >= 220,
+                "premultiplied resize must preserve clean white RGB on semi-transparent edges, got {:?}",
+                px
+            );
+        }
+    }
+    assert!(semi_edge_checked > 0, "expected anti-aliased edge pixels on downscaled cutout");
+}
+
+#[test]
+fn transparent_cutout_handles_real_drop_shadows_dark_edge_rooms_borderless_maps_legends_and_all_midwich_frames() {
+    use image::{Rgba, RgbaImage};
+
+    let draw_cross = |im: &mut RgbaImage, cx: i32, cy: i32, color: Rgba<u8>| {
+        for d in -14i32..=14 {
+            for t in -3i32..=3 {
+                let pts = [(cx + d, cy + t + d / 6), (cx + t - d / 6, cy + d)];
+                for (px, py) in pts {
+                    if px >= 0 && py >= 0 && (px as u32) < im.width() && (py as u32) < im.height() {
+                        im.put_pixel(px as u32, py as u32, color);
+                    }
+                }
+            }
+        }
+    };
+
+    let mut failures: Vec<String> = Vec::new();
+    // 1. Hens333 Dark WITH real soft Gaussian-style drop shadow + pure-black border + pure-black
+    //    corner/edge room touching the outer wall (like RPD East / Sanctum Dark after CatmullRom decode):
+    //    smooth gradient BFS MUST NOT walk down the drop shadow through the black border into the black room!
+    {
+        let bg = Rgba([26, 28, 34, 255]);
+        let cross = Rgba([60, 64, 76, 255]);
+        let map_fill = Rgba([92, 98, 114, 255]);
+        let black = Rgba([4, 4, 6, 255]);
+        let mut dark = RgbaImage::from_pixel(360, 360, bg);
+        for gy in (22..345).step_by(56) {
+            for gx in (22..345).step_by(58) {
+                draw_cross(&mut dark, gx, gy, cross);
+            }
+        }
+        // Soft 10px drop shadow around map box (80..280, 80..280) blending smoothly toward dark shadow
+        for y in 70..=290u32 {
+            for x in 70..=290u32 {
+                let dx = if x < 80 { 80 - x } else { x.saturating_sub(280) };
+                let dy = if y < 80 { 80 - y } else { y.saturating_sub(280) };
+                let dist = ((dx * dx + dy * dy) as f32).sqrt();
+                if dist > 0.0 && dist <= 10.0 {
+                    let shadow = (1.0 - dist / 10.0) * 0.78;
+                    let p = dark.get_pixel_mut(x, y);
+                    for c in 0..3 {
+                        p[c] = ((p[c] as f32) * (1.0 - shadow)).round() as u8;
+                    }
+                }
+            }
+        }
+        for y in 80..=280u32 {
+            for x in 80..=280u32 {
+                let border = x <= 81 || x >= 279 || y <= 81 || y >= 279;
+                dark.put_pixel(x, y, if border { black } else { map_fill });
+            }
+        }
+        // Pure-black edge room S touching the right & bottom border (like RPD East / Sanctum Dark)
+        for y in 225..=280u32 {
+            for x in 225..=280u32 {
+                dark.put_pixel(x, y, black);
+            }
+        }
+        super::apply_transparent_cutout(&mut dark);
+        if dark.get_pixel(250, 250)[3] != 255 {
+            failures.push(format!("case1: pure-black edge room alpha={}", dark.get_pixel(250, 250)[3]));
+        }
+        if dark.get_pixel(180, 180)[3] != 255 {
+            failures.push(format!("case1: dark map interior alpha={}", dark.get_pixel(180, 180)[3]));
+        }
+        let mut outer_stray = 0usize;
+        for y in 0..360u32 {
+            for x in 0..360u32 {
+                if !((68..=292).contains(&x) && (68..=292).contains(&y)) && dark.get_pixel(x, y)[3] > 24 {
+                    outer_stray += 1;
+                }
+            }
+        }
+        if outer_stray != 0 {
+            failures.push(format!("case1: outer_stray={outer_stray}"));
+        }
+    }
+
+    // 2. Real Hens333 Classic Sanctum of Wrath with soft drop shadow around map AND '+' crosses
+    //    overlapping the drop shadow (darkened crosses sticking out of the top/right/bottom map border!):
+    {
+        let bg = Rgba([42, 46, 72, 255]);
+        let cross = Rgba([88, 96, 134, 255]);
+        let map_fill = Rgba([142, 156, 232, 255]);
+        let black = Rgba([10, 12, 16, 255]);
+        let white = Rgba([248, 250, 255, 255]);
+        let mut img = RgbaImage::from_pixel(420, 440, bg);
+        for gy in (24..425).step_by(54) {
+            for gx in (24..405).step_by(58) {
+                draw_cross(&mut img, gx + (gy / 27) % 2 * 16, gy, cross);
+            }
+        }
+        let in_map = |x: u32, y: u32| -> bool {
+            ((64..=356).contains(&x) && (68..=210).contains(&y))
+                || ((116..=268).contains(&x) && (210..=270).contains(&y))
+                || ((24..=312).contains(&x) && (270..=396).contains(&y))
+        };
+        let dist_to_rect = |x: i32, y: i32, x0: i32, x1: i32, y0: i32, y1: i32| -> i32 {
+            let dx = if x < x0 { x0 - x } else if x > x1 { x - x1 } else { 0 };
+            let dy = if y < y0 { y0 - y } else if y > y1 { y - y1 } else { 0 };
+            dx * dx + dy * dy
+        };
+        let min_map_d2 = |x: u32, y: u32| -> i32 {
+            let (xi, yi) = (x as i32, y as i32);
+            dist_to_rect(xi, yi, 64, 356, 68, 210)
+                .min(dist_to_rect(xi, yi, 116, 268, 210, 270))
+                .min(dist_to_rect(xi, yi, 24, 312, 270, 396))
+        };
+        for y in 0..440u32 {
+            for x in 0..420u32 {
+                let d2 = min_map_d2(x, y);
+                if d2 > 0 && d2 <= 100 {
+                    let shadow = (1.0 - (d2 as f32).sqrt() / 10.0) * 0.72;
+                    let p = img.get_pixel_mut(x, y);
+                    for c in 0..3 {
+                        p[c] = ((p[c] as f32) * (1.0 - shadow)).round() as u8;
+                    }
+                }
+            }
+        }
+        for y in 0..440u32 {
+            for x in 0..420u32 {
+                if in_map(x, y) {
+                    let border = !in_map(x - 1, y)
+                        || !in_map(x + 1, y)
+                        || !in_map(x, y - 1)
+                        || !in_map(x, y + 1);
+                    img.put_pixel(x, y, if border { black } else { map_fill });
+                }
+            }
+        }
+        for y in 16..=44u32 {
+            for x in 172..=204u32 {
+                let hole = (180..=196).contains(&x) && (24..=36).contains(&y);
+                if !hole {
+                    img.put_pixel(x + 3, y + 3, black);
+                    img.put_pixel(x, y, white);
+                }
+            }
+        }
+        for y in 38..=42u32 {
+            for x in 212..=216u32 {
+                img.put_pixel(x, y, white);
+            }
+        }
+        super::apply_transparent_cutout(&mut img);
+        let mut stray = 0usize;
+        for y in 0..440u32 {
+            for x in 0..420u32 {
+                let near_map = (x.saturating_sub(4)..=(x + 4).min(419))
+                    .any(|nx| (y.saturating_sub(4)..=(y + 4).min(439)).any(|ny| in_map(nx, ny)));
+                let near_title = (168..=222).contains(&x) && (12..=52).contains(&y);
+                if !near_map && !near_title && img.get_pixel(x, y)[3] > 24 {
+                    stray += 1;
+                }
+            }
+        }
+        if stray != 0 {
+            failures.push(format!("case2: Sanctum drop-shadow stray={stray}"));
+        }
+        if img.get_pixel(214, 40)[3] != 255 {
+            failures.push(format!("case2: period alpha={}", img.get_pixel(214, 40)[3]));
+        }
+        if img.get_pixel(188, 30)[3] >= 24 {
+            failures.push(format!("case2: 'O' counter alpha={}", img.get_pixel(188, 30)[3]));
+        }
+        if img.get_pixel(64, 120)[3] != 255 {
+            failures.push(format!("case2: black border alpha={}", img.get_pixel(64, 120)[3]));
+        }
+    }
+
+    // 3. Borderless slate-colored map on same hue axis as `bg_primary -> pat` MUST NOT be eaten!
+    {
+        let bg = Rgba([26, 28, 34, 255]);
+        let cross = Rgba([58, 62, 74, 255]);
+        let map_fill = Rgba([74, 79, 93, 255]);
+        let mut img = RgbaImage::from_pixel(300, 300, bg);
+        for gy in (20..285).step_by(52) {
+            for gx in (20..285).step_by(54) {
+                draw_cross(&mut img, gx, gy, cross);
+            }
+        }
+        for y in 70..230u32 {
+            for x in 70..230u32 {
+                img.put_pixel(x, y, map_fill);
+            }
+        }
+        super::apply_transparent_cutout(&mut img);
+        if img.get_pixel(150, 150)[3] != 255 {
+            failures.push(format!("case3: borderless slate map alpha={}", img.get_pixel(150, 150)[3]));
+        }
+        if img.get_pixel(20, 20)[3] != 0 {
+            failures.push(format!("case3: outer cross alpha={}", img.get_pixel(20, 20)[3]));
+        }
+    }
+
+    // 4. Compact framed legend card containing text (hole area < total/300) AND thin-wireframe
+    //    legend color swatch box MUST NOT be punched transparent by Stage 4 title-counter removal!
+    {
+        let bg = Rgba([38, 42, 72, 255]);
+        let mut img = RgbaImage::from_pixel(400, 400, bg);
+        for y in 60..280u32 {
+            for x in 60..340u32 {
+                img.put_pixel(x, y, Rgba([140, 155, 225, 255]));
+            }
+        }
+        // Small framed badge (28x22, interior ~432px < total/300 = 533px) with inner white dot text
+        for y in 310..332u32 {
+            for x in 270..298u32 {
+                let border = x <= 271 || x >= 296 || y <= 311 || y >= 330;
+                img.put_pixel(x, y, if border { Rgba([245, 245, 250, 255]) } else { bg });
+            }
+        }
+        for y in 318..324u32 {
+            for x in 280..288u32 {
+                img.put_pixel(x, y, Rgba([245, 245, 250, 255]));
+            }
+        }
+        // Thin-wireframe legend color-swatch box (24x22, 1px white frame around solid bg-colored swatch)
+        for y in 344..366u32 {
+            for x in 270..294u32 {
+                let border = x == 270 || x == 293 || y == 344 || y == 365;
+                img.put_pixel(x, y, if border { Rgba([245, 245, 250, 255]) } else { bg });
+            }
+        }
+        super::apply_transparent_cutout(&mut img);
+        if img.get_pixel(275, 315)[3] != 255 {
+            failures.push(format!("case4: framed legend panel with text alpha={}", img.get_pixel(275, 315)[3]));
+        }
+        if img.get_pixel(282, 355)[3] != 255 {
+            failures.push(format!("case4: thin wireframe swatch box alpha={}", img.get_pixel(282, 355)[3]));
+        }
+    }
+
+    // 4b. Pure-black canvas (e.g. DbDLeague) with dark isometric trees/stone `(20, 26, 20)` on edge
+    //     MUST clear the pure-black backdrop without chewing into the dark 3D foliage!
+    {
+        let mut img = RgbaImage::from_pixel(260, 260, Rgba([0, 0, 0, 255]));
+        for y in 60..200u32 {
+            for x in 60..200u32 {
+                let edge_tree = y < 85;
+                img.put_pixel(x, y, if edge_tree { Rgba([20, 26, 20, 255]) } else { Rgba([70, 95, 72, 255]) });
+            }
+        }
+        super::apply_transparent_cutout(&mut img);
+        if img.get_pixel(10, 10)[3] != 0 {
+            failures.push(format!("case4b: black canvas corner alpha={}", img.get_pixel(10, 10)[3]));
+        }
+        if img.get_pixel(130, 70)[3] != 255 {
+            failures.push(format!("case4b: dark edge tree on black canvas alpha={}", img.get_pixel(130, 70)[3]));
+        }
+    }
+
+    // 5. Real animated `hens-midwich.webp` — ALL 6 frames!
+    {
+        let midwich = decode_map(include_bytes!("../../tests/fixtures/map-ocr/hens-midwich.webp")).unwrap();
+        for fi in 0..midwich.frames.len() {
+            let mut f = midwich.frame(fi).clone();
+            let (mw, mh) = f.dimensions();
+            super::apply_transparent_cutout(&mut f);
+            let mut edge_stray = 0usize;
+            for y in (mh / 4)..(mh * 3 / 4) {
+                for x in (0..(mw / 30)).chain((mw - mw / 30)..mw) {
+                    if f.get_pixel(x, y)[3] > 24 {
+                        edge_stray += 1;
+                    }
+                }
+            }
+            for x in (mw / 4)..(mw * 3 / 4) {
+                for y in (mh - mh / 30)..mh {
+                    if f.get_pixel(x, y)[3] > 24 {
+                        edge_stray += 1;
+                    }
+                }
+            }
+            if edge_stray != 0 {
+                failures.push(format!("case5: midwich frame {fi} edge_stray={edge_stray}"));
+            }
+            if f.get_pixel(mw / 2, mh / 2)[3] != 255 {
+                failures.push(format!("case5: midwich frame {fi} interior alpha={}", f.get_pixel(mw / 2, mh / 2)[3]));
+            }
+        }
+    }
+
+    assert!(failures.is_empty(), "transparent cutout failures:\n{}", failures.join("\n"));
+}

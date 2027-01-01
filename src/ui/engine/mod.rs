@@ -13,8 +13,8 @@ mod swf_sync;
 pub(in crate::ui) use bg_workers::{HexOcrBackend, HexWorkerState};
 #[cfg(test)]
 pub(in crate::ui) use hud::{
-    should_block_auto_chase_start, should_veto_menu_esc_bar, step_hud_match_observation,
-    step_visual_lobby_bars, step_visual_perks_hide, HudMatchAction,
+    resolve_pablo_slot, should_block_auto_chase_start, should_veto_menu_esc_bar,
+    step_hud_match_observation, step_visual_lobby_bars, step_visual_perks_hide, HudMatchAction,
 };
 #[cfg(test)]
 pub(in crate::ui) use input::{

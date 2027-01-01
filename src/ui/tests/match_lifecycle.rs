@@ -1604,3 +1604,160 @@ fn astra_findings_6_7_and_10_lobby_cleanup_pause_clock_and_self_occlusion() {
         HudMatchAction::CleanupVisual { is_lobby: true }
     );
 }
+
+#[test]
+fn four_surv_match_never_hijacks_pablo_onto_slot3_teammate_while_preserving_1v1_slot3() {
+    use crate::ds_tracker::{HudGlyphDetector, SurvivorHudStatus, REF_PORTRAIT_X, REF_PORTRAIT_Y};
+    use crate::ui::engine::resolve_pablo_slot;
+
+    let t0 = Instant::now();
+    let mut ms = MatchState::new(None);
+    assert!(!ms.is_four_surv_match());
+
+    // 1. Confirmed 4v1 match sets `is_four_surv_match() == true` for the entire epoch.
+    ms.observe_hud(Some(HudObservation::strong_4v1()), false, t0);
+    assert!(ms.is_four_surv_match());
+    // Even if 4v1 HUD dips briefly (bright map / snow / gen), `resolve_pablo_slot` MUST stay locked on slot 0
+    // and NEVER hijack Teammate #4's chase at slot 3!
+    assert_eq!(
+        resolve_pablo_slot(
+            0,
+            false,
+            true,
+            ms.is_confirmed_lobby(),
+            ms.is_four_surv_match(),
+            false,
+            0,
+            [SurvivorHudStatus::Other; 4],
+            Some(3),
+        ),
+        (0, false),
+        "4v1 match must never hijack prev_pablo_slot to Teammate #4 (slot 3) on transient HUD dip"
+    );
+    // Even if Teammate #4 in slot 3 gets downed/hooked while `portrait_slots <= 1`, stay on slot 0 in 4v1!
+    assert_eq!(
+        resolve_pablo_slot(
+            0,
+            false,
+            false,
+            ms.is_confirmed_lobby(),
+            ms.is_four_surv_match(),
+            true,
+            1,
+            [
+                SurvivorHudStatus::Other,
+                SurvivorHudStatus::Other,
+                SurvivorHudStatus::Other,
+                SurvivorHudStatus::Dying,
+            ],
+            None,
+        ),
+        (0, false),
+        "4v1 match must not jump to slot 3 when Teammate #4 is downed"
+    );
+
+    // 2. Returning to Lobby resets `is_four_surv_match()`, so a subsequent 1v1 Survivor match
+    //    anchored at bottom slot 3 works cleanly (including Dying glyph preservation)!
+    ms.enter_lobby(t0 + Duration::from_secs(10), LobbyReason::EndgameOcr, true);
+    assert!(!ms.is_four_surv_match());
+    assert_eq!(
+        resolve_pablo_slot(
+            0,
+            false,
+            false,
+            false,
+            ms.is_four_surv_match(),
+            false,
+            0,
+            [SurvivorHudStatus::Other; 4],
+            Some(3),
+        ),
+        (3, true),
+        "genuine 1v1 Survivor match anchored at slot 3 must track slot 3"
+    );
+    assert_eq!(
+        resolve_pablo_slot(
+            3,
+            true,
+            true,
+            false,
+            ms.is_four_surv_match(),
+            true,
+            1,
+            [
+                SurvivorHudStatus::Other,
+                SurvivorHudStatus::Other,
+                SurvivorHudStatus::Other,
+                SurvivorHudStatus::Dying,
+            ],
+            None,
+        ),
+        (3, true),
+        "1v1 Survivor Down at slot 3 must stay on slot 3"
+    );
+
+    // 3. `single_survivor_hud_slot` checks slot 0 before slot 3, so a 4v1 frame with BOTH slot 0
+    //    and slot 3 visible ALWAYS resolves to slot 0 (local survivor), never Teammate #4 (slot 3)!
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let glyphs = HudGlyphDetector::load(&root.join("assets"));
+    let mut frame_4v1 = Frame::from_bgra(460, 1080, vec![35u8; 460 * 1080 * 4]);
+    {
+        let raw = frame_4v1.bgra_mut();
+        for &py_f in &[REF_PORTRAIT_Y[0], REF_PORTRAIT_Y[3]] {
+            let py = py_f as i32;
+            for dy in -28..=28 {
+                for dx in -28..=28 {
+                    let r2 = dx * dx + dy * dy;
+                    if r2 <= 28 * 28 {
+                        let x = (REF_PORTRAIT_X as i32 + dx) as usize;
+                        let y = (py + dy) as usize;
+                        let off = (y * 460 + x) * 4;
+                        let v = if r2 >= 24 * 24 { 28 } else if dx > 0 { 170 } else { 76 };
+                        raw[off..off + 3].fill(v);
+                    }
+                }
+            }
+            let ny = py + 13;
+            for x in (188..258).step_by(3) {
+                for dy in -2i32..=2 {
+                    let off = ((ny + dy) as usize * 460 + x as usize) * 4;
+                    let v = if dy == 0 { 238 } else { 30 };
+                    raw[off..off + 3].fill(v);
+                }
+            }
+        }
+        for y in (812..844usize).step_by(6) {
+            for x in (80..170usize).step_by(3) {
+                let off = (y * 460 + x) * 4;
+                raw[off..off + 3].fill(215);
+            }
+        }
+    }
+    assert_eq!(
+        glyphs.single_survivor_hud_slot(&frame_4v1, 100, &[]),
+        Some(0),
+        "when both slot 0 and slot 3 have portraits, single_survivor_hud_slot must pick slot 0 (local survivor)"
+    );
+
+    // 4. A single rejected weak `generic_4v1` frame while STILL in Lobby MUST NOT poison
+    //    `is_four_surv_match()` for the upcoming 1v1 Survivor match at slot 3!
+    ms.enter_lobby(t0 + Duration::from_secs(20), LobbyReason::EndgameOcr, true);
+    assert!(ms.is_confirmed_lobby());
+    assert!(!ms.is_four_surv_match());
+    ms.observe_hud(
+        Some(HudObservation {
+            strong_4v1: false,
+            generic_4v1: true,
+            generic_4v1_portraits: true,
+            killer_1v1: false,
+            single_surv_1v1: false,
+        }),
+        false,
+        t0 + Duration::from_secs(21),
+    );
+    assert!(ms.is_confirmed_lobby(), "single weak frame must stay in Lobby");
+    assert!(
+        !ms.is_four_surv_match(),
+        "rejected Lobby noise frame must NOT poison is_four_surv_match() and break 1v1 slot-3 tracking!"
+    );
+}
