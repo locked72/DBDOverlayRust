@@ -399,6 +399,313 @@ impl ConfigSaver {
     }
 }
 
+pub(in crate::ui) struct RecoveredPabloHistory {
+    pub(in crate::ui) op_seq: u64,
+    pub(in crate::ui) history: crate::memes::PabloMatchHistory,
+    pub(in crate::ui) local_to_disk_ids: HashMap<u64, u64>,
+}
+
+#[derive(Default)]
+pub(in crate::ui) struct PabloHistorySaverInner {
+    pub(in crate::ui) pending: Option<crate::memes::PabloMatchHistory>,
+    pub(in crate::ui) pending_rev: u64,
+    pub(in crate::ui) rev: u64,
+    pub(in crate::ui) last_written_rev: u64,
+    pub(in crate::ui) last_err: Option<String>,
+    pub(in crate::ui) shutdown: bool,
+    pub(in crate::ui) in_flight: bool,
+    pub(in crate::ui) recovered_op_seq: u64,
+    pub(in crate::ui) recovered_id_map: HashMap<u64, u64>,
+    pub(in crate::ui) recovered_snapshot: Option<RecoveredPabloHistory>,
+}
+
+#[derive(Clone)]
+pub(in crate::ui) struct PabloHistorySaver {
+    pub(in crate::ui) state: Arc<(Mutex<PabloHistorySaverInner>, Condvar)>,
+    pub(in crate::ui) io_lock: Arc<Mutex<()>>,
+}
+
+impl PabloHistorySaver {
+    pub(in crate::ui) fn new() -> Self {
+        let state = Arc::new((Mutex::new(PabloHistorySaverInner::default()), Condvar::new()));
+        let io_lock = Arc::new(Mutex::new(()));
+        let saver = Self { state, io_lock };
+        #[cfg(not(test))]
+        {
+            let saver_for_io = saver.clone();
+            Self::spawn_worker(saver.clone(), move |hist| {
+                saver_for_io.save_with_recovery(hist, None)
+            });
+        }
+        saver
+    }
+
+    fn spawn_worker(
+        worker: Self,
+        save: impl Fn(crate::memes::PabloMatchHistory) -> Result<(), String> + Send + 'static,
+    ) {
+        std::thread::spawn(move || {
+            crate::set_background_thread_priority(true);
+            let (lock, cvar) = &*worker.state;
+            loop {
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while g.pending.is_none() && !g.shutdown {
+                    g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                if g.pending.is_none() && g.shutdown {
+                    break;
+                }
+                drop(g);
+                if worker.write_pending_with(&save) {
+                    crate::ui::notify_ui_repaint_if_visible();
+                }
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn new_with_worker(
+        save: impl Fn(crate::memes::PabloMatchHistory) -> Result<(), String> + Send + 'static,
+    ) -> Self {
+        let state = Arc::new((Mutex::new(PabloHistorySaverInner::default()), Condvar::new()));
+        let io_lock = Arc::new(Mutex::new(()));
+        let saver = Self { state, io_lock };
+        Self::spawn_worker(saver.clone(), save);
+        saver
+    }
+
+    fn save_with_recovery(
+        &self,
+        hist: crate::memes::PabloMatchHistory,
+        custom_path: Option<&std::path::Path>,
+    ) -> Result<(), String> {
+        let path = custom_path
+            .map(PathBuf::from)
+            .unwrap_or_else(crate::memes::PabloMatchHistory::file_path);
+        if hist.save_inhibited_read_error {
+            let (min_op_seq, mut next_id_map) = self
+                .state
+                .0
+                .lock()
+                .map(|g| (g.recovered_op_seq, g.recovered_id_map.clone()))
+                .unwrap_or_default();
+            let op_seq = hist.last_recovery_op_seq();
+            let reconciled = hist.reconcile_inhibited_for_save_since_with_map(
+                &path,
+                min_op_seq,
+                &mut next_id_map,
+            )?;
+            reconciled.save_to(&path)?;
+            if let Ok(mut g) = self.state.0.lock() {
+                g.recovered_op_seq = g.recovered_op_seq.max(op_seq);
+                g.recovered_id_map = next_id_map.clone();
+                g.recovered_snapshot = Some(RecoveredPabloHistory {
+                    op_seq: g.recovered_op_seq,
+                    history: reconciled,
+                    local_to_disk_ids: next_id_map,
+                });
+            }
+            Ok(())
+        } else {
+            hist.save_to(&path)
+        }
+    }
+
+    fn write_pending_with(
+        &self,
+        save: impl FnOnce(crate::memes::PabloMatchHistory) -> Result<(), String>,
+    ) -> bool {
+        let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (lock, cvar) = &*self.state;
+        let (hist, pending_rev) = {
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(hist) = g.pending.take() else { return false };
+            let rev = g.pending_rev;
+            g.in_flight = true;
+            (hist, rev)
+        };
+        let had_recovered_before = self.has_recovered_snapshot();
+        let err = save(hist).err();
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = g.last_err != err || (!had_recovered_before && g.recovered_snapshot.is_some());
+        g.last_err = err;
+        if g.last_err.is_none() {
+            g.last_written_rev = g.last_written_rev.max(pending_rev);
+        }
+        g.in_flight = false;
+        cvar.notify_all();
+        changed
+    }
+
+    pub(in crate::ui) fn current_rev(&self) -> u64 {
+        self.state.0.lock().map(|g| g.rev).unwrap_or(0)
+    }
+
+    pub(in crate::ui) fn has_recovered_snapshot(&self) -> bool {
+        self.state
+            .0
+            .lock()
+            .ok()
+            .is_some_and(|g| g.recovered_snapshot.is_some())
+    }
+
+    pub(in crate::ui) fn take_recovered_snapshot(&self) -> Option<RecoveredPabloHistory> {
+        self.state
+            .0
+            .lock()
+            .ok()
+            .and_then(|mut g| g.recovered_snapshot.take())
+    }
+
+    pub(in crate::ui) fn has_pending_or_inflight(&self) -> bool {
+        self.state
+            .0
+            .lock()
+            .ok()
+            .is_some_and(|g| g.pending.is_some() || g.in_flight)
+    }
+
+    pub(in crate::ui) fn last_error(&self) -> Option<String> {
+        self.state.0.lock().ok().and_then(|g| g.last_err.clone())
+    }
+
+    pub(in crate::ui) fn enqueue(&self, hist: crate::memes::PabloMatchHistory) -> Option<String> {
+        let (lock, cvar) = &*self.state;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if g.shutdown {
+            return g.last_err.clone();
+        }
+        g.rev = g.rev.wrapping_add(1).max(1);
+        g.pending_rev = g.rev;
+        g.pending = Some(hist);
+        let prev_err = g.last_err.clone();
+        cvar.notify_one();
+        prev_err
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn enqueue_to(
+        &self,
+        hist: crate::memes::PabloMatchHistory,
+        path: Option<&std::path::Path>,
+    ) -> Option<String> {
+        let path = path?;
+        let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let write_rev = {
+            let mut g = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            g.rev = g.rev.wrapping_add(1).max(1);
+            g.rev
+        };
+        let err = self.save_with_recovery(hist, Some(path)).err();
+        if let Ok(mut g) = self.state.0.lock() {
+            g.last_err = err.clone();
+            if err.is_none() {
+                g.last_written_rev = g.last_written_rev.max(write_rev);
+            }
+        }
+        err
+    }
+
+    pub(in crate::ui) fn wait_idle(&self, shutdown: bool) {
+        let (lock, cvar) = &*self.state;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if shutdown {
+            g.shutdown = true;
+            cvar.notify_all();
+        }
+        while g.pending.is_some() || g.in_flight {
+            g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(g);
+        drop(self.io_lock.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    pub(in crate::ui) fn flush_sync_rev(
+        &self,
+        hist: crate::memes::PabloMatchHistory,
+        expected_rev: u64,
+        shutdown: bool,
+        custom_path: Option<&std::path::Path>,
+    ) -> Result<(), String> {
+        self.flush_with_rev(hist, expected_rev, shutdown, |h| {
+            self.save_with_recovery(h, custom_path)
+        })
+    }
+
+    #[cfg(test)]
+    fn flush_with(
+        &self,
+        hist: crate::memes::PabloMatchHistory,
+        shutdown: bool,
+        save: impl FnOnce(crate::memes::PabloMatchHistory) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.flush_with_rev(hist, self.current_rev(), shutdown, save)
+    }
+
+    fn flush_with_rev(
+        &self,
+        hist: crate::memes::PabloMatchHistory,
+        expected_rev: u64,
+        shutdown: bool,
+        save: impl FnOnce(crate::memes::PabloMatchHistory) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let to_write = {
+            let mut g = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            g.shutdown |= shutdown;
+            self.state.1.notify_all();
+            if g.pending.is_some() && g.pending_rev > expected_rev {
+                // A strictly newer revision was enqueued after the caller cloned `hist`:
+                // never clobber it with the stale snapshot; persist the newer pending revision.
+                let newer = g.pending.take().unwrap();
+                g.in_flight = true;
+                Some((g.pending_rev, newer))
+            } else if g.pending.is_some() {
+                g.pending = None;
+                let write_rev = expected_rev.max(g.rev);
+                g.rev = write_rev;
+                g.in_flight = true;
+                Some((write_rev, hist))
+            } else if g.last_written_rev > expected_rev
+                || (expected_rev > 0 && g.last_written_rev == expected_rev && g.last_err.is_none())
+            {
+                // Background worker already persisted this or a strictly newer revision cleanly.
+                None
+            } else {
+                let write_rev = expected_rev.max(g.rev);
+                g.rev = write_rev;
+                g.in_flight = true;
+                Some((write_rev, hist))
+            }
+        };
+        let Some((write_rev, hist_to_save)) = to_write else {
+            let g = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            return match g.last_err.clone() {
+                Some(err) => Err(err),
+                None => Ok(()),
+            };
+        };
+        let res = save(hist_to_save);
+        if let Ok(mut g) = self.state.0.lock() {
+            g.last_err = res.as_ref().err().cloned();
+            if res.is_ok() {
+                g.last_written_rev = g.last_written_rev.max(write_rev);
+            }
+            g.in_flight = false;
+            self.state.1.notify_all();
+        }
+        res
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui) enum MatchMapSource {
+    /// Confirmed current-match map from local Intro/manual OCR, Tab scoreboard OCR, or SWF `from_intro: true`.
+    Confirmed,
+    /// Unconfirmed SWF map update (`from_intro: false` manual pick / SyncReq reply or welcome snapshot).
+    SwfUnconfirmed,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::ui) enum PositionUndoKind {
     Move,
@@ -425,6 +732,14 @@ pub struct SharedRuntime {
     pub(in crate::ui) config_saver: ConfigSaver,
     pub timer: OneVOneLogic,
     pub chase_timer: ChaseTimerState,
+    pub pablo_history: crate::memes::PabloMatchHistory,
+    pub(in crate::ui) pablo_history_saver: PabloHistorySaver,
+    pub(in crate::ui) pablo_history_save_error: Option<String>,
+    pub(in crate::ui) current_match_map: Option<crate::memes::MatchMapName>,
+    pub(in crate::ui) current_match_map_source: Option<MatchMapSource>,
+    pub(in crate::ui) current_match_started_unix: Option<u64>,
+    #[cfg(test)]
+    pub(in crate::ui) pablo_history_path: Option<PathBuf>,
     pub(in crate::ui) hex: HexTracker,
     pub ds: DsTracker,
     pub tp: TeammatePerksState,
@@ -524,11 +839,23 @@ impl SharedRuntime {
         ds.set_duration_sec(cfg.ds_duration_sec);
         let initial_screenshots = scan_recent_streak_screenshots();
         let last_screenshot = initial_screenshots.first().cloned();
+        #[cfg(not(test))]
+        let pablo_history = crate::memes::PabloMatchHistory::load();
+        #[cfg(test)]
+        let pablo_history = crate::memes::PabloMatchHistory::new();
         Self {
             cfg,
             config_saver: ConfigSaver::new(),
             timer: OneVOneLogic::new(),
             chase_timer: ChaseTimerState::new(),
+            pablo_history,
+            pablo_history_saver: PabloHistorySaver::new(),
+            pablo_history_save_error: None,
+            current_match_map: None,
+            current_match_map_source: None,
+            current_match_started_unix: None,
+            #[cfg(test)]
+            pablo_history_path: None,
             hex: HexTracker::default(),
             ds,
             tp: TeammatePerksState::new(),
@@ -617,6 +944,220 @@ impl SharedRuntime {
 
     pub(in crate::ui) fn wants_map_acquisition(&self) -> bool {
         self.cfg.map.enabled || (self.cfg.swf_sync_pins && self.swf.is_connected())
+    }
+
+    pub(in crate::ui) fn has_confirmed_current_match_map(&self) -> bool {
+        self.current_match_map.is_some()
+            && self.current_match_map_source == Some(MatchMapSource::Confirmed)
+    }
+
+    /// True when Pablo is enabled without the Map overlay and still needs a confirmed match map
+    /// name (or has an active missed-endgame gap) for Match History without loading diagrams.
+    pub(in crate::ui) fn wants_pablo_map_name_ocr_at(&self, at: Instant) -> bool {
+        self.cfg.chase_timer.enabled
+            && self.cfg.map_auto_detect
+            && (!self.has_confirmed_current_match_map()
+                || self.match_state.hud_absent_since().is_some()
+                || self.has_recent_new_match_gap(at)
+                || self.is_new_match_intro(at))
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn wants_pablo_map_name_ocr(&self) -> bool {
+        self.wants_pablo_map_name_ocr_at(Instant::now())
+    }
+
+    pub(in crate::ui) fn pablo_needs_endgame_cleanup(&self) -> bool {
+        (self.cfg.chase_timer.enabled
+            && self.chase_timer.has_recorded_data()
+            && self.match_state.pablo_clear_due_at.is_none())
+            || self.chase_timer.has_unfinalized_match_chases()
+            || self.chase_timer.records_for_match()
+    }
+
+    pub(in crate::ui) fn unix_sec_for_instant(at: Instant) -> u64 {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        now_unix.saturating_sub(at.elapsed().as_secs())
+    }
+
+    pub(in crate::ui) fn ensure_current_match_started(&mut self) {
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.ensure_current_match_started_at(now_unix);
+    }
+
+    pub(in crate::ui) fn ensure_current_match_started_at(&mut self, unix_sec: u64) {
+        if unix_sec > 0 {
+            self.current_match_started_unix.get_or_insert(unix_sec);
+        }
+    }
+
+    pub(in crate::ui) fn on_live_match_hud_confirmed(&mut self, at: Instant) {
+        if self.match_state.in_match_hud_visible() {
+            self.ensure_current_match_started_at(Self::unix_sec_for_instant(at));
+            if self.dbd_running && self.chase_timer.promote_manual_for_match() {
+                if let Some(chase_unix) = self.chase_timer.started_unix_sec() {
+                    if chase_unix > 0 {
+                        self.current_match_started_unix = Some(
+                            self.current_match_started_unix
+                                .map_or(chase_unix, |cur| cur.min(chase_unix)),
+                        );
+                    }
+                }
+                self.overlays_dirty = true;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn set_current_match_map(&mut self, map: Option<crate::memes::MatchMapName>) {
+        let _ = self.set_current_match_map_with_source(map, MatchMapSource::Confirmed);
+    }
+
+    pub(in crate::ui) fn set_current_match_map_with_source(
+        &mut self,
+        map: Option<crate::memes::MatchMapName>,
+        source: MatchMapSource,
+    ) -> bool {
+        let Some(map) = map else {
+            return false;
+        };
+        if source == MatchMapSource::SwfUnconfirmed && self.has_confirmed_current_match_map() {
+            return false;
+        }
+        self.current_match_map = Some(map);
+        self.current_match_map_source = Some(source);
+        if source == MatchMapSource::Confirmed || self.match_state.in_match_hud_visible() {
+            self.ensure_current_match_started();
+        }
+        true
+    }
+
+    pub(in crate::ui) fn sync_recovered_pablo_history(&mut self) -> bool {
+        self.sync_recovered_pablo_history_with_map().is_some()
+    }
+
+    fn sync_recovered_pablo_history_with_map(&mut self) -> Option<HashMap<u64, u64>> {
+        let RecoveredPabloHistory {
+            op_seq,
+            mut history,
+            mut local_to_disk_ids,
+        } = self.pablo_history_saver.take_recovered_snapshot()?;
+        if self.pablo_history.save_inhibited_read_error {
+            self.pablo_history.replay_ops_since_with_map(
+                &mut history,
+                op_seq,
+                &mut local_to_disk_ids,
+            );
+            self.pablo_history = history;
+            self.pablo_history_save_error = self.pablo_history_saver.last_error();
+            return Some(local_to_disk_ids);
+        }
+        None
+    }
+
+    pub(in crate::ui) fn save_pablo_history(&mut self) {
+        #[cfg(not(test))]
+        {
+            self.pablo_history_save_error = self
+                .pablo_history_saver
+                .enqueue(self.pablo_history.clone());
+        }
+        #[cfg(test)]
+        {
+            self.pablo_history_save_error = self
+                .pablo_history_saver
+                .enqueue_to(self.pablo_history.clone(), self.pablo_history_path.as_deref());
+            self.sync_recovered_pablo_history();
+        }
+    }
+
+    fn finalize_pablo_match_with(
+        &mut self,
+        chases: Vec<crate::memes::ChaseResult>,
+        earliest_chase_unix: Option<u64>,
+    ) -> bool {
+        self.sync_recovered_pablo_history();
+        let map = self.current_match_map.take();
+        self.current_match_map_source = None;
+        let started_unix = self.current_match_started_unix.take();
+        if chases.is_empty() {
+            return false;
+        }
+        let played_at = started_unix
+            .or(earliest_chase_unix)
+            .unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs())
+            });
+        if self
+            .pablo_history
+            .record_match_at(played_at, map, &chases)
+            .is_some()
+        {
+            self.save_pablo_history();
+            return true;
+        }
+        false
+    }
+
+    /// Finalizes the current match's accepted Pablo chases into persistent Match History and
+    /// resets the per-match map/chase buffer. Matches with zero accepted chases are not stored.
+    pub(in crate::ui) fn finalize_current_pablo_match(&mut self) -> bool {
+        let (chases, earliest_chase_unix) = self.chase_timer.take_match_chases_with_start_unix();
+        self.finalize_pablo_match_with(chases, earliest_chase_unix)
+    }
+
+    pub(in crate::ui) fn delete_pablo_match(&mut self, id: u64) -> bool {
+        let was_inhibited = self.pablo_history.save_inhibited_read_error;
+        let effective_id = if was_inhibited {
+            self.sync_recovered_pablo_history_with_map()
+                .and_then(|id_map| id_map.get(&id).copied())
+                .unwrap_or(id)
+        } else {
+            self.sync_recovered_pablo_history();
+            id
+        };
+        if self.pablo_history.remove_match(effective_id) {
+            self.save_pablo_history();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(in crate::ui) fn clear_pablo_match_history(&mut self) -> bool {
+        self.sync_recovered_pablo_history();
+        if self.pablo_history.clear() {
+            self.save_pablo_history();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(in crate::ui) fn clone_pablo_history_saver_and_state(
+        &self,
+    ) -> (
+        PabloHistorySaver,
+        crate::memes::PabloMatchHistory,
+        Option<PathBuf>,
+        u64,
+    ) {
+        #[cfg(test)]
+        let path = self.pablo_history_path.clone();
+        #[cfg(not(test))]
+        let path = None;
+        (
+            self.pablo_history_saver.clone(),
+            self.pablo_history.clone(),
+            path,
+            self.pablo_history_saver.current_rev(),
+        )
     }
 
     pub(in crate::ui) fn loaded_diagram_key(&self) -> String {
@@ -1239,7 +1780,7 @@ impl SharedRuntime {
 
     pub(in crate::ui) fn flush_pending_pablo_clear_for_new_match(&mut self) -> bool {
         if self.match_state.pablo_clear_due_at.take().is_some() && !self.chase_timer.running {
-            self.chase_timer.clear_history();
+            self.chase_timer.clear_live_display();
             self.overlays_dirty = true;
             return true;
         }
@@ -1250,7 +1791,7 @@ impl SharedRuntime {
         if self.match_state.pablo_clear_due_at.is_some_and(|due| now >= due) {
             self.match_state.pablo_clear_due_at = None;
             if !self.chase_timer.running && self.chase_timer.has_recorded_data() {
-                self.chase_timer.clear_history();
+                self.chase_timer.clear_live_display();
                 self.overlays_dirty = true;
                 return true;
             }
@@ -1262,11 +1803,19 @@ impl SharedRuntime {
         let was_running = self.chase_timer.running;
         if !was_running {
             self.flush_pending_pablo_clear_for_new_match();
-            self.chase_timer.toggle_manual();
+            let record_for_match = (self.dbd_running || self.match_state.in_match_hud_visible())
+                && !self.match_state.is_confirmed_lobby();
+            let promotable_for_match = self.dbd_running;
+            self.chase_timer
+                .toggle_manual_for_match_with_promote(record_for_match, promotable_for_match);
+            if record_for_match {
+                self.ensure_current_match_started();
+            }
         } else if self.chase_timer.is_automatic() {
             let _ = self.stop_pablo_detection();
         } else {
-            self.chase_timer.toggle_manual();
+            self.chase_timer
+                .toggle_manual_for_match_with_promote(false, false);
             let _ = self.chase_detector.reset();
         }
         self.overlays_dirty = true;
@@ -1278,6 +1827,9 @@ impl SharedRuntime {
         self.hex_revision = self.hex_revision.wrapping_add(1);
         self.match_state.advance_match();
         self.unavailable_map_name = None;
+        self.current_match_map = None;
+        self.current_match_map_source = None;
+        self.current_match_started_unix = None;
         self.map_from_intro = false;
         self.latest_tp_hud = None;
         self.detected_hud_scale_pct = None;
@@ -1301,6 +1853,9 @@ impl SharedRuntime {
         if tr.flush_pablo {
             self.flush_pending_pablo_clear_for_new_match();
         }
+        if self.match_state.in_match_hud_visible() {
+            self.on_live_match_hud_confirmed(now);
+        }
     }
 
     pub(in crate::ui) fn has_non_hex_stale_match_state_for_intro(&self) -> bool {
@@ -1308,6 +1863,9 @@ impl SharedRuntime {
             || self.ds.has_any_match_state()
             || self.timer.auto_round_in_progress()
             || self.chase_detector.in_chase
+            || self.chase_timer.has_unfinalized_match_chases()
+            || self.chase_timer.records_for_match()
+            || (self.current_match_map.is_some() && self.match_state.saw_hud_in_match())
             || (self.cfg.chase_timer.enabled && self.chase_timer.has_recorded_data())
     }
 
@@ -1350,9 +1908,55 @@ impl SharedRuntime {
         self.overlays_dirty |= self.map_pins.clear_all();
         self.pending_pin_removes.clear();
         self.timer.cancel_auto_round_on_match_end();
-        self.stop_pablo_detection();
-        self.schedule_pablo_post_match_clear(at);
-        self.flush_pending_pablo_clear_for_new_match();
+        if tr.preserved_live_hud {
+            let active_chase_is_match_b = self.chase_timer.running
+                && self
+                    .chase_timer
+                    .started_at()
+                    .is_some_and(|st| st >= tr.match_b_floor);
+            let detector_chase_is_match_b = self.chase_detector.in_chase
+                && self
+                    .chase_detector
+                    .chase_started_at
+                    .is_some_and(|st| st >= tr.match_b_floor);
+            if self.chase_timer.running && !active_chase_is_match_b {
+                if self.chase_timer.is_automatic() && !detector_chase_is_match_b {
+                    self.stop_pablo_detection();
+                }
+                self.chase_timer.finish();
+            }
+            if !detector_chase_is_match_b && self.chase_detector.in_chase {
+                let _ = self.chase_detector.reset();
+            }
+            let (match_a_chases, match_a_unix, match_b_unix) =
+                self.chase_timer.take_match_chases_before(tr.match_b_floor);
+            self.finalize_pablo_match_with(match_a_chases, match_a_unix);
+            let match_b_entered_at = match self.match_state.phase {
+                crate::match_state::MatchPhase::InMatch { entered_at, .. } => entered_at.min(at),
+                _ => at,
+            };
+            self.current_match_started_unix = match_b_unix
+                .or_else(|| {
+                    active_chase_is_match_b
+                        .then(|| self.chase_timer.started_unix_sec())
+                        .flatten()
+                })
+                .or_else(|| Some(Self::unix_sec_for_instant(match_b_entered_at)));
+            if !active_chase_is_match_b && !self.chase_timer.has_unfinalized_match_chases() {
+                self.schedule_pablo_post_match_clear(at);
+                self.flush_pending_pablo_clear_for_new_match();
+            } else {
+                self.match_state.pablo_clear_due_at = None;
+                self.chase_timer.rebuild_live_display_from_match_chases();
+                self.overlays_dirty = true;
+            }
+        } else {
+            self.stop_pablo_detection();
+            self.chase_timer.finish();
+            self.finalize_current_pablo_match();
+            self.schedule_pablo_post_match_clear(at);
+            self.flush_pending_pablo_clear_for_new_match();
+        }
         self.unavailable_map_name = None;
         self.latest_tp_hud = None;
         self.detected_hud_scale_pct = None;
@@ -1377,9 +1981,7 @@ impl SharedRuntime {
             &self.cfg,
             self.loaded_map.is_some() || self.map_requests.pending,
         );
-        let pablo_pending = self.cfg.chase_timer.enabled
-            && self.chase_timer.has_recorded_data()
-            && self.match_state.pablo_clear_due_at.is_none();
+        let pablo_pending = self.pablo_needs_endgame_cleanup();
         let has_artifacts = hide_map
             || self.tp.has_any_match_state()
             || self.ds.has_any_match_state()
@@ -1398,6 +2000,9 @@ impl SharedRuntime {
                 self.map_from_startup = true;
                 self.map_from_intro = false;
                 self.unavailable_map_name = None;
+                self.current_match_map = None;
+                self.current_match_map_source = None;
+                self.current_match_started_unix = None;
                 self.last_tab_capture_failed = false;
                 self.tab_hides_perks = false;
                 self.hud_self_occluded = false;
@@ -1429,6 +2034,8 @@ impl SharedRuntime {
                 self.pending_pin_removes.clear();
                 self.timer.cancel_auto_round_on_match_end();
                 self.stop_pablo_detection();
+                self.chase_timer.finish();
+                self.finalize_current_pablo_match();
                 self.schedule_pablo_post_match_clear(ended_at);
                 self.latest_tp_hud = None;
                 self.detected_hud_scale_pct = None;
@@ -2137,5 +2744,305 @@ fn config_final_flush_supersedes_a_woken_background_writer() {
             });
             assert_eq!(written, [22, 33]);
         }
+    }
+}
+
+#[test]
+fn pablo_history_final_flush_supersedes_woken_background_writer_and_worker_persists_cleanly() {
+    for shutdown in [true, false] {
+        let saver = PabloHistorySaver::new();
+        let mut old = crate::memes::PabloMatchHistory::new();
+        old.record_match_at(
+            1_770_000_000,
+            None,
+            &[crate::memes::ChaseResult { total_sec: 11.0, breakdown: None }],
+        );
+        let mut new = old.clone();
+        new.record_match_at(
+            1_770_000_600,
+            None,
+            &[crate::memes::ChaseResult { total_sec: 22.0, breakdown: None }],
+        );
+        saver.state.0.lock().unwrap().pending = Some(old);
+        let mut written_counts = Vec::new();
+        saver
+            .flush_with(new, shutdown, |h| {
+                written_counts.push(h.matches.len());
+                Ok(())
+            })
+            .unwrap();
+        // Woken background writer acquires io_lock after flush_with and must NOT overwrite newer data!
+        saver.write_pending_with(|h| {
+            written_counts.push(h.matches.len());
+            Ok(())
+        });
+        assert_eq!(written_counts, [2]);
+        assert!(!saver.has_pending_or_inflight());
+        if !shutdown {
+            let mut later = crate::memes::PabloMatchHistory::new();
+            later.record_match_at(
+                1_770_001_200,
+                None,
+                &[crate::memes::ChaseResult { total_sec: 33.0, breakdown: None }],
+            );
+            saver.state.0.lock().unwrap().pending = Some(later);
+            saver.write_pending_with(|h| {
+                written_counts.push(h.matches.len());
+                Ok(())
+            });
+            assert_eq!(written_counts, [2, 1]);
+        }
+    }
+
+    // Real multithreaded background worker test against an isolated temp path!
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pablo_history.json");
+    let path_bg = path.clone();
+    let worker_saver = PabloHistorySaver::new_with_worker(move |h| h.save_to(&path_bg));
+    let mut h1 = crate::memes::PabloMatchHistory::new();
+    h1.record_match_at(
+        1_770_000_000,
+        crate::memes::MatchMapName::new("Coal Tower", Some("Угольная Башня".into())),
+        &[crate::memes::ChaseResult { total_sec: 27.0, breakdown: None }],
+    );
+    assert!(worker_saver.enqueue(h1.clone()).is_none());
+    let mut h2 = h1;
+    h2.record_match_at(
+        1_770_001_000,
+        crate::memes::MatchMapName::new("Midwich Elementary School", None),
+        &[crate::memes::ChaseResult { total_sec: 45.0, breakdown: None }],
+    );
+    assert!(worker_saver.enqueue(h2).is_none());
+    worker_saver.wait_idle(true);
+    assert!(worker_saver.last_error().is_none());
+    let reloaded = crate::memes::PabloMatchHistory::load_from(&path);
+    assert_eq!(reloaded.matches.len(), 2);
+    assert_eq!(reloaded.matches[0].map_display(UiLang::En), Some("Midwich Elementary School"));
+    assert_eq!(reloaded.matches[1].map_display(UiLang::En), Some("Coal Tower"));
+}
+
+#[test]
+fn pablo_history_flush_rev_never_overwrites_newer_pending_or_written_snapshot() {
+    let make_hist = |count: usize| {
+        let mut h = crate::memes::PabloMatchHistory::new();
+        for i in 0..count {
+            h.record_match_at(
+                1_770_000_000 + i as u64 * 600,
+                None,
+                &[crate::memes::ChaseResult {
+                    total_sec: 15.0 + i as f64,
+                    breakdown: None,
+                }],
+            );
+        }
+        h
+    };
+
+    // 1. Concurrent newer `pending` revision arrives after caller cloned `h1` (rev1) and before
+    //    `flush_with_rev` acquires `io_lock`: MUST persist `h2` (2 matches), never stale `h1`!
+    for shutdown in [false, true] {
+        let saver = PabloHistorySaver::new();
+        let h1 = make_hist(1);
+        let _ = saver.enqueue(h1.clone());
+        let rev1 = saver.current_rev();
+        let h2 = make_hist(2);
+        let _ = saver.enqueue(h2);
+        assert!(saver.current_rev() > rev1);
+
+        let mut written_counts = Vec::new();
+        saver
+            .flush_with_rev(h1, rev1, shutdown, |h| {
+                written_counts.push(h.matches.len());
+                Ok(())
+            })
+            .unwrap();
+        saver.write_pending_with(|h| {
+            written_counts.push(h.matches.len());
+            Ok(())
+        });
+        assert_eq!(
+            written_counts,
+            [2],
+            "shutdown={shutdown}: stale flush must never overwrite a newer pending revision"
+        );
+    }
+
+    // 2. Background worker ALREADY wrote `rev2` (`pending == None`, `last_written_rev == rev2`)
+    //    before stale `flush_with_rev(h1, rev1, ...)` runs: stale `h1` MUST be skipped!
+    let saver = PabloHistorySaver::new();
+    let h1 = make_hist(1);
+    let _ = saver.enqueue(h1.clone());
+    let rev1 = saver.current_rev();
+    let h2 = make_hist(2);
+    let _ = saver.enqueue(h2);
+    let mut written_counts = Vec::new();
+    saver.write_pending_with(|h| {
+        written_counts.push(h.matches.len());
+        Ok(())
+    });
+    saver
+        .flush_with_rev(h1, rev1, false, |h| {
+            written_counts.push(h.matches.len());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        written_counts,
+        [2],
+        "stale flush after worker persisted rev2 must NOT overwrite disk with rev1"
+    );
+
+    // 3. Background worker recovery from transient OS lock clears inhibit and reconciles without
+    //    duplicating ops across subsequent saves!
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pablo_history.json");
+    let disk = make_hist(2);
+    disk.save_to(&path).unwrap();
+
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    let mut cfg = Config::default();
+    cfg.chase_timer.enabled = true;
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut rt = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+    rt.pablo_history = crate::memes::PabloMatchHistory::load_from(&path);
+    rt.pablo_history_path = Some(path.clone());
+    assert!(rt.pablo_history.save_inhibited_read_error);
+
+    // Record Match 3 while still locked -> fails without touching disk.
+    rt.pablo_history.record_match_at(
+        1_770_010_000,
+        crate::memes::MatchMapName::new("Coal Tower", None),
+        &[crate::memes::ChaseResult { total_sec: 30.0, breakdown: None }],
+    );
+    rt.save_pablo_history();
+    assert!(rt.pablo_history_save_error.is_some());
+    assert!(rt.pablo_history.save_inhibited_read_error);
+
+    // Release lock and record Match 4 -> reconciles disk (2) + Match 3 + Match 4 = 4 total!
+    drop(lock);
+    rt.pablo_history.record_match_at(
+        1_770_020_000,
+        crate::memes::MatchMapName::new("Midwich Elementary School", None),
+        &[crate::memes::ChaseResult { total_sec: 45.0, breakdown: None }],
+    );
+    rt.save_pablo_history();
+    assert!(rt.pablo_history_save_error.is_none());
+    assert!(!rt.pablo_history.save_inhibited_read_error);
+    assert_eq!(rt.pablo_history.matches.len(), 4);
+
+    let reloaded = crate::memes::PabloMatchHistory::load_from(&path);
+    assert_eq!(reloaded.matches.len(), 4);
+    assert_eq!(reloaded.matches[0].map_display(UiLang::En), Some("Midwich Elementary School"));
+    assert_eq!(reloaded.matches[1].map_display(UiLang::En), Some("Coal Tower"));
+}
+
+#[test]
+fn transient_lock_recovery_delete_local_match_never_resurrects_or_deletes_wrong_disk_match() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let setup_locked_with_m3 = |dir: &tempfile::TempDir| -> (PathBuf, SharedRuntime, u64) {
+        let path = dir.path().join("pablo_history.json");
+        // Primary has [M2(id=2, Midwich), M1(id=1, Coal Tower)]; .bak has [M1(id=1, Coal Tower)].
+        let mut disk = crate::memes::PabloMatchHistory::new();
+        disk.record_match_at(
+            1_770_000_100,
+            crate::memes::MatchMapName::new("Coal Tower", None),
+            &[crate::memes::ChaseResult { total_sec: 15.0, breakdown: None }],
+        );
+        disk.save_to(&path).unwrap();
+        disk.record_match_at(
+            1_770_000_200,
+            crate::memes::MatchMapName::new("Midwich Elementary School", None),
+            &[crate::memes::ChaseResult { total_sec: 25.0, breakdown: None }],
+        );
+        disk.save_to(&path).unwrap();
+
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let mut cfg = Config::default();
+        cfg.chase_timer.enabled = true;
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut rt = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+        rt.pablo_history = crate::memes::PabloMatchHistory::load_from(&path);
+        rt.pablo_history_path = Some(path.clone());
+        assert!(rt.pablo_history.save_inhibited_read_error);
+        assert_eq!(rt.pablo_history.matches.len(), 1); // .bak M1(id=1)
+
+        // Record M3 while locked -> gets local temp id=2 colliding with disk M2(id=2)!
+        let m3_local_id = rt
+            .pablo_history
+            .record_match_at(
+                1_770_000_300,
+                crate::memes::MatchMapName::new("The Game", None),
+                &[crate::memes::ChaseResult { total_sec: 40.0, breakdown: None }],
+            )
+            .unwrap()
+            .id;
+        assert_eq!(m3_local_id, 2);
+        drop(lock);
+        (path, rt, m3_local_id)
+    };
+
+    // Subcase A: Background worker recovers S1 (assigning M3 -> disk id=3) BEFORE UI calls
+    // `sync_recovered_pablo_history()`, and user deletes M3 using its pre-sync local id=2!
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut rt, m3_local_id) = setup_locked_with_m3(&dir);
+        let s1 = rt.pablo_history.clone();
+        rt.pablo_history_saver.save_with_recovery(s1, Some(&path)).unwrap();
+        assert!(rt.pablo_history.save_inhibited_read_error);
+        assert!(rt.pablo_history_saver.has_recovered_snapshot());
+
+        assert!(rt.delete_pablo_match(m3_local_id));
+        let reloaded = crate::memes::PabloMatchHistory::load_from(&path);
+        let maps: Vec<Option<&str>> = reloaded
+            .matches
+            .iter()
+            .map(|m| m.map_display(UiLang::En))
+            .collect();
+        assert_eq!(
+            maps,
+            vec![Some("Midwich Elementary School"), Some("Coal Tower")],
+            "Subcase A: deleting local M3 after bg recovery must delete M3 (not zombie it and not delete disk M2!)"
+        );
+    }
+
+    // Subcase B: User deletes local M3 WHILE S1 is still in-flight (so inhibited `remove_match`
+    // runs BEFORE S1 finishes recovery), then S1 finishes, then S2 persists!
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut rt, m3_local_id) = setup_locked_with_m3(&dir);
+        let s1 = rt.pablo_history.clone();
+        // Delete happens while S1 is in flight (no recovered_snapshot yet).
+        assert!(rt.pablo_history.remove_match(m3_local_id));
+        let s2 = rt.pablo_history.clone();
+
+        // Now S1 finishes on disk, followed by S2!
+        rt.pablo_history_saver.save_with_recovery(s1, Some(&path)).unwrap();
+        rt.pablo_history_saver.save_with_recovery(s2, Some(&path)).unwrap();
+        rt.sync_recovered_pablo_history();
+
+        let reloaded = crate::memes::PabloMatchHistory::load_from(&path);
+        let maps: Vec<Option<&str>> = reloaded
+            .matches
+            .iter()
+            .map(|m| m.map_display(UiLang::En))
+            .collect();
+        assert_eq!(
+            maps,
+            vec![Some("Midwich Elementary School"), Some("Coal Tower")],
+            "Subcase B: deleting local M3 while S1 is in-flight must NOT resurrect M3 as a zombie!"
+        );
+        assert_eq!(rt.pablo_history.matches.len(), 2);
     }
 }

@@ -220,6 +220,9 @@ pub fn localize_status(msg: &str, lang: UiLang) -> String {
         "Матч завершён (HUD скрыт)" => return "Match ended (HUD hidden)".into(),
         "Обнаружено лобби (Кровавая паутина)" => return "Lobby detected (Bloodweb)".into(),
         "Перепроверяю пакеты Windows OCR..." => return "Re-checking Windows OCR packs…".into(),
+        "Сохранение истории матчей приостановлено: исходный файл временно недоступен для чтения" => {
+            return "Match history save paused: original file is temporarily unreadable".into();
+        }
         "Пауза: окно Dead by Daylight не в фокусе" => return "Paused: Dead by Daylight is not focused".into(),
         "Окно Dead by Daylight не найдено" => return "Dead by Daylight window not found".into(),
         "Остановлено: захват окна игры не возвращает кадры" => return "Stopped: game capture returned no frames".into(),
@@ -402,6 +405,8 @@ pub fn localize_status(msg: &str, lang: UiLang) -> String {
         ("Автообновление недоступно", "Auto-update unavailable"),
         ("Обновление отложено до сохранения настроек (", "Update deferred until settings save ("),
         ("Откат отложен до сохранения настроек (", "Rollback deferred until settings save ("),
+        ("Обновление отложено до сохранения истории матчей (", "Update deferred until match history save ("),
+        ("Откат отложен до сохранения истории матчей (", "Rollback deferred until match history save ("),
         ("Обновление отменено. Предыдущая версия восстановлена.", "Update cancelled. Previous version restored."),
         ("Откат отменён. Текущая версия восстановлена.", "Rollback cancelled. Current version restored."),
         ("Предыдущая версия восстановлена, но не запустилась (", "Previous version restored, but failed to launch ("),

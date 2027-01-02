@@ -304,7 +304,11 @@ where
                             s.force_ocr_now |= force_ocr;
                             continue;
                         }
-                        if (!force_ocr && s.dbd_running && !wants_map && !s.needs_intro_cleanup_probe())
+                        if (!force_ocr
+                            && s.dbd_running
+                            && !wants_map
+                            && !s.wants_pablo_map_name_ocr_at(frame.captured_at)
+                            && !s.needs_intro_cleanup_probe())
                             || (!force_ocr && s.match_state.map_observed_at.is_some_and(|at| frame.captured_at < at))
                             || !s.accepts_map_capture(match_epoch, &frame, force_ocr) {
                             s.force_ocr_now |= force_ocr;
@@ -351,7 +355,11 @@ where
                         s.force_ocr_now |= force_ocr;
                         continue;
                     }
-                    if (!force_ocr && s.dbd_running && !wants_map && !s.needs_intro_cleanup_probe())
+                    if (!force_ocr
+                        && s.dbd_running
+                        && !wants_map
+                        && !s.wants_pablo_map_name_ocr_at(frame.captured_at)
+                        && !s.needs_intro_cleanup_probe())
                         || (!force_ocr && s.match_state.map_observed_at.is_some_and(|at| frame.captured_at < at))
                         || !s.accepts_map_capture(match_epoch, &frame, force_ocr)
                         || pref != s.cfg.map_creator || allowed != s.cfg.map_autodetect_creators
@@ -367,13 +375,30 @@ where
                         .or_else(|| s.map_catalog.match_intro_realm(&fallback_lines, &pref, &allowed))
                         .or_else(|| s.map_catalog.match_intro_realm(&lines, &pref, &allowed)).cloned());
                     let entry_found = entry.is_some();
+                    let mut pablo_map_updated = false;
                     if cleanup_only {
-                        let recognized_intro = entry.is_some()
-                            || s.map_catalog.match_ocr_name(&lines).is_some()
-                            || s.map_catalog.match_ocr_name(&fallback_lines).is_some();
-                        if recognized_intro && s.is_new_match_intro(frame.captured_at) {
-                            s.confirm_new_map_intro(frame.captured_at);
-                            s.overlays_dirty = true;
+                        let recognized_map = entry
+                            .as_ref()
+                            .and_then(|e| s.map_catalog.match_map_name_from_entry(e))
+                            .or_else(|| {
+                                s.map_catalog
+                                    .match_ocr_name(&lines)
+                                    .or_else(|| s.map_catalog.match_ocr_name(&fallback_lines))
+                                    .and_then(|name| s.map_catalog.match_map_name_from_key(name))
+                            });
+                        if let Some(map_name) = recognized_map {
+                            if s.is_new_match_intro(frame.captured_at) {
+                                s.confirm_new_map_intro(frame.captured_at);
+                                s.overlays_dirty = true;
+                            }
+                            if s.cfg.chase_timer.enabled {
+                                let _ = s.set_current_match_map_with_source(
+                                    Some(map_name),
+                                    MatchMapSource::Confirmed,
+                                );
+                                s.match_state.map_observed_at = Some(frame.captured_at);
+                                pablo_map_updated = true;
+                            }
                         }
                     } else if let Some(e) = entry {
                         s.ocr_status = format!("OCR: найдена карта {} ({})", e.display_title(), e.creator);
@@ -384,6 +409,16 @@ where
                             || (s.cfg.map.enabled && s.cfg.map_hidden && s.cfg.map_auto_show_on_detect && next_after_end);
                         if !force_ocr && s.is_new_match_intro(frame.captured_at) {
                             s.confirm_new_map_intro(frame.captured_at);
+                        }
+                        if !force_ocr
+                            || (!s.match_state.is_confirmed_lobby()
+                                && (s.dbd_running || s.match_state.in_match_hud_visible()))
+                        {
+                            let detected_map = s.map_catalog.match_map_name_from_entry(&e);
+                            let _ = s.set_current_match_map_with_source(
+                                detected_map,
+                                MatchMapSource::Confirmed,
+                            );
                         }
                         s.match_state.map_observed_at = Some(frame.captured_at);
                         s.match_state.map_read_for_match = true;
@@ -420,11 +455,22 @@ where
                         if !force_ocr && s.is_new_match_intro(frame.captured_at) {
                             s.confirm_new_map_intro(frame.captured_at);
                         }
+                        if !force_ocr
+                            || (!s.match_state.is_confirmed_lobby()
+                                && (s.dbd_running || s.match_state.in_match_hud_visible()))
+                        {
+                            let detected_map = s.map_catalog.match_map_name_from_key(&name);
+                            let _ = s.set_current_match_map_with_source(
+                                detected_map,
+                                MatchMapSource::Confirmed,
+                            );
+                        }
                         s.match_state.map_observed_at = Some(frame.captured_at);
                         s.show_map_unavailable(&name);
                         s.match_state.map_read_for_match = true;
                         s.map_from_startup = false;
                         s.map_from_intro = !force_ocr;
+                        pablo_map_updated = true;
                     } else if force_ocr {
                         let preview_txt = if lines.is_empty() {
                             "текст не распознан".to_string()
@@ -433,7 +479,7 @@ where
                         };
                         s.ocr_status = format!("OCR: карта не найдена ({})", preview_txt);
                     }
-                    let should_repaint = force_ocr || entry_found;
+                    let should_repaint = force_ocr || entry_found || pablo_map_updated;
                     drop(s);
                     if should_repaint {
                         crate::ui::request_ui_repaint_if_visible(&egui_ctx);

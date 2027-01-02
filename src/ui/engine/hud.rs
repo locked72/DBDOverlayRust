@@ -273,6 +273,121 @@ pub(in crate::ui) fn resolve_pablo_slot(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui) struct HudWatchPlan {
+    pub(in crate::ui) chase_detect_on: bool,
+    pub(in crate::ui) pablo_hud_watch: bool,
+    pub(in crate::ui) auto_ocr: bool,
+    pub(in crate::ui) map_recognized: bool,
+    pub(in crate::ui) new_match_win: bool,
+    pub(in crate::ui) should_probe_title: bool,
+    #[cfg(test)]
+    pub(in crate::ui) want_endgame_cleanup: bool,
+    pub(in crate::ui) end_watch: bool,
+    pub(in crate::ui) end_ocr_now: bool,
+    pub(in crate::ui) want_1v1_lobby_check: bool,
+}
+
+pub(in crate::ui) fn want_endgame_cleanup_for(s: &SharedRuntime, need_1v1: bool) -> bool {
+    needs_endgame_ocr(
+        should_hide_map_at_end(&s.cfg, s.loaded_map.is_some() || s.map_requests.pending),
+        s.tp.has_any_match_state(),
+        s.chase_detector.in_chase || s.chase_timer.records_for_match(),
+    ) || s.ds.has_any_match_state()
+        || s.timer.auto_round_in_progress()
+        || (need_1v1 && s.timer.state == OneVOneState::Armed)
+        || s.pablo_needs_endgame_cleanup()
+        || s.hex.is_active()
+}
+
+pub(in crate::ui) fn compute_hud_watch_plan(
+    s: &SharedRuntime,
+    dbd_fg: bool,
+    tab_covering_hud: bool,
+    tab_hides_perks: bool,
+    now_ocr: Instant,
+) -> HudWatchPlan {
+    let chase_detect_on = dbd_fg && s.cfg.chase_timer.enabled && s.cfg.pablo_auto_timer;
+    let pablo_hud_watch = dbd_fg && s.cfg.chase_timer.enabled;
+    let n1v1 = dbd_fg && s.cfg.timer.enabled && s.cfg.timer_auto_mode;
+    let intro_cleanup = s.needs_intro_cleanup_probe();
+    // SWF Economy Mode: skip local Map Intro OCR when a remote teammate is actively
+    // scanning maps (the Map is identical for all 4 players). Local Hex strip scanning
+    // stays active in lightweight personal-Hex mode (0% idle white-toast OCR) so personal
+    // Hexes shown only on one teammate's screen (Plaything, Third Seal, Face the Darkness,
+    // Two Can Play, etc.) are still detected and synced to the whole party!
+    let swf_skip_map =
+        s.cfg.swf_economy_mode && s.cfg.swf_sync_map && s.swf.has_remote_map_scanner();
+    let wants_map = s.wants_map_acquisition();
+    let pablo_has_map = s.has_confirmed_current_match_map();
+    let missed_endgame_gap = s.match_state.hud_absent_since().is_some()
+        || s.has_recent_new_match_gap(now_ocr);
+    let early_intro_burst = if wants_map {
+        s.match_state.in_match_early_intro_burst(now_ocr)
+    } else {
+        !pablo_has_map && s.match_state.in_match_early_intro_burst(now_ocr)
+    };
+    let new_match_win = missed_endgame_gap || early_intro_burst;
+    // Even in SWF Economy Mode with all local detectors delegated, keep lightweight Lobby
+    // HUD watching active while in confirmed Lobby so we detect `Lobby -> InMatch` cleanly
+    // and replay buffered teammate Hexes / Perks / Map immediately on spawn!
+    let swf_lobby_watch = dbd_fg
+        && s.swf.is_connected()
+        && s.match_state.is_confirmed_lobby()
+        && ((s.cfg.pablo_hex_tracker && s.cfg.swf_sync_hex)
+            || (wants_map && s.cfg.swf_sync_map)
+            || (s.cfg.tp_enabled && s.cfg.swf_sync_perks));
+    // DBD Map Intro only appears in the first ~18s of a match; stop background lower-left
+    // probing once uninterrupted InMatch exceeds 25s (Tab and manual Ctrl+F8 stay active).
+    let past_intro_window = s.match_state.in_match_past_intro_window(now_ocr) && !new_match_win;
+    let map_recognized = if wants_map {
+        s.match_state.map_read_for_match
+    } else {
+        pablo_has_map
+    };
+    let map_probe = s.cfg.map_auto_detect
+        && !swf_skip_map
+        && !past_intro_window
+        && ((wants_map && (!s.match_state.map_read_for_match || new_match_win))
+            || (!wants_map && s.cfg.chase_timer.enabled && (!pablo_has_map || new_match_win)));
+    let strong_match_hud = s.match_state.has_strong_match_hud();
+    let retained_strong_masked = tab_hides_perks || s.hud_self_occluded;
+    let want_endgame_cleanup = want_endgame_cleanup_for(s, n1v1);
+    let want_1v1_lobby_check =
+        n1v1 && (s.timer.state != OneVOneState::Running || s.timer.auto_round_in_progress());
+    // Keep lightweight 240ms FullHud transition watching active when manual Pablo is enabled
+    // so Lobby -> Match 2 transitions and match end are observed without 60ms PabloOnly ticks.
+    let end_watch = dbd_fg
+        && (want_endgame_cleanup
+            || (s.cfg.ds.enabled && s.cfg.ds_always_show_slots)
+            || n1v1
+            || swf_lobby_watch
+            || s.cfg.chase_timer.enabled);
+    // Match `ocr_hex.rs::check_endgame` 1-to-1 so `endgame_due_soon` never stays latched
+    // while live 4v1 HUD is strong, while STILL running Endgame/Lobby checks whenever
+    // `StrongFourSurv` is only retained behind `tab_hides_perks` or `hud_self_occluded`!
+    let end_ocr_now = dbd_fg
+        && (want_1v1_lobby_check
+            || ((!strong_match_hud || retained_strong_masked) && want_endgame_cleanup));
+    let auto_ocr = dbd_fg
+        && !tab_covering_hud
+        && (((wants_map || s.cfg.chase_timer.enabled) && s.cfg.map_auto_detect && !swf_skip_map)
+            || intro_cleanup);
+    HudWatchPlan {
+        chase_detect_on,
+        pablo_hud_watch,
+        auto_ocr,
+        map_recognized,
+        new_match_win,
+        should_probe_title: map_probe || intro_cleanup,
+        #[cfg(test)]
+        want_endgame_cleanup,
+        end_watch,
+        end_ocr_now,
+        want_1v1_lobby_check,
+    }
+}
+
 pub(super) struct HudScanContext {
     pub(super) need_1v1: bool,
     pub(super) in_confirmed_lobby: bool,
@@ -419,6 +534,7 @@ impl EngineState {
             need_1v1,
             need_tp,
             chase_detect_on,
+            pablo_hud_watch,
             mut hud_scale,
             auto_ocr,
             force_ocr,
@@ -437,93 +553,39 @@ impl EngineState {
             hex_enabled,
         ) = {
             let s = self.shared.read_or_recover();
-            let chase_det = tick.dbd_fg && s.cfg.chase_timer.enabled && s.cfg.pablo_auto_timer;
             let n1v1 = tick.dbd_fg && s.cfg.timer.enabled && s.cfg.timer_auto_mode;
-            let intro_cleanup = s.needs_intro_cleanup_probe();
-            let new_match_win = s.match_state.hud_absent_since().is_some()
-                || s.has_recent_new_match_gap(now_ocr)
-                || s.match_state.in_match_early_intro_burst(now_ocr);
-            // SWF Economy Mode: skip local Map Intro OCR when a remote teammate is actively
-            // scanning maps (the Map is identical for all 4 players). Local Hex strip scanning
-            // stays active in lightweight personal-Hex mode (0% idle white-toast OCR) so personal
-            // Hexes shown only on one teammate's screen (Plaything, Third Seal, Face the Darkness,
-            // Two Can Play, etc.) are still detected and synced to the whole party!
-            let swf_skip_map =
-                s.cfg.swf_economy_mode && s.cfg.swf_sync_map && s.swf.has_remote_map_scanner();
-            // Even in SWF Economy Mode with all local detectors delegated, keep lightweight Lobby
-            // HUD watching active while in confirmed Lobby so we detect `Lobby -> InMatch` cleanly
-            // and replay buffered teammate Hexes / Perks / Map immediately on spawn!
-            let wants_map = s.wants_map_acquisition();
-            let swf_lobby_watch = tick.dbd_fg
-                && s.swf.is_connected()
-                && s.match_state.is_confirmed_lobby()
-                && ((s.cfg.pablo_hex_tracker && s.cfg.swf_sync_hex)
-                    || (wants_map && s.cfg.swf_sync_map)
-                    || (s.cfg.tp_enabled && s.cfg.swf_sync_perks));
-            // DBD Map Intro only appears in the first ~18s of a match; stop background lower-left
-            // probing once uninterrupted InMatch exceeds 25s (Tab and manual Ctrl+F8 stay active).
-            let past_intro_window = s.match_state.in_match_past_intro_window(now_ocr) && !new_match_win;
-            let map_probe = wants_map
-                && s.cfg.map_auto_detect
-                && !swf_skip_map
-                && !past_intro_window
-                && (!s.match_state.map_read_for_match || new_match_win);
             let strong_match_hud = s.match_state.has_strong_match_hud();
             let self_occluded = s.hud_self_occluded;
-            let retained_strong_masked = self.tab_hides_perks || self_occluded;
-            let pablo_needs_post_match_clear = s.cfg.chase_timer.enabled
-                && s.chase_timer.has_recorded_data()
-                && s.match_state.pablo_clear_due_at.is_none();
-            let want_endgame_cleanup = needs_endgame_ocr(
-                should_hide_map_at_end(&s.cfg, s.loaded_map.is_some() || s.map_requests.pending),
-                s.tp.has_any_match_state(),
-                s.chase_detector.in_chase,
-            ) || s.ds.has_any_match_state()
-                || s.timer.auto_round_in_progress()
-                || (n1v1 && s.timer.state == OneVOneState::Armed)
-                || pablo_needs_post_match_clear
-                || s.hex.is_active();
-            let want_1v1_lobby_check = n1v1
-                && (s.timer.state != OneVOneState::Running || s.timer.auto_round_in_progress());
-            // `want_endgame_cleanup` already covers `should_hide_map_at_end(has_map_selection)` so
-            // having `map_auto_hide_endgame` enabled with no map loaded never forces 4.2 Hz DXGI capture!
-            let end_watch = tick.dbd_fg
-                && (want_endgame_cleanup
-                    || (s.cfg.ds.enabled && s.cfg.ds_always_show_slots)
-                    || n1v1
-                    || swf_lobby_watch);
-            // Match `ocr_hex.rs::check_endgame` 1-to-1 so `endgame_due_soon` never stays latched
-            // while live 4v1 HUD is strong, while STILL running Endgame/Lobby checks whenever
-            // `StrongFourSurv` is only retained behind `tab_hides_perks` or `hud_self_occluded`!
-            let end_ocr_now = tick.dbd_fg
-                && (want_1v1_lobby_check
-                    || ((!strong_match_hud || retained_strong_masked) && want_endgame_cleanup));
+            let plan = compute_hud_watch_plan(
+                &s,
+                tick.dbd_fg,
+                tick.tab_covering_hud,
+                self.tab_hides_perks,
+                now_ocr,
+            );
             (
                 tick.dbd_fg && s.cfg.ds.enabled && s.cfg.ds_auto_detect,
                 n1v1,
                 tick.dbd_fg && s.cfg.tp_enabled && !tick.tab_covering_hud,
-                chase_det,
+                plan.chase_detect_on,
+                plan.pablo_hud_watch,
                 s.effective_hud_scale(),
-                // Map auto-detect runs when map overlay is enabled (and not delegated via SWF Economy Mode),
-                // or silently to clean up stale match state when disabled.
-                tick.dbd_fg
-                    && !tick.tab_covering_hud
-                    && ((wants_map && s.cfg.map_auto_detect && !swf_skip_map) || intro_cleanup),
+                plan.auto_ocr,
                 s.force_ocr_now,
                 s.cfg.map_ocr_lang_mode,
                 tick.dbd_fg
                     && s.cfg.bw_preview_enabled
                     && !tick.bw_running
                     && !strong_match_hud,
-                s.match_state.map_read_for_match,
-                new_match_win,
-                map_probe || intro_cleanup,
+                plan.map_recognized,
+                plan.new_match_win,
+                plan.should_probe_title,
                 s.match_state.is_confirmed_lobby(),
                 strong_match_hud,
                 self_occluded,
-                end_watch,
-                end_ocr_now,
-                want_1v1_lobby_check,
+                plan.end_watch,
+                plan.end_ocr_now,
+                plan.want_1v1_lobby_check,
                 s.is_lobby_ocr_clear_for_1v1(),
                 tick.dbd_fg && s.cfg.pablo_hex_tracker,
             )
@@ -906,6 +968,9 @@ impl EngineState {
                             ChaseEvent::Started => {
                                 s.flush_pending_pablo_clear_for_new_match();
                                 let started_at = s.chase_detector.chase_started_at.unwrap_or(frame_at);
+                                s.ensure_current_match_started_at(
+                                    SharedRuntime::unix_sec_for_instant(started_at),
+                                );
                                 s.overlays_dirty |= s.chase_timer.on_chase_started_at(started_at);
                             }
                             ChaseEvent::Ended(result) => {
@@ -1027,7 +1092,7 @@ impl EngineState {
                     self.prev_menu_esc_bar = false;
                     cached_left_hud = None;
                 }
-                let want_1v1_or_solo_hud = need_1v1 || hex_enabled || chase_detect_on;
+                let want_1v1_or_solo_hud = need_1v1 || hex_enabled || pablo_hud_watch;
                 let allow_1v1_check = new_hud_sample
                     && want_1v1_or_solo_hud
                     && (!menu_or_lobby
@@ -1253,6 +1318,9 @@ impl EngineState {
                             );
                             if tr.flush_pablo {
                                 s.flush_pending_pablo_clear_for_new_match();
+                            }
+                            if s.match_state.in_match_hud_visible() {
+                                s.on_live_match_hud_confirmed(frame.captured_at);
                             }
                             if tr.sustained_absence_due && !s.chase_detector.in_chase {
                                 // Sustained HUD-absence fallback cleanup: if gameplay HUD has been gone >= 9.0s
@@ -1599,6 +1667,9 @@ impl EngineState {
                             ChaseEvent::Started => {
                                 s.flush_pending_pablo_clear_for_new_match();
                                 let started_at = s.chase_detector.chase_started_at.unwrap_or(frame_at);
+                                s.ensure_current_match_started_at(
+                                    SharedRuntime::unix_sec_for_instant(started_at),
+                                );
                                 s.overlays_dirty |= s.chase_timer.on_chase_started_at(started_at);
                             }
                             ChaseEvent::Ended(result) => {

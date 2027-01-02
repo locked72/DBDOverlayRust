@@ -2162,3 +2162,1853 @@ fn review_audit_slot12_glyphs_and_slot3_glyph_plus_slot0_flash_not_immediate_str
         "1v1 slot-3 glyph + single slot-0 portrait flash (non_glyph_portraits=1) must NOT set 1-frame strong_4v1: {sc03:?}"
     );
 }
+
+#[test]
+fn pablo_match_history_records_full_match_stats_filters_false_chases_and_persists_across_restarts() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dir = tempfile::tempdir().unwrap();
+    let hist_path = dir.path().join("pablo_history.json");
+
+    let mut cfg = Config::default();
+    cfg.chase_timer.enabled = true;
+    cfg.map.enabled = true;
+    cfg.map_auto_detect = true;
+    let mut rt = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+    rt.pablo_history_path = Some(hist_path.clone());
+    rt.dbd_running = true;
+
+    let shared = Arc::new(RwLock::new(rt));
+    let ocr_tx = spawn_ocr_worker_with(shared.clone(), egui::Context::default(), |_, _| {
+        |f: &Frame, _| match f.width {
+            16 => vec!["MIDWICH ELEMENTARY SCHOOL".into()],
+            11 => vec!["CONTINUE".into()],
+            _ => Vec::new(),
+        }
+    });
+
+    // Detect Match 1 map via OCR.
+    let t0 = Instant::now();
+    {
+        let mut s = shared.write_or_recover();
+        s.note_hud_visibility(true, t0);
+    }
+    let (gen0, ep0, rev0) = {
+        let s = shared.read_or_recover();
+        (s.map_requests.generation, s.match_state.epoch, s.vision_revision)
+    };
+    queue_map_ocr(
+        &ocr_tx,
+        Frame::from_bgra(16, 16, vec![255; 16 * 16 * 4]),
+        0,
+        gen0,
+        (ep0, rev0),
+        &mut false,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if shared.read_or_recover().match_state.map_read_for_match {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Midwich OCR did not complete");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Play 4 real chases (>3 live overlay cap!) + 2 false drive-by chases (<5s without hit/down).
+    {
+        let mut s = shared.write_or_recover();
+        let chases = [
+            crate::memes::ChaseResult {
+                total_sec: 44.0,
+                breakdown: Some(crate::memes::ChaseBreakdown::FirstHit {
+                    before_sec: 26.0,
+                    after_sec: 18.0,
+                }),
+            },
+            crate::memes::ChaseResult { total_sec: 16.0, breakdown: Some(crate::memes::ChaseBreakdown::Down) },
+            crate::memes::ChaseResult { total_sec: 60.0, breakdown: None },
+            crate::memes::ChaseResult {
+                total_sec: 20.0,
+                breakdown: Some(crate::memes::ChaseBreakdown::FirstHit {
+                    before_sec: 12.0,
+                    after_sec: 8.0,
+                }),
+            },
+        ];
+        for (i, ch) in chases.into_iter().enumerate() {
+            assert!(s.chase_timer.on_chase_started());
+            assert!(s.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
+                total_sec: 2.5 + i as f64 * 0.4,
+                breakdown: None,
+            }));
+            assert!(s.chase_timer.on_chase_started());
+            assert!(s.chase_timer.on_chase_ended_after(ch));
+        }
+        assert_eq!(s.chase_timer.history.len(), 3, "overlay history stays capped at 3");
+        assert_eq!(s.chase_timer.match_chases().len(), 4, "all 4 real chases kept for match history");
+        // HUD fades out before post-match CONTINUE tally screen appears.
+        s.note_hud_visibility(false, t0 + Duration::from_secs(180));
+    }
+
+    // Trigger endgame OCR -> Match 1 finalized and written to disk!
+    queue_endgame_ocr(&ocr_tx, &shared, Frame::from_bgra(11, 11, vec![255; 11 * 11 * 4]), 0);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if shared.read_or_recover().match_state.is_confirmed_lobby() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "endgame OCR did not complete");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    {
+        let mut s = shared.write_or_recover();
+        assert_eq!(s.pablo_history.matches.len(), 1);
+        let rec = &s.pablo_history.matches[0];
+        assert_eq!(rec.map_display(UiLang::En), Some("Midwich Elementary School"));
+        assert_eq!(rec.map_display(UiLang::Ru), Some("Начальная школа Мидвича"));
+        assert_eq!(rec.chase_count, 4);
+        assert_eq!(rec.total_chase_sec, 140.0);
+        assert_eq!(rec.avg_chase_sec, 35.0);
+        assert_eq!(rec.longest_chase_sec, 60.0);
+        assert_eq!(rec.chases[0].duration_sec, 44.0);
+        assert_eq!(rec.chases[0].before_first_hit_sec, Some(26.0));
+        assert_eq!(rec.chases[0].after_first_hit_sec, Some(18.0));
+        assert!(rec.chases[1].ended_in_down);
+        assert_eq!(rec.chases[2].duration_sec, 60.0);
+        assert_eq!(rec.chases[3].before_first_hit_sec, Some(12.0));
+        assert_eq!(rec.chases[3].after_first_hit_sec, Some(8.0));
+
+        // Live post-match overlay stays visible for the 6s grace; clearing it does NOT duplicate history!
+        assert!(s.chase_timer.has_recorded_data());
+        let due = s.match_state.pablo_clear_due_at.expect("post-match clear timer armed");
+        assert!(s.poll_pablo_post_match_clear(due));
+        assert!(!s.chase_timer.has_recorded_data());
+        assert_eq!(s.pablo_history.matches.len(), 1);
+
+        // Repeated Lobby cleanup must NOT create a duplicate match.
+        assert!(!s.enter_lobby_and_cleanup(Instant::now(), LobbyReason::EndgameOcr, "Lobby"));
+        assert_eq!(s.pablo_history.matches.len(), 1);
+    }
+
+    // Verify persistence across simulated app restart.
+    let reloaded = crate::memes::PabloMatchHistory::load_from(&hist_path);
+    assert_eq!(reloaded.matches.len(), 1);
+    assert_eq!(reloaded.matches[0].map_display(UiLang::En), Some("Midwich Elementary School"));
+    assert_eq!(reloaded.matches[0].chase_count, 4);
+    assert_eq!(reloaded.matches[0].total_chase_sec, 140.0);
+    assert_eq!(reloaded.matches[0].longest_chase_sec, 60.0);
+}
+
+#[test]
+fn pablo_match_history_skips_false_only_matches_ignores_stale_startup_map_and_handles_missed_endgame() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = Config::default();
+    cfg.chase_timer.enabled = true;
+    cfg.map.enabled = false;
+    cfg.map_auto_detect = true;
+    let mut s = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+    // Simulate a leftover startup-loaded map diagram that was NOT detected in this match.
+    s.loaded_map = Some(LoadedMapImage {
+        file_path: "maps/Hens333/Silent Hill/Midwich Elementary School.webp".into(),
+        md5: None,
+        creator: "Hens333".into(),
+        title: "Midwich Elementary School".into(),
+        picture: image::RgbaImage::new(16, 16).into(),
+    });
+    s.map_from_startup = true;
+
+    let t0 = Instant::now();
+    s.note_hud_visibility(true, t0);
+    // Match A: ONLY false short drive-by chases -> must NOT be saved!
+    assert!(s.chase_timer.on_chase_started());
+    assert!(s.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
+        total_sec: 3.8,
+        breakdown: None,
+    }));
+    assert!(s.enter_lobby_and_cleanup(t0 + Duration::from_secs(5), LobbyReason::EndgameOcr, "End"));
+    assert!(s.pablo_history.matches.is_empty(), "match with only false chases must not enter history");
+
+    // Match B: real chases with NO map detected -> saved with map = None (never uses stale startup map!).
+    let t1 = t0 + Duration::from_secs(10);
+    s.note_hud_visibility(true, t1);
+    assert!(s.chase_timer.on_chase_started());
+    assert!(s.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
+        total_sec: 22.0,
+        breakdown: None,
+    }));
+    assert!(s.enter_lobby_and_cleanup(t1 + Duration::from_secs(20), LobbyReason::EndgameOcr, "End B"));
+    assert_eq!(s.pablo_history.matches.len(), 1);
+    assert_eq!(s.pablo_history.matches[0].map_display(UiLang::Ru), None);
+    assert_eq!(s.pablo_history.matches[0].map_display(UiLang::En), None);
+
+    // Match C -> missed endgame -> Match D map intro (`confirm_new_map_intro`):
+    // Match C must be finalized with Match C's map BEFORE Match D's map is assigned!
+    let t2 = t1 + Duration::from_secs(30);
+    s.note_hud_visibility(true, t2);
+    let midwich = s.map_catalog.match_map_name_from_key("Midwich Elementary School");
+    s.set_current_match_map(midwich);
+    assert!(s.chase_timer.on_chase_started());
+    assert!(s.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
+        total_sec: 35.0,
+        breakdown: Some(crate::memes::ChaseBreakdown::FirstHit {
+            before_sec: 20.0,
+            after_sec: 15.0,
+        }),
+    }));
+    // Missed endgame: HUD hides then Match D intro arrives.
+    s.note_hud_visibility(false, t2 + Duration::from_secs(2));
+    s.confirm_new_map_intro(t2 + Duration::from_secs(8));
+    let coal = s.map_catalog.match_map_name_from_key("Coal Tower");
+    s.set_current_match_map(coal);
+    assert_eq!(s.pablo_history.matches.len(), 2);
+    assert_eq!(s.pablo_history.matches[0].map_display(UiLang::En), Some("Midwich Elementary School"));
+    assert_eq!(s.pablo_history.matches[0].total_chase_sec, 35.0);
+
+    // Match D chase + normal end -> newest entry is Coal Tower!
+    assert!(s.chase_timer.on_chase_started());
+    assert!(s.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
+        total_sec: 48.0,
+        breakdown: None,
+    }));
+    assert!(s.enter_lobby_and_cleanup(t2 + Duration::from_secs(40), LobbyReason::EndgameOcr, "End D"));
+    assert_eq!(s.pablo_history.matches.len(), 3);
+    assert_eq!(s.pablo_history.matches[0].map_display(UiLang::En), Some("Coal Tower"));
+    assert_eq!(s.pablo_history.matches[0].map_display(UiLang::Ru), Some("Угольная Башня"));
+    assert_eq!(s.pablo_history.matches[1].map_display(UiLang::En), Some("Midwich Elementary School"));
+    assert_eq!(s.pablo_history.matches[2].map_display(UiLang::En), None);
+}
+
+#[test]
+fn pablo_records_detected_map_name_even_when_map_overlay_is_disabled() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = Config::default();
+    cfg.map.enabled = false;
+    cfg.map_auto_detect = true;
+    cfg.map_detect_on_tab = true;
+    cfg.chase_timer.enabled = true;
+    let mut rt = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+    rt.dbd_running = true;
+    assert!(rt.wants_pablo_map_name_ocr());
+
+    let shared = Arc::new(RwLock::new(rt));
+    let ocr_tx = spawn_ocr_worker_with(shared.clone(), egui::Context::default(), |_, _| {
+        |_: &Frame, _| vec!["COAL TOWER".into()]
+    });
+    let (gen0, ep0, rev0) = {
+        let s = shared.read_or_recover();
+        (s.map_requests.generation, s.match_state.epoch, s.vision_revision)
+    };
+    queue_map_ocr(
+        &ocr_tx,
+        Frame::from_bgra(16, 16, vec![255; 16 * 16 * 4]),
+        0,
+        gen0,
+        (ep0, rev0),
+        &mut false,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if shared.read_or_recover().current_match_map.is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "silent map OCR for Pablo did not resolve");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    {
+        let mut s = shared.write_or_recover();
+        assert!(!s.cfg.map.enabled, "map overlay must remain disabled");
+        assert!(s.loaded_map.is_none(), "must not load map diagram when map overlay is disabled");
+        assert_eq!(
+            s.current_match_map.as_ref().map(|m| m.display(UiLang::En)),
+            Some("Coal Tower")
+        );
+        // Also verify Tab map OCR silently captures map when map overlay is disabled!
+        s.advance_match();
+        assert!(s.current_match_map.is_none());
+    }
+
+    let tab_job = {
+        let s = shared.read_or_recover();
+        TabJob {
+            revision: s.tab_revision(),
+            map_generation: Some(s.map_requests.generation),
+            map_ocr_lang_mode: 0,
+            press_seq: 1,
+            since_press_ms: 80,
+            ui_scale_pct: 100,
+            frame: Frame::from_bgra(16, 16, vec![0; 16 * 16 * 4]),
+        }
+    };
+    assert!(apply_tab_map(
+        &shared,
+        &tab_job,
+        &["SILENT HILL - MIDWICH ELEMENTARY SCHOOL".into()]
+    ));
+    let s = shared.read_or_recover();
+    assert!(!s.cfg.map.enabled);
+    assert!(s.loaded_map.is_none());
+    assert_eq!(
+        s.current_match_map.as_ref().map(|m| m.display(UiLang::Ru)),
+        Some("Начальная школа Мидвича")
+    );
+}
+
+#[test]
+fn pablo_tab_renders_match_history_and_details_in_all_themes_and_languages() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for theme in [UiTheme::QuietGraphite, UiTheme::LiquidGlass, UiTheme::Graphite] {
+        for lang in [UiLang::Ru, UiLang::En] {
+            let ctx = egui::Context::default();
+            configure_theme(&ctx, theme);
+            set_lang(&ctx, lang);
+            let mut cfg = Config {
+                ui_theme: theme,
+                ui_lang: lang,
+                timer_show_ms: false,
+                ..Default::default()
+            };
+            cfg.chase_timer.enabled = true;
+            let mut rt = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+            let map = rt.map_catalog.match_map_name_from_key("Midwich Elementary School");
+            let rec_id = rt
+                .pablo_history
+                .record_match_at(
+                    1_770_000_000,
+                    map,
+                    &[
+                        crate::memes::ChaseResult {
+                            total_sec: 42.0,
+                            breakdown: Some(crate::memes::ChaseBreakdown::FirstHit {
+                                before_sec: 24.0,
+                                after_sec: 18.0,
+                            }),
+                        },
+                        crate::memes::ChaseResult {
+                            total_sec: 18.0,
+                            breakdown: Some(crate::memes::ChaseBreakdown::Down),
+                        },
+                    ],
+                )
+                .unwrap()
+                .id;
+            rt.pablo_history.record_match_at(
+                1_770_003_600,
+                None,
+                &[crate::memes::ChaseResult { total_sec: 25.0, breakdown: None }],
+            );
+            // Expand the Midwich match so we verify both collapsed and expanded detail drawer text!
+            ctx.data_mut(|d| {
+                d.insert_temp(egui::Id::new("pablo_match_history_expanded_id"), Some(rec_id));
+            });
+
+            let mut app = DbdSuiteApp {
+                bw_catalog: Arc::new(IconCatalog::load(&root)),
+                bw_detector: Arc::new(BloodwebDetector::load(&root)),
+                bw_ctrl: Arc::new(Mutex::new(BloodwebController::new())),
+                root: root.clone(),
+                tab: Tab::Pablo,
+                shared: Arc::new(RwLock::new(rt)),
+                bw_search: String::new(),
+                bw_killer_search: String::new(),
+                bw_cat_filter: "all".into(),
+                bw_drag_idx: None,
+                map_search: String::new(),
+                streak_char_search: String::new(),
+                icon_textures: HashMap::new(),
+                icon_decodes_this_frame: 0,
+                map_preview_tex: None,
+                editing_hotkey: None,
+                hotkey_buf: String::new(),
+                hotkey_just_opened: false,
+                last_save: Instant::now(),
+                dirty_cfg: false,
+                save_err_retries: 0,
+                updater: crate::updater::Updater::new(crate::updater::Status::Idle),
+                update_startup: None,
+                update_prompt_deferred: false,
+                update_modal_downloading: false,
+                confirm_profile_reset: None,
+                tutorial: TutorialState::inactive(),
+                ui_scale: crate::ui::app_shell::UiScaleController::default(),
+                topbar_tools: TopbarToolsState::default(),
+            };
+            let mut frame = eframe::Frame::_new_kittest();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(960.0, 1400.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+            let labels: Vec<&str> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                    _ => None,
+                })
+                .collect();
+
+            let expected_section = lang.t("ИСТОРИЯ МАТЧЕЙ", "MATCH HISTORY");
+            let expected_map = lang.t("Начальная школа Мидвича", "Midwich Elementary School");
+            let expected_unknown = lang.t("Карта не определена", "Map not detected");
+            let expected_hit = lang.t("До 1-го хита 0:24 · После 0:18", "Before 1st hit 0:24 · After 0:18");
+            let expected_down = lang.t("До падения", "To down");
+            for needle in [expected_section, expected_map, expected_unknown, expected_hit, expected_down, "1:00", "0:30", "0:42"] {
+                assert!(
+                    labels.iter().any(|l| l.contains(needle)),
+                    "theme={theme:?} lang={lang:?} missing '{needle}' in Pablo UI: {labels:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn pablo_match_history_flushes_unfinalized_match_on_app_exit_and_paginates_beyond_five() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dir = tempfile::tempdir().unwrap();
+    let hist_path = dir.path().join("pablo_history.json");
+
+    let mut cfg = Config {
+        ui_theme: UiTheme::QuietGraphite,
+        ui_lang: UiLang::Ru,
+        ..Default::default()
+    };
+    cfg.chase_timer.enabled = true;
+    let mut rt = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+    rt.pablo_history_path = Some(hist_path.clone());
+    // Seed 6 completed matches to test pagination beyond 5.
+    for i in 0..6u64 {
+        rt.pablo_history.record_match_at(
+            1_770_000_000 + i * 600,
+            crate::memes::MatchMapName::new(format!("Test Map {}", i + 1), None),
+            &[crate::memes::ChaseResult { total_sec: 15.0 + i as f64, breakdown: None }],
+        );
+    }
+    // Also record an unfinalized live match (e.g. player closed app before Endgame OCR ran).
+    let map = rt.map_catalog.match_map_name_from_key("Coal Tower");
+    rt.set_current_match_map(map);
+    assert!(rt.chase_timer.on_chase_started());
+    assert!(rt.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
+        total_sec: 33.0,
+        breakdown: Some(crate::memes::ChaseBreakdown::FirstHit {
+            before_sec: 19.0,
+            after_sec: 14.0,
+        }),
+    }));
+
+    let mut app = DbdSuiteApp {
+        bw_catalog: Arc::new(IconCatalog::load(&root)),
+        bw_detector: Arc::new(BloodwebDetector::load(&root)),
+        bw_ctrl: Arc::new(Mutex::new(BloodwebController::new())),
+        root: root.clone(),
+        tab: Tab::Pablo,
+        shared: Arc::new(RwLock::new(rt)),
+        bw_search: String::new(),
+        bw_killer_search: String::new(),
+        bw_cat_filter: "all".into(),
+        bw_drag_idx: None,
+        map_search: String::new(),
+        streak_char_search: String::new(),
+        icon_textures: HashMap::new(),
+        icon_decodes_this_frame: 0,
+        map_preview_tex: None,
+        editing_hotkey: None,
+        hotkey_buf: String::new(),
+        hotkey_just_opened: false,
+        last_save: Instant::now(),
+        dirty_cfg: false,
+        save_err_retries: 0,
+        updater: crate::updater::Updater::new(crate::updater::Status::Idle),
+        update_startup: None,
+        update_prompt_deferred: false,
+        update_modal_downloading: false,
+        confirm_profile_reset: None,
+        tutorial: TutorialState::inactive(),
+        ui_scale: crate::ui::app_shell::UiScaleController::default(),
+        topbar_tools: TopbarToolsState::default(),
+    };
+
+    // Render with 6 matches: compact mode shows 5 and offers "Показать все (6)".
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::QuietGraphite);
+    set_lang(&ctx, UiLang::Ru);
+    let mut frame = eframe::Frame::_new_kittest();
+    let out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 1400.0))),
+            ..Default::default()
+        },
+        |ctx| eframe::App::update(&mut app, ctx, &mut frame),
+    );
+    let labels: Vec<&str> = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(labels.iter().any(|l| l.contains("Показать все (6)")));
+    assert!(labels.iter().any(|l| l.contains("Test Map 6")));
+    assert!(!labels.iter().any(|l| l.contains("Test Map 1")), "oldest 6th match hidden in compact 5-row mode");
+
+    // Simulate app exit -> unfinalized Coal Tower match MUST be finalized and persisted to disk!
+    eframe::App::on_exit(&mut app, None);
+    let reloaded = crate::memes::PabloMatchHistory::load_from(&hist_path);
+    assert_eq!(reloaded.matches.len(), 7);
+    assert_eq!(reloaded.matches[0].map_display(UiLang::En), Some("Coal Tower"));
+    assert_eq!(reloaded.matches[0].total_chase_sec, 33.0);
+    assert_eq!(reloaded.matches[0].chases[0].before_first_hit_sec, Some(19.0));
+    assert_eq!(reloaded.matches[0].chases[0].after_first_hit_sec, Some(14.0));
+}
+
+#[test]
+fn pablo_catalog_resolves_canonical_bilingual_names_for_floor_variants_and_creator_aliases() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let catalog = MapCatalog::load(&root);
+
+    let cases = [
+        (
+            "maps/KaiserAleex/Gideon Meat Plant/The Game 1 (Upper Floor).png",
+            "The Game",
+            "Игра",
+        ),
+        (
+            "maps/KaiserAleex/Silent Hill/Midwich (Upper Floor).png",
+            "Midwich Elementary School",
+            "Начальная школа Мидвича",
+        ),
+        (
+            "maps/SamoelColt/Silent Hill/Midwich  Elementary  School (Lower Floor).jpg",
+            "Midwich Elementary School",
+            "Начальная школа Мидвича",
+        ),
+        (
+            "maps/KaiserAleex/Raccoon City/Raccoon City East (Lower Floor).png",
+            "Raccoon City Police Station East Wing",
+            "Восточное крыло полицейского участка Раккун-Сити",
+        ),
+    ];
+    for (file_path, expected_en, expected_ru) in cases {
+        let entry = catalog
+            .by_file_path(file_path)
+            .unwrap_or_else(|| panic!("missing catalog entry {file_path}"));
+        let resolved = catalog
+            .match_map_name_from_entry(entry)
+            .unwrap_or_else(|| panic!("failed to resolve {file_path}"));
+        assert_eq!(resolved.display(UiLang::En), expected_en, "EN mismatch for {file_path}");
+        assert_eq!(resolved.display(UiLang::Ru), expected_ru, "RU mismatch for {file_path}");
+    }
+
+    // Raw floor-variant key (e.g. from SWF wire) must also resolve to canonical EN + RU!
+    let from_key = catalog
+        .match_map_name_from_key("Midwich (Upper Floor)")
+        .expect("floor-variant key should resolve");
+    assert_eq!(from_key.display(UiLang::En), "Midwich Elementary School");
+    assert_eq!(from_key.display(UiLang::Ru), "Начальная школа Мидвича");
+}
+
+#[test]
+fn pablo_silent_map_ocr_updates_match_2_map_after_missed_endgame_when_match_1_had_zero_chases() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = Config::default();
+    cfg.map.enabled = false;
+    cfg.map_auto_detect = true;
+    cfg.chase_timer.enabled = true;
+    let mut rt = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+    rt.dbd_running = true;
+
+    let shared = Arc::new(RwLock::new(rt));
+    let ocr_tx = spawn_ocr_worker_with(shared.clone(), egui::Context::default(), |_, _| {
+        |f: &Frame, _| match f.width {
+            16 => vec!["MIDWICH ELEMENTARY SCHOOL".into()],
+            20 => vec!["COAL TOWER".into()],
+            _ => Vec::new(),
+        }
+    });
+
+    // Match 1 on Midwich (0 chases).
+    let t0 = Instant::now();
+    shared.write_or_recover().note_hud_visibility(true, t0);
+    let (gen1, ep1, rev1) = {
+        let s = shared.read_or_recover();
+        (s.map_requests.generation, s.match_state.epoch, s.vision_revision)
+    };
+    queue_map_ocr(
+        &ocr_tx,
+        Frame::from_bgra(16, 16, vec![255; 16 * 16 * 4]),
+        0,
+        gen1,
+        (ep1, rev1),
+        &mut false,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if shared.read_or_recover().current_match_map.is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Match 1 silent map OCR timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Missed endgame: HUD hides for 5s (no Endgame OCR, <9s sustained absence), Match 1 had 0 chases!
+    {
+        let mut s = shared.write_or_recover();
+        s.note_hud_visibility(false, t0 + Duration::from_secs(2));
+        // Backdate absent_since and map_observed_at so `Frame::from_bgra` (captured at Instant::now())
+        // is >= 3s after HUD disappeared, representing Match 2's intro banner!
+        let old = Instant::now() - Duration::from_secs(5);
+        s.match_state.phase = crate::match_state::MatchPhase::HudAbsent {
+            absent_since: old,
+            last_hud_entered_at: old - Duration::from_secs(60),
+        };
+        s.match_state.map_observed_at = Some(old - Duration::from_secs(55));
+    }
+
+    // Match 2 Map Intro OCR arrives for Coal Tower!
+    let (gen2, ep2, rev2) = {
+        let s = shared.read_or_recover();
+        (s.map_requests.generation, s.match_state.epoch, s.vision_revision)
+    };
+    queue_map_ocr(
+        &ocr_tx,
+        Frame::from_bgra(20, 20, vec![255; 20 * 20 * 4]),
+        0,
+        gen2,
+        (ep2, rev2),
+        &mut false,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if shared
+            .read_or_recover()
+            .current_match_map
+            .as_ref()
+            .is_some_and(|m| m.display(UiLang::En) == "Coal Tower")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Match 2 Coal Tower silent OCR was dropped! current_match_map={:?}",
+            shared.read_or_recover().current_match_map
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn pablo_swf_economy_mode_finalizes_match_1_on_missed_endgame_resolves_floors_and_ignores_lobby_picks() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = Config::default();
+    cfg.map.enabled = false;
+    cfg.chase_timer.enabled = true;
+    cfg.swf_sync_map = true;
+    cfg.swf_sync_pins = false;
+    cfg.swf_economy_mode = true;
+    let mut rt = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+    rt.dbd_running = true;
+    let _qrx = rt.swf.attach_test_connected_queue(16);
+    let shared = Arc::new(RwLock::new(rt));
+    let ctx = egui::Context::default();
+    let mut tracker = crate::ui::engine::SwfSyncTracker::default();
+    tracker.tick(&shared, &ctx);
+
+    // 1. In Confirmed Lobby, a teammate's manual non-intro map click must NOT poison current_match_map!
+    {
+        let mut s = shared.write_or_recover();
+        let _ = s.enter_lobby_and_cleanup(Instant::now(), LobbyReason::EndgameOcr, "Lobby");
+        assert!(s.match_state.is_confirmed_lobby());
+        s.swf.push_test_inbound(crate::swf::SwfInboundEvent::Map {
+            from_nick: "Mate".into(),
+            data: crate::swf::SwfMapWire {
+                name_en: "Badham Preschool".into(),
+                name_ru: String::new(),
+                realm: "Springwood".into(),
+                file_path: String::new(),
+                unavailable_name: None,
+                sent_ms: 1_000,
+                from_intro: false,
+                match_gen: 1,
+            },
+            from_snapshot: false,
+        });
+    }
+    tracker.tick(&shared, &ctx);
+    assert!(
+        shared.read_or_recover().current_match_map.is_none(),
+        "manual Lobby map click from teammate must NOT set current_match_map"
+    );
+
+    // 2. Match 1 starts via SWF floor-variant Map Intro -> resolves canonical EN + RU!
+    {
+        let s = shared.read_or_recover();
+        s.swf.push_test_inbound(crate::swf::SwfInboundEvent::Map {
+            from_nick: "Mate".into(),
+            data: crate::swf::SwfMapWire {
+                name_en: "Midwich (Upper Floor)".into(),
+                name_ru: "Начальная школа Мидвича".into(),
+                realm: "Silent Hill".into(),
+                file_path: "maps/KaiserAleex/Silent Hill/Midwich (Upper Floor).png".into(),
+                unavailable_name: None,
+                sent_ms: 2_000,
+                from_intro: true,
+                match_gen: 2,
+            },
+            from_snapshot: false,
+        });
+    }
+    tracker.tick(&shared, &ctx);
+    {
+        let mut s = shared.write_or_recover();
+        assert_eq!(
+            s.current_match_map.as_ref().map(|m| m.display(UiLang::En)),
+            Some("Midwich Elementary School")
+        );
+        assert_eq!(
+            s.current_match_map.as_ref().map(|m| m.display(UiLang::Ru)),
+            Some("Начальная школа Мидвича")
+        );
+        // Play a 30s chase in Match 1, then simulate missed endgame (HUD absent >= 7s).
+        let old = Instant::now() - Duration::from_secs(60);
+        s.note_hud_visibility(true, old);
+        assert!(s.chase_timer.on_chase_started());
+        assert!(s.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
+            total_sec: 30.0,
+            breakdown: None,
+        }));
+        s.match_state.phase = crate::match_state::MatchPhase::HudAbsent {
+            absent_since: Instant::now() - Duration::from_secs(7),
+            last_hud_entered_at: old,
+        };
+        // Match 2 starts via SWF Map Intro for Coal Tower!
+        s.swf.push_test_inbound(crate::swf::SwfInboundEvent::Map {
+            from_nick: "Mate".into(),
+            data: crate::swf::SwfMapWire {
+                name_en: "Coal Tower".into(),
+                name_ru: "Угольная Башня".into(),
+                realm: "The MacMillan Estate".into(),
+                file_path: String::new(),
+                unavailable_name: None,
+                sent_ms: 3_000,
+                from_intro: true,
+                match_gen: 3,
+            },
+            from_snapshot: false,
+        });
+    }
+    tracker.tick(&shared, &ctx);
+    {
+        let s = shared.read_or_recover();
+        assert_eq!(
+            s.pablo_history.matches.len(),
+            1,
+            "Match 1 must be finalized before Match 2 map is applied"
+        );
+        assert_eq!(
+            s.pablo_history.matches[0].map_display(UiLang::En),
+            Some("Midwich Elementary School")
+        );
+        assert_eq!(s.pablo_history.matches[0].total_chase_sec, 30.0);
+        assert_eq!(
+            s.current_match_map.as_ref().map(|m| m.display(UiLang::En)),
+            Some("Coal Tower"),
+            "Match 2 map must be captured without bleeding Match 1's map"
+        );
+        assert!(!s.chase_timer.has_unfinalized_match_chases());
+    }
+}
+
+#[test]
+fn pablo_manual_chase_in_lobby_does_not_pollute_history_while_active_in_match_manual_chase_finalizes() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = Config::default();
+    cfg.chase_timer.enabled = true;
+    cfg.pablo_auto_timer = false;
+    let mut s = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+    let t0 = Instant::now();
+    let _ = s.enter_lobby_and_cleanup(t0, LobbyReason::EndgameOcr, "Lobby");
+    assert!(s.match_state.is_confirmed_lobby());
+
+    // 1. Manual Start/Stop preview in Confirmed Lobby updates live readout, NOT match_chases or history!
+    s.toggle_pablo_manual();
+    assert!(s.chase_timer.running);
+    s.chase_timer.set_test_started_ago(Duration::from_secs(3));
+    s.toggle_pablo_manual();
+    assert!(!s.chase_timer.running);
+    assert_eq!(s.chase_timer.history.len(), 1, "live preview still works in Lobby");
+    assert!(
+        !s.chase_timer.has_unfinalized_match_chases(),
+        "Lobby manual test run must NOT enter match_chases"
+    );
+    assert!(!s.finalize_current_pablo_match());
+    assert!(s.pablo_history.matches.is_empty());
+
+    // 2. Active manual chase started DURING a match must be stopped and saved when match ends!
+    let t1 = t0 + Duration::from_secs(10);
+    s.note_hud_visibility(true, t1);
+    let coal = s.map_catalog.match_map_name_from_key("Coal Tower");
+    s.set_current_match_map(coal);
+    s.toggle_pablo_manual();
+    assert!(s.chase_timer.running);
+    s.chase_timer.set_test_started_ago(Duration::from_secs(24));
+    // Match ends while manual timer is STILL running!
+    assert!(s.enter_lobby_and_cleanup(t1 + Duration::from_secs(30), LobbyReason::EndgameOcr, "End"));
+    assert!(
+        !s.chase_timer.running,
+        "match end must stop an active manual chase so it does not keep ticking into Match 2"
+    );
+    assert_eq!(s.pablo_history.matches.len(), 1);
+    assert_eq!(s.pablo_history.matches[0].map_display(UiLang::En), Some("Coal Tower"));
+    assert!(s.pablo_history.matches[0].total_chase_sec >= 23.9);
+}
+
+#[test]
+fn pablo_bug1_and_bug6_manual_pablo_monitors_endgame_and_lobby_exit_and_promotes_running_chase() {
+    use crate::ui::engine::{compute_hud_watch_plan, want_endgame_cleanup_for};
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = Config::default();
+    cfg.chase_timer.enabled = true;
+    cfg.pablo_auto_timer = false;
+    cfg.map.enabled = false;
+    cfg.map_auto_detect = false;
+    cfg.tp_enabled = false;
+    cfg.ds.enabled = false;
+    cfg.pablo_hex_tracker = false;
+    cfg.timer.enabled = false;
+    let mut s = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+    s.dbd_running = true;
+
+    // 1. Bug 1: Running manual chase (first chase, no prior recorded data, auto detector OFF)
+    //    MUST activate endgame cleanup and endgame OCR once HUD fades!
+    let t0 = Instant::now();
+    s.note_hud_visibility(true, t0);
+    s.toggle_pablo_manual();
+    assert!(s.chase_timer.running && s.chase_timer.records_for_match());
+    assert!(!s.chase_timer.has_recorded_data());
+    assert!(!s.chase_timer.has_unfinalized_match_chases());
+    assert!(!s.chase_detector.in_chase);
+    assert!(want_endgame_cleanup_for(&s, false));
+
+    let plan_in_match = compute_hud_watch_plan(&s, true, false, false, t0);
+    assert!(plan_in_match.want_endgame_cleanup);
+    assert!(plan_in_match.end_watch);
+    assert!(!plan_in_match.chase_detect_on, "manual Pablo must NOT enable 60ms auto chase ticks");
+
+    // HUD disappears for Post-Match Tally -> Endgame OCR MUST activate!
+    s.note_hud_visibility(false, t0 + Duration::from_secs(20));
+    let plan_end = compute_hud_watch_plan(&s, true, false, false, t0 + Duration::from_secs(21));
+    assert!(plan_end.end_ocr_now, "running manual chase must trigger endgame OCR when HUD disappears");
+
+    s.chase_timer.set_test_started_ago(Duration::from_secs(18));
+    assert!(s.enter_lobby_and_cleanup(t0 + Duration::from_secs(22), LobbyReason::EndgameOcr, "End"));
+    assert!(!s.chase_timer.running);
+    assert_eq!(s.pablo_history.matches.len(), 1);
+    assert!(s.pablo_history.matches[0].total_chase_sec >= 17.9);
+
+    // Clear post-match live readout so Lobby has zero residual artifacts.
+    let due = s.match_state.pablo_clear_due_at.unwrap();
+    assert!(s.poll_pablo_post_match_clear(due));
+    assert!(s.match_state.is_confirmed_lobby());
+
+    // 2. Bug 6: In confirmed Lobby with ONLY manual Pablo enabled, lightweight FullHud watching
+    //    MUST stay active (`end_watch == true`) without 60ms auto ticks or idle Endgame OCR spam!
+    let plan_lobby = compute_hud_watch_plan(&s, true, false, false, t0 + Duration::from_secs(40));
+    assert!(plan_lobby.end_watch, "manual Pablo must keep lightweight FullHud transition watch active in Lobby");
+    assert!(!plan_lobby.chase_detect_on, "manual Pablo must NOT enable PabloOnly fast polling");
+    assert!(!plan_lobby.want_endgame_cleanup, "clean Lobby must NOT spam WinRT Endgame OCR");
+    assert!(!plan_lobby.end_ocr_now);
+
+    // A manual preview that finishes while still in Lobby MUST NOT be recorded or promoted!
+    s.toggle_pablo_manual();
+    s.chase_timer.set_test_started_ago(Duration::from_secs(3));
+    s.toggle_pablo_manual();
+    assert!(!s.chase_timer.has_unfinalized_match_chases());
+
+    // Starting a manual chase while `dbd_running == true` right before Lobby->InMatch settles
+    // starts with `records_for_match == false`, then gets promoted when live Match 2 HUD arrives!
+    s.toggle_pablo_manual();
+    assert!(s.chase_timer.running);
+    assert!(!s.chase_timer.records_for_match(), "still in Lobby before HUD confirms");
+    s.note_hud_visibility(true, t0 + Duration::from_secs(50));
+    assert!(
+        s.chase_timer.records_for_match(),
+        "still-running manual chase started with dbd_running must promote on live InMatch HUD"
+    );
+    s.chase_timer.set_test_started_ago(Duration::from_secs(16));
+    s.toggle_pablo_manual();
+    assert_eq!(s.chase_timer.match_chases().len(), 1);
+    assert!(s.enter_lobby_and_cleanup(t0 + Duration::from_secs(70), LobbyReason::EndgameOcr, "End 2"));
+    assert_eq!(s.pablo_history.matches.len(), 2);
+    assert!(s.pablo_history.matches[0].total_chase_sec >= 15.9);
+}
+
+#[test]
+fn pablo_bug2_live_clear_button_preserves_ongoing_match_chases() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = Config::default();
+    cfg.chase_timer.enabled = true;
+    cfg.ui_lang = UiLang::Ru;
+    let mut s = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+    s.dbd_running = true;
+    s.note_hud_visibility(true, Instant::now());
+    let map = s.map_catalog.match_map_name_from_key("Midwich Elementary School");
+    s.set_current_match_map(map);
+
+    for dur in [15.0, 22.0, 31.0, 40.0] {
+        assert!(s.chase_timer.on_chase_started());
+        assert!(s.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
+            total_sec: dur,
+            breakdown: None,
+        }));
+    }
+    assert_eq!(s.chase_timer.history.len(), 3);
+    assert_eq!(s.chase_timer.match_chases().len(), 4);
+
+    // Render `pablo_controls` and locate the "Очистить" button rect, then click it!
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::QuietGraphite);
+    set_lang(&ctx, UiLang::Ru);
+    let mut clear_center = None;
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 120.0))),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let _ = crate::ui::pages::pablo_controls(ui, &mut s, UiLang::Ru);
+                });
+            });
+        },
+    );
+    let out1 = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 120.0))),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let _ = crate::ui::pages::pablo_controls(ui, &mut s, UiLang::Ru);
+                });
+            });
+        },
+    );
+    for sh in &out1.shapes {
+        if let egui::Shape::Text(t) = &sh.shape {
+            if t.galley.job.text == "Очистить" {
+                clear_center = Some(sh.shape.visual_bounding_rect().center());
+            }
+        }
+    }
+    let pos = clear_center.expect("Clear button must render in pablo_controls");
+    // Press + release on "Очистить"
+    for pressed in [true, false] {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 120.0))),
+                events: vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let _ = crate::ui::pages::pablo_controls(ui, &mut s, UiLang::Ru);
+                    });
+                });
+            },
+        );
+    }
+
+    assert!(s.chase_timer.history.is_empty(), "live readout must be cleared by Clear button");
+    assert!(
+        !s.chase_timer.has_recorded_data(),
+        "live display data must be cleared by Clear button"
+    );
+    assert_eq!(
+        s.chase_timer.match_chases().len(),
+        4,
+        "pressing Clear next to live timer MUST NOT wipe ongoing match_chases!"
+    );
+    assert!(s.enter_lobby_and_cleanup(Instant::now(), LobbyReason::EndgameOcr, "End"));
+    assert_eq!(s.pablo_history.matches.len(), 1);
+    assert_eq!(s.pablo_history.matches[0].chase_count, 4);
+    assert_eq!(s.pablo_history.matches[0].total_chase_sec, 108.0);
+}
+
+#[test]
+fn pablo_bug3_early_tab_and_swf_map_after_missed_endgame_finalize_match_1_before_match_2() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+    // --- Part A: Early Tab map detection while Match 2 HUD is already visible ---
+    {
+        let mut cfg = Config::default();
+        cfg.chase_timer.enabled = true;
+        cfg.map.enabled = false;
+        cfg.map_detect_on_tab = true;
+        let mut rt = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+        rt.dbd_running = true;
+
+        let now = Instant::now();
+        let m1_start = now - Duration::from_secs(90);
+        let gap_start = now - Duration::from_secs(12);
+        let m2_hud_at = now - Duration::from_secs(2);
+        rt.note_hud_visibility(true, m1_start);
+        let midwich = rt.map_catalog.match_map_name_from_key("Midwich Elementary School");
+        rt.set_current_match_map(midwich);
+        rt.match_state.map_observed_at = Some(m1_start + Duration::from_secs(2));
+        assert!(rt.chase_timer.on_chase_started_at(m1_start + Duration::from_secs(20)));
+        assert!(rt.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
+            total_sec: 30.0,
+            breakdown: None,
+        }));
+        // Missed endgame: HUD absent for 10s, then Match 2 HUD is ALREADY visible!
+        rt.note_hud_visibility(false, gap_start);
+        rt.note_hud_visibility(true, m2_hud_at);
+        assert!(rt.match_state.in_match_hud_visible());
+        assert!(rt.is_new_match_intro(now));
+
+        let shared = Arc::new(RwLock::new(rt));
+        let tab_job = {
+            let s = shared.read_or_recover();
+            TabJob {
+                revision: s.tab_revision(),
+                map_generation: Some(s.map_requests.generation),
+                map_ocr_lang_mode: 0,
+                press_seq: 1,
+                since_press_ms: 80,
+                ui_scale_pct: 100,
+                frame: Frame::from_bgra(16, 16, vec![0; 16 * 16 * 4]),
+            }
+        };
+        assert!(apply_tab_map(
+            &shared,
+            &tab_job,
+            &["THE MACMILLAN ESTATE - COAL TOWER".into()]
+        ));
+        let s = shared.read_or_recover();
+        assert_eq!(s.pablo_history.matches.len(), 1, "Match 1 must finalize before Match 2 Tab map applies");
+        assert_eq!(s.pablo_history.matches[0].map_display(UiLang::En), Some("Midwich Elementary School"));
+        assert_eq!(s.pablo_history.matches[0].total_chase_sec, 30.0);
+        assert_eq!(
+            s.current_match_map.as_ref().map(|m| m.display(UiLang::En)),
+            Some("Coal Tower")
+        );
+        assert!(!s.chase_timer.has_unfinalized_match_chases());
+        assert!(!s.match_state.map_read_for_match, "Pablo-only Tab must not set map_read_for_match");
+    }
+
+    // --- Part A2: Negative case — same-map Tab after mid-match Alt+Tab MUST NOT split Match 1 ---
+    {
+        let mut cfg = Config::default();
+        cfg.chase_timer.enabled = true;
+        cfg.map.enabled = false;
+        cfg.map_detect_on_tab = true;
+        let mut rt = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+        rt.dbd_running = true;
+        let now = Instant::now();
+        let m1_start = now - Duration::from_secs(40);
+        rt.note_hud_visibility(true, m1_start);
+        let midwich = rt.map_catalog.match_map_name_from_key("Midwich Elementary School");
+        rt.set_current_match_map(midwich);
+        rt.match_state.map_observed_at = Some(m1_start + Duration::from_secs(2));
+        assert!(rt.chase_timer.on_chase_started_at(m1_start + Duration::from_secs(10)));
+        assert!(rt.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
+            total_sec: 20.0,
+            breakdown: None,
+        }));
+        rt.match_state.on_focus_change(false, now - Duration::from_secs(10));
+        rt.match_state.on_focus_change(true, now - Duration::from_secs(2));
+        assert!(rt.is_new_match_intro(now));
+
+        let shared = Arc::new(RwLock::new(rt));
+        let tab_job = {
+            let s = shared.read_or_recover();
+            TabJob {
+                revision: s.tab_revision(),
+                map_generation: Some(s.map_requests.generation),
+                map_ocr_lang_mode: 0,
+                press_seq: 1,
+                since_press_ms: 80,
+                ui_scale_pct: 100,
+                frame: Frame::from_bgra(16, 16, vec![0; 16 * 16 * 4]),
+            }
+        };
+        assert!(apply_tab_map(
+            &shared,
+            &tab_job,
+            &["SILENT HILL - MIDWICH ELEMENTARY SCHOOL".into()]
+        ));
+        let s = shared.read_or_recover();
+        assert!(s.pablo_history.matches.is_empty(), "same-map Tab after mid-match Alt+Tab must NOT split Match 1");
+        assert_eq!(s.chase_timer.match_chases().len(), 1);
+    }
+
+    // --- Part B: Early SWF `from_intro: true` while Match 2 HUD is ALREADY visible ---
+    for map_enabled in [true, false] {
+        let mut cfg = Config::default();
+        cfg.map.enabled = map_enabled;
+        cfg.chase_timer.enabled = true;
+        cfg.swf_sync_map = true;
+        cfg.swf_sync_pins = false;
+        let mut rt = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+        rt.dbd_running = true;
+        let _qrx = rt.swf.attach_test_connected_queue(16);
+        let shared = Arc::new(RwLock::new(rt));
+        let ctx = egui::Context::default();
+        let mut tracker = crate::ui::engine::SwfSyncTracker::default();
+        tracker.tick(&shared, &ctx);
+
+        {
+            let mut s = shared.write_or_recover();
+            let now = Instant::now();
+            let m1_start = now - Duration::from_secs(90);
+            s.note_hud_visibility(true, m1_start);
+            let midwich = s.map_catalog.match_map_name_from_key("Midwich Elementary School");
+            s.set_current_match_map(midwich);
+            s.match_state.map_observed_at = Some(m1_start + Duration::from_secs(2));
+            if map_enabled {
+                s.match_state.map_read_for_match = true;
+            }
+            assert!(s.chase_timer.on_chase_started_at(m1_start + Duration::from_secs(20)));
+            assert!(s.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
+                total_sec: 30.0,
+                breakdown: None,
+            }));
+            // Missed endgame during HUD absence, user already sees Match 2 HUD!
+            s.note_hud_visibility(false, now - Duration::from_secs(10));
+            s.note_hud_visibility(true, now - Duration::from_secs(2));
+            assert!(s.match_state.in_match_hud_visible());
+            assert!(s.is_new_match_intro(now));
+
+            s.swf.push_test_inbound(crate::swf::SwfInboundEvent::Map {
+                from_nick: "Mate".into(),
+                data: crate::swf::SwfMapWire {
+                    name_en: "Coal Tower".into(),
+                    name_ru: "Угольная Башня".into(),
+                    realm: "The MacMillan Estate".into(),
+                    file_path: String::new(),
+                    unavailable_name: None,
+                    sent_ms: 5_000,
+                    from_intro: true,
+                    match_gen: 2,
+                },
+                from_snapshot: false,
+            });
+        }
+        tracker.tick(&shared, &ctx);
+        let s = shared.read_or_recover();
+        assert_eq!(
+            s.pablo_history.matches.len(),
+            1,
+            "map_enabled={map_enabled}: Match 1 must finalize before SWF Match 2 intro even with live Match 2 HUD"
+        );
+        assert_eq!(s.pablo_history.matches[0].map_display(UiLang::En), Some("Midwich Elementary School"));
+        assert_eq!(s.pablo_history.matches[0].total_chase_sec, 30.0);
+        assert_eq!(
+            s.current_match_map.as_ref().map(|m| m.display(UiLang::En)),
+            Some("Coal Tower")
+        );
+        assert!(!s.chase_timer.has_unfinalized_match_chases());
+        assert_eq!(
+            s.match_state.map_read_for_match, map_enabled,
+            "Pablo-only SWF must not set map_read_for_match"
+        );
+    }
+}
+
+#[test]
+fn pablo_bug5_offline_manual_previews_never_create_phantom_matches() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dir = tempfile::tempdir().unwrap();
+    let hist_path = dir.path().join("pablo_history.json");
+
+    let mut cfg = Config::default();
+    cfg.chase_timer.enabled = true;
+    cfg.pablo_auto_timer = false;
+    let mut rt = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+    rt.pablo_history_path = Some(hist_path.clone());
+    assert!(!rt.dbd_running);
+    assert!(matches!(rt.match_state.phase, crate::match_state::MatchPhase::Unknown));
+
+    // 1. Offline Start -> 4s -> Stop preview updates live readout only, NOT match_chases.
+    rt.toggle_pablo_manual();
+    assert!(rt.chase_timer.running);
+    assert!(!rt.chase_timer.records_for_match());
+    rt.chase_timer.set_test_started_ago(Duration::from_secs(4));
+    rt.toggle_pablo_manual();
+    assert!(!rt.chase_timer.running);
+    assert_eq!(rt.chase_timer.history.len(), 1);
+    assert!(!rt.chase_timer.has_unfinalized_match_chases());
+
+    // 2. Offline Start left running until app exit -> on_exit must NOT persist a phantom match!
+    rt.toggle_pablo_manual();
+    rt.chase_timer.set_test_started_ago(Duration::from_secs(5));
+    // Even if DBD HUD later appears while `!dbd_running` timer is running, it must not promote!
+    rt.on_live_match_hud_confirmed(Instant::now());
+    assert!(!rt.chase_timer.records_for_match());
+
+    let mut app = DbdSuiteApp {
+        bw_catalog: Arc::new(IconCatalog::load(&root)),
+        bw_detector: Arc::new(BloodwebDetector::load(&root)),
+        bw_ctrl: Arc::new(Mutex::new(BloodwebController::new())),
+        root: root.clone(),
+        tab: Tab::Pablo,
+        shared: Arc::new(RwLock::new(rt)),
+        bw_search: String::new(),
+        bw_killer_search: String::new(),
+        bw_cat_filter: "all".into(),
+        bw_drag_idx: None,
+        map_search: String::new(),
+        streak_char_search: String::new(),
+        icon_textures: HashMap::new(),
+        icon_decodes_this_frame: 0,
+        map_preview_tex: None,
+        editing_hotkey: None,
+        hotkey_buf: String::new(),
+        hotkey_just_opened: false,
+        last_save: Instant::now(),
+        dirty_cfg: false,
+        save_err_retries: 0,
+        updater: crate::updater::Updater::new(crate::updater::Status::Idle),
+        update_startup: None,
+        update_prompt_deferred: false,
+        update_modal_downloading: false,
+        confirm_profile_reset: None,
+        tutorial: TutorialState::inactive(),
+        ui_scale: crate::ui::app_shell::UiScaleController::default(),
+        topbar_tools: TopbarToolsState::default(),
+    };
+    eframe::App::on_exit(&mut app, None);
+    assert!(app.shared.read_or_recover().pablo_history.matches.is_empty());
+    assert!(crate::memes::PabloMatchHistory::load_from(&hist_path).matches.is_empty());
+}
+
+#[test]
+fn pablo_bug7_and_bug11_delayed_intro_partitions_match_b_chases_and_preserves_match_timestamps() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = Config::default();
+    cfg.chase_timer.enabled = true;
+    let mut s = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+    s.dbd_running = true;
+
+    let now = Instant::now();
+    let t_match_a_start = now - Duration::from_secs(120);
+    let t_gap_start = now - Duration::from_secs(20);
+    let t_match_b_hud = now - Duration::from_secs(10);
+    let match_a_unix = 1_700_000_000_u64; // e.g. previous night
+
+    // Match A on Midwich: starts at `match_a_unix`, plays a 25s chase before gap.
+    s.note_hud_visibility(true, t_match_a_start);
+    s.current_match_started_unix = Some(match_a_unix);
+    let midwich = s.map_catalog.match_map_name_from_key("Midwich Elementary School");
+    s.set_current_match_map(midwich);
+    s.match_state.map_observed_at = Some(t_match_a_start + Duration::from_secs(2));
+    assert!(s.chase_timer.on_chase_started_at(t_match_a_start + Duration::from_secs(30)));
+    assert!(s.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
+        total_sec: 25.0,
+        breakdown: None,
+    }));
+
+    // Missed endgame: HUD absent >= 3s, then Match B HUD is already visible (`match_b_floor = t_gap_start + 3s`).
+    s.note_hud_visibility(false, t_gap_start);
+    s.note_hud_visibility(true, t_match_b_hud);
+    assert!(s.match_state.in_match_hud_visible());
+
+    // Early Match B chase #1 completes BEFORE delayed intro OCR finishes!
+    let t_b_chase1 = t_match_b_hud + Duration::from_secs(2);
+    assert!(s.chase_timer.on_chase_started_at(t_b_chase1));
+    assert!(s.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
+        total_sec: 14.0,
+        breakdown: Some(crate::memes::ChaseBreakdown::Down),
+    }));
+    // Early Match B chase #2 is STILL RUNNING when delayed intro OCR finishes!
+    let t_b_chase2 = t_match_b_hud + Duration::from_secs(6);
+    assert!(s.chase_timer.on_chase_started_at(t_b_chase2));
+    assert!(s.chase_timer.running);
+
+    // Delayed Match B intro OCR completes!
+    s.confirm_new_map_intro(now);
+    let coal = s.map_catalog.match_map_name_from_key("Coal Tower");
+    s.set_current_match_map(coal);
+
+    // Match A MUST contain ONLY Match A's 25s chase, Midwich, and Match A's timestamp (`match_a_unix`)!
+    assert_eq!(s.pablo_history.matches.len(), 1);
+    assert_eq!(s.pablo_history.matches[0].map_display(UiLang::En), Some("Midwich Elementary School"));
+    assert_eq!(s.pablo_history.matches[0].chase_count, 1);
+    assert_eq!(s.pablo_history.matches[0].total_chase_sec, 25.0);
+    assert_eq!(
+        s.pablo_history.matches[0].played_at_unix_sec,
+        match_a_unix,
+        "delayed finalization must preserve Match A's start timestamp, not SystemTime::now()"
+    );
+
+    // Match B MUST preserve BOTH completed early chase #1 AND still-running chase #2, plus its own timestamp!
+    assert!(s.chase_timer.running, "active Match B chase must NOT be stopped by delayed intro OCR");
+    assert_eq!(s.chase_timer.match_chases().len(), 1);
+    assert_eq!(s.chase_timer.match_chases()[0].total_sec, 14.0);
+    assert_eq!(s.chase_timer.history.len(), 1, "live overlay must drop Match A chase and keep Match B chase #1");
+    assert_eq!(s.chase_timer.history[0].total_sec, 14.0);
+    let match_b_unix = s.current_match_started_unix.expect("Match B must have its own start timestamp");
+    assert!(
+        match_b_unix > match_a_unix + 1000,
+        "Match B timestamp ({match_b_unix}) must NOT inherit Match A's old timestamp ({match_a_unix})"
+    );
+
+    // Match B chase #2 ends, then Match B ends later -> Match B saves with BOTH chases & Match B timestamp!
+    assert!(s.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
+        total_sec: 26.0,
+        breakdown: None,
+    }));
+    assert!(s.enter_lobby_and_cleanup(now + Duration::from_secs(30), LobbyReason::EndgameOcr, "End B"));
+    assert_eq!(s.pablo_history.matches.len(), 2);
+    assert_eq!(s.pablo_history.matches[0].map_display(UiLang::En), Some("Coal Tower"));
+    assert_eq!(s.pablo_history.matches[0].chase_count, 2);
+    assert_eq!(s.pablo_history.matches[0].total_chase_sec, 40.0);
+    assert_eq!(s.pablo_history.matches[0].played_at_unix_sec, match_b_unix);
+}
+
+#[test]
+fn pablo_bug8_swf_manual_map_selections_and_snapshots_do_not_overwrite_confirmed_match_map() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for map_enabled in [true, false] {
+        let mut cfg = Config::default();
+        cfg.map.enabled = map_enabled;
+        cfg.chase_timer.enabled = true;
+        cfg.swf_sync_map = true;
+        cfg.swf_sync_pins = false;
+        let mut rt = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+        rt.dbd_running = true;
+        let _qrx = rt.swf.attach_test_connected_queue(16);
+        let shared = Arc::new(RwLock::new(rt));
+        let ctx = egui::Context::default();
+        let mut tracker = crate::ui::engine::SwfSyncTracker::default();
+        tracker.tick(&shared, &ctx);
+
+        {
+            let mut s = shared.write_or_recover();
+            s.note_hud_visibility(true, Instant::now());
+            let midwich = s.map_catalog.match_map_name_from_key("Midwich Elementary School");
+            assert!(s.set_current_match_map_with_source(midwich, MatchMapSource::Confirmed));
+            assert!(s.chase_timer.on_chase_started());
+            assert!(s.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
+                total_sec: 32.0,
+                breakdown: None,
+            }));
+            // Teammate returns to Lobby and manually clicks Coal Tower (`from_intro: false`),
+            // and a snapshot with Badham arrives (`from_snapshot: true`).
+            s.swf.push_test_inbound(crate::swf::SwfInboundEvent::Map {
+                from_nick: "MateLobby".into(),
+                data: crate::swf::SwfMapWire {
+                    name_en: "Coal Tower".into(),
+                    name_ru: "Угольная Башня".into(),
+                    realm: "The MacMillan Estate".into(),
+                    file_path: String::new(),
+                    unavailable_name: None,
+                    sent_ms: 2_000,
+                    from_intro: false,
+                    match_gen: 1,
+                },
+                from_snapshot: false,
+            });
+            s.swf.push_test_inbound(crate::swf::SwfInboundEvent::Map {
+                from_nick: "MateSnap".into(),
+                data: crate::swf::SwfMapWire {
+                    name_en: "Badham Preschool".into(),
+                    name_ru: String::new(),
+                    realm: "Springwood".into(),
+                    file_path: String::new(),
+                    unavailable_name: None,
+                    sent_ms: 2_500,
+                    from_intro: true,
+                    match_gen: 1,
+                },
+                from_snapshot: true,
+            });
+        }
+        tracker.tick(&shared, &ctx);
+        let mut s = shared.write_or_recover();
+        assert_eq!(
+            s.current_match_map.as_ref().map(|m| m.display(UiLang::En)),
+            Some("Midwich Elementary School"),
+            "map_enabled={map_enabled}: manual SWF picks and snapshots must NOT overwrite confirmed Midwich"
+        );
+        if map_enabled {
+            assert!(
+                s.map_requests.pending || s.loaded_map.is_some(),
+                "tactical/overlay diagram request must still update normally when map overlay is enabled"
+            );
+        }
+        assert!(s.enter_lobby_and_cleanup(Instant::now(), LobbyReason::EndgameOcr, "End"));
+        assert_eq!(s.pablo_history.matches.len(), 1);
+        assert_eq!(s.pablo_history.matches[0].map_display(UiLang::En), Some("Midwich Elementary School"));
+    }
+}
+
+#[test]
+fn pablo_bug9_silent_pablo_ocr_does_not_suppress_map_overlay_acquisition_when_enabled_mid_match() {
+    use crate::ui::engine::compute_hud_watch_plan;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = Config::default();
+    cfg.map.enabled = false;
+    cfg.map_auto_detect = true;
+    cfg.map_detect_on_tab = true;
+    cfg.chase_timer.enabled = true;
+    let mut rt = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+    rt.dbd_running = true;
+
+    let t0 = Instant::now();
+    rt.note_hud_visibility(true, t0);
+    let shared = Arc::new(RwLock::new(rt));
+    let ocr_tx = spawn_ocr_worker_with(shared.clone(), egui::Context::default(), |_, _| {
+        |_: &Frame, _| vec!["COAL TOWER".into()]
+    });
+
+    // 1. Silent Pablo OCR detects Coal Tower while Map overlay is OFF.
+    let (gen0, ep0, rev0) = {
+        let s = shared.read_or_recover();
+        (s.map_requests.generation, s.match_state.epoch, s.vision_revision)
+    };
+    queue_map_ocr(
+        &ocr_tx,
+        Frame::from_bgra(16, 16, vec![255; 16 * 16 * 4]),
+        0,
+        gen0,
+        (ep0, rev0),
+        &mut false,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if shared.read_or_recover().current_match_map.is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "silent Pablo OCR timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    {
+        let mut s = shared.write_or_recover();
+        assert_eq!(
+            s.current_match_map.as_ref().map(|m| m.display(UiLang::En)),
+            Some("Coal Tower")
+        );
+        assert!(
+            !s.match_state.map_read_for_match,
+            "silent Pablo OCR must NOT set map_read_for_match"
+        );
+        assert!(s.loaded_map.is_none());
+
+        // Silent Pablo stops probing once it has the confirmed map!
+        let plan_pablo_only = compute_hud_watch_plan(&s, true, false, false, t0 + Duration::from_secs(2));
+        assert!(plan_pablo_only.map_recognized);
+        assert!(!plan_pablo_only.should_probe_title);
+        assert!(!s.wants_pablo_map_name_ocr_at(t0 + Duration::from_secs(2)));
+
+        // 2. User enables Map Callouts mid-match -> Map Callouts is NOT suppressed!
+        s.cfg.map.enabled = true;
+        let plan_map_enabled = compute_hud_watch_plan(&s, true, false, false, t0 + Duration::from_secs(3));
+        assert!(!plan_map_enabled.map_recognized, "Map Callouts has NOT acquired its diagram yet");
+        assert!(plan_map_enabled.should_probe_title, "Map Callouts must immediately resume auto-detect");
+    }
+
+    // Subsequent Tab press loads the Map Callouts diagram cleanly!
+    let tab_job = {
+        let s = shared.read_or_recover();
+        TabJob {
+            revision: s.tab_revision(),
+            map_generation: Some(s.map_requests.generation),
+            map_ocr_lang_mode: 0,
+            press_seq: 1,
+            since_press_ms: 80,
+            ui_scale_pct: 100,
+            frame: Frame::from_bgra(16, 16, vec![0; 16 * 16 * 4]),
+        }
+    };
+    assert!(apply_tab_map(
+        &shared,
+        &tab_job,
+        &["THE MACMILLAN ESTATE - COAL TOWER".into()]
+    ));
+    let s = shared.read_or_recover();
+    assert!(s.match_state.map_read_for_match, "real Map overlay acquisition sets map_read_for_match");
+    assert!(s.map_requests.pending || s.loaded_map.is_some());
+}
+
+#[test]
+fn pablo_bug10_updater_deferral_message_localizes_cleanly_in_en() {
+    let ru_upd = "Обновление отложено до сохранения истории матчей (disk full).";
+    let en_upd = crate::i18n::localize_status(ru_upd, UiLang::En);
+    assert!(
+        en_upd.contains("Update deferred until match history save")
+            && !en_upd.chars().any(|c| matches!(c, 'А'..='я' | 'Ё' | 'ё')),
+        "EN update deferral must not leak Cyrillic: '{en_upd}'"
+    );
+    let ru_rb = "Откат отложен до сохранения истории матчей (disk full).";
+    let en_rb = crate::i18n::localize_status(ru_rb, UiLang::En);
+    assert!(
+        en_rb.contains("Rollback deferred until match history save")
+            && !en_rb.chars().any(|c| matches!(c, 'А'..='я' | 'Ё' | 'ё')),
+        "EN rollback deferral must not leak Cyrillic: '{en_rb}'"
+    );
+}
+
+#[test]
+fn pablo_updater_poll_defers_on_active_history_error_and_recovers_after_transient_lock_clears() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dir = tempfile::tempdir().unwrap();
+    let hist_path = dir.path().join("pablo_history.json");
+
+    // Seed 1 existing match on disk, then lock the file exclusively.
+    let mut seed = crate::memes::PabloMatchHistory::new();
+    seed.record_match_at(
+        1_770_000_000,
+        crate::memes::MatchMapName::new("Coal Tower", None),
+        &[crate::memes::ChaseResult { total_sec: 20.0, breakdown: None }],
+    );
+    seed.save_to(&hist_path).unwrap();
+
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&hist_path)
+        .unwrap();
+
+    let mut cfg = Config {
+        ui_theme: UiTheme::QuietGraphite,
+        ui_lang: UiLang::Ru,
+        ..Default::default()
+    };
+    cfg.chase_timer.enabled = true;
+    let mut rt = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+    rt.pablo_history = crate::memes::PabloMatchHistory::load_from(&hist_path);
+    rt.pablo_history_path = Some(hist_path.clone());
+    assert!(rt.pablo_history.save_inhibited_read_error);
+
+    // Record Match 2 while locked -> fails and sets last_error / pablo_history_save_error.
+    rt.pablo_history.record_match_at(
+        1_770_000_600,
+        crate::memes::MatchMapName::new("Midwich Elementary School", None),
+        &[crate::memes::ChaseResult { total_sec: 35.0, breakdown: None }],
+    );
+    rt.save_pablo_history();
+    assert!(rt.pablo_history_save_error.is_some());
+    assert!(rt.pablo_history_saver.last_error().is_some());
+
+    let mut app = DbdSuiteApp {
+        bw_catalog: Arc::new(IconCatalog::load(&root)),
+        bw_detector: Arc::new(BloodwebDetector::load(&root)),
+        bw_ctrl: Arc::new(Mutex::new(BloodwebController::new())),
+        root: root.clone(),
+        tab: Tab::Pablo,
+        shared: Arc::new(RwLock::new(rt)),
+        bw_search: String::new(),
+        bw_killer_search: String::new(),
+        bw_cat_filter: "all".into(),
+        bw_drag_idx: None,
+        map_search: String::new(),
+        streak_char_search: String::new(),
+        icon_textures: HashMap::new(),
+        icon_decodes_this_frame: 0,
+        map_preview_tex: None,
+        editing_hotkey: None,
+        hotkey_buf: String::new(),
+        hotkey_just_opened: false,
+        last_save: Instant::now(),
+        dirty_cfg: false,
+        save_err_retries: 0,
+        updater: crate::updater::Updater::new(crate::updater::Status::Idle),
+        update_startup: None,
+        update_prompt_deferred: false,
+        update_modal_downloading: false,
+        confirm_profile_reset: None,
+        tutorial: TutorialState::inactive(),
+        ui_scale: crate::ui::app_shell::UiScaleController::default(),
+        topbar_tools: TopbarToolsState::default(),
+    };
+
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::QuietGraphite);
+    set_lang(&ctx, UiLang::Ru);
+    let mut frame = eframe::Frame::_new_kittest();
+    let run_one_frame = |app: &mut DbdSuiteApp, frame: &mut eframe::Frame| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(960.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| eframe::App::update(app, ctx, frame));
+    };
+
+    // 1. While OS lock is STILL held, updater.poll MUST defer the update cleanly!
+    app.updater
+        .arm_test_prepared_op(crate::updater::OperationKind::Update);
+    run_one_frame(&mut app, &mut frame);
+    assert!(
+        matches!(&app.updater.status, crate::updater::Status::Error(msg) if msg.contains("истории матчей")),
+        "expected update deferral while history file is locked"
+    );
+
+    // 2. Release OS lock (with NO new matches recorded): updater.poll MUST retry, reconcile,
+    //    persist both matches, clear save error, and proceed to Restarting!
+    drop(lock);
+    app.updater
+        .arm_test_prepared_op(crate::updater::OperationKind::Update);
+    run_one_frame(&mut app, &mut frame);
+    assert!(
+        matches!(app.updater.status, crate::updater::Status::Restarting),
+        "updater.poll must retry stale transient history error once lock clears"
+    );
+    {
+        let s = app.shared.read_or_recover();
+        assert!(s.pablo_history_save_error.is_none());
+        assert!(!s.pablo_history.save_inhibited_read_error);
+        assert_eq!(s.pablo_history.matches.len(), 2);
+    }
+    let reloaded = crate::memes::PabloMatchHistory::load_from(&hist_path);
+    assert_eq!(reloaded.matches.len(), 2);
+    assert_eq!(
+        reloaded.matches[0].map_display(UiLang::En),
+        Some("Midwich Elementary School")
+    );
+    assert_eq!(reloaded.matches[1].map_display(UiLang::En), Some("Coal Tower"));
+}
+
+#[test]
+fn pablo_swf_from_intro_after_unfocus_while_hud_absent_finalizes_match_1_and_unconfirmed_swf_is_non_blocking() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+    // Part A: Match 1 confirmed on Midwich with 30s chase -> user Alt-Tabs for >= 6s (post_unfocus_probe
+    // active) and returns during Match 2's camera pan while HUD is still `HudAbsent` (< 6s!) ->
+    // SWF `from_intro: true` for Match 2 Coal Tower arrives BEFORE Match 2 HUD spawns!
+    for map_enabled in [true, false] {
+        let mut cfg = Config {
+            swf_sync_map: true,
+            swf_sync_pins: false,
+            ..Default::default()
+        };
+        cfg.map.enabled = map_enabled;
+        cfg.chase_timer.enabled = true;
+        let mut rt = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+        rt.dbd_running = true;
+        let _qrx = rt.swf.attach_test_connected_queue(16);
+        let shared = Arc::new(RwLock::new(rt));
+        let ctx = egui::Context::default();
+        let mut tracker = crate::ui::engine::SwfSyncTracker::default();
+        tracker.tick(&shared, &ctx);
+
+        {
+            let mut s = shared.write_or_recover();
+            let now = Instant::now();
+            let m1_start = now - Duration::from_secs(60);
+            s.note_hud_visibility(true, m1_start);
+            let midwich = s.map_catalog.match_map_name_from_key("Midwich Elementary School");
+            s.set_current_match_map(midwich);
+            s.match_state.map_observed_at = Some(m1_start + Duration::from_secs(2));
+            if map_enabled {
+                s.match_state.map_read_for_match = true;
+            }
+            assert!(s.chase_timer.on_chase_started_at(m1_start + Duration::from_secs(15)));
+            assert!(s.chase_timer.on_chase_ended_after(crate::memes::ChaseResult {
+                total_sec: 30.0,
+                breakdown: None,
+            }));
+            // Missed endgame during long Alt-Tab: returned into Match 2 camera pan (`HudAbsent` < 6s).
+            s.note_hud_visibility(false, now - Duration::from_secs(2));
+            s.match_state.on_focus_change(false, now - Duration::from_secs(15));
+            s.match_state.on_focus_change(true, now - Duration::from_secs(1));
+            assert!(s.match_state.hud_absent_since().is_some());
+            assert!(!s.match_state.hud_absent_for(Duration::from_secs(6), now));
+
+            s.swf.push_test_inbound(crate::swf::SwfInboundEvent::Map {
+                from_nick: "Mate".into(),
+                data: crate::swf::SwfMapWire {
+                    name_en: "Coal Tower".into(),
+                    name_ru: "Угольная Башня".into(),
+                    realm: "The MacMillan Estate".into(),
+                    file_path: String::new(),
+                    unavailable_name: None,
+                    sent_ms: 5_000,
+                    from_intro: true,
+                    match_gen: 2,
+                },
+                from_snapshot: false,
+            });
+        }
+        tracker.tick(&shared, &ctx);
+        let s = shared.read_or_recover();
+        assert_eq!(
+            s.pablo_history.matches.len(),
+            1,
+            "map_enabled={map_enabled}: Match 1 must finalize before SWF Match 2 intro arrives after Alt-Tab while still HudAbsent"
+        );
+        assert_eq!(
+            s.pablo_history.matches[0].map_display(UiLang::En),
+            Some("Midwich Elementary School")
+        );
+        assert_eq!(s.pablo_history.matches[0].total_chase_sec, 30.0);
+        assert_eq!(
+            s.current_match_map.as_ref().map(|m| m.display(UiLang::En)),
+            Some("Coal Tower")
+        );
+    }
+
+    // Part B: Pre-match `SwfUnconfirmed` (manual pick / snapshot in Unknown phase) must NOT stamp
+    // `current_match_started_unix` prematurely and in Pablo-only mode must NOT set `map_observed_at`
+    // (which would reject an in-flight local Intro OCR frame).
+    {
+        let mut cfg = Config {
+            swf_sync_map: true,
+            swf_sync_pins: false,
+            ..Default::default()
+        };
+        cfg.map.enabled = false;
+        cfg.chase_timer.enabled = true;
+        let mut rt = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+        rt.dbd_running = true;
+        let _qrx = rt.swf.attach_test_connected_queue(16);
+        let shared = Arc::new(RwLock::new(rt));
+        let ctx = egui::Context::default();
+        let mut tracker = crate::ui::engine::SwfSyncTracker::default();
+        tracker.tick(&shared, &ctx);
+
+        shared.write_or_recover().swf.push_test_inbound(
+            crate::swf::SwfInboundEvent::Map {
+                from_nick: "MateLobby".into(),
+                data: crate::swf::SwfMapWire {
+                    name_en: "Coal Tower".into(),
+                    name_ru: String::new(),
+                    realm: "The MacMillan Estate".into(),
+                    file_path: String::new(),
+                    unavailable_name: None,
+                    sent_ms: 1_000,
+                    from_intro: false,
+                    match_gen: 1,
+                },
+                from_snapshot: true,
+            },
+        );
+        tracker.tick(&shared, &ctx);
+        let s = shared.read_or_recover();
+        assert!(
+            s.current_match_started_unix.is_none(),
+            "pre-match SwfUnconfirmed snapshot in Unknown phase must NOT stamp current_match_started_unix"
+        );
+        assert!(
+            s.match_state.map_observed_at.is_none(),
+            "Pablo-only SwfUnconfirmed must NOT stamp map_observed_at and block in-flight local Intro OCR"
+        );
+    }
+}
+
+#[test]
+fn pablo_forgotten_lobby_manual_preview_does_not_promote_into_match_2() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = Config {
+        pablo_auto_timer: false,
+        ..Default::default()
+    };
+    cfg.chase_timer.enabled = true;
+    let mut s = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+    s.dbd_running = true;
+
+    let t0 = Instant::now();
+    let _ = s.enter_lobby_and_cleanup(t0, LobbyReason::EndgameOcr, "Lobby");
+    assert!(s.match_state.is_confirmed_lobby());
+
+    // User starts a manual preview in Lobby while queuing and forgets it for 60 seconds!
+    s.toggle_pablo_manual();
+    assert!(s.chase_timer.running && !s.chase_timer.records_for_match());
+    s.chase_timer.set_test_started_ago(Duration::from_secs(60));
+
+    // Match 2 HUD arrives -> stale 60s Lobby preview MUST NOT promote into Match 2!
+    s.note_hud_visibility(true, t0 + Duration::from_secs(60));
+    assert!(
+        !s.chase_timer.records_for_match(),
+        "forgotten 60s Lobby manual preview must NOT be promoted into Match 2"
+    );
+    s.toggle_pablo_manual();
+    assert!(!s.chase_timer.has_unfinalized_match_chases());
+}
+
+#[test]
+fn pablo_delayed_intro_after_long_alt_tab_uses_match_b_hud_time_and_stops_match_a_manual_chase() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut cfg = Config::default();
+    cfg.chase_timer.enabled = true;
+    let mut s = SharedRuntime::new(cfg, &root, MapCatalog::load(&root), None);
+    s.dbd_running = true;
+
+    let now = Instant::now();
+    let now_unix = SharedRuntime::unix_sec_for_instant(now);
+    let m1_start = now - Duration::from_secs(3700);
+    let left_at = now - Duration::from_secs(3600); // 1 hour Alt-Tab
+    let m2_return = now - Duration::from_secs(5);
+
+    // Match A on Midwich: user leaves via Alt-Tab for 1 hour with a running Match A manual chase.
+    s.note_hud_visibility(true, m1_start);
+    s.current_match_started_unix = Some(now_unix.saturating_sub(3700));
+    let midwich = s.map_catalog.match_map_name_from_key("Midwich Elementary School");
+    s.set_current_match_map(midwich);
+    s.match_state.map_observed_at = Some(m1_start + Duration::from_secs(2));
+    s.toggle_pablo_manual();
+    s.chase_timer.set_test_started_ago(Duration::from_secs(3660));
+
+    // Long 1-hour Alt-Tab -> return directly into Match B live HUD; Match B detector starts a chase.
+    s.match_state.on_focus_change(false, left_at);
+    s.match_state.on_focus_change(true, m2_return);
+    s.note_hud_visibility(false, left_at + Duration::from_secs(10));
+    s.note_hud_visibility(true, m2_return);
+    // Simulate Match B auto detector starting after match_b_floor while Match A manual timer is still running!
+    s.chase_detector.in_chase = true;
+    s.chase_detector.chase_started_at = Some(m2_return + Duration::from_secs(1));
+
+    // Delayed Match B intro OCR completes!
+    s.confirm_new_map_intro(now);
+
+    // Match A's running manual chase MUST have finished and finalized into Match A!
+    assert!(
+        !s.chase_timer.running,
+        "Match A running manual chase must be finished even when Match B detector is active"
+    );
+    assert!(
+        s.chase_detector.in_chase,
+        "Match B detector started after match_b_floor must be preserved"
+    );
+    assert_eq!(s.pablo_history.matches.len(), 1);
+    assert_eq!(
+        s.pablo_history.matches[0].map_display(UiLang::En),
+        Some("Midwich Elementary School")
+    );
+    // Match B's fallback timestamp MUST be near Match B's HUD entry (~5s ago), NOT 1 hour ago!
+    let match_b_unix = s.current_match_started_unix.expect("Match B start unix");
+    assert!(
+        now_unix.saturating_sub(match_b_unix) < 120,
+        "Match B start timestamp ({match_b_unix}) must reflect Match B HUD time (~{now_unix}), not 1h-old Alt-Tab left_at!"
+    );
+}

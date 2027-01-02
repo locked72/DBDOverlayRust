@@ -3555,3 +3555,47 @@ use super::timer::{ChaseBreakdown, ChaseEvent, ChaseResult, ChaseTimerState};
             );
         }
     }
+
+    #[test]
+    fn match_chases_keeps_all_accepted_chases_beyond_three_and_filters_false_chases() {
+        let mut timer = ChaseTimerState::new();
+        let accepted = [
+            ChaseResult {
+                total_sec: 28.4,
+                breakdown: Some(ChaseBreakdown::FirstHit { before_sec: 16.2, after_sec: 12.2 }),
+            },
+            ChaseResult { total_sec: 14.0, breakdown: Some(ChaseBreakdown::Down) },
+            ChaseResult { total_sec: 52.7, breakdown: None },
+            ChaseResult {
+                total_sec: 3.1,
+                breakdown: Some(ChaseBreakdown::FirstHit { before_sec: 1.9, after_sec: 1.2 }),
+            },
+            ChaseResult { total_sec: 19.5, breakdown: None },
+        ];
+
+        for (idx, &res) in accepted.iter().enumerate() {
+            // Interleave false short automatic chases (<5.0s, no hit/down) that MUST be filtered.
+            assert!(timer.on_chase_started());
+            assert!(timer.on_chase_ended_after(ChaseResult::elapsed(2.1 + idx as f64 * 0.5)));
+
+            assert!(timer.on_chase_started());
+            assert!(timer.on_chase_ended_after(res));
+        }
+        // Manual double-click (<1.5s) MUST also be filtered.
+        timer.toggle_manual();
+        timer.started_at = Some(Instant::now() - Duration::from_millis(400));
+        timer.toggle_manual();
+
+        // Live overlay history remains capped at 3 newest-first, while match_chases keeps all 5 chronologically.
+        assert_eq!(timer.history.len(), 3);
+        assert_eq!(timer.history[0].total_sec, 19.5);
+        assert_eq!(timer.match_chases().len(), 5);
+        assert_eq!(timer.match_chases(), &accepted);
+        assert!(timer.has_unfinalized_match_chases());
+
+        let taken = timer.take_match_chases();
+        assert_eq!(taken, accepted);
+        assert!(!timer.has_unfinalized_match_chases());
+        // Taking match_chases leaves the live overlay history intact for the post-match readout window.
+        assert_eq!(timer.history.len(), 3);
+    }

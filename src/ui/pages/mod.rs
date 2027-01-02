@@ -20,6 +20,8 @@ pub(in crate::ui) use overlay_preview::{
     TpOverlayLiveTone,
 };
 #[cfg(test)]
+pub(in crate::ui) use pablo::pablo_controls;
+#[cfg(test)]
 pub(in crate::ui) use settings::capture_hotkey_input;
 #[cfg(test)]
 pub(in crate::ui) use swf::swf_network_summary;

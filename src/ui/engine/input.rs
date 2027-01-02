@@ -1211,7 +1211,7 @@ impl EngineState {
                 && (s.cfg.tp_enabled
                     || (s.cfg.ds.enabled && s.cfg.ds_auto_detect)
                     || (s.cfg.timer.enabled && s.cfg.timer_auto_mode)
-                    || (s.cfg.chase_timer.enabled && s.cfg.pablo_auto_timer)
+                    || s.cfg.chase_timer.enabled
                     || s.cfg.pablo_hex_tracker
                     || (s.wants_map_acquisition() && s.cfg.map_auto_detect));
             (s.tab_hides_perks, hud_scan_on)
@@ -1292,7 +1292,7 @@ impl EngineState {
             let any_continuous_detector = (s.cfg.ds.enabled && s.cfg.ds_auto_detect)
                 || (s.cfg.timer.enabled && s.cfg.timer_auto_mode)
                 || s.cfg.tp_enabled
-                || (s.cfg.chase_timer.enabled && s.cfg.pablo_auto_timer)
+                || s.cfg.chase_timer.enabled
                 || s.cfg.pablo_hex_tracker
                 || (s.wants_map_acquisition() && s.cfg.map_auto_detect)
                 || s.cfg.bw_preview_enabled;
@@ -1388,13 +1388,23 @@ impl EngineState {
                 preserve_intro_tab_grace,
             ) = {
                 let s = self.shared.read_or_recover();
-                let map_generation = (s.wants_map_acquisition() && s.cfg.map_detect_on_tab).then_some(s.map_requests.generation);
+                let map_generation = ((s.wants_map_acquisition() || s.cfg.chase_timer.enabled)
+                    && s.cfg.map_detect_on_tab)
+                    .then_some(s.map_requests.generation);
                 let need_own_for_swf = s.swf.is_connected() && s.cfg.swf_sync_perks;
                 let perks_complete = s.tp.has_all_twelve_perks()
                     && s.tp.scoreboard_read_complete()
                     && (!need_own_for_swf || s.tp.has_complete_own_perks());
                 let need_tab_perks = s.cfg.tp_enabled && !perks_complete;
-                let map_already_read = map_generation.is_none() || s.match_state.map_read_for_match;
+                let needs_new_match_map_check = s.has_recent_new_match_gap(now_tick)
+                    || s.match_state.hud_absent_since().is_some();
+                let map_already_read = map_generation.is_none()
+                    || (!needs_new_match_map_check
+                        && if s.wants_map_acquisition() {
+                            s.match_state.map_read_for_match
+                        } else {
+                            s.has_confirmed_current_match_map()
+                        });
                 let rev = s.tab_revision();
                 let has_intro_grace = self
                     .seen_tab_revision

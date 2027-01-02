@@ -274,14 +274,21 @@ impl SwfSyncTracker {
         } else {
             s.has_stale_match_state_for_intro()
         };
+        let missed_endgame_gap = s.has_recent_new_match_gap(now);
         if !from_snapshot
             && from_intro
-            && !self.is_active_in_current_match(s, now)
-            && (!s.match_state.map_read_for_match
-                || s.match_state.hud_absent_for(Duration::from_secs(6), now))
+            && (missed_endgame_gap
+                || (!self.is_active_in_current_match(s, now)
+                    && (!s.match_state.map_read_for_match
+                        || s.match_state.hud_absent_for(Duration::from_secs(6), now))))
             && has_stale
         {
-            let need_hex_release = self.last_pub_hex_was_local || self.pending_hex_clear;
+            let was_lobby = s.match_state.is_confirmed_lobby();
+            let prev_hex_release = self.last_pub_hex_was_local || self.pending_hex_clear;
+            let saved_hexes = was_lobby.then(|| std::mem::take(&mut self.deferred_remote_hexes));
+            let saved_perks = was_lobby.then(|| std::mem::take(&mut self.deferred_remote_perks));
+            s.confirm_new_map_intro(now);
+            let need_hex_release = prev_hex_release && !s.hex.is_locally_active();
             let hex_released = !need_hex_release
                 || s.swf.publish_hex(SwfHexWire {
                     active: false,
@@ -289,16 +296,13 @@ impl SwfSyncTracker {
                     sent_ms: 0,
                     match_gen: 0,
                 });
-            let was_lobby = s.match_state.is_confirmed_lobby();
-            let saved_hexes = was_lobby.then(|| std::mem::take(&mut self.deferred_remote_hexes));
-            let saved_perks = was_lobby.then(|| std::mem::take(&mut self.deferred_remote_perks));
-            s.confirm_new_map_intro(now);
             // Stale previous-match Perks & Hexes were already cleared synchronously by the
             // transport when `Map { from_intro: true }` arrived — do NOT enqueue a delayed
             // clear here, which could race with fresh Match 2 Perks/Hex arriving before this tick.
             // Consume the epoch bump before seeding the map deduplication key.
             self.last_epoch = s.match_state.epoch;
             self.reset_match_boundary();
+            self.saw_match_hud_this_match = s.match_state.in_match_hud_visible();
             if let Some(hexes) = saved_hexes {
                 self.deferred_remote_hexes = hexes;
             }
@@ -363,10 +367,24 @@ impl SwfSyncTracker {
                 && s.cfg.map_auto_show_on_detect
                 && allow_auto_unhide
                 && (s.cfg.map_auto_hidden || !same_map);
+            let now_map = Instant::now();
+            let map_source = if data.from_intro && !from_snapshot {
+                MatchMapSource::Confirmed
+            } else {
+                MatchMapSource::SwfUnconfirmed
+            };
             // Always run missed-endgame cleanup BEFORE checking `same_loaded` so consecutive
             // matches on the exact same map still wipe Match 1's stale Hex/DS/Perks/Pablo!
             let confirmed_intro =
                 self.maybe_confirm_missed_endgame_intro(s, from_snapshot, data.from_intro);
+            let pending_gap = s.is_new_match_intro(now_map);
+            if (!s.match_state.is_confirmed_lobby() || map_source == MatchMapSource::Confirmed)
+                && (map_source == MatchMapSource::Confirmed
+                    || !(pending_gap && s.has_stale_match_state_for_intro()))
+            {
+                let detected_map = s.map_catalog.match_map_name_from_entry(&entry);
+                let _ = s.set_current_match_map_with_source(detected_map, map_source);
+            }
             if advanced_gen || confirmed_intro {
                 s.map_pins.clear_all();
                 s.pending_pin_removes.clear();
@@ -378,7 +396,9 @@ impl SwfSyncTracker {
                     s.match_state.hidden_by_endgame_at = None;
                 }
                 s.match_state.map_read_for_match = true;
-                s.match_state.map_observed_at = Some(Instant::now());
+                if map_source == MatchMapSource::Confirmed || !pending_gap {
+                    s.match_state.map_observed_at = Some(now_map);
+                }
                 s.map_from_startup = false;
                 s.map_from_intro = false;
                 s.unavailable_map_name = None;
@@ -410,7 +430,9 @@ impl SwfSyncTracker {
                 true
             } else {
                 s.match_state.map_read_for_match = true;
-                s.match_state.map_observed_at = Some(Instant::now());
+                if map_source == MatchMapSource::Confirmed || !pending_gap {
+                    s.match_state.map_observed_at = Some(now_map);
+                }
                 s.map_from_startup = false;
                 s.map_from_intro = false;
                 self.last_pub_map_id = Some(incoming_id);
@@ -427,13 +449,29 @@ impl SwfSyncTracker {
                 }
             }
         } else if let Some(unavail) = data.unavailable_name {
-            self.maybe_confirm_missed_endgame_intro(s, from_snapshot, data.from_intro);
+            let now_map = Instant::now();
+            let map_source = if data.from_intro && !from_snapshot {
+                MatchMapSource::Confirmed
+            } else {
+                MatchMapSource::SwfUnconfirmed
+            };
+            let _ = self.maybe_confirm_missed_endgame_intro(s, from_snapshot, data.from_intro);
+            let pending_gap = s.is_new_match_intro(now_map);
+            if (!s.match_state.is_confirmed_lobby() || map_source == MatchMapSource::Confirmed)
+                && (map_source == MatchMapSource::Confirmed
+                    || !(pending_gap && s.has_stale_match_state_for_intro()))
+            {
+                let detected_map = s.map_catalog.match_map_name_from_key(&unavail);
+                let _ = s.set_current_match_map_with_source(detected_map, map_source);
+            }
             if advanced_gen {
                 s.map_pins.clear_all();
                 s.pending_pin_removes.clear();
             }
             s.match_state.map_read_for_match = true;
-            s.match_state.map_observed_at = Some(Instant::now());
+            if map_source == MatchMapSource::Confirmed || !pending_gap {
+                s.match_state.map_observed_at = Some(now_map);
+            }
             s.map_from_startup = false;
             s.map_from_intro = false;
             self.last_pub_map_id = None;
@@ -1048,6 +1086,40 @@ impl SwfSyncTracker {
                             // real match map in the background for Alt+M tactical display WITHOUT
                             // turning on the mini-map HUD overlay!
                             if !s.cfg.swf_sync_pins {
+                                let map_source = if data.from_intro && !from_snapshot {
+                                    MatchMapSource::Confirmed
+                                } else {
+                                    MatchMapSource::SwfUnconfirmed
+                                };
+                                let lobby_non_intro = s.match_state.is_confirmed_lobby()
+                                    && map_source != MatchMapSource::Confirmed;
+                                if s.cfg.chase_timer.enabled && !lobby_non_intro {
+                                    let confirmed_intro = self.maybe_confirm_missed_endgame_intro(
+                                        &mut s,
+                                        from_snapshot,
+                                        data.from_intro,
+                                    );
+                                    let pending_gap = s.is_new_match_intro(now_map_rx);
+                                    if map_source == MatchMapSource::Confirmed
+                                        || !(pending_gap && s.has_stale_match_state_for_intro())
+                                    {
+                                        let detected = s.map_catalog.match_map_name_from_swf(
+                                            &data.name_en,
+                                            &data.name_ru,
+                                            &data.realm,
+                                            &data.file_path,
+                                            data.unavailable_name.as_deref(),
+                                        );
+                                        if s.set_current_match_map_with_source(detected, map_source)
+                                            && map_source == MatchMapSource::Confirmed
+                                        {
+                                            s.match_state.map_observed_at = Some(now_map_rx);
+                                        }
+                                    }
+                                    if confirmed_intro {
+                                        s.overlays_dirty = true;
+                                    }
+                                }
                                 continue;
                             }
                         }

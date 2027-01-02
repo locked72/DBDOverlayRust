@@ -230,7 +230,7 @@ enum TabMapOutcome {
 
 fn tab_map_job_still_valid(shared: &Arc<RwLock<SharedRuntime>>, job: &TabJob) -> bool {
     let s = shared.read_or_recover();
-    s.wants_map_acquisition()
+    (s.wants_map_acquisition() || s.cfg.chase_timer.enabled)
         && s.cfg.map_detect_on_tab
         && s.match_state.accepts_tab_epoch(job.revision.match_epoch, job.frame.captured_at)
         && s.vision_revision == job.revision.vision_revision
@@ -262,13 +262,33 @@ pub(in crate::ui) fn apply_tab_map(
     apply_tab_map_outcome(shared, job, lines) == TabMapOutcome::Applied
 }
 
+fn maybe_confirm_missed_endgame_on_tab_map(
+    s: &mut SharedRuntime,
+    detected: &crate::memes::MatchMapName,
+    captured_at: Instant,
+) -> bool {
+    let changed_confirmed_map = s.has_confirmed_current_match_map()
+        && s.current_match_map
+            .as_ref()
+            .is_some_and(|prev| !prev.same_map(detected));
+    if changed_confirmed_map && s.is_new_match_intro(captured_at) {
+        s.confirm_new_map_intro(captured_at);
+        s.overlays_dirty = true;
+        true
+    } else {
+        false
+    }
+}
+
 fn apply_tab_map_outcome(
     shared: &Arc<RwLock<SharedRuntime>>,
     job: &TabJob,
     lines: &[String],
 ) -> TabMapOutcome {
     let mut s = shared.write_or_recover();
-    if !s.wants_map_acquisition() || !s.cfg.map_detect_on_tab
+    let wants_map = s.wants_map_acquisition();
+    let pablo_map_only = !wants_map && s.cfg.chase_timer.enabled;
+    if (!wants_map && !pablo_map_only) || !s.cfg.map_detect_on_tab
         || !s.match_state.accepts_tab_epoch(job.revision.match_epoch, job.frame.captured_at)
         || s.vision_revision != job.revision.vision_revision
         || job.map_generation != Some(s.map_requests.generation)
@@ -279,6 +299,23 @@ fn apply_tab_map_outcome(
     let entry = s.map_catalog.match_tab_map(
         lines, &s.cfg.map_creator, &s.cfg.map_autodetect_creators,
     ).cloned();
+    if pablo_map_only {
+        let detected = entry
+            .as_ref()
+            .and_then(|e| s.map_catalog.match_map_name_from_entry(e))
+            .or_else(|| {
+                s.map_catalog
+                    .match_tab_map_name(lines)
+                    .and_then(|name| s.map_catalog.match_map_name_from_key(name))
+            });
+        let Some(map_name) = detected else {
+            return TabMapOutcome::NoMatch;
+        };
+        let _ = maybe_confirm_missed_endgame_on_tab_map(&mut s, &map_name, job.frame.captured_at);
+        let _ = s.set_current_match_map_with_source(Some(map_name), MatchMapSource::Confirmed);
+        s.match_state.map_observed_at = Some(job.frame.captured_at);
+        return TabMapOutcome::Applied;
+    }
     let already_selected = match &entry {
         Some(entry) => map_already_selected(&s, entry),
         None => false,
@@ -287,11 +324,23 @@ fn apply_tab_map_outcome(
         let Some(name) = s.map_catalog.match_tab_map_name(lines).map(str::to_owned) else {
             return TabMapOutcome::NoMatch;
         };
+        let detected = s.map_catalog.match_map_name_from_key(&name);
+        if let Some(ref map_name) = detected {
+            let _ = maybe_confirm_missed_endgame_on_tab_map(&mut s, map_name, job.frame.captured_at);
+        }
+        let _ = s.set_current_match_map_with_source(detected, MatchMapSource::Confirmed);
         s.match_state.map_observed_at = Some(job.frame.captured_at);
         s.show_map_unavailable(&name);
         s.match_state.map_read_for_match = true;
         s.map_from_startup = false;
         return TabMapOutcome::Applied;
+    }
+    if let Some(ref e) = entry {
+        let detected = s.map_catalog.match_map_name_from_entry(e);
+        if let Some(ref map_name) = detected {
+            let _ = maybe_confirm_missed_endgame_on_tab_map(&mut s, map_name, job.frame.captured_at);
+        }
+        let _ = s.set_current_match_map_with_source(detected, MatchMapSource::Confirmed);
     }
     let should_unhide = s.cfg.map.enabled
         && s.cfg.map_auto_show_on_detect
@@ -654,7 +703,9 @@ impl TabWorker {
                                 let has_evidence = analysis.has_scoreboard_evidence();
                                 let preview_summary = s.tp.apply_tab_analysis(analysis.clone());
                                 let exited_hidden = if has_evidence {
-                                    s.match_state.note_tab_match_confirmed(job.frame.captured_at)
+                                    let exited = s.match_state.note_tab_match_confirmed(job.frame.captured_at);
+                                    s.on_live_match_hud_confirmed(job.frame.captured_at);
+                                    exited
                                 } else {
                                     if preview_summary.changed {
                                         s.match_state.tp_last_tab_at = Some(job.frame.captured_at);
@@ -771,7 +822,9 @@ impl TabWorker {
                             let summary = s.tp.apply_tab_analysis(analysis);
                             s.last_tab_capture_failed = summary.outcome == TabOutcome::CaptureInvalid;
                             let exited_hidden = if has_evidence {
-                                s.match_state.note_tab_match_confirmed(job.frame.captured_at)
+                                let exited = s.match_state.note_tab_match_confirmed(job.frame.captured_at);
+                                s.on_live_match_hud_confirmed(job.frame.captured_at);
+                                exited
                             } else {
                                 if summary.changed {
                                     s.match_state.tp_last_tab_at = Some(job.frame.captured_at);
@@ -939,6 +992,7 @@ impl TabWorker {
                                 let _ = s
                                     .match_state
                                     .note_tab_match_confirmed(map_frame_captured_at);
+                                s.on_live_match_hud_confirmed(map_frame_captured_at);
                                 s.overlays_dirty = true;
                             }
                         }
@@ -1077,7 +1131,9 @@ impl TabWorker {
                             let summary = s.tp.apply_tab_analysis(analysis);
                             s.last_tab_capture_failed = summary.outcome == TabOutcome::CaptureInvalid;
                             let exited_hidden = if has_evidence {
-                                s.match_state.note_tab_match_confirmed(analysis_captured_at)
+                                let exited = s.match_state.note_tab_match_confirmed(analysis_captured_at);
+                                s.on_live_match_hud_confirmed(analysis_captured_at);
+                                exited
                             } else {
                                 if summary.changed {
                                     s.match_state.tp_last_tab_at = Some(analysis_captured_at);

@@ -1184,3 +1184,426 @@ fn quiet_graphite_1v1_timer_overlay_update_fits_1024x768_at_180_scale() {
     );
     assert_eq!(s.cfg.timer.scale, 180, "saved user scale must remain untouched");
 }
+
+#[test]
+fn pablo_match_history_ui_interactions_and_visual_qa_renders_all_themes() {
+    let dump_pngs = std::env::var_os("DBD_QA_SNAP").is_some();
+    let qa_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/qa/pablo-history");
+    if dump_pngs {
+        let _ = std::fs::create_dir_all(&qa_dir);
+    }
+
+    let seed_matches = |app: &mut DbdSuiteApp| -> (u64, u64) {
+        let mut s = app.shared.write_or_recover();
+        let m1 = s.map_catalog.match_map_name_from_key("Midwich Elementary School");
+        let m2 = s.map_catalog.match_map_name_from_key("Coal Tower");
+        let m3 = s.map_catalog.match_map_name_from_key("Mount Ormond Resort");
+        let id_old = s
+            .pablo_history
+            .record_match_at(
+                1_769_980_000,
+                m3,
+                &[
+                    ChaseResult { total_sec: 19.4, breakdown: Some(ChaseBreakdown::Down) },
+                    ChaseResult { total_sec: 31.2, breakdown: None },
+                ],
+            )
+            .unwrap()
+            .id;
+        s.pablo_history.record_match_at(
+            1_769_990_000,
+            None,
+            &[ChaseResult {
+                total_sec: 27.0,
+                breakdown: Some(ChaseBreakdown::FirstHit {
+                    before_sec: 15.0,
+                    after_sec: 12.0,
+                }),
+            }],
+        );
+        let id_top = s
+            .pablo_history
+            .record_match_at(
+                1_770_000_000,
+                m1,
+                &[
+                    ChaseResult {
+                        total_sec: 44.5,
+                        breakdown: Some(ChaseBreakdown::FirstHit {
+                            before_sec: 26.2,
+                            after_sec: 18.3,
+                        }),
+                    },
+                    ChaseResult { total_sec: 18.0, breakdown: Some(ChaseBreakdown::Down) },
+                    ChaseResult {
+                        total_sec: 63.0,
+                        breakdown: Some(ChaseBreakdown::FirstHit {
+                            before_sec: 39.5,
+                            after_sec: 23.5,
+                        }),
+                    },
+                    ChaseResult { total_sec: 24.5, breakdown: None },
+                ],
+            )
+            .unwrap()
+            .id;
+        // Also seed a live chase so the header shows the subtle live indicator cleanly.
+        let _ = s.chase_timer.on_chase_started();
+        let _ = s.chase_timer.on_chase_ended_after(ChaseResult {
+            total_sec: 34.0,
+            breakdown: Some(ChaseBreakdown::FirstHit {
+                before_sec: 21.0,
+                after_sec: 13.0,
+            }),
+        });
+        s.set_current_match_map(m2);
+        (id_top, id_old)
+    };
+
+    let mut init_cfg = Config {
+        ui_theme: UiTheme::QuietGraphite,
+        ui_lang: UiLang::Ru,
+        timer_show_ms: false,
+        pablo_hex_tracker: true,
+        ..Config::default()
+    };
+    init_cfg.chase_timer.enabled = true;
+    let mut app = make_test_app(init_cfg, Tab::Pablo);
+    let (id_top, _id_old) = seed_matches(&mut app);
+
+    for (theme, lang, size, bg_rgb, fname) in [
+        (UiTheme::QuietGraphite, UiLang::Ru, egui::vec2(1020.0, 1140.0), [22, 23, 25], "pablo_quiet_ru_1020.png"),
+        (UiTheme::QuietGraphite, UiLang::En, egui::vec2(820.0, 1140.0), [22, 23, 25], "pablo_quiet_en_820.png"),
+        (UiTheme::LiquidGlass, UiLang::Ru, egui::vec2(1020.0, 1080.0), [18, 28, 44], "pablo_glass_ru_1020.png"),
+        (UiTheme::Graphite, UiLang::Ru, egui::vec2(1020.0, 1080.0), [13, 16, 21], "pablo_graphite_ru_1020.png"),
+    ] {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, theme);
+        set_lang(&ctx, lang);
+        {
+            let mut s = app.shared.write_or_recover();
+            s.cfg.ui_theme = theme;
+            s.cfg.ui_lang = lang;
+        }
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new("pablo_match_history_expanded_id"), Some(id_top));
+        });
+
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut raster = EguiSoftwareRaster::new();
+        let mut out = egui::FullOutput::default();
+        let steps = if dump_pngs { 4 } else { 2 };
+        for step in 0..steps {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(step as f64 * 0.05),
+                ..Default::default()
+            };
+            out = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+            if dump_pngs {
+                raster.apply_textures(&out.textures_delta);
+            }
+        }
+        if dump_pngs {
+            let primitives = ctx.tessellate(out.shapes.clone(), 1.0);
+            let img = raster.render_primitives(size.x as u32, size.y as u32, bg_rgb, &primitives);
+            img.save(qa_dir.join(fname)).unwrap();
+        }
+    }
+
+    // Interactive click test: click match row -> expands; click Delete match -> removes 1; Clear -> Confirm -> clears all!
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::QuietGraphite);
+    set_lang(&ctx, UiLang::Ru);
+    {
+        let mut s = app.shared.write_or_recover();
+        s.cfg.ui_theme = UiTheme::QuietGraphite;
+        s.cfg.ui_lang = UiLang::Ru;
+    }
+    let mut frame = eframe::Frame::_new_kittest();
+    let size = egui::vec2(980.0, 1250.0);
+
+    let run_pass = |ctx: &egui::Context,
+                    app: &mut DbdSuiteApp,
+                    frame: &mut eframe::Frame,
+                    events: Vec<egui::Event>| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| eframe::App::update(app, ctx, frame))
+    };
+
+    let click_at = |ctx: &egui::Context, app: &mut DbdSuiteApp, frame: &mut eframe::Frame, pos: egui::Pos2| {
+        let _ = run_pass(ctx, app, frame, vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let _ = run_pass(ctx, app, frame, vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        run_pass(ctx, app, frame, Vec::new())
+    };
+
+    let find_text_center = |out: &egui::FullOutput, needle: &str| -> Option<egui::Pos2> {
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text.contains(needle) => {
+                Some(egui::Rect::from_min_size(t.pos, t.galley.size()).center())
+            }
+            _ => None,
+        })
+    };
+
+    // 1. Initially collapsed -> click "Начальная школа Мидвича" row to expand!
+    let out0 = run_pass(&ctx, &mut app, &mut frame, Vec::new());
+    assert!(find_text_center(&out0, "Удалить матч").is_none(), "rows start collapsed");
+    let row_pos = find_text_center(&out0, "Начальная школа Мидвича").expect("Midwich row visible");
+    let out1 = click_at(&ctx, &mut app, &mut frame, row_pos);
+    let del_pos = find_text_center(&out1, "Удалить матч").expect("expanded row shows Delete match");
+
+    // 2. Click "Удалить матч" -> removes Midwich, leaving 2 matches!
+    let out2 = click_at(&ctx, &mut app, &mut frame, del_pos);
+    assert_eq!(app.shared.read_or_recover().pablo_history.matches.len(), 2);
+    assert!(find_text_center(&out2, "Начальная школа Мидвича").is_none());
+
+    // 3. Find the History header's "Очистить" button (located below "ИСТОРИЯ МАТЧЕЙ") -> 2-step confirm!
+    let hist_y = find_text_center(&out2, "ИСТОРИЯ МАТЧЕЙ").unwrap().y;
+    let clear_pos = out2
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == "Очистить" && t.pos.y > hist_y => {
+                Some(egui::Rect::from_min_size(t.pos, t.galley.size()).center())
+            }
+            _ => None,
+        })
+        .expect("History Clear button visible");
+    let out3 = click_at(&ctx, &mut app, &mut frame, clear_pos);
+    let confirm_pos = find_text_center(&out3, "Подтвердить").expect("2-step Confirm button visible");
+    let _out4 = click_at(&ctx, &mut app, &mut frame, confirm_pos);
+    assert!(app.shared.read_or_recover().pablo_history.matches.is_empty());
+}
+
+#[test]
+fn pablo_match_history_narrow_ms_long_map_confirm_clear_has_zero_overlap_and_resets_pagination() {
+    let dump_pngs = std::env::var_os("DBD_QA_SNAP").is_some();
+    let qa_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/qa/pablo-history");
+    if dump_pngs {
+        let _ = std::fs::create_dir_all(&qa_dir);
+    }
+
+    let mut cfg = Config {
+        ui_theme: UiTheme::QuietGraphite,
+        ui_lang: UiLang::Ru,
+        timer_show_ms: true,
+        pablo_hex_tracker: true,
+        ..Config::default()
+    };
+    cfg.chase_timer.enabled = true;
+    let mut app = make_test_app(cfg, Tab::Pablo);
+
+    let rpd_id = {
+        let mut s = app.shared.write_or_recover();
+        let rpd = s
+            .map_catalog
+            .match_map_name_from_key("Raccoon City Police Station East Wing");
+        for i in 0..124u64 {
+            s.pablo_history.record_match_at(
+                1_760_000_000 + i * 600,
+                rpd.clone(),
+                &[ChaseResult {
+                    total_sec: 42.35,
+                    breakdown: None,
+                }],
+            );
+        }
+        let id = s
+            .pablo_history
+            .record_match_at(
+                1_770_000_000,
+                rpd,
+                &[
+                    ChaseResult {
+                        total_sec: 642.35,
+                        breakdown: Some(ChaseBreakdown::FirstHit {
+                            before_sec: 315.42,
+                            after_sec: 326.93,
+                        }),
+                    },
+                    ChaseResult {
+                        total_sec: 128.88,
+                        breakdown: Some(ChaseBreakdown::Down),
+                    },
+                    ChaseResult {
+                        total_sec: 75.14,
+                        breakdown: Some(ChaseBreakdown::FirstHit {
+                            before_sec: 41.09,
+                            after_sec: 34.05,
+                        }),
+                    },
+                ],
+            )
+            .unwrap()
+            .id;
+        // Seed 12 live chases totaling >10 minutes so the live header pill is maximally wide.
+        for _ in 0..12 {
+            let _ = s.chase_timer.on_chase_started();
+            let _ = s.chase_timer.on_chase_ended_after(ChaseResult {
+                total_sec: 53.53,
+                breakdown: None,
+            });
+        }
+        id
+    };
+
+    for (lang, scale, fname) in [
+        (UiLang::Ru, 1.0_f32, "pablo_stress_ru_860_100.png"),
+        (UiLang::En, 1.0_f32, "pablo_stress_en_860_100.png"),
+        (UiLang::Ru, 1.5_f32, "pablo_stress_ru_860_150.png"),
+    ] {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx, UiTheme::QuietGraphite);
+        set_lang(&ctx, lang);
+        {
+            let mut s = app.shared.write_or_recover();
+            s.cfg.ui_lang = lang;
+            s.cfg.timer_show_ms = true;
+        }
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new("pablo_match_history_expanded_id"), Some(rpd_id));
+            d.insert_temp(egui::Id::new("pablo_match_history_show_all"), true);
+            d.insert_temp(egui::Id::new("pablo_match_history_confirm_clear"), true);
+        });
+        let size = egui::vec2(860.0, 1180.0);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut raster = EguiSoftwareRaster::new();
+        let mut out = egui::FullOutput::default();
+        let steps = if dump_pngs { 4 } else { 2 };
+        for step in 0..steps {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(step as f64 * 0.05),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(scale);
+            out = ctx.run(input, |ctx| eframe::App::update(&mut app, ctx, &mut frame));
+            if dump_pngs {
+                raster.apply_textures(&out.textures_delta);
+            }
+        }
+        if dump_pngs {
+            let primitives = ctx.tessellate(out.shapes.clone(), scale);
+            let img = raster.render_primitives(
+                (size.x * scale).round() as u32,
+                (size.y * scale).round() as u32,
+                [22, 23, 25],
+                &primitives,
+            );
+            img.save(qa_dir.join(fname)).unwrap();
+        }
+
+        // Collect all text rects inside the Match History section (below "ИСТОРИЯ МАТЧЕЙ"/"MATCH HISTORY")
+        // and above "РАСКРЫТЫЕ ПОРЧИ"/"REVEALED HEXES", and assert ZERO overlapping text rects!
+        let mut text_rects: Vec<(String, egui::Rect)> = Vec::new();
+        fn collect_texts(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<(String, egui::Rect)>) {
+            for s in shapes {
+                match &s.shape {
+                    egui::Shape::Text(t) => {
+                        let r = egui::Rect::from_min_size(t.pos, t.galley.size()).intersect(s.clip_rect);
+                        if r.width() > 0.5 && r.height() > 0.5 {
+                            out.push((t.galley.job.text.clone(), r));
+                        }
+                    }
+                    egui::Shape::Vec(v) => {
+                        for inner in v {
+                            if let egui::Shape::Text(t) = inner {
+                                let r = egui::Rect::from_min_size(t.pos, t.galley.size()).intersect(s.clip_rect);
+                                if r.width() > 0.5 && r.height() > 0.5 {
+                                    out.push((t.galley.job.text.clone(), r));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        collect_texts(&out.shapes, &mut text_rects);
+
+        let hist_y = text_rects
+            .iter()
+            .find(|(t, _)| t == lang.t("ИСТОРИЯ МАТЧЕЙ", "MATCH HISTORY"))
+            .map(|(_, r)| r.min.y)
+            .expect("history section header visible");
+        let hex_y = text_rects
+            .iter()
+            .find(|(t, _)| t == lang.t("РАСКРЫТЫЕ ПОРЧИ (HEX)", "REVEALED HEXES"))
+            .map(|(_, r)| r.min.y)
+            .unwrap_or(f32::INFINITY);
+
+        let hist_texts: Vec<&(String, egui::Rect)> = text_rects
+            .iter()
+            .filter(|(_, r)| r.min.y > hist_y + 1.0 && r.max.y < hex_y - 1.0)
+            .collect();
+        // Verify IEEE-754 centisecond formatting (34.05 must render as 0:34.05, NEVER 0:34.04!).
+        assert!(
+            hist_texts.iter().any(|(t, _)| t.contains("0:34.05")),
+            "lang={lang:?} scale={scale}: expected exact 0:34.05 without IEEE-754 floor drift, got {:?}",
+            hist_texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>()
+        );
+        for i in 0..hist_texts.len() {
+            for j in (i + 1)..hist_texts.len() {
+                let (t1, r1) = hist_texts[i];
+                let (t2, r2) = hist_texts[j];
+                let inter = r1.intersect(*r2);
+                assert!(
+                    inter.width() <= 1.0 || inter.height() <= 1.0,
+                    "lang={lang:?} scale={scale}: overlapping text in Pablo Match History: '{t1}' ({r1:?}) vs '{t2}' ({r2:?})"
+                );
+            }
+        }
+    }
+
+    // Verify show_all resets cleanly when history shrinks to <= 5 matches!
+    {
+        let mut s = app.shared.write_or_recover();
+        s.pablo_history.matches.truncate(5);
+    }
+    let ctx = egui::Context::default();
+    configure_theme(&ctx, UiTheme::QuietGraphite);
+    set_lang(&ctx, UiLang::Ru);
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new("pablo_match_history_show_all"), true);
+    });
+    let mut frame = eframe::Frame::_new_kittest();
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(860.0, 1180.0))),
+            ..Default::default()
+        },
+        |ctx| eframe::App::update(&mut app, ctx, &mut frame),
+    );
+    let show_all_after: bool = ctx
+        .data(|d| d.get_temp(egui::Id::new("pablo_match_history_show_all")))
+        .unwrap_or(true);
+    assert!(
+        !show_all_after,
+        "show_all must automatically reset to false once matches.len() <= 5"
+    );
+}

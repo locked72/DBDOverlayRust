@@ -110,7 +110,7 @@ pub(in crate::ui) use pages::{catalog_thumbnail, TutorialAnchors, TutorialState}
 pub(in crate::ui) use pages::{reorder_priority_item, TutorialStage, TUTORIAL_STEP_COUNT};
 pub(in crate::ui) use runtime::{
     refresh_map_index, reload_portrait_async, request_map, select_map_creator, BulkDownloadState,
-    MapBaseRenderKey, MapRenderKey, SharedRuntime,
+    MapBaseRenderKey, MapRenderKey, MatchMapSource, SharedRuntime,
 };
 #[cfg(test)]
 pub(in crate::ui) use runtime::MapRequests;

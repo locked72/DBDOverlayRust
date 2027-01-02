@@ -20,18 +20,7 @@ impl EngineState {
             retained_strong_masked,
         ) = {
             let s = self.shared.read_or_recover();
-            let pablo_needs_post_match_clear = s.cfg.chase_timer.enabled
-                && s.chase_timer.has_recorded_data()
-                && s.match_state.pablo_clear_due_at.is_none();
-            let cleanup = needs_endgame_ocr(
-                should_hide_map_at_end(&s.cfg, s.loaded_map.is_some() || s.map_requests.pending),
-                s.tp.has_any_match_state(),
-                s.chase_detector.in_chase,
-            ) || s.ds.has_any_match_state()
-                || s.timer.auto_round_in_progress()
-                || (ctx.need_1v1 && s.timer.state == OneVOneState::Armed)
-                || pablo_needs_post_match_clear
-                || s.hex.is_active();
+            let cleanup = super::hud::want_endgame_cleanup_for(&s, ctx.need_1v1);
             let v1_check = ctx.need_1v1
                 && s.cfg.timer.enabled
                 && s.cfg.timer_auto_mode
@@ -187,7 +176,9 @@ impl EngineState {
                 if ctx.auto_ocr
                     && !ctx.force_ocr
                     && !roi_from_tab(&frame)
-                    && ((s.wants_map_acquisition() && s.cfg.map_auto_detect) || s.needs_intro_cleanup_probe())
+                    && ((s.wants_map_acquisition() && s.cfg.map_auto_detect)
+                        || s.wants_pablo_map_name_ocr_at(frame.captured_at)
+                        || s.needs_intro_cleanup_probe())
                     && s.map_requests.generation == selection
                     && s.vision_revision == epoch.1
                     && s.cfg.map_ocr_lang_mode == mode
@@ -271,7 +262,10 @@ impl EngineState {
                 let captured_at = roi.captured_at;
                 if ctx.force_ocr == s.force_ocr_now
                     && s.cfg.map_ocr_lang_mode == ctx.ocr_lang_mode
-                    && (ctx.force_ocr || (s.wants_map_acquisition() && s.cfg.map_auto_detect) || s.needs_intro_cleanup_probe())
+                    && (ctx.force_ocr
+                        || (s.wants_map_acquisition() && s.cfg.map_auto_detect)
+                        || s.wants_pablo_map_name_ocr_at(captured_at)
+                        || s.needs_intro_cleanup_probe())
                 {
                     match queue_map_ocr(
                         &self.ocr_tx,

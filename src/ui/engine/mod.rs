@@ -13,9 +13,10 @@ mod swf_sync;
 pub(in crate::ui) use bg_workers::{HexOcrBackend, HexWorkerState};
 #[cfg(test)]
 pub(in crate::ui) use hud::{
-    lazy_tp_ocr_attempts_for, lazy_tp_ocr_backoff_ms, resolve_pablo_slot,
+    compute_hud_watch_plan, lazy_tp_ocr_attempts_for, lazy_tp_ocr_backoff_ms, resolve_pablo_slot,
     should_block_auto_chase_start, should_veto_menu_esc_bar, step_hud_match_observation,
-    step_pablo_slot, step_visual_lobby_bars, step_visual_perks_hide, HudMatchAction,
+    step_pablo_slot, step_visual_lobby_bars, step_visual_perks_hide, want_endgame_cleanup_for,
+    HudMatchAction,
 };
 #[cfg(test)]
 pub(in crate::ui) use input::{

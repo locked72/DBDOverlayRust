@@ -886,6 +886,92 @@ impl MapCatalog {
         })
     }
 
+    /// Resolves a clean bilingual map name (`EN` + optional `RU`) from a matched `MapEntry`
+    /// for Pablo match history, normalizing 2-floor diagram variants (e.g. `"(Upper Floor)"`,
+    /// `"The Game 1 (Upper Floor)"`) and creator aliases to canonical map names.
+    pub fn match_map_name_from_entry(&self, entry: &MapEntry) -> Option<crate::memes::MatchMapName> {
+        if let Some(t) = self.find_translation(&entry.realm, &entry.name_en) {
+            return crate::memes::MatchMapName::new(t.key.clone(), Some(t.ru.clone()));
+        }
+        let en = strip_suffix(&entry.name_en).trim();
+        let ru = if !entry.name_ru.trim().is_empty() {
+            Some(entry.name_ru.trim().to_owned())
+        } else {
+            let folded = fold(en);
+            self.translations
+                .iter()
+                .find(|t| fold(&t.key) == folded)
+                .map(|t| t.ru.clone())
+        };
+        crate::memes::MatchMapName::new(en, ru)
+    }
+
+    /// Resolves a clean bilingual map name from a canonical map key, floor-variant label, or
+    /// unavailable map title.
+    pub fn match_map_name_from_key(&self, key: &str) -> Option<crate::memes::MatchMapName> {
+        let clean = key.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        let stripped = strip_suffix(clean).trim();
+        let folded_clean = fold(clean);
+        let folded_stripped = fold(stripped);
+        if let Some(t) = self.translations.iter().find(|t| {
+            t.key.eq_ignore_ascii_case(clean)
+                || t.key.eq_ignore_ascii_case(stripped)
+                || fold(&t.key) == folded_clean
+                || fold(&t.key) == folded_stripped
+                || t.all_names
+                    .iter()
+                    .any(|n| fold(n) == folded_clean || fold(n) == folded_stripped)
+        }) {
+            return crate::memes::MatchMapName::new(t.key.clone(), Some(t.ru.clone()));
+        }
+        if let Some(t) = self.find_translation("", clean) {
+            return crate::memes::MatchMapName::new(t.key.clone(), Some(t.ru.clone()));
+        }
+        crate::memes::MatchMapName::new(if stripped.is_empty() { clean } else { stripped }, None)
+    }
+
+    /// Resolves a clean bilingual map name from an inbound SWF map payload without requiring
+    /// callout diagrams or creator filters to match.
+    pub fn match_map_name_from_swf(
+        &self,
+        name_en: &str,
+        name_ru: &str,
+        realm: &str,
+        file_path: &str,
+        unavailable_name: Option<&str>,
+    ) -> Option<crate::memes::MatchMapName> {
+        if !file_path.is_empty() {
+            if let Some(entry) = self.by_file_path(file_path) {
+                if let Some(name) = self.match_map_name_from_entry(entry) {
+                    return Some(name);
+                }
+            }
+        }
+        if !name_en.trim().is_empty() {
+            if let Some(t) = self.find_translation(realm, name_en) {
+                return crate::memes::MatchMapName::new(t.key.clone(), Some(t.ru.clone()));
+            }
+            if let Some(name) = self.match_map_name_from_key(name_en) {
+                if name.ru.is_some() || name_ru.trim().is_empty() {
+                    return Some(name);
+                }
+                return crate::memes::MatchMapName::new(name.en, Some(name_ru.trim().to_owned()));
+            }
+        }
+        if let Some(unavail) = unavailable_name {
+            if let Some(name) = self.match_map_name_from_key(unavail) {
+                return Some(name);
+            }
+        }
+        crate::memes::MatchMapName::new(
+            strip_suffix(name_en),
+            (!name_ru.trim().is_empty()).then(|| name_ru.trim().to_owned()),
+        )
+    }
+
     pub fn unschematized_maps_matching(&self, query: &str) -> Vec<String> {
         let q_direct = fold(query);
         if q_direct.is_empty() {

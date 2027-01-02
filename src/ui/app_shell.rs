@@ -587,10 +587,23 @@ impl eframe::App for DbdSuiteApp {
             .write_or_recover()
             .swf
             .shutdown_graceful(Duration::from_millis(180));
-        let (saver, cfg, needs_flush) = {
+        let (
+            saver,
+            cfg,
+            needs_flush,
+            hist_saver,
+            hist_state,
+            hist_path,
+            hist_rev,
+            hist_needs_flush,
+        ) = {
             let mut s = self.shared.write_or_recover();
             s.tutorial_open = false;
             s.ui_search_open = false;
+            s.stop_pablo_detection();
+            s.chase_timer.finish();
+            let finalized_pablo = s.finalize_current_pablo_match();
+            s.sync_recovered_pablo_history();
             let marked_tutorial = if self.tutorial.was_shown && !s.cfg.tutorial_prompt_seen {
                 s.cfg.tutorial_prompt_seen = true;
                 true
@@ -612,12 +625,33 @@ impl eframe::App for DbdSuiteApp {
                 || pending
                 || s.config_save_error.is_some()
                 || s.config_saver.last_error().is_some();
-            (saver, cfg, needs_flush)
+            let hist_pending = s.pablo_history_saver.has_pending_or_inflight();
+            let (hist_saver, hist_state, hist_path, hist_rev) =
+                s.clone_pablo_history_saver_and_state();
+            let hist_needs_flush = finalized_pablo
+                || hist_pending
+                || s.pablo_history_save_error.is_some()
+                || s.pablo_history_saver.last_error().is_some();
+            (
+                saver,
+                cfg,
+                needs_flush,
+                hist_saver,
+                hist_state,
+                hist_path,
+                hist_rev,
+                hist_needs_flush,
+            )
         };
         if needs_flush {
             let _ = saver.flush_sync(cfg, true);
         } else {
             saver.wait_idle(true);
+        }
+        if hist_needs_flush {
+            let _ = hist_saver.flush_sync_rev(hist_state, hist_rev, true, hist_path.as_deref());
+        } else {
+            hist_saver.wait_idle(true);
         }
     }
 
@@ -625,13 +659,27 @@ impl eframe::App for DbdSuiteApp {
         if let Some(startup) = self.update_startup.take() {
             startup.ready();
         }
-        let bg_err_update = {
+        let (bg_err_update, hist_err_update, has_recovered_hist) = {
             let s = self.shared.read_or_recover();
             let bg_err = s.config_saver.last_error();
-            (bg_err != s.config_save_error).then_some(bg_err)
+            let hist_err = s.pablo_history_saver.last_error();
+            (
+                (bg_err != s.config_save_error).then_some(bg_err),
+                (hist_err != s.pablo_history_save_error).then_some(hist_err),
+                s.pablo_history_saver.has_recovered_snapshot(),
+            )
         };
-        if let Some(bg_err) = bg_err_update {
-            self.shared.write_or_recover().config_save_error = bg_err;
+        if bg_err_update.is_some() || hist_err_update.is_some() || has_recovered_hist {
+            let mut s = self.shared.write_or_recover();
+            if let Some(bg_err) = bg_err_update {
+                s.config_save_error = bg_err;
+            }
+            if let Some(hist_err) = hist_err_update {
+                s.pablo_history_save_error = hist_err;
+            }
+            if has_recovered_hist {
+                s.sync_recovered_pablo_history();
+            }
         }
         if self.updater.poll(|op| {
             let is_rollback = op == crate::updater::OperationKind::Rollback;
@@ -676,6 +724,35 @@ impl eframe::App for DbdSuiteApp {
                 self.save_err_retries = 0;
             } else {
                 saver.wait_idle(false);
+            }
+            let hist_saver = self.shared.read_or_recover().pablo_history_saver.clone();
+            hist_saver.wait_idle(false);
+            let (hist_state, hist_path, hist_rev, hist_needs_retry) = {
+                let mut s = self.shared.write_or_recover();
+                s.sync_recovered_pablo_history();
+                let needs_retry = s.pablo_history_save_error.is_some()
+                    || s.pablo_history_saver.last_error().is_some();
+                let (_, hist_state, hist_path, hist_rev) =
+                    s.clone_pablo_history_saver_and_state();
+                (hist_state, hist_path, hist_rev, needs_retry)
+            };
+            if hist_needs_retry {
+                if let Err(error) = hist_saver.flush_sync_rev(
+                    hist_state,
+                    hist_rev,
+                    false,
+                    hist_path.as_deref(),
+                ) {
+                    self.shared.write_or_recover().pablo_history_save_error = Some(error.clone());
+                    return Err(if is_rollback {
+                        format!("Откат отложен до сохранения истории матчей ({error}).")
+                    } else {
+                        format!("Обновление отложено до сохранения истории матчей ({error}).")
+                    });
+                }
+                let mut s = self.shared.write_or_recover();
+                s.sync_recovered_pablo_history();
+                s.pablo_history_save_error = None;
             }
             Ok(())
         }) {
