@@ -25,9 +25,9 @@
 
 ## Showcase
 
-### New Design (Beta) — v5.8.0
+### New Design (Beta) — v5.8.1
 
-![DBD Overlay Suite v5.8.0 Quiet Graphite Beta theme, Feature Search Ctrl+K, and Quick Reset](docs/media/quiet-graphite-beta-en.jpg)
+![DBD Overlay Suite v5.8.1 Quiet Graphite Beta theme, Feature Search Ctrl+K, and Quick Reset](docs/media/quiet-graphite-beta-en.jpg)
 
 ***Quiet Graphite** is an optional new monochrome design currently in **Beta** — switch anytime in **Settings & Keybinds → UI Theme** (**Google UI** remains the default).*
 

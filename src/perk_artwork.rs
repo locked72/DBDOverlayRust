@@ -723,7 +723,7 @@ pub fn resolve_in_frame(
     if initial.accepted() {
         return Some(render_icon_tile(initial.icon, rarity_background(tile)));
     }
-    if initial.score < 0.60 {
+    if initial.score < 0.45 {
         return None;
     }
     let step = (tile.width as i32 / 26).max(1);
@@ -783,19 +783,45 @@ pub fn resolve_in_frame(
         .map(|(ic, _, _, _, _, bg)| render_icon_tile(ic, bg))
 }
 
+/// High-confidence resolver returning both the matched tile (if accepted) and best NCC score,
+/// letting callers skip redundant `peak` shift loops on non-perk slots and enforce stricter
+/// acceptance on heavily red-contaminated bypassed cells.
+pub(crate) fn resolve_strict_with_score(
+    tile: &CapturedTile,
+    red_contaminated: bool,
+) -> (Option<CapturedTile>, f32) {
+    let Some(image) = image::RgbaImage::from_raw(tile.width, tile.height, tile.rgba.clone()) else {
+        return (None, 0.0);
+    };
+    let Some(m) = identify_image(&image) else {
+        return (None, 0.0);
+    };
+    let strict_ok = if red_contaminated {
+        // Heavily red-contaminated cells (already gated by 45° diamond-border geometry) require
+        // high twin-family/sharp confidence (`score >= 0.84`), a strong multi-scale lead
+        // (`score >= 0.77 && margin >= 0.11 && agreeing_scales >= 3`), or a decisive lead
+        // (`score >= 0.73 && margin >= 0.14`), rejecting random Borgo red scenery
+        // (`score = 0.826, margin = 0.081`) while recovering shifted 720p, mid-fade, and
+        // twin-family red-tinted perks.
+        m.accepted()
+            && m.agreeing_scales >= 2
+            && (m.score >= 0.84
+                || (m.score >= 0.77 && m.margin >= 0.11 && m.agreeing_scales >= 3)
+                || (m.score >= 0.73 && m.margin >= 0.14))
+    } else {
+        m.accepted()
+            && (m.score >= 0.78 || (m.score >= 0.73 && m.margin >= 0.14 && m.agreeing_scales >= 2))
+    };
+    let hit = strict_ok.then(|| render_icon_tile(m.icon, rarity_background(tile)));
+    (hit, m.score)
+}
+
 /// High-confidence resolver for locked grid slots that were bypassed by `perk_diamond_score`:
 /// requires strong zero-mean NCC acceptance (`score >= 0.78`, or `score >= 0.73` with decisive
 /// runner-up margin and multi-scale agreement) so empty slots or text never pass.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn resolve_strict(tile: &CapturedTile) -> Option<CapturedTile> {
-    let image = image::RgbaImage::from_raw(tile.width, tile.height, tile.rgba.clone())?;
-    let m = identify_image(&image)?;
-    if m.accepted()
-        && (m.score >= 0.78 || (m.score >= 0.73 && m.margin >= 0.14 && m.agreeing_scales >= 2))
-    {
-        Some(render_icon_tile(m.icon, rarity_background(tile)))
-    } else {
-        None
-    }
+    resolve_strict_with_score(tile, false).0
 }
 
 #[cfg(test)]

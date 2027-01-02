@@ -952,16 +952,22 @@ fn first_tab_burst_cadence_and_partial_frame_upgrade_on_same_press() {
     worker2.submit_test_frame(Frame::from_bgra(11, 11, vec![0; 484]), 100, 84, 7, true);
     // Job 3 (140ms, post-release toggle-Tab full-opacity!) MUST replace early <120ms Job 2!
     worker2.submit_test_frame(Frame::from_bgra(12, 12, vec![0; 576]), 100, 140, 7, false);
-    // Job 4 (240ms, post-release) must NOT clobber mature >=120ms Job 3 while worker2 is busy!
+    // Job 4 (240ms, post-release) must NOT clobber mature >=120ms Job 3 while worker2 is busy;
+    // it queues as a bounded follow-up so Job 3 always runs first and Job 4 only runs if Job 3
+    // did not complete (e.g. partial 140ms read or empty frame).
     worker2.submit_test_frame(Frame::from_bgra(13, 13, vec![0; 676]), 100, 240, 7, false);
+    // Job 5 (340ms, post-release) replaces Job 4 in the bounded follow-up slot without clobbering Job 3!
+    worker2.submit_test_frame(Frame::from_bgra(14, 14, vec![0; 784]), 100, 340, 7, false);
+    go_tx.send(()).unwrap();
+    blk_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     go_tx.send(()).unwrap();
     blk_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     go_tx.send(()).unwrap();
     assert!(worker2.wait_until_idle(Duration::from_secs(3)));
     assert_eq!(
         *seen_ms.lock_or_recover(),
-        vec![10, 12],
-        "mature post-release >=120ms frame must replace early <120ms mid-fade frame without being clobbered by later closed-Tab frames"
+        vec![10, 12, 14],
+        "mature post-release >=120ms anchor (12) must replace early <120ms frame (11) and run before newest follow-up (14) without being clobbered"
     );
 }
 
@@ -1604,5 +1610,627 @@ fn astra_findings_2b_3_8_9_and_11_input_gates_esc_lobby_verify_and_tab_recovery(
         cap.poll_elapsed_with_retry(t_press + Duration::from_millis(3600), false, false),
         None,
         "hard 3.5s ceiling must still expire stuck captures cleanly"
+    );
+}
+
+#[test]
+fn tab_worker_lazy_hud_returns_false_while_busy_and_defers_step3_for_fresher_frame() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let img = image::open(root.join("tests/fixtures/teammate-perks/pair02.png"))
+        .unwrap()
+        .to_rgba8();
+    let mut bgra = img.into_raw();
+    for p in bgra.chunks_exact_mut(4) {
+        p.swap(0, 2);
+    }
+    let full_frame = Frame::from_bgra(1920, 1080, bgra);
+
+    let mut cfg = Config::default();
+    cfg.tp_enabled = true;
+    cfg.map.enabled = true;
+    cfg.map_auto_detect = true;
+    cfg.map_detect_on_tab = true;
+    let rt = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
+    let rev = rt.tab_revision();
+    let map_gen = rt.map_requests.generation;
+    let shared = Arc::new(RwLock::new(rt));
+
+    // 1. Unit check: post-Map-OCR deferral predicate defers partial <12-perk early frame when a
+    //    same-press same-revision frame is queued, and NEVER defers 12-perk, killer, or cross-press.
+    assert!(should_defer_slow_ocr(9, false, 55, 1, rev, Some((1, rev))));
+    assert!(!should_defer_slow_ocr(12, false, 55, 1, rev, Some((1, rev))));
+    assert!(!should_defer_slow_ocr(0, true, 55, 1, rev, Some((1, rev))));
+    assert!(!should_defer_slow_ocr(9, false, 55, 1, rev, Some((2, rev))));
+
+    // 2. End-to-end TabWorker check:
+    //    - `submit_lazy_hud_names` returns `false` while `in_flight` and `true` when idle.
+    //    - A fresher same-press 12-perk frame submitted after Step 1 upgrades an early 9-perk
+    //      frame instead of getting blocked behind Step 3 nickname OCR on the stale early frame.
+    let call_idx = Arc::new(AtomicUsize::new(0));
+    let call_idx_bg = call_idx.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let worker = TabWorker::spawn_with(shared.clone(), egui::Context::default(), move |f, scale| {
+        let n = call_idx_bg.fetch_add(1, Ordering::SeqCst);
+        let mut ana = analyze_tab_scoreboard(f, scale);
+        if n == 0 {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            ana.trim_teammate_perks_for_test(9);
+        }
+        ana
+    });
+
+    let mut frame_early = full_frame.clone();
+    frame_early.captured_at = Instant::now();
+    worker.submit(
+        TabJob {
+            revision: rev,
+            map_generation: Some(map_gen),
+            map_ocr_lang_mode: 0,
+            press_seq: 1,
+            since_press_ms: 55,
+            ui_scale_pct: 100,
+            frame: frame_early,
+        },
+        true,
+    );
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // While worker is actively processing a Tab job (`in_flight == true`), lazy HUD OCR must
+    // return `false` so caller does not burn retry attempts or escalate backoff.
+    let make_lazy = || LazyHudNameJob {
+        revision: rev,
+        swf_rev: 0,
+        hud: Frame::empty(),
+        hud_scale: 100,
+        tab_names: Default::default(),
+        row_mask: [false; 4],
+        taken_hud_slots: 0,
+        excluded_rects: Vec::new(),
+        allow_slot0: false,
+    };
+    assert!(
+        !worker.submit_lazy_hud_names(make_lazy()),
+        "submit_lazy_hud_names must return false while TabWorker is busy"
+    );
+
+    // Let Step 1 finish on the 9-perk frame; as soon as Step 1 publishes preview perks and
+    // enters Step 2 Map OCR, queue the full 12-perk same-press frame.
+    release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !shared.read_or_recover().tp.has_match_perks() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut frame_full = full_frame.clone();
+    frame_full.captured_at = Instant::now();
+    worker.submit(
+        TabJob {
+            revision: rev,
+            map_generation: Some(map_gen),
+            map_ocr_lang_mode: 0,
+            press_seq: 1,
+            since_press_ms: 220,
+            ui_scale_pct: 100,
+            frame: frame_full,
+        },
+        true,
+    );
+    assert!(worker.wait_until_idle(TAB_OCR_TIMEOUT));
+    assert_eq!(call_idx.load(Ordering::SeqCst), 2);
+    {
+        let mut s = shared.write_or_recover();
+        s.tp.update_hud_portraits(&full_frame, 100, [false; 4]);
+        let (assigned_perks, assigned_teammates, _) = s.tp.hud_summary();
+        assert_eq!(assigned_teammates, 3);
+        assert_eq!(assigned_perks, 12);
+    }
+
+    // Once idle, `submit_lazy_hud_names` must accept and return `true`.
+    assert!(
+        worker.submit_lazy_hud_names(make_lazy()),
+        "submit_lazy_hud_names must return true when TabWorker is idle"
+    );
+    assert!(worker.wait_until_idle(Duration::from_secs(3)));
+
+    // 3. Post-Map-OCR Step 3 deferral rescued by a closed-scoreboard Frame 2:
+    //    Frame 1 (9 perks, since_press_ms=55) defers Step 3 when Frame 2 arrives during Map OCR;
+    //    when Frame 2 turns out to be a closed scoreboard (`NoScoreboardFit`), `deferred_name_ocr`
+    //    must rescue Frame 1's 9-perk analysis and still run Step 3 cleanly!
+    let tmp = tempfile::tempdir().unwrap();
+    let log_path = tmp.path().join("tab_step3_closed_rescue.log");
+    let mut cfg2 = Config::default();
+    cfg2.tp_enabled = true;
+    cfg2.diag_log_enabled = true;
+    cfg2.map.enabled = true;
+    cfg2.map_auto_detect = true;
+    cfg2.map_detect_on_tab = true;
+    let mut rt2 = SharedRuntime::new(cfg2, root, MapCatalog::load(root), None);
+    rt2.diag_log = DiagLog::with_path_and_limit(log_path.clone(), 64 * 1024);
+    let rev2 = rt2.tab_revision();
+    let map_gen2 = rt2.map_requests.generation;
+    let shared2 = Arc::new(RwLock::new(rt2));
+
+    let call_idx2 = Arc::new(AtomicUsize::new(0));
+    let call_idx2_bg = call_idx2.clone();
+    let (started2_tx, started2_rx) = std::sync::mpsc::channel();
+    let (release2_tx, release2_rx) = std::sync::mpsc::channel();
+    let worker2 = TabWorker::spawn_with(shared2.clone(), egui::Context::default(), move |f, scale| {
+        let n = call_idx2_bg.fetch_add(1, Ordering::SeqCst);
+        let mut ana = analyze_tab_scoreboard(f, scale);
+        if n == 0 {
+            let _ = started2_tx.send(());
+            let _ = release2_rx.recv_timeout(Duration::from_secs(5));
+            ana.trim_teammate_perks_for_test(9);
+        }
+        ana
+    });
+
+    let mut frame_early2 = full_frame.clone();
+    frame_early2.captured_at = Instant::now();
+    worker2.submit(
+        TabJob {
+            revision: rev2,
+            map_generation: Some(map_gen2),
+            map_ocr_lang_mode: 0,
+            press_seq: 1,
+            since_press_ms: 55,
+            ui_scale_pct: 100,
+            frame: frame_early2,
+        },
+        true,
+    );
+    started2_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    release2_tx.send(()).unwrap();
+    let deadline2 = Instant::now() + Duration::from_secs(3);
+    while !shared2.read_or_recover().tp.has_match_perks() && Instant::now() < deadline2 {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut closed_frame = Frame::from_bgra(1920, 1080, vec![24u8; 1920 * 1080 * 4]);
+    closed_frame.captured_at = Instant::now();
+    worker2.submit(
+        TabJob {
+            revision: rev2,
+            map_generation: Some(map_gen2),
+            map_ocr_lang_mode: 0,
+            press_seq: 1,
+            since_press_ms: 220,
+            ui_scale_pct: 100,
+            frame: closed_frame,
+        },
+        false,
+    );
+    assert!(worker2.wait_until_idle(TAB_OCR_TIMEOUT));
+    assert_eq!(call_idx2.load(Ordering::SeqCst), 2);
+    {
+        let mut s = shared2.write_or_recover();
+        s.tp.update_hud_portraits(&full_frame, 100, [false; 4]);
+        let (assigned_perks, assigned_teammates, _) = s.tp.hud_summary();
+        assert_eq!(assigned_teammates, 3, "closed-scoreboard Frame 2 must preserve and rescue Frame 1");
+        assert_eq!(assigned_perks, 9, "rescued Frame 1 must keep all 9 perks");
+    }
+    let diag_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        diag_text.contains("read_perks=9"),
+        "Step 3 must run on the rescued 9-perk deferred frame after closed Frame 2 (diag={diag_text})"
+    );
+}
+
+#[test]
+fn quick_tap_followup_upgrades_partial_140ms_and_protects_open_anchor_against_closed_frame() {
+    // Regression (Bug 6): when TabWorker is busy through a short Tab tap:
+    // A. A partial 140ms capture in `pending` followed by complete 240ms / 340ms post-release
+    //    captures MUST upgrade to all 12 perks (never stuck at partial 140ms!).
+    // B. A complete 140ms open-Tab capture followed by a closed 240ms post-release frame MUST
+    //    keep all 12 perks and skip the redundant closed follow-up!
+    // C. A partial 140ms open-Tab capture followed by a closed 240ms post-release frame MUST
+    //    preserve the 140ms partial perks without losing them to the closed frame!
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let img = image::open(root.join("tests/fixtures/teammate-perks/pair02.png"))
+        .unwrap()
+        .to_rgba8();
+    let mut bgra = img.into_raw();
+    for p in bgra.chunks_exact_mut(4) {
+        p.swap(0, 2);
+    }
+    let full_frame = Frame::from_bgra(1920, 1080, bgra);
+    let full_ana = crate::teammate_perks::analyze_tab_for_overlay(&full_frame, 100);
+    assert_eq!(full_ana.read_perks, 12);
+    let mut partial6 = full_ana.clone();
+    partial6.trim_teammate_perks_for_test(6);
+    let mut partial8 = full_ana.clone();
+    partial8.trim_teammate_perks_for_test(8);
+    let closed_ana = crate::teammate_perks::analyze_tab_for_overlay(
+        &Frame::from_bgra(1920, 1080, vec![24u8; 1920 * 1080 * 4]),
+        100,
+    );
+
+    // Subtest A: busy on 48ms; 140ms (6 perks) -> 240ms (8 perks) -> 340ms (12 perks) => 12 perks!
+    {
+        let mut cfg = Config::default();
+        cfg.tp_enabled = true;
+        let mut rt = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
+        rt.tp.update_hud_portraits(&full_frame, 100, [false; 4]);
+        let shared = Arc::new(RwLock::new(rt));
+        let (blk_tx, blk_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let p6 = partial6.clone();
+        let p8 = partial8.clone();
+        let full = full_ana.clone();
+        let closed = closed_ana.clone();
+        let worker = TabWorker::spawn_with(shared.clone(), egui::Context::default(), move |f, _| {
+            match f.width {
+                10 => {
+                    let _ = blk_tx.send(());
+                    let _ = go_rx.recv_timeout(Duration::from_secs(3));
+                    closed.clone()
+                }
+                12 => p6.clone(),
+                13 => p8.clone(),
+                14 => full.clone(),
+                _ => closed.clone(),
+            }
+        });
+        worker.submit_test_frame(Frame::from_bgra(10, 10, vec![0; 400]), 100, 48, 1, true);
+        blk_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.submit_test_frame(Frame::from_bgra(12, 12, vec![0; 576]), 100, 140, 1, false);
+        worker.submit_test_frame(Frame::from_bgra(13, 13, vec![0; 676]), 100, 240, 1, false);
+        worker.submit_test_frame(Frame::from_bgra(14, 14, vec![0; 784]), 100, 340, 1, false);
+        go_tx.send(()).unwrap();
+        assert!(worker.wait_until_idle(Duration::from_secs(5)));
+        let (perks, teammates, _) = shared.read_or_recover().tp.hud_summary();
+        assert_eq!((perks, teammates), (12, 3), "340ms complete follow-up must upgrade partial 140ms capture to 12/12");
+    }
+
+    // Subtest B: busy on 48ms; 140ms (12 perks open) -> 240ms (closed) => 12 perks & closed skipped!
+    {
+        let mut cfg = Config::default();
+        cfg.tp_enabled = true;
+        let mut rt = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
+        rt.tp.update_hud_portraits(&full_frame, 100, [false; 4]);
+        let shared = Arc::new(RwLock::new(rt));
+        let (blk_tx, blk_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let seen = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let seen_bg = seen.clone();
+        let full = full_ana.clone();
+        let closed = closed_ana.clone();
+        let worker = TabWorker::spawn_with(shared.clone(), egui::Context::default(), move |f, _| {
+            seen_bg.lock_or_recover().push(f.width);
+            if f.width == 10 {
+                let _ = blk_tx.send(());
+                let _ = go_rx.recv_timeout(Duration::from_secs(3));
+                closed.clone()
+            } else if f.width == 12 {
+                full.clone()
+            } else {
+                closed.clone()
+            }
+        });
+        worker.submit_test_frame(Frame::from_bgra(10, 10, vec![0; 400]), 100, 48, 2, true);
+        blk_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.submit_test_frame(Frame::from_bgra(12, 12, vec![0; 576]), 100, 140, 2, false);
+        worker.submit_test_frame(Frame::from_bgra(13, 13, vec![0; 676]), 100, 240, 2, false);
+        go_tx.send(()).unwrap();
+        assert!(worker.wait_until_idle(Duration::from_secs(5)));
+        let (perks, teammates, _) = shared.read_or_recover().tp.hud_summary();
+        assert_eq!((perks, teammates), (12, 3), "140ms open-Tab capture must not be lost to later closed 240ms frame");
+        assert_eq!(*seen.lock_or_recover(), vec![10, 12], "complete 140ms read must cancel redundant same-press follow-up");
+    }
+
+    // Subtest C: busy on 48ms; 140ms (6 perks open) -> 240ms (closed) => preserves 6 perks!
+    {
+        let mut cfg = Config::default();
+        cfg.tp_enabled = true;
+        let mut rt = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
+        rt.tp.update_hud_portraits(&full_frame, 100, [false; 4]);
+        let shared = Arc::new(RwLock::new(rt));
+        let (blk_tx, blk_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let p6 = partial6.clone();
+        let closed = closed_ana.clone();
+        let worker = TabWorker::spawn_with(shared.clone(), egui::Context::default(), move |f, _| {
+            if f.width == 10 {
+                let _ = blk_tx.send(());
+                let _ = go_rx.recv_timeout(Duration::from_secs(3));
+                closed.clone()
+            } else if f.width == 12 {
+                p6.clone()
+            } else {
+                closed.clone()
+            }
+        });
+        worker.submit_test_frame(Frame::from_bgra(10, 10, vec![0; 400]), 100, 48, 3, true);
+        blk_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.submit_test_frame(Frame::from_bgra(12, 12, vec![0; 576]), 100, 140, 3, false);
+        worker.submit_test_frame(Frame::from_bgra(13, 13, vec![0; 676]), 100, 240, 3, false);
+        go_tx.send(()).unwrap();
+        assert!(worker.wait_until_idle(Duration::from_secs(5)));
+        let (perks, teammates, _) = shared.read_or_recover().tp.hud_summary();
+        assert_eq!((perks, teammates), (6, 2), "partial 140ms open-Tab capture must survive a closed 240ms follow-up");
+    }
+}
+
+#[test]
+fn deferred_name_ocr_rescues_equal_perk_frame_and_swf_updates_reset_lazy_retries() {
+    // Regression (Bug 8): after 8 failed lazy OCR attempts, an SWF update that bumps `swf_rev`
+    // without changing `(tab_revision, tp_last_tab_at)` MUST reset lazy OCR retries back to 0!
+    let rev = TabRevision {
+        match_epoch: 3,
+        perk_generation: 1,
+        vision_revision: 0,
+    };
+    let tab_at = Some(Instant::now());
+    let exhausted_state = Some(((rev, tab_at, 10u64), 8u8));
+    assert_eq!(
+        engine::lazy_tp_ocr_attempts_for(exhausted_state, (rev, tab_at, 10)),
+        8
+    );
+    assert_eq!(engine::lazy_tp_ocr_backoff_ms(8), None, "8 failed attempts must exhaust retries for unchanged swf_rev");
+    let reset_attempts = engine::lazy_tp_ocr_attempts_for(exhausted_state, (rev, tab_at, 11));
+    assert_eq!(reset_attempts, 0, "fresh SWF update bumping swf_rev must reset exhausted lazy OCR attempts to 0");
+    assert_eq!(
+        engine::lazy_tp_ocr_backoff_ms(reset_attempts),
+        Some(1200),
+        "reset attempts must resume lazy OCR backoff immediately"
+    );
+
+    // Regression (Bug 4 & Bug 5) end-to-end TabWorker checks whenever OCR is available:
+    // Frame A (11 perks, sharp duplicate names) defers Step 3 when equal-perk Frame B (11 perks,
+    // blanked-out fading nickname strips!) arrives during Map OCR. Frame B must rescue Frame A's
+    // readable duplicate names instead of discarding Frame A and leaving zero cached names!
+    if crate::vision::WinOcr::new().installed_languages().is_empty() {
+        return;
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let load_png = |rel: &str| {
+        let im = image::open(root.join(rel)).unwrap().to_rgba8();
+        let (w, h) = im.dimensions();
+        let mut bgra = im.into_raw();
+        for p in bgra.chunks_exact_mut(4) {
+            p.swap(0, 2);
+        }
+        Frame::from_bgra(w, h, bgra)
+    };
+    let tab_sharp = load_png("tests/fixtures/teammate-perks/10_3_duplicate_portraits_tab.png");
+    let hud_frame = load_png("tests/fixtures/teammate-perks/10_3_duplicate_portraits_hud.png");
+    // Blank out all Tab nickname strips (`x = 700..1300`, `y = ry - 74..ry - 28`) on Frame B so
+    // OCR on Frame B's own nickname strips returns completely empty while its 11 perks match Frame A!
+    let mut tab_blank_names = tab_sharp.clone();
+    for &ry in &[255i32, 368, 482, 596] {
+        for y in (ry - 74).max(0)..(ry - 28).min(1080) {
+            for x in 700..1300 {
+                let off = (y as usize * 1920 + x as usize) * 4;
+                tab_blank_names.bgra_mut()[off..off + 4].copy_from_slice(&[38, 38, 38, 255]);
+            }
+        }
+    }
+
+    let mut cfg = Config::default();
+    cfg.tp_enabled = true;
+    cfg.map.enabled = true;
+    cfg.map_auto_detect = true;
+    cfg.map_detect_on_tab = true;
+    let mut rt = SharedRuntime::new(cfg, root, MapCatalog::load(root), None);
+    let rev_live = rt.tab_revision();
+    let map_gen = rt.map_requests.generation;
+    rt.tp.update_hud_portraits(&hud_frame, 100, [false; 4]);
+    let shared = Arc::new(RwLock::new(rt));
+
+    let call_idx = Arc::new(AtomicUsize::new(0));
+    let call_idx_bg = call_idx.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let worker = TabWorker::spawn_with(shared.clone(), egui::Context::default(), move |f, sc| {
+        let n = call_idx_bg.fetch_add(1, Ordering::SeqCst);
+        let mut ana = crate::teammate_perks::analyze_tab_for_overlay(f, sc);
+        ana.trim_teammate_perks_for_test(11);
+        if n == 0 {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv_timeout(TAB_OCR_TIMEOUT);
+        }
+        ana
+    });
+
+    // Submit Frame A (11 perks, sharp names, since_press_ms = 55) with NO `latest_tp_hud` yet
+    // (simulating Tab pressed before HUD warm -> must cache readable Tab names for lazy retries!).
+    let mut fa = tab_sharp.clone();
+    fa.captured_at = Instant::now();
+    worker.submit(
+        TabJob {
+            revision: rev_live,
+            map_generation: Some(map_gen),
+            map_ocr_lang_mode: 0,
+            press_seq: 1,
+            since_press_ms: 55,
+            ui_scale_pct: 100,
+            frame: fa,
+        },
+        true,
+    );
+    started_rx.recv_timeout(TAB_OCR_TIMEOUT).unwrap();
+    release_tx.send(()).unwrap();
+    let deadline = Instant::now() + TAB_OCR_TIMEOUT;
+    while !shared.read_or_recover().tp.has_match_perks() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Frame B arrives during Map OCR with EQUAL perk count (11) but blanked-out nickname strips!
+    let mut fb = tab_blank_names.clone();
+    fb.captured_at = Instant::now();
+    worker.submit(
+        TabJob {
+            revision: rev_live,
+            map_generation: Some(map_gen),
+            map_ocr_lang_mode: 0,
+            press_seq: 1,
+            since_press_ms: 220,
+            ui_scale_pct: 100,
+            frame: fb,
+        },
+        false,
+    );
+    assert!(worker.wait_until_idle(TAB_OCR_TIMEOUT));
+    assert_eq!(call_idx.load(Ordering::SeqCst), 2);
+
+    // Frame B must have rescued Frame A's readable duplicate names into `pending_rows` so lazy HUD
+    // OCR still has populated `tab_names`!
+    let (cached_names, row_mask, taken, allow_slot0) = shared
+        .read_or_recover()
+        .tp
+        .pending_lazy_name_ocr_spec()
+        .expect("Step 3 on equal-perk Frame B with blank names must rescue Frame A's readable duplicate names!");
+    let rescued_count = cached_names
+        .iter()
+        .enumerate()
+        .filter(|&(i, names)| row_mask[i] && !names.is_empty())
+        .count();
+    assert_eq!(
+        rescued_count, 2,
+        "both duplicate rows must retain rescued Tab nicknames from Frame A (got {cached_names:?})"
+    );
+
+    // Now test Bug 5 end-to-end through `TabWorker::submit_lazy_hud_names`:
+    // Dispatch a lazy HUD job with a STALE `swf_rev` (as if an SWF update reordered rows while
+    // OCR was in flight) and verify `TabWorker` refuses to apply the stale mapping!
+    let real_swf_rev = shared.read_or_recover().tp.swf_revision();
+    let mut hud_fresh = hud_frame.clone();
+    hud_fresh.captured_at = Instant::now();
+    assert!(worker.submit_lazy_hud_names(LazyHudNameJob {
+        revision: rev_live,
+        swf_rev: real_swf_rev.wrapping_add(1), // stale/mismatched swf_rev!
+        hud: hud_fresh,
+        hud_scale: 100,
+        tab_names: cached_names.clone(),
+        row_mask,
+        taken_hud_slots: taken,
+        excluded_rects: Vec::new(),
+        allow_slot0,
+    }));
+    assert!(worker.wait_until_idle(TAB_OCR_TIMEOUT));
+    assert_eq!(
+        shared.read_or_recover().tp.hud_summary().1,
+        1,
+        "lazy HUD OCR job with mismatched swf_rev must NOT bind or swap duplicate rows"
+    );
+
+    // Submitting with the CURRENT `swf_rev` resolves all 3 teammates cleanly!
+    let mut hud_ok = hud_frame.clone();
+    hud_ok.captured_at = Instant::now();
+    assert!(worker.submit_lazy_hud_names(LazyHudNameJob {
+        revision: rev_live,
+        swf_rev: real_swf_rev,
+        hud: hud_ok,
+        hud_scale: 100,
+        tab_names: cached_names,
+        row_mask,
+        taken_hud_slots: taken,
+        excluded_rects: Vec::new(),
+        allow_slot0,
+    }));
+    assert!(worker.wait_until_idle(TAB_OCR_TIMEOUT));
+    assert_eq!(
+        shared.read_or_recover().tp.hud_summary().1,
+        3,
+        "lazy HUD OCR job with matching swf_rev must resolve all 3 teammates"
+    );
+
+    // 3-frame cascade regression (Bug 4A): Frame A (11 perks, sharp names, 55ms) defers into
+    // `deferred_name_ocr`; Frame B (11 perks, blank names, 140ms) also defers when Frame C (11
+    // perks, blank names, 220ms) is queued. Sharp Frame A MUST NOT be overwritten by equal-perk
+    // blank Frame B, so Frame C still rescues Frame A's readable duplicate names!
+    let mut cfg3 = Config::default();
+    cfg3.tp_enabled = true;
+    cfg3.map.enabled = true;
+    cfg3.map_auto_detect = true;
+    cfg3.map_detect_on_tab = true;
+    let mut rt3 = SharedRuntime::new(cfg3, root, MapCatalog::load(root), None);
+    let rev3 = rt3.tab_revision();
+    let map_gen3 = rt3.map_requests.generation;
+    rt3.tp.update_hud_portraits(&hud_frame, 100, [false; 4]);
+    let shared3 = Arc::new(RwLock::new(rt3));
+
+    let call3 = Arc::new(AtomicUsize::new(0));
+    let call3_bg = call3.clone();
+    let (s0_tx, s0_rx) = std::sync::mpsc::channel();
+    let (g0_tx, g0_rx) = std::sync::mpsc::channel();
+    let (s1_tx, s1_rx) = std::sync::mpsc::channel();
+    let (g1_tx, g1_rx) = std::sync::mpsc::channel();
+    let worker3 = TabWorker::spawn_with(shared3.clone(), egui::Context::default(), move |f, sc| {
+        let n = call3_bg.fetch_add(1, Ordering::SeqCst);
+        let mut ana = crate::teammate_perks::analyze_tab_for_overlay(f, sc);
+        ana.trim_teammate_perks_for_test(11);
+        if n == 0 {
+            let _ = s0_tx.send(());
+            let _ = g0_rx.recv_timeout(TAB_OCR_TIMEOUT);
+        } else if n == 1 {
+            let _ = s1_tx.send(());
+            let _ = g1_rx.recv_timeout(TAB_OCR_TIMEOUT);
+        }
+        ana
+    });
+
+    let mut fa3 = tab_sharp;
+    fa3.captured_at = Instant::now();
+    worker3.submit(
+        TabJob {
+            revision: rev3,
+            map_generation: Some(map_gen3),
+            map_ocr_lang_mode: 0,
+            press_seq: 1,
+            since_press_ms: 55,
+            ui_scale_pct: 100,
+            frame: fa3,
+        },
+        true,
+    );
+    s0_rx.recv_timeout(TAB_OCR_TIMEOUT).unwrap();
+    // Queue equal-perk blank Frame B (140ms) while Frame A is still in Step 1 -> Frame A defers!
+    let mut fb3 = tab_blank_names.clone();
+    fb3.captured_at = Instant::now();
+    worker3.submit(
+        TabJob {
+            revision: rev3,
+            map_generation: Some(map_gen3),
+            map_ocr_lang_mode: 0,
+            press_seq: 1,
+            since_press_ms: 140,
+            ui_scale_pct: 100,
+            frame: fb3,
+        },
+        true,
+    );
+    g0_tx.send(()).unwrap();
+    s1_rx.recv_timeout(TAB_OCR_TIMEOUT).unwrap();
+    // Queue equal-perk blank Frame C (220ms) while Frame B is in Step 1 -> Frame B also defers!
+    let mut fc3 = tab_blank_names;
+    fc3.captured_at = Instant::now();
+    worker3.submit(
+        TabJob {
+            revision: rev3,
+            map_generation: Some(map_gen3),
+            map_ocr_lang_mode: 0,
+            press_seq: 1,
+            since_press_ms: 220,
+            ui_scale_pct: 100,
+            frame: fc3,
+        },
+        false,
+    );
+    g1_tx.send(()).unwrap();
+    assert!(worker3.wait_until_idle(TAB_OCR_TIMEOUT));
+    assert_eq!(call3.load(Ordering::SeqCst), 3);
+    let (names3, mask3, _, _) = shared3
+        .read_or_recover()
+        .tp
+        .pending_lazy_name_ocr_spec()
+        .expect("3-frame cascade A(sharp)->B(blank)->C(blank) must preserve and rescue Frame A's names!");
+    let rescued3 = names3
+        .iter()
+        .enumerate()
+        .filter(|&(i, ns)| mask3[i] && !ns.is_empty())
+        .count();
+    assert_eq!(
+        rescued3, 2,
+        "equal-perk blank Frame B must NOT overwrite sharp Frame A in deferred_name_ocr (got {names3:?})"
     );
 }

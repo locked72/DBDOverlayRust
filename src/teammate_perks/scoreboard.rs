@@ -174,34 +174,63 @@ pub(super) fn resolve_row_tiles_in_frame(
                 });
             }
         }
-        // Locked scoreboard fallback: if `perk_diamond_score` skipped a valid perk OR an off-center
-        // pre-crop missed `resolve_in_frame`, verify the locked grid cell (plus its recentered peak
-        // and ±step cardinal/diagonal shifts) with high-confidence artwork matching, skipping empty
-        // dark slots and red notification overlays.
+        // Locked scoreboard fallback: if `perk_diamond_score` skipped a valid perk (e.g. bright
+        // backdrop or translucent perk over a red aura/hook-bubble/Borgo lighting) OR an off-center
+        // pre-crop missed `resolve_in_frame`, verify the locked grid cell (plus unconditional
+        // deduplicated 8-direction shifts around `grid`, and `peak` shifts when `peak_score >= 0.45`)
+        // with `resolve_strict`, requiring independent diamond-border geometry on heavily red cells.
         if resolved.is_none() {
-            let grid_ok =
-                !slot_is_empty_or_red_notification(frame, slot.grid_x, slot.grid_y, half_x, half_y);
-            if grid_ok {
-                if let Some(grid_tile) =
-                    capture_diamond_tile_aniso(frame, slot.grid_x, slot.grid_y, half_x, half_y)
-                {
-                    resolved = crate::perk_artwork::resolve_strict(&grid_tile);
+            let grid_kind = classify_locked_slot(frame, slot.grid_x, slot.grid_y, half_x, half_y);
+            let grid_ok = grid_kind != LockedSlotKind::FlatEmpty;
+            let peak_diff = slot.best_x != slot.grid_x || slot.best_y != slot.grid_y;
+            let peak_kind = if peak_diff {
+                classify_locked_slot(frame, slot.best_x, slot.best_y, half_x, half_y)
+            } else {
+                LockedSlotKind::FlatEmpty
+            };
+            let peak_ok = peak_kind != LockedSlotKind::FlatEmpty;
+            let mut peak_score = 0.0f32;
+            let mut tried = [(0i32, 0i32); 18];
+            let mut tried_len = 0usize;
+            let mut mark_tried = |pt: (i32, i32)| -> bool {
+                if tried[..tried_len].contains(&pt) {
+                    return false;
                 }
-            }
-            if resolved.is_none()
-                && (slot.best_x != slot.grid_x || slot.best_y != slot.grid_y)
-                && !slot_is_empty_or_red_notification(frame, slot.best_x, slot.best_y, half_x, half_y)
-            {
-                if let Some(peak_tile) =
-                    capture_diamond_tile_aniso(frame, slot.best_x, slot.best_y, half_x, half_y)
-                {
-                    resolved = crate::perk_artwork::resolve_strict(&peak_tile);
+                if tried_len < tried.len() {
+                    tried[tried_len] = pt;
+                    tried_len += 1;
                 }
+                true
+            };
+            let eval_locked_pt = |pt: (i32, i32), kind: LockedSlotKind| -> (Option<CapturedTile>, f32) {
+                let red = kind == LockedSlotKind::RedContaminated;
+                if red && !red_slot_has_diamond_border(frame, pt.0, pt.1, half_x, half_y) {
+                    return (None, 0.0);
+                }
+                capture_diamond_tile_aniso(frame, pt.0, pt.1, half_x, half_y).map_or(
+                    (None, 0.0),
+                    |tile| crate::perk_artwork::resolve_strict_with_score(&tile, red),
+                )
+            };
+            if grid_ok && mark_tried((slot.grid_x, slot.grid_y)) {
+                resolved = eval_locked_pt((slot.grid_x, slot.grid_y), grid_kind).0;
             }
-            if resolved.is_none() && grid_ok {
+            if resolved.is_none() && peak_ok && mark_tried((slot.best_x, slot.best_y)) {
+                let (hit, sc) = eval_locked_pt((slot.best_x, slot.best_y), peak_kind);
+                resolved = hit;
+                peak_score = sc;
+            }
+            // Probe all 8 `±step` grid shifts unconditionally for non-flat locked cells so 720p /
+            // 70–85% UI shifted perks (scoring ~0.50 at center) always recover; shift `peak`
+            // additionally only when `peak != grid` already scored `>= 0.45`.
+            let anchors = [
+                grid_ok.then_some((slot.grid_x, slot.grid_y)),
+                (peak_ok && peak_score >= 0.45).then_some((slot.best_x, slot.best_y)),
+            ];
+            if resolved.is_none() && anchors.iter().any(Option::is_some) {
                 let step_x = (half_x / 14).max(1);
                 let step_y = (half_y / 14).max(1);
-                for (dx, dy) in [
+                let shifts = [
                     (0, -step_y),
                     (0, step_y),
                     (-step_x, 0),
@@ -210,17 +239,20 @@ pub(super) fn resolve_row_tiles_in_frame(
                     (step_x, -step_y),
                     (-step_x, step_y),
                     (step_x, step_y),
-                ] {
-                    if let Some(cand) = capture_diamond_tile_aniso(
-                        frame,
-                        slot.grid_x + dx,
-                        slot.grid_y + dy,
-                        half_x,
-                        half_y,
-                    ) {
-                        if let Some(hit) = crate::perk_artwork::resolve_strict(&cand) {
+                ];
+                'shift_search: for (ax, ay) in anchors.into_iter().flatten() {
+                    for (dx, dy) in shifts {
+                        let pt = (ax + dx, ay + dy);
+                        if !mark_tried(pt) {
+                            continue;
+                        }
+                        let pt_kind = classify_locked_slot(frame, pt.0, pt.1, half_x, half_y);
+                        if pt_kind == LockedSlotKind::FlatEmpty {
+                            continue;
+                        }
+                        if let (Some(hit), _) = eval_locked_pt(pt, pt_kind) {
                             resolved = Some(hit);
-                            break;
+                            break 'shift_search;
                         }
                     }
                 }

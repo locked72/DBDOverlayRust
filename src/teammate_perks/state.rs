@@ -438,6 +438,28 @@ impl TeammatePerksState {
         any.then_some((tab_names, mask, taken, allow_slot0))
     }
 
+    /// Applies lazy HUD nickname OCR matches ONLY if `pending_rows` still matches the exact
+    /// `swf_rev`, row count, and per-row `tab_names` order captured when the job was dispatched
+    /// (prevents concurrent SWF updates that reorder rows from swapping duplicate survivor owners).
+    pub fn apply_lazy_name_slots_checked(
+        &mut self,
+        matched: [Option<usize>; 4],
+        expected_swf_rev: u64,
+        expected_tab_names: &[Vec<String>],
+    ) -> bool {
+        if self.swf_rev != expected_swf_rev
+            || self.pending_rows.len() != expected_tab_names.len()
+            || !self
+                .pending_rows
+                .iter()
+                .zip(expected_tab_names)
+                .all(|(row, names)| row.tab_names == *names)
+        {
+            return false;
+        }
+        self.apply_lazy_name_slots(matched)
+    }
+
     /// Applies lazy HUD nickname OCR matches back into `pending_rows` and triggers re-assignment.
     pub fn apply_lazy_name_slots(&mut self, matched: [Option<usize>; 4]) -> bool {
         let allow_slot0 = self.pending_rows.len() == 4 || self.pending_rows_allow_slot0;
@@ -562,7 +584,12 @@ impl TeammatePerksState {
                     if best_idx != 0 {
                         looks.swap(0, best_idx);
                     }
-                    looks.remove(1);
+                    // Evict the most damaged/occluded non-pinned look (oldest on tie) so a clean
+                    // full-opacity portrait is never dropped while bloodied looks remain cached.
+                    let evict_idx = (1..looks.len())
+                        .min_by_key(|&i| (looks[i].clean_pixel_count(), i))
+                        .unwrap_or(1);
+                    looks.remove(evict_idx);
                 }
                 looks.push(feat);
                 changed = true;
@@ -1117,10 +1144,18 @@ impl TeammatePerksState {
                         .iter()
                         .enumerate()
                         .any(|(i, r)| i != oi && r.bound_slot == Some(obs_slot));
+                    let obs_portrait_compat = self.hud_occluded[obs_slot]
+                        || raw_scores[oi][obs_slot] >= 0.35
+                        || rows[oi].portrait.as_ref().is_some_and(|tab| {
+                            self.hud_portraits[obs_slot].iter().any(|look| {
+                                (look.has_damage() && tab.compare(look, true) >= 0.35)
+                                    || tab.face_similarity(look) >= 0.40
+                            })
+                        });
                     if effective_name_slot(oi).is_none()
                         && rows[oi].bound_slot.is_none()
                         && !slot_taken_by_other
-                        && (self.hud_occluded[obs_slot] || raw_scores[oi][obs_slot] >= 0.35)
+                        && obs_portrait_compat
                     {
                         obsession_anchor[oi] = Some(obs_slot);
                     }
@@ -1630,7 +1665,9 @@ impl TeammatePerksState {
             self.is_demo = backup_is_demo;
             return false;
         }
-        let pending_changed = backup_is_demo || pending_snapshot(&self.pending_rows) != prev_pending_meta;
+        let pending_changed = backup_is_demo
+            || self.pending_rows_allow_slot0 != backup_allow_slot0
+            || pending_snapshot(&self.pending_rows) != prev_pending_meta;
         if changed || pending_changed {
             self.swf_rev = self.swf_rev.wrapping_add(1);
         }

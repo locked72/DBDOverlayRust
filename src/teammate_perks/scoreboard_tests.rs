@@ -3103,3 +3103,1238 @@ fn swf_partial_three_row_payload_excludes_own_slot0_and_never_misbinds_pigeonhol
     assert!(tp_lazy.slots[3].is_some(), "slot 3 must bind by lazy name OCR");
     assert!(!tp_lazy.scoreboard_read_complete());
 }
+
+#[test]
+fn red_tinted_translucent_perk_recovers_on_locked_scoreboard_while_rejecting_red_notification() {
+    // Reproduces the reported missing-perk empty diamond when a translucent Tab perk slot sits
+    // over a red hook aura / generator aura / Borgo fire backdrop (`RGB = [220, 35, 35]`):
+    // `perk_diamond_score` skips the red-tinted slot (`0.0`), yet locked-grid `resolve_strict`
+    // must still recover all 12 teammate perks with exact catalog IDs while rejecting real red
+    // notification banners (`terrifier-invalid-perk.png`).
+    let pair = sample("pair02");
+    let baseline = analyze_tab_for_overlay(&pair, 100);
+    assert_eq!(baseline.read_perks, 12);
+    let expected_row2_slot2 = baseline.rows[2].tiles[2]
+        .as_ref()
+        .and_then(|t| t.catalog_id)
+        .expect("baseline slot 2 must have catalog_id");
+
+    // Blend Row 3 Perk 2 (`x = 852, y = 596`, the left diamond in 2x2 HUD layout) with bright
+    // crimson aura/fire (`70% perk + 30% [220, 35, 35]`) so `perk_diamond_score` returns 0.0!
+    let mut red_tinted = pair.clone();
+    for dy in -28i32..=28 {
+        for dx in -28i32..=28 {
+            let x = (852 + dx) as u32;
+            let y = (596 + dy) as u32;
+            let (b, g, r) = red_tinted.pixel_bgr(x, y);
+            let nb = ((u32::from(b) * 70 + 35 * 30) / 100) as u8;
+            let ng = ((u32::from(g) * 70 + 35 * 30) / 100) as u8;
+            let nr = ((u32::from(r) * 70 + 220 * 30) / 100) as u8;
+            let off = ((y as usize) * 1920 + (x as usize)) * 4;
+            red_tinted.bgra_mut()[off..off + 4].copy_from_slice(&[nb, ng, nr, 255]);
+        }
+    }
+    assert_eq!(
+        perk_diamond_score(&red_tinted, 852, 596, 26),
+        0.0,
+        "setup invariant: 70% translucent perk over crimson aura bypasses perk_diamond_score"
+    );
+
+    let recovered = analyze_tab_for_overlay(&red_tinted, 100);
+    assert_eq!(
+        recovered.read_perks, 12,
+        "locked-grid resolve_strict must recover red-tinted translucent perk instead of rendering an empty diamond"
+    );
+    assert_eq!(
+        recovered.rows[2].tiles[2].as_ref().and_then(|t| t.catalog_id),
+        Some(expected_row2_slot2),
+        "recovered red-tinted perk must match the exact catalog_id"
+    );
+
+    // Ensure genuine red notification overlay (`terrifier-invalid-perk.png`) is STILL rejected!
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/teammate-perks");
+    let scoreboard = image::open(root.join("terrifier-scoreboard-perks.png")).unwrap().into_rgba8();
+    let notification = image::open(root.join("terrifier-invalid-perk.png")).unwrap().into_rgba8();
+    let mut obscured = Frame::from_bgra(1920, 1080, vec![48; 1920 * 1080 * 4]);
+    for (x, y, pixel) in scoreboard.enumerate_pixels() {
+        let offset = (((178 + y) * 1920 + 583 + x) * 4) as usize;
+        obscured.bgra_mut()[offset..offset + 4].copy_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+    }
+    for dy in -18i32..=18 {
+        for dx in -18i32..=18 {
+            if dx.abs() + dy.abs() <= 18 {
+                let pixel = notification.get_pixel((21 + dx) as u32, (23 + dy) as u32);
+                let offset = (((484 + dy) * 1920 + 798 + dx) * 4) as usize;
+                obscured.bgra_mut()[offset..offset + 4].copy_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+            }
+        }
+    }
+    let notif_res = analyze_tab_for_overlay(&obscured, 100);
+    assert_eq!(notif_res.read_perks, 11, "red notification text must remain rejected");
+    assert!(notif_res.rows[1].tiles[1].is_none());
+
+    // Ensure textured non-flat empty slots (e.g. Borgo bricks/noise with best != grid) produce
+    // zero false positives and short-circuit shift loops cleanly without 18x wasted scans.
+    let mut noisy_bg = vec![0u8; 1920 * 1080 * 4];
+    for y in 0..1080usize {
+        for x in 0..1920usize {
+            let v = (((x * 17 ^ y * 31) + ((x / 5) * 23)) % 180) as u8;
+            let off = (y * 1920 + x) * 4;
+            noisy_bg[off..off + 4].copy_from_slice(&[v / 3, v / 2, v.saturating_add(60), 255]);
+        }
+    }
+    let nf = Frame::from_bgra(1920, 1080, noisy_bg);
+    let empty_slots = [
+        scoreboard::SlotCenter { grid_x: 744, grid_y: 368, best_x: 745, best_y: 369 },
+        scoreboard::SlotCenter { grid_x: 798, grid_y: 368, best_x: 799, best_y: 367 },
+        scoreboard::SlotCenter { grid_x: 852, grid_y: 368, best_x: 851, best_y: 369 },
+        scoreboard::SlotCenter { grid_x: 906, grid_y: 368, best_x: 907, best_y: 368 },
+    ];
+    let mut empty_tiles = [None, None, None, None];
+    scoreboard::resolve_row_tiles_in_frame(&nf, &mut empty_tiles, &empty_slots, 26, 26);
+    assert!(
+        empty_tiles.iter().all(Option::is_none),
+        "textured non-flat empty slots must never false-positive in resolve_strict"
+    );
+}
+
+#[test]
+fn russian_ping_variants_portrait_eviction_and_damaged_obsession_anchor() {
+    // 1. Russian DBD `"42 мс"` misread by EN/mixed OCR as `"mc"` / `"mс"` / `"мc"` / trailing period,
+    //    spaced units (`"м с"`, `"m s"`, `"m c"`), and Cyrillic `'о'`/`'с'` misread as `'0'`:
+    assert_eq!(strip_tab_ping_suffix("alfamanser 42 mc"), Some("alfamanser"));
+    assert_eq!(strip_tab_ping_suffix("alfamanser42mc"), Some("alfamanser"));
+    assert_eq!(strip_tab_ping_suffix("alfamanser 44 м с"), Some("alfamanser"));
+    assert_eq!(strip_tab_ping_suffix("mr. lambert 44 мс."), Some("mr. lambert"));
+    assert_eq!(strip_tab_ping_suffix("mr. lambert 4о мс"), Some("mr. lambert"));
+    assert_eq!(strip_tab_ping_suffix("ярославчикс 52 мc"), Some("ярославчикс"));
+    assert_eq!(strip_tab_ping_suffix("ярославчикс 5с мс"), Some("ярославчикс"));
+    assert_eq!(strip_tab_ping_suffix("dimon 38 mс"), Some("dimon"));
+    assert_eq!(strip_tab_ping_suffix("alex 8 mc"), Some("alex"));
+    assert_eq!(strip_tab_ping_suffix("alex 42 m s"), Some("alex"));
+    assert_eq!(strip_tab_ping_suffix("alex 42 m c"), Some("alex"));
+    assert_eq!(strip_tab_ping_suffix("senshirro44ms"), Some("senshirro"));
+    // Guard: legitimate single-digit-prefix nickname ending in `"mc"` without whitespace must not strip.
+    assert_eq!(strip_tab_ping_suffix("r2mc"), None);
+
+    // 2. Portrait cache eviction: when 4 cached looks contain 2 clean looks and 2 damaged looks,
+    //    pushing a 5th look must evict a damaged look rather than deleting the 2nd clean look!
+    let make_portrait = |seed: u8, red_band: Option<std::ops::Range<u32>>| -> PortraitFeature {
+        let mut bgra = vec![0u8; 72 * 72 * 4];
+        for y in 0..72u32 {
+            for x in 0..72u32 {
+                let off = ((y * 72 + x) * 4) as usize;
+                let base = ((x.wrapping_mul(3).wrapping_add(y.wrapping_mul(5)).wrapping_add(u32::from(seed))) % 150) as u8 + 40;
+                if red_band.as_ref().is_some_and(|r| r.contains(&y)) {
+                    bgra[off..off + 4].copy_from_slice(&[20, 20, 220, 255]);
+                } else {
+                    bgra[off..off + 4].copy_from_slice(&[base, base.saturating_sub(15), base.saturating_sub(25), 255]);
+                }
+            }
+        }
+        let f = Frame::from_bgra(72, 72, bgra);
+        PortraitFeature::extract_portrait(&f, 36, 36, 36, true).unwrap()
+    };
+    let clean_a = make_portrait(10, None);
+    let clean_b = make_portrait(95, None);
+    let damaged_c = make_portrait(40, Some(16..56));
+    let damaged_d = make_portrait(70, Some(20..52));
+    let clean_e = make_portrait(130, None);
+    assert!(clean_a.clean_pixel_count() > damaged_c.clean_pixel_count());
+    assert!(clean_b.clean_pixel_count() > damaged_c.clean_pixel_count());
+
+    let mut tp_evict = TeammatePerksState::new();
+    for feat in [&clean_a, &clean_b, &damaged_c, &damaged_d, &clean_e] {
+        tp_evict.apply_extracted_hud_portraits([None, Some(feat.clone()), None, None], [false; 4]);
+    }
+    let retained_clean_b = tp_evict.hud_portraits[1]
+        .iter()
+        .any(|p| p.similarity(&clean_b) >= 0.99);
+    assert!(
+        retained_clean_b,
+        "evicting when 4 looks are full must drop a damaged look instead of deleting a clean look (clean counts: {:?})",
+        tp_evict.hud_portraits[1].iter().map(PortraitFeature::clean_pixel_count).collect::<Vec<_>>()
+    );
+
+    // 3. Injured/damaged Obsession duplicate: even when heavy red wound strokes push unmasked
+    //    `similarity < 0.35`, wound-masked `compare(look, true)` must still allow `obsession_anchor`
+    //    to bind the Obsession duplicate and unlock the second duplicate teammate!
+    let pair = sample("pair02");
+    let mut dup_ana = analyze_tab_for_overlay(&pair, 100);
+    assert_eq!(dup_ana.rows.len(), 3);
+    // Make rows[0] and rows[1] share an identical portrait (like two Nicolas Cages) with rows[0] = Obsession
+    let shared_p = dup_ana.rows[0].portrait.clone().unwrap();
+    let row1_orig_p = dup_ana.rows[1].portrait.clone().unwrap();
+    dup_ana.rows[1].portrait = Some(shared_p.clone());
+    dup_ana.rows[0].portrait_ambiguous = true;
+    dup_ana.rows[1].portrait_ambiguous = true;
+    dup_ana.rows[0].is_obsession = true;
+    dup_ana.rows[1].is_obsession = false;
+    dup_ana.rows[2].is_obsession = false;
+
+    // Build a heavily wound-splattered HUD crop of rows[0]'s matching character (with a clean
+    // duplicate on rows[1]'s slot, leaving rows[2]'s slot untouched) so unmasked similarity drops
+    // < 0.35 while wound-masked similarity stays high (>= 0.50).
+    let cx = HUD_PORTRAIT_X.round() as i32;
+    let best_slot_for = |target: &PortraitFeature| {
+        (1..=3usize)
+            .max_by(|&a, &b| {
+                let fa = PortraitFeature::extract_portrait(&pair, cx, HUD_PORTRAIT_Y[a].round() as i32, HUD_PORTRAIT_R as i32, true).unwrap();
+                let fb = PortraitFeature::extract_portrait(&pair, cx, HUD_PORTRAIT_Y[b].round() as i32, HUD_PORTRAIT_R as i32, true).unwrap();
+                target.similarity(&fa).total_cmp(&target.similarity(&fb))
+            })
+            .unwrap()
+    };
+    let src_slot = best_slot_for(&shared_p);
+    let other_slot = best_slot_for(&row1_orig_p);
+    assert_ne!(src_slot, other_slot);
+    let mut wounded_hud = pair.clone();
+    let src_cy = HUD_PORTRAIT_Y[src_slot].round() as i32;
+    let cy_obs = HUD_PORTRAIT_Y[src_slot].round() as i32;
+    let cy_dup = HUD_PORTRAIT_Y[other_slot].round() as i32;
+    for dy in -36i32..=36 {
+        for dx in -36i32..=36 {
+            let (b, g, r) = pair.pixel_bgr((cx + dx) as u32, (src_cy + dy) as u32);
+            let off_dup = (((cy_dup + dy) as usize) * 1920 + (cx + dx) as usize) * 4;
+            wounded_hud.bgra_mut()[off_dup..off_dup + 4].copy_from_slice(&[b, g, r, 255]);
+        }
+    }
+    // Paint a bright white+crimson blood-splatter region over the right half of the Obsession's
+    // portrait (interleaved 2px stripes so 3x3 red dilation masks both white and red pixels) so
+    // unmasked similarity drops < 0.35 while wound-masked compare stays >= 0.45.
+    for dy in -26i32..=26 {
+        for dx in 2i32..=26 {
+            let off = (((cy_obs + dy) as usize) * 1920 + (cx + dx) as usize) * 4;
+            if (dx + dy).rem_euclid(4) < 2 {
+                wounded_hud.bgra_mut()[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+            } else {
+                wounded_hud.bgra_mut()[off..off + 4].copy_from_slice(&[18, 18, 245, 255]);
+            }
+        }
+    }
+    let wounded_feat = PortraitFeature::extract_portrait(&wounded_hud, cx, cy_obs, HUD_PORTRAIT_R as i32, true).unwrap();
+    let raw_sim = shared_p.similarity(&wounded_feat);
+    let masked_sim = shared_p.compare(&wounded_feat, true);
+    assert!(
+        raw_sim < 0.35 && masked_sim >= 0.45,
+        "setup invariant: wounded Obsession must drop raw_sim ({raw_sim:.3}) < 0.35 while keeping masked_sim ({masked_sim:.3}) >= 0.45 (clean={})",
+        wounded_feat.clean_pixel_count()
+    );
+
+    let mut tp_obs = TeammatePerksState::new();
+    tp_obs.update_hud_portraits(&wounded_hud, 100, [false; 4]);
+    tp_obs.hud_obsession = Some(src_slot);
+    let sum = tp_obs.apply_tab_analysis(dup_ana);
+    assert_eq!(
+        sum.assigned_teammates, 3,
+        "injured Obsession duplicate must anchor via wound-masked similarity and unlock both duplicate teammates"
+    );
+    assert_eq!(sum.assigned_perks, 12);
+}
+
+#[test]
+fn hooked_hud_nickname_shifts_above_red_bar_and_resolves_teammate() {
+    let tab = sample("10_3_duplicate_portraits_tab");
+    let orig_hud = sample("10_3_duplicate_portraits_hud");
+    let hw = orig_hud.width as usize;
+    let y3 = HUD_PORTRAIT_Y[3].round() as i32; // 719 at 1080p
+    let rx0 = 184;
+
+    assert!(
+        !hud_slot_has_status_bar(&orig_hud, rx0, y3 as f32, 1.0),
+        "normal survivor slot without hook/mending bar must NOT trigger status-bar detector"
+    );
+
+    let make_hooked_hud = |bar: Option<([u8; 4], std::ops::Range<usize>)>| -> Frame {
+        let mut hud = orig_hud.clone();
+        // Copy normal nickname strip (y + 3..y + 26) up by 16px to hooked position (y - 13..y + 10)
+        // and replace the old band (y + 10..y + 27) with dark background + optional status bar.
+        let mut saved = vec![[0u8; 4]; 23 * 220];
+        for dy in 0..23usize {
+            for dx in 0..220usize {
+                let sx = 182 + dx;
+                let sy = (y3 + 3) as usize + dy;
+                let (b, g, r) = orig_hud.pixel_bgr(sx as u32, sy as u32);
+                saved[dy * 220 + dx] = [b, g, r, 255];
+            }
+        }
+        let raw = hud.bgra_mut();
+        for dy in -16i32..32 {
+            for dx in 0..220usize {
+                let off = (((y3 + dy) as usize) * hw + (182 + dx)) * 4;
+                raw[off..off + 4].copy_from_slice(&[34, 34, 34, 255]);
+            }
+        }
+        for dy in 0..23usize {
+            for dx in 0..220usize {
+                let off = ((((y3 - 13) as usize) + dy) * hw + (182 + dx)) * 4;
+                raw[off..off + 4].copy_from_slice(&saved[dy * 220 + dx]);
+            }
+        }
+        if let Some((color, bar_rows)) = bar {
+            for dy in bar_rows {
+                for dx in 2..132usize {
+                    let off = (((y3 as usize) + dy) * hw + (182 + dx)) * 4;
+                    raw[off..off + 4].copy_from_slice(&color);
+                }
+            }
+        }
+        hud
+    };
+
+    // Bounded thin bars (both realistic `y + 12..y + 19` and lower `y + 16..y + 24`, red or amber)
+    // MUST trigger; empty bar, solid red/amber Borgo wall/aura, and 1px scratch marks MUST NOT!
+    let red_hook_hud = make_hooked_hud(Some(([24, 24, 212, 255], 12..19)));
+    let red_hook_low_hud = make_hooked_hud(Some(([24, 24, 212, 255], 16..24)));
+    let amber_mend_hud = make_hooked_hud(Some(([30, 165, 220, 255], 13..20)));
+    let empty_bar_hud = make_hooked_hud(None);
+    let red_wall_hud = make_hooked_hud(Some(([24, 24, 212, 255], 8..31)));
+    let amber_wall_hud = make_hooked_hud(Some(([30, 165, 220, 255], 8..31)));
+    let scratch_1px_hud = make_hooked_hud(Some(([24, 24, 212, 255], 18..19)));
+    assert!(hud_slot_has_status_bar(&red_hook_hud, rx0, y3 as f32, 1.0));
+    assert!(hud_slot_has_status_bar(&red_hook_low_hud, rx0, y3 as f32, 1.0));
+    assert!(hud_slot_has_status_bar(&amber_mend_hud, rx0, y3 as f32, 1.0));
+    assert!(!hud_slot_has_status_bar(&empty_bar_hud, rx0, y3 as f32, 1.0));
+    assert!(
+        !hud_slot_has_status_bar(&red_wall_hud, rx0, y3 as f32, 1.0),
+        "solid crimson Borgo wall/fire must NOT trigger status-bar detector"
+    );
+    assert!(
+        !hud_slot_has_status_bar(&amber_wall_hud, rx0, y3 as f32, 1.0),
+        "solid amber generator aura/wall must NOT trigger status-bar detector"
+    );
+    assert!(
+        !hud_slot_has_status_bar(&scratch_1px_hud, rx0, y3 as f32, 1.0),
+        "1px red scratch mark must NOT trigger status-bar detector"
+    );
+
+    // Deterministic band-selection + garbled-primary fallback tests (always execute without WinRT!):
+    // A. Hooked red bar at `y + 12..y + 19`: `shifted_band` crop must contain ZERO red bar pixels,
+    //    run first, match target Tab name, and NOT invoke a 2nd OCR call on `normal_band`.
+    let t_alfa = normalize_ocr_nick("Николас Кейдж Alfamanser");
+    let t_lamb = normalize_ocr_nick("Николас Кейдж Mr. lambert");
+    let t_mily = normalize_ocr_nick("Николас Кейдж Милый ублюдок");
+    let target_rows = [vec![t_alfa], vec![t_lamb], vec![t_mily]];
+    let target_mask = [true, true, true, false];
+    let calls_a = std::cell::Cell::new(0usize);
+    let out_a = read_hud_slot_names_range_with_reader(
+        &red_hook_hud,
+        100,
+        (1 << 1) | (1 << 2),
+        &[],
+        1,
+        (&target_rows, target_mask),
+        |region| {
+            calls_a.set(calls_a.get() + 1);
+            // Verify shifted crop (`height == 25`) stays strictly above the red hook bar at `y + 12`!
+            assert_eq!(region.height, 25, "red hook bar must probe shifted band first");
+            let red_px = region
+                .rows()
+                .flat_map(|row| row.chunks_exact(4))
+                .filter(|px| px[2] >= 165 && px[2].saturating_sub(px[1]) >= 100 && px[2].saturating_sub(px[0]) >= 100)
+                .count();
+            assert_eq!(red_px, 0, "shifted_band must NOT pull bright red hook bar pixels into OCR crop");
+            vec!["Милый ублюдок".to_string()]
+        },
+    );
+    assert_eq!(calls_a.get(), 1, "matched primary shifted band must skip normal band");
+    assert_eq!(out_a[2][0].0, normalize_ocr_nick("Милый ублюдок"));
+
+    // B. Near-empty dark hook bar (`!hud_slot_has_status_bar`): even if `normal_band` returns
+    //    garbled 3-char OCR (`"ууд"`), must detect non-match against `target_rows`, fall back to
+    //    `shifted_band`, and recover `"Милый ублюдок"`.
+    let calls_b = std::cell::Cell::new(0usize);
+    let out_b = read_hud_slot_names_range_with_reader(
+        &empty_bar_hud,
+        100,
+        (1 << 1) | (1 << 2),
+        &[],
+        1,
+        (&target_rows, target_mask),
+        |region| {
+            calls_b.set(calls_b.get() + 1);
+            if region.height == 23 {
+                vec!["ууд".to_string()]
+            } else {
+                vec!["Милый ублюдок".to_string()]
+            }
+        },
+    );
+    assert_eq!(calls_b.get(), 2, "garbled non-matching normal_band must fall back to shifted_band");
+    assert!(out_b[2].iter().any(|(n, _)| n == &normalize_ocr_nick("Милый ублюдок")));
+
+    // C. Normal survivor with a decoy thin red bar in `y + 12..y + 19`: even if `shifted_band`
+    //    slices the nickname and returns garbled 3-char text (`"llf"`), must fall back to
+    //    `normal_band` and recover `"Alfamanser"`.
+    let calls_c = std::cell::Cell::new(0usize);
+    let out_c = read_hud_slot_names_range_with_reader(
+        &red_hook_hud,
+        100,
+        (1 << 1) | (1 << 2),
+        &[],
+        1,
+        (&target_rows, target_mask),
+        |region| {
+            calls_c.set(calls_c.get() + 1);
+            if region.height == 25 {
+                vec!["llf".to_string()]
+            } else {
+                vec!["Alfamanser".to_string()]
+            }
+        },
+    );
+    assert_eq!(calls_c.get(), 2, "garbled non-matching shifted_band must fall back to normal_band");
+    assert!(out_c[2].iter().any(|(n, _)| n == "alfamanser"));
+
+    let ocr = WinOcr::new();
+    if ocr.installed_languages().is_empty() {
+        return;
+    }
+    for (label, hooked_hud) in [
+        ("red_hook_bar", &red_hook_hud),
+        ("amber_mend_bar", &amber_mend_hud),
+        ("empty_bar_fallback", &empty_bar_hud),
+    ] {
+        let mut analysis = analyze_tab_scoreboard(&tab, 100);
+        analysis.resolve_names_for_rows_masked(hooked_hud, 100, &ocr, [true, false, true, false], 1 << 2, &[]);
+        assert_eq!(
+            analysis.rows.iter().map(|r| r.name_slot).collect::<Vec<_>>(),
+            [Some(1), None, Some(3)],
+            "hooked teammate nickname shifted above bar ({label}) must still resolve"
+        );
+    }
+}
+
+#[test]
+fn shifted_720p_residual_manifest_recovers_below_old_055_shift_gate() {
+    // Regression (Bug 1): on real `pair02.png` scaled to 720p (`half = 17..18`) with a `(3, -2)`
+    // grid offset from Row 3 Slot 0 (`Residual Manifest` at (496, 397)), both grid center and
+    // recentered peak score `< 0.55` (even `0.448` at `half = 18`) while a 1px diagonal shift
+    // scores `0.81..0.88`. Both `resolve_in_frame` and locked-grid fallback must recover it!
+    let pair = sample("pair02");
+    let f720 = resize_bgra(&pair, 1280, 720);
+    let mut f720_red = f720.clone();
+    for px in f720_red.bgra_mut().chunks_exact_mut(4) {
+        px[0] = ((u32::from(px[0]) * 70) / 100) as u8;
+        px[1] = ((u32::from(px[1]) * 70) / 100) as u8;
+        px[2] = ((u32::from(px[2]) * 70 + 255 * 30) / 100) as u8;
+    }
+
+    let (gx, gy) = (496 + 3, 397 - 2);
+    let dummy = scoreboard::SlotCenter { grid_x: 100, grid_y: 100, best_x: 100, best_y: 100 };
+
+    // 1. Normal 720p (`half = 17`): grid center scores ~0.513 (< 0.55 and < 0.60), yet BOTH
+    //    `resolve_in_frame` and locked-grid unconditional shifts recover `Residual Manifest`!
+    let norm_tile = capture_diamond_tile(&f720, gx, gy, 17).unwrap();
+    let (norm_g_hit, norm_g_sc) = crate::perk_artwork::resolve_strict_with_score(&norm_tile, false);
+    assert!(
+        norm_g_hit.is_none() && (0.45..0.55).contains(&norm_g_sc),
+        "setup invariant: normal 720p shifted grid center must score in 0.45..0.55 (got {norm_g_sc:.3})"
+    );
+    let direct_hit = crate::perk_artwork::resolve_in_frame(&norm_tile, |dx, dy| {
+        capture_diamond_tile(&f720, gx + dx, gy + dy, 17)
+    });
+    assert_eq!(
+        direct_hit.as_ref().and_then(|t| t.catalog_id),
+        Some("perk_survivor_residual_manifest"),
+        "resolve_in_frame must recover shifted 720p perk scoring {norm_g_sc:.3} (< old 0.60 gate)"
+    );
+    let mut norm_tiles = [None, None, None, None];
+    let norm_slots = [
+        scoreboard::SlotCenter { grid_x: gx, grid_y: gy, best_x: gx, best_y: gy },
+        dummy,
+        dummy,
+        dummy,
+    ];
+    scoreboard::resolve_row_tiles_in_frame(&f720, &mut norm_tiles, &norm_slots, 17, 17);
+    assert_eq!(
+        norm_tiles[0].as_ref().and_then(|t| t.catalog_id),
+        Some("perk_survivor_residual_manifest"),
+        "locked-grid unconditional shift must recover normal 720p perk scoring {norm_g_sc:.3} (< old 0.55 gate)"
+    );
+
+    // 2. Red-tinted 720p (`half = 17` and `half = 18`): BOTH grid center and real `recenter_perk_slot`
+    //    peak score `< 0.55` (down to `0.448` at `half = 18`), yet unconditional grid shifts +
+    //    diamond-border verification recover `Residual Manifest` cleanly!
+    for half in [17i32, 18] {
+        let g_tile = capture_diamond_tile(&f720_red, gx, gy, half).unwrap();
+        let (g_hit, g_sc) = crate::perk_artwork::resolve_strict_with_score(&g_tile, true);
+        let pk = scoreboard::recenter_perk_slot(&f720_red, gx, gy, half, half, 2, 2.0 / 3.0);
+        let (px, py) = (gx + pk.0, gy + pk.1);
+        let p_tile = capture_diamond_tile(&f720_red, px, py, half).unwrap();
+        let (p_hit, p_sc) = crate::perk_artwork::resolve_strict_with_score(&p_tile, true);
+        assert!(
+            g_hit.is_none() && p_hit.is_none() && g_sc < 0.55 && p_sc < 0.55,
+            "setup invariant (half={half}): red-tinted 720p grid ({g_sc:.3}) and peak ({p_sc:.3}) must both sit < 0.55"
+        );
+        let mut red_tiles = [None, None, None, None];
+        let red_slots = [
+            scoreboard::SlotCenter { grid_x: gx, grid_y: gy, best_x: px, best_y: py },
+            dummy,
+            dummy,
+            dummy,
+        ];
+        scoreboard::resolve_row_tiles_in_frame(&f720_red, &mut red_tiles, &red_slots, half, half);
+        assert_eq!(
+            red_tiles[0].as_ref().and_then(|t| t.catalog_id),
+            Some("perk_survivor_residual_manifest"),
+            "locked-grid unconditional shift must recover red-tinted 720p Residual Manifest (half={half}, g_sc={g_sc:.3}, p_sc={p_sc:.3})"
+        );
+    }
+}
+
+#[test]
+fn red_tinted_borgo_scenery_is_rejected_while_all_180_red_tinted_perks_recover() {
+    // Regression (Bug 2):
+    // 1. Real Borgo redmap (`patch2026-pentimento-redmap.jpg`) blended with 30% `[255, 0, 0]` has
+    //    textured tiles that pass `std_dev >= 13` and raw `resolve_strict` (e.g. score ~0.80..0.87,
+    //    margin ~0.06..0.13). Locked-grid resolution MUST reject ALL of them (0 false positives)!
+    let borgo_img = image::open(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/pablo/patch2026-pentimento-redmap.jpg"),
+    )
+    .unwrap()
+    .into_rgba8();
+    let (bw, bh) = borgo_img.dimensions();
+    let mut borgo_bgra = borgo_img.into_raw();
+    for px in borgo_bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+        px[0] = ((u32::from(px[0]) * 70) / 100) as u8;
+        px[1] = ((u32::from(px[1]) * 70) / 100) as u8;
+        px[2] = ((u32::from(px[2]) * 70 + 255 * 30) / 100) as u8;
+    }
+    let borgo = Frame::from_bgra(bw, bh, borgo_bgra);
+    let mut raw_fp_checked = 0usize;
+    let dummy = scoreboard::SlotCenter { grid_x: 32, grid_y: 32, best_x: 32, best_y: 32 };
+    for (x, y) in [
+        (440, 88),
+        (456, 88),
+        (232, 232),
+        (40, 264),
+        (88, 280),
+        (408, 824),
+        (440, 872),
+        (408, 952),
+        (312, 984),
+    ] {
+        let raw_tile = capture_diamond_tile(&borgo, x, y, 26).unwrap();
+        if crate::perk_artwork::resolve_strict(&raw_tile).is_some() {
+            raw_fp_checked += 1;
+        }
+        assert_eq!(
+            classify_locked_slot(&borgo, x, y, 26, 26),
+            LockedSlotKind::RedContaminated,
+            "Borgo red-blended scenery ({x},{y}) must classify as RedContaminated"
+        );
+        let mut tiles = [None, None, None, None];
+        let slots = [
+            scoreboard::SlotCenter { grid_x: x, grid_y: y, best_x: x + 1, best_y: y - 1 },
+            dummy,
+            dummy,
+            dummy,
+        ];
+        scoreboard::resolve_row_tiles_in_frame(&borgo, &mut tiles, &slots, 26, 26);
+        assert!(
+            tiles[0].is_none(),
+            "Borgo red-blended scenery at ({x},{y}) must NOT become a fake perk (got {:?})",
+            tiles[0].as_ref().and_then(|t| t.catalog_id)
+        );
+    }
+    assert!(
+        raw_fp_checked >= 5,
+        "setup invariant: Borgo red-blended scenery must contain raw resolve_strict false positives to guard against (found {raw_fp_checked})"
+    );
+
+    // 2. Real `pair02.png` with ALL 12 teammate perks (including twin-family `Déjà Vu` whose
+    //    runner-up margin is ~0.03) blended with 30% `[255, 0, 0]` must still recover 12/12!
+    let pair = sample("pair02");
+    let baseline = analyze_tab_for_overlay(&pair, 100);
+    assert_eq!(baseline.read_perks, 12);
+    let mut red_pair = pair.clone();
+    for &ry in &TAB_ROWS_Y {
+        for &px in &TAB_PERK_X {
+            for dy in -28i32..=28 {
+                for dx in -28i32..=28 {
+                    let x = (px as i32 + dx) as u32;
+                    let y = (ry as i32 + dy) as u32;
+                    let (b, g, r) = red_pair.pixel_bgr(x, y);
+                    let off = ((y as usize) * 1920 + (x as usize)) * 4;
+                    red_pair.bgra_mut()[off..off + 4].copy_from_slice(&[
+                        ((u32::from(b) * 70) / 100) as u8,
+                        ((u32::from(g) * 70) / 100) as u8,
+                        ((u32::from(r) * 70 + 255 * 30) / 100) as u8,
+                        255,
+                    ]);
+                }
+            }
+        }
+    }
+    // Keep one row's first 2 perks clean so scoreboard scale lock still anchors cleanly, while all
+    // other teammate perks (10 red-tinted including twin-family Déjà Vu) go through the red path.
+    for &px in &[744i32, 798] {
+        for dy in -28i32..=28 {
+            for dx in -28i32..=28 {
+                let x = (px + dx) as u32;
+                let y = (368 + dy) as u32;
+                let (b, g, r) = pair.pixel_bgr(x, y);
+                let off = ((y as usize) * 1920 + (x as usize)) * 4;
+                red_pair.bgra_mut()[off..off + 4].copy_from_slice(&[b, g, r, 255]);
+            }
+        }
+    }
+    let rec = analyze_tab_for_overlay(&red_pair, 100);
+    assert_eq!(rec.read_perks, 12, "all red-tinted teammate perks (including Déjà Vu) must recover");
+    for ri in 0..3 {
+        for pi in 0..4 {
+            assert_eq!(
+                rec.rows[ri].tiles[pi].as_ref().and_then(|t| t.catalog_id),
+                baseline.rows[ri].tiles[pi].as_ref().and_then(|t| t.catalog_id),
+                "red-tinted pair02 perk mismatch at row {ri} slot {pi}"
+            );
+        }
+    }
+
+    // 3. Full 180/180 catalog verification under 30% `[255, 0, 0]` red translucency!
+    let manifest: serde_json::Value = serde_json::from_str(
+        include_str!("../../assets/data/teammate_perks.json").trim_start_matches('\u{feff}'),
+    )
+    .unwrap();
+    let atlas = image::load_from_memory(include_bytes!("../../assets/ui/teammate-perks.png"))
+        .unwrap()
+        .into_rgba8();
+    let cols = manifest["columns"].as_u64().unwrap() as u32;
+    let tsz = manifest["tile_size"].as_u64().unwrap() as u32;
+    let recs = manifest["records"].as_array().unwrap();
+    let mut recovered_count = 0usize;
+    for (idx, rec) in recs.iter().enumerate() {
+        let expected_id = rec["id"].as_str().unwrap();
+        let ax = (idx as u32 % cols) * tsz;
+        let ay = (idx as u32 / cols) * tsz;
+        let art = image::imageops::crop_imm(&atlas, ax, ay, tsz, tsz).to_image();
+        let side = 104u32;
+        let half = 26i32;
+        let art_sz = 43u32;
+        let art_r = image::imageops::resize(&art, art_sz, art_sz, image::imageops::FilterType::Lanczos3);
+        let mut raw = vec![0u8; (side * side * 4) as usize];
+        for y in 0..side as i32 {
+            for x in 0..side as i32 {
+                let d = ((x - 52) as f32).abs() + ((y - 52) as f32).abs();
+                let mut rgb = if d <= half as f32 * 0.92 {
+                    if d >= half as f32 * 0.78 { [22u8, 20, 22] } else { [82u8, 52, 100] }
+                } else {
+                    [50u8, 50, 50]
+                };
+                if d <= half as f32 * 0.78 {
+                    let lx = x - (52 - art_sz as i32 / 2);
+                    let ly = y - (52 - art_sz as i32 / 2);
+                    if lx >= 0 && ly >= 0 && lx < art_sz as i32 && ly < art_sz as i32 {
+                        let [ar, ag, ab, aa] = art_r.get_pixel(lx as u32, ly as u32).0;
+                        if aa > 0 {
+                            for c in 0..3 {
+                                let fg = (u16::from([ar, ag, ab][c]) * 8 / 5).min(255);
+                                rgb[c] = ((fg * u16::from(aa) + u16::from(rgb[c]) * (255 - u16::from(aa))) / 255) as u8;
+                            }
+                        }
+                    }
+                }
+                let nr = ((u32::from(rgb[0]) * 70 + 255 * 30) / 100) as u8;
+                let ng = ((u32::from(rgb[1]) * 70) / 100) as u8;
+                let nb = ((u32::from(rgb[2]) * 70) / 100) as u8;
+                let off = ((y as u32 * side + x as u32) * 4) as usize;
+                raw[off..off + 4].copy_from_slice(&[nb, ng, nr, 255]);
+            }
+        }
+        let f = Frame::from_bgra(side, side, raw);
+        assert_eq!(classify_locked_slot(&f, 52, 52, 26, 26), LockedSlotKind::RedContaminated);
+        assert!(
+            red_slot_has_diamond_border(&f, 52, 52, 26, 26),
+            "red-tinted catalog perk {expected_id} must pass diamond-border geometry check"
+        );
+        let tile = capture_diamond_tile(&f, 52, 52, 26).unwrap();
+        let (hit, _) = crate::perk_artwork::resolve_strict_with_score(&tile, true);
+        assert_eq!(
+            hit.as_ref().and_then(|t| t.catalog_id),
+            Some(expected_id),
+            "red-tinted catalog perk {expected_id} must recover with exact ID"
+        );
+        recovered_count += 1;
+    }
+    assert_eq!(recovered_count, recs.len());
+}
+
+#[test]
+fn ambiguous_primary_hud_ocr_probes_alternate_band_and_disambiguates_duplicates() {
+    // Regression (Bug 3): two duplicate survivors named `Player01` and `Player02`. Primary band
+    // reads `"Player"` (matches both rows at 0.75 >= 0.65, separation 0.0 < 0.15!). Must NOT
+    // short-circuit early: must probe the alternate band where `"Player01"` / `"Player02"` sit,
+    // merge candidates, and resolve BOTH rows cleanly.
+    let hud = Frame::from_bgra(1920, 1080, vec![32u8; 1920 * 1080 * 4]);
+    let tab_names = vec![
+        vec!["player01".to_string()],
+        vec!["player02".to_string()],
+        vec!["other".to_string()],
+    ];
+    let row_mask = [true, true, false, false];
+    let taken_hud_slots = 1u8 << 2; // slot 2 already bound to row 2
+
+    let calls = std::cell::Cell::new(0usize);
+    let hud_names = read_hud_slot_names_range_with_reader(
+        &hud,
+        100,
+        taken_hud_slots,
+        &[],
+        1,
+        (&tab_names, row_mask),
+        |region| {
+            calls.set(calls.get() + 1);
+            let is_slot1 = region.origin_y < 600;
+            if region.height == 23 {
+                // Primary normal band reads ambiguous prefix `"Player"` for BOTH duplicate slots!
+                vec!["Player".to_string()]
+            } else if is_slot1 {
+                vec!["Player01".to_string()]
+            } else {
+                vec!["Player02".to_string()]
+            }
+        },
+    );
+    assert_eq!(
+        calls.get(),
+        4,
+        "ambiguous primary band must NOT short-circuit; both duplicate slots must also read alternate band"
+    );
+    let matched = match_tab_names_to_hud_slots_n(&tab_names, &hud_names, row_mask, 1);
+    assert_eq!(
+        matched,
+        [Some(1), Some(3), None, None],
+        "merging alternate band after ambiguous primary must uniquely bind Player01 and Player02"
+    );
+
+    // Control: when primary band ALREADY uniquely matches with >= 0.15 separation, short-circuit!
+    let unique_calls = std::cell::Cell::new(0usize);
+    let unique_names = read_hud_slot_names_range_with_reader(
+        &hud,
+        100,
+        taken_hud_slots,
+        &[],
+        1,
+        (&tab_names, row_mask),
+        |region| {
+            unique_calls.set(unique_calls.get() + 1);
+            if region.origin_y < 600 {
+                vec!["Player01".to_string()]
+            } else {
+                vec!["Player02".to_string()]
+            }
+        },
+    );
+    assert_eq!(unique_calls.get(), 2, "unambiguous primary band must still skip alternate band");
+    assert_eq!(
+        match_tab_names_to_hud_slots_n(&tab_names, &unique_names, row_mask, 1),
+        [Some(1), Some(3), None, None]
+    );
+
+    // Long shared prefix (`"longplayername01"` vs `"longplayername02"`): primary reads
+    // `"longplayername"` (0.875 on BOTH rows!). If kept alongside secondary `"longplayername01"`,
+    // runner-up score would stay 0.875 (separation 0.125 < 0.15!). Returning the unique secondary
+    // band cleanly resolves both rows with full separation.
+    let long_tab_names = vec![
+        vec!["longplayername01".to_string()],
+        vec!["longplayername02".to_string()],
+        vec!["other".to_string()],
+    ];
+    let long_hud_names = read_hud_slot_names_range_with_reader(
+        &hud,
+        100,
+        taken_hud_slots,
+        &[],
+        1,
+        (&long_tab_names, row_mask),
+        |region| {
+            let is_slot1 = region.origin_y < 600;
+            if region.height == 23 {
+                vec!["longplayername".to_string()]
+            } else if is_slot1 {
+                vec!["longplayername01".to_string()]
+            } else {
+                vec!["longplayername02".to_string()]
+            }
+        },
+    );
+    assert_eq!(
+        match_tab_names_to_hud_slots_n(&long_tab_names, &long_hud_names, row_mask, 1),
+        [Some(1), Some(3), None, None],
+        "unique alternate band must not be poisoned by a high-scoring ambiguous primary prefix"
+    );
+}
+
+#[test]
+fn ambiguous_ping_units_keep_both_stripped_and_original_nickname_candidates() {
+    // Regression (Bug 7): stripping ambiguous ping units (`mc`, `m c`, `m5`, `м5`, `rn5`, `тв`,
+    // `тs`, `год`) must preserve BOTH the stripped nickname AND the full original normalized
+    // nickname so players named `"Alex 12 mc"` / `"Alex12mc"` still match their HUD nickname!
+    let cases = [
+        ("Alex 12 mc", "alex", "alex12mc"),
+        ("Alex12mc", "alex", "alex12mc"),
+        ("Alex 12 m c", "alex", "alex12mc"),
+        ("Player 44 m5", "player", "player44m5"),
+        ("Игрок 44 м5", "uгpok", "uгpok44m5"),
+        ("User 44 rn5", "user", "user44rn5"),
+        ("User 44 тв", "user", "user44tb"),
+        ("User 44 тs", "user", "user44ts"),
+        ("Player 99 год", "player", "player99гoд"),
+    ];
+    for (raw, expected_stripped, expected_full) in cases {
+        let got = extract_tab_names_from_lines(&[raw.to_string()]);
+        assert!(
+            got.iter().any(|n| n == expected_stripped),
+            "{raw:?}: expected stripped candidate {expected_stripped:?} in {got:?}"
+        );
+        assert!(
+            got.iter().any(|n| n == expected_full),
+            "{raw:?}: expected original candidate {expected_full:?} in {got:?}"
+        );
+    }
+
+    // Unambiguous ping units (`ms`, `мс`) must NOT retain the ping suffix, and real ping after
+    // `"Alex 12 mc"` strips only the real `"44 ms"` ping!
+    assert_eq!(
+        extract_tab_names_from_lines(&["Alfamanser 42 ms".to_string()]),
+        vec!["alfamanser".to_string()]
+    );
+    assert_eq!(
+        extract_tab_names_from_lines(&["Alfamanser 42 мс".to_string()]),
+        vec!["alfamanser".to_string()]
+    );
+    assert_eq!(
+        extract_tab_names_from_lines(&["Alex 12 mc 44 ms".to_string()]),
+        vec!["alex12mc".to_string()]
+    );
+
+    // End-to-end matcher check: `"Alex 12 mc"` without captured ping matches HUD `"Alex 12 mc"`,
+    // while Russian `"Alfamanser 42 mc"` (misread `"42 мс"`) still matches HUD `"Alfamanser"`.
+    let tab_names = vec![
+        extract_tab_names_from_lines(&["Alex 12 mc".to_string()]),
+        extract_tab_names_from_lines(&["Alfamanser 42 mc".to_string()]),
+        vec!["other".to_string()],
+    ];
+    let hud_names = vec![
+        vec![("alex12mc".to_string(), false)],
+        vec![],
+        vec![("alfamanser".to_string(), false)],
+    ];
+    assert_eq!(
+        match_tab_names_to_hud_slots_n(&tab_names, &hud_names, [true, true, false, false], 1),
+        [Some(1), Some(3), None, None]
+    );
+}
+
+#[test]
+fn rescue_tab_names_and_swf_rev_guard_prevent_lost_names_and_swapped_duplicates() {
+    let pair = sample("pair02");
+    let base = analyze_tab_for_overlay(&pair, 100);
+    assert_eq!(base.rows.len(), 3);
+
+    // 1. Regression (Bug 4): Frame A (sharp) and Frame B (equal perks, empty/fading names) with
+    //    duplicate portraits on rows 0 and 1. Rescuing from Frame A populates Frame B's empty
+    //    `tab_names` in exact duplicate order without swapping!
+    let mut frame_a = base.clone();
+    let shared_p = frame_a.rows[0].portrait.clone().unwrap();
+    frame_a.rows[1].portrait = Some(shared_p.clone());
+    frame_a.rows[0].portrait_ambiguous = true;
+    frame_a.rows[1].portrait_ambiguous = true;
+    // Tag distinct synthetic name_region widths so mock reader distinguishes row 0 vs row 1.
+    frame_a.rows[0].name_region = Frame::from_bgra(100, 20, vec![255; 100 * 20 * 4]);
+    frame_a.rows[1].name_region = Frame::from_bgra(120, 20, vec![255; 120 * 20 * 4]);
+
+    let mut frame_b = frame_a.clone();
+    frame_b.rows[0].name_region = Frame::empty();
+    frame_b.rows[1].name_region = Frame::empty();
+    frame_b.rows[0].tab_names.clear();
+    frame_b.rows[1].tab_names.clear();
+
+    let gained = frame_b.rescue_tab_names_from_with_reader(
+        &frame_a,
+        [true, true, false, false],
+        false,
+        |region| {
+            if region.width == 100 {
+                vec!["AlphaDup 35 ms".to_string()]
+            } else {
+                vec!["BetaDup 48 ms".to_string()]
+            }
+        },
+    );
+    assert!(gained, "rescue must recover missing names from earlier equal-perk Frame A");
+    assert_eq!(frame_b.rows[0].tab_names, vec!["alphadup".to_string()]);
+    assert_eq!(frame_b.rows[1].tab_names, vec!["betadup".to_string()]);
+
+    // 2. Regression (Bug 5): concurrent SWF update reorders unbound duplicate rows `[A, B]` -> `[B, A]`
+    //    while lazy HUD OCR is in flight. `apply_lazy_name_slots_checked` MUST reject the stale
+    //    mapping computed for the old `swf_rev` / row order so owners are never swapped!
+    let mut tp = TeammatePerksState::new();
+    tp.update_hud_portraits(&pair, 100, [false; 4]);
+    // Duplicate HUD slots 1 and 3 with the same portrait so only nicknames can disambiguate.
+    tp.hud_portraits[3] = tp.hud_portraits[1].clone();
+
+    let mut wire_ab = {
+        let mut src = TeammatePerksState::new();
+        let mut a = frame_b.clone();
+        a.rows[0].portrait = Some(tp.hud_portraits[1][0].clone());
+        a.rows[1].portrait = Some(tp.hud_portraits[1][0].clone());
+        a.rows[0].portrait_ambiguous = true;
+        a.rows[1].portrait_ambiguous = true;
+        src.pending_rows = a.rows;
+        src.own_row = a.own_row;
+        src.export_swf_perks().unwrap().1
+    };
+    assert!(tp.apply_swf_perks(&wire_ab, "Peer"));
+    let (names_ab, _mask_ab, _taken_ab, _) = tp
+        .pending_lazy_name_ocr_spec()
+        .expect("duplicate rows must request lazy HUD name OCR");
+    let stale_swf_rev = tp.swf_revision();
+    let idx_a = names_ab.iter().position(|n| n.iter().any(|s| s == "alphadup")).unwrap();
+    let idx_b = names_ab.iter().position(|n| n.iter().any(|s| s == "betadup")).unwrap();
+    let mut stale_matched = [None; 4];
+    stale_matched[idx_a] = Some(1);
+    stale_matched[idx_b] = Some(3);
+
+    // Concurrent SWF update arrives in reversed duplicate order `[B, A]` before lazy OCR finishes!
+    wire_ab.rows.swap(idx_a, idx_b);
+    assert!(tp.apply_swf_perks(&wire_ab, "Peer"));
+    assert_ne!(tp.swf_revision(), stale_swf_rev, "reordered SWF update must bump swf_rev");
+    assert!(
+        !tp.apply_lazy_name_slots_checked(stale_matched, stale_swf_rev, &names_ab),
+        "stale lazy HUD OCR result must be rejected after SWF reorder instead of swapping owners!"
+    );
+    assert!(tp.slots[1].is_none() && tp.slots[3].is_none(), "stale lazy result must not bind swapped slots");
+
+    // A fresh lazy job with the updated `swf_rev` and reordered `names_ba` applies cleanly!
+    let (names_ba, _, _, _) = tp.pending_lazy_name_ocr_spec().unwrap();
+    let fresh_swf_rev = tp.swf_revision();
+    let new_idx_a = names_ba.iter().position(|n| n.iter().any(|s| s == "alphadup")).unwrap();
+    let new_idx_b = names_ba.iter().position(|n| n.iter().any(|s| s == "betadup")).unwrap();
+    assert_ne!(new_idx_a, idx_a);
+    let mut fresh_matched = [None; 4];
+    fresh_matched[new_idx_a] = Some(1);
+    fresh_matched[new_idx_b] = Some(3);
+    assert!(tp.apply_lazy_name_slots_checked(fresh_matched, fresh_swf_rev, &names_ba));
+    assert_eq!(
+        tp.slots[1].as_ref().unwrap().tiles[0].as_ref().and_then(|t| t.catalog_id),
+        frame_b.rows[0].tiles[0].as_ref().and_then(|t| t.catalog_id),
+        "fresh lazy OCR must assign AlphaDup's exact perks to slot 1"
+    );
+    assert_eq!(
+        tp.slots[3].as_ref().unwrap().tiles[0].as_ref().and_then(|t| t.catalog_id),
+        frame_b.rows[1].tiles[0].as_ref().and_then(|t| t.catalog_id),
+        "fresh lazy OCR must assign BetaDup's exact perks to slot 3"
+    );
+}
+
+#[test]
+fn review_regressions_red_dark_exterior_faded_zero_fp_ambiguous_empty_row_and_rescue_edges() {
+    let blend_red = |src: &Frame, pct: u32, r_col: [u8; 3]| -> Frame {
+        let mut f = src.clone();
+        let keep = 100 - pct;
+        for px in f.bgra_mut().chunks_exact_mut(4) {
+            px[0] = ((u32::from(px[0]) * keep + u32::from(r_col[2]) * pct) / 100) as u8;
+            px[1] = ((u32::from(px[1]) * keep + u32::from(r_col[1]) * pct) / 100) as u8;
+            px[2] = ((u32::from(px[2]) * keep + u32::from(r_col[0]) * pct) / 100) as u8;
+        }
+        f
+    };
+
+    // 1. Bug 2 (FN): 180/180 catalog perks over realistic dark DBD exterior (`[24,24,24]` &
+    //    `[15,15,18]`, dark purple `[70,35,95]` & `[82,52,100]`) under 30%–40% red tint must ALL
+    //    pass `red_slot_has_diamond_border` and `resolve_strict_with_score(..., true)`.
+    let manifest: serde_json::Value = serde_json::from_str(
+        include_str!("../../assets/data/teammate_perks.json").trim_start_matches('\u{feff}'),
+    )
+    .unwrap();
+    let atlas = image::load_from_memory(include_bytes!("../../assets/ui/teammate-perks.png"))
+        .unwrap()
+        .into_rgba8();
+    let cols = manifest["columns"].as_u64().unwrap() as u32;
+    let tsz = manifest["tile_size"].as_u64().unwrap() as u32;
+    let recs = manifest["records"].as_array().unwrap();
+    for (cfg_name, ext_rgb, bg_rgb, pct) in [
+        ("dark_ext_24_purple_70_red30", [24u8, 24, 24], [70u8, 35, 95], 30u32),
+        ("dark_ext_15_purple_82_red40", [15u8, 15, 18], [82u8, 52, 100], 40u32),
+    ] {
+        for (idx, rec) in recs.iter().enumerate() {
+            let expected_id = rec["id"].as_str().unwrap();
+            let ax = (idx as u32 % cols) * tsz;
+            let ay = (idx as u32 / cols) * tsz;
+            let art = image::imageops::crop_imm(&atlas, ax, ay, tsz, tsz).to_image();
+            let side = 104u32;
+            let half = 26i32;
+            let art_sz = 43u32;
+            let art_r = image::imageops::resize(&art, art_sz, art_sz, image::imageops::FilterType::Lanczos3);
+            let mut raw = vec![0u8; (side * side * 4) as usize];
+            let keep = 100 - pct;
+            for y in 0..side as i32 {
+                for x in 0..side as i32 {
+                    let d = ((x - 52) as f32).abs() + ((y - 52) as f32).abs();
+                    let mut rgb = if d <= half as f32 * 0.92 {
+                        if d >= half as f32 * 0.78 { [22u8, 20, 22] } else { bg_rgb }
+                    } else {
+                        ext_rgb
+                    };
+                    if d <= half as f32 * 0.78 {
+                        let lx = x - (52 - art_sz as i32 / 2);
+                        let ly = y - (52 - art_sz as i32 / 2);
+                        if lx >= 0 && ly >= 0 && lx < art_sz as i32 && ly < art_sz as i32 {
+                            let [ar, ag, ab, aa] = art_r.get_pixel(lx as u32, ly as u32).0;
+                            if aa > 0 {
+                                for c in 0..3 {
+                                    let fg = (u16::from([ar, ag, ab][c]) * 8 / 5).min(255);
+                                    rgb[c] = ((fg * u16::from(aa) + u16::from(rgb[c]) * (255 - u16::from(aa))) / 255) as u8;
+                                }
+                            }
+                        }
+                    }
+                    let nr = ((u32::from(rgb[0]) * keep + 255 * pct) / 100) as u8;
+                    let ng = ((u32::from(rgb[1]) * keep) / 100) as u8;
+                    let nb = ((u32::from(rgb[2]) * keep) / 100) as u8;
+                    let off = ((y as u32 * side + x as u32) * 4) as usize;
+                    raw[off..off + 4].copy_from_slice(&[nb, ng, nr, 255]);
+                }
+            }
+            let f = Frame::from_bgra(side, side, raw);
+            assert!(
+                red_slot_has_diamond_border(&f, 52, 52, 26, 26),
+                "{cfg_name}: real dark-exterior red perk {expected_id} must pass diamond-border check"
+            );
+            let tile = capture_diamond_tile(&f, 52, 52, 26).unwrap();
+            let (hit, _) = crate::perk_artwork::resolve_strict_with_score(&tile, true);
+            assert_eq!(
+                hit.as_ref().and_then(|t| t.catalog_id),
+                Some(expected_id),
+                "{cfg_name}: real dark-exterior red perk {expected_id} must resolve with exact ID"
+            );
+        }
+    }
+
+    // 2. Bug 2 (FN): Real Tab fixtures under mid-fade + red aura (`fade65_red30`, `fade55_red35`)
+    //    must recover all 112/112 real perks (including Bardic Inspiration, Fogwise, Déjà Vu, Kindred).
+    let fix_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/teammate-perks");
+    let place_png = |path: &std::path::Path, x: i64, y: i64| -> Frame {
+        let img = image::open(path).unwrap().into_rgba8();
+        let (w, h) = img.dimensions();
+        if w == 1920 && h == 1080 {
+            let mut bgra = img.into_raw();
+            for px in bgra.chunks_exact_mut(4) { px.swap(0, 2); }
+            return Frame::from_bgra(w, h, bgra);
+        }
+        let mut canvas = image::RgbaImage::from_pixel(1920, 1080, image::Rgba([22, 22, 24, 255]));
+        image::imageops::replace(&mut canvas, &img, x, y);
+        let mut bgra = canvas.into_raw();
+        for px in bgra.chunks_exact_mut(4) { px.swap(0, 2); }
+        Frame::from_bgra(1920, 1080, bgra)
+    };
+    let tab_fixtures = [
+        ("pair02", place_png(&fix_root.join("pair02.png"), 0, 0)),
+        ("dec1-coal", place_png(&fix_root.join("dec1-coal-tab.png"), 583, 178)),
+        ("dec1-midwich", place_png(&fix_root.join("dec1-midwich-tab.png"), 583, 178)),
+        ("eyrie-bright", place_png(&fix_root.join("eyrie-bright-tab.png"), 565, 165)),
+        ("ormond", place_png(&fix_root.join("ormond-tab.png"), 565, 165)),
+        ("wreckers", place_png(&fix_root.join("wreckers-tab.png"), 583, 178)),
+        ("dup10_3", place_png(&fix_root.join("10_3_duplicate_portraits_tab.png"), 0, 0)),
+    ];
+    for (tag, pct, fade_pct) in [("fade65_red30", 30u32, 65u32), ("fade55_red35", 35, 55)] {
+        for (name, frame) in &tab_fixtures {
+            let mut rf = frame.clone();
+            for px in rf.bgra_mut().chunks_exact_mut(4) {
+                px[0] = ((u32::from(px[0]) * fade_pct + 20 * (100 - fade_pct)) / 100) as u8;
+                px[1] = ((u32::from(px[1]) * fade_pct + 20 * (100 - fade_pct)) / 100) as u8;
+                px[2] = ((u32::from(px[2]) * fade_pct + 20 * (100 - fade_pct)) / 100) as u8;
+            }
+            let rf = blend_red(&rf, pct, [255, 0, 0]);
+            for ri in 0..4usize {
+                for pi in 0..4usize {
+                    let gx = TAB_PERK_X[pi] as i32;
+                    let gy = TAB_ROWS_Y[ri] as i32;
+                    let clean_t = capture_diamond_tile(frame, gx, gy, 26).unwrap();
+                    let Some(exp_id) = crate::perk_artwork::resolve(&clean_t).and_then(|t| t.catalog_id) else {
+                        continue;
+                    };
+                    assert!(
+                        red_slot_has_diamond_border(&rf, gx, gy, 26, 26),
+                        "{tag} {name} r{ri}p{pi} ({exp_id}) must pass diamond border"
+                    );
+                    let rt = capture_diamond_tile(&rf, gx, gy, 26).unwrap();
+                    let (hit, _) = crate::perk_artwork::resolve_strict_with_score(&rt, true);
+                    assert_eq!(
+                        hit.as_ref().and_then(|t| t.catalog_id),
+                        Some(exp_id),
+                        "{tag} {name} r{ri}p{pi} ({exp_id}) must pass red strict resolve ({:?})",
+                        crate::perk_artwork::match_full_details(&rt)
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Bug 2 (FP): Dense scan of Borgo & non-scoreboard fixtures under red30 must have ZERO FPs!
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for (rel, stride) in [
+        ("pablo/patch2026-pentimento-redmap.jpg", 24i32),
+        ("pablo/patch103-cursed-and-broken.jpg", 32),
+        ("pablo/cursed-and-other-statuses.png", 32),
+        ("1v1/killer-idle.png", 32),
+        ("teammate-perks/judgment-hud-exits.png", 32),
+        ("teammate-perks/10_3_duplicate_portraits_hud.png", 32),
+    ] {
+        let im = image::open(root.join(rel)).unwrap().into_rgba8();
+        let (w, h) = im.dimensions();
+        let mut bgra = im.into_raw();
+        for px in bgra.chunks_exact_mut(4) { px.swap(0, 2); }
+        let f = blend_red(&Frame::from_bgra(w, h, bgra), 30, [255, 0, 0]);
+        for half in [26i32, 17] {
+            let mut y = 34i32;
+            while y + 34 < h as i32 {
+                let mut x = 34i32;
+                while x + 34 < w as i32 {
+                    if classify_locked_slot(&f, x, y, half, half) == LockedSlotKind::RedContaminated
+                        && red_slot_has_diamond_border(&f, x, y, half, half)
+                    {
+                        if let Some(tile) = capture_diamond_tile(&f, x, y, half) {
+                            let (hit, _) = crate::perk_artwork::resolve_strict_with_score(&tile, true);
+                            assert!(
+                                hit.is_none(),
+                                "red30 scenery FP on {rel} half={half} at ({x},{y}): {:?} ({:?})",
+                                hit.as_ref().and_then(|t| t.catalog_id),
+                                crate::perk_artwork::match_full_details(&tile)
+                            );
+                        }
+                    }
+                    x += stride;
+                }
+                y += stride;
+            }
+        }
+    }
+
+    // 4. Bug 3: When another masked row has empty `tab_names`, a partial prefix `"Player"` (0.75)
+    //    must NOT short-circuit the primary HUD band; probing alternate band resolves row 0!
+    {
+        let hud = Frame::from_bgra(1920, 1080, vec![32u8; 1920 * 1080 * 4]);
+        let tab_names = vec![
+            vec!["player01".to_string()],
+            vec![],
+            vec!["other".to_string()],
+        ];
+        let row_mask = [true, true, false, false];
+        let calls = std::cell::Cell::new(0usize);
+        let hud_names = read_hud_slot_names_range_with_reader(
+            &hud, 100, 1u8 << 2, &[], 1, (&tab_names, row_mask),
+            |region| {
+                calls.set(calls.get() + 1);
+                let is_slot1 = region.origin_y < 600;
+                if region.height == 23 {
+                    vec!["Player".to_string()]
+                } else if is_slot1 {
+                    vec!["Player01".to_string()]
+                } else {
+                    vec!["Player02".to_string()]
+                }
+            },
+        );
+        assert_eq!(calls.get(), 4, "partial primary match with an unnamed masked row must probe alternate band");
+        assert_eq!(
+            match_tab_names_to_hud_slots_n(&tab_names, &hud_names, row_mask, 1),
+            [Some(1), None, None, None],
+            "alternate band must resolve Player01 to slot 1 even when row 1 had empty Tab OCR"
+        );
+    }
+
+    // 5. Bug 4 edge cases: garbled Frame B, poisoned fading prefix, unrelated degraded row 2.
+    let pair = sample("pair02");
+    let base = analyze_tab_for_overlay(&pair, 100);
+    let shared_p = base.rows[0].portrait.clone().unwrap();
+    // 5a: Garbled non-empty Frame B with retry_unbound=true (used unconditionally by rescue_missing_names_from)
+    {
+        let mut fa = base.clone();
+        fa.rows[1].portrait = Some(shared_p.clone());
+        fa.rows[0].portrait_ambiguous = true;
+        fa.rows[1].portrait_ambiguous = true;
+        fa.rows[0].tab_names = vec!["alphadup".into()];
+        fa.rows[1].tab_names = vec!["betadup".into()];
+        let mut fb = fa.clone();
+        fb.rows[0].tab_names = vec!["alxx".into()];
+        fb.rows[1].tab_names = vec!["bexx".into()];
+        assert!(fb.rescue_tab_names_from_with_reader(&fa, [true, true, false, false], true, |_| vec![]));
+        assert!(fb.rows[0].tab_names.contains(&"alphadup".to_string()));
+        assert!(fb.rows[1].tab_names.contains(&"betadup".to_string()));
+    }
+    // 5b: Poisoned fading prefix `"longplayername"` is replaced when Frame A provides `"longplayername01"`
+    {
+        let mut fa = base.clone();
+        fa.rows[1].portrait = Some(shared_p.clone());
+        fa.rows[0].portrait_ambiguous = true;
+        fa.rows[1].portrait_ambiguous = true;
+        fa.rows[0].tab_names = vec!["longplayername01".into()];
+        fa.rows[1].tab_names = vec!["longplayername02".into()];
+        let mut fb = fa.clone();
+        fb.rows[0].tab_names = vec!["longplayername".into()];
+        fb.rows[1].tab_names.clear();
+        assert!(fb.rescue_tab_names_from_with_reader(&fa, [true, true, false, false], true, |_| vec![]));
+        assert_eq!(fb.rows[0].tab_names, vec!["longplayername01".to_string()]);
+        assert_eq!(fb.rows[1].tab_names, vec!["longplayername02".to_string()]);
+        let tab_names: Vec<Vec<String>> = fb.rows.iter().map(|r| r.tab_names.clone()).collect();
+        let hud_names = vec![
+            vec![("longplayername01".to_string(), false)],
+            vec![],
+            vec![("longplayername02".to_string(), false)],
+        ];
+        assert_eq!(
+            match_tab_names_to_hud_slots_n(&tab_names, &hud_names, [true, true, false, false], 1),
+            [Some(1), Some(3), None, None]
+        );
+    }
+    // 5c: Unrelated degraded row 2 must NOT block per-row rescue of identical-build duplicate rows 0 & 1
+    {
+        let mut fa = base.clone();
+        fa.rows[1].portrait = Some(shared_p.clone());
+        fa.rows[1].tiles = fa.rows[0].tiles.clone();
+        fa.rows[0].portrait_ambiguous = true;
+        fa.rows[1].portrait_ambiguous = true;
+        fa.rows[0].tab_names = vec!["alphadup".into()];
+        fa.rows[1].tab_names = vec!["betadup".into()];
+        let mut fb = fa.clone();
+        fb.rows[0].tab_names.clear();
+        fb.rows[1].tab_names.clear();
+        fb.rows[2].portrait = Some(shared_p);
+        assert!(fb.rescue_tab_names_from_with_reader(&fa, [true, true, false, false], true, |_| vec![]));
+        assert_eq!(fb.rows[0].tab_names, vec!["alphadup".to_string()]);
+        assert_eq!(fb.rows[1].tab_names, vec!["betadup".to_string()]);
+    }
+
+    // 6. Bug 7 multi-pass OCR: when an unambiguous ping line is present (`Alex 12 mc 44 ms`),
+    //    do not retain a speculative `"alex"` strip from an earlier pingless `"Alex 12 mc"` line,
+    //    while `["Alex 12 mc", "44 ms"]` (separate ping line) still keeps both candidates!
+    assert_eq!(
+        extract_tab_names_from_lines(&["Alex 12 mc".to_string(), "Alex 12 mc 44 ms".to_string()]),
+        vec!["alex12mc".to_string()]
+    );
+    let split_ping = extract_tab_names_from_lines(&["Alex 12 mc".to_string(), "44 ms".to_string()]);
+    assert!(split_ping.contains(&"alex".to_string()) && split_ping.contains(&"alex12mc".to_string()));
+
+    // 7. Bug 5: flipping `pending_rows_allow_slot0` via an identical-metadata 3-row SWF payload
+    //    must bump `swf_revision()` so any in-flight 3-row local lazy HUD job invalidates cleanly.
+    let mut tp_s0 = TeammatePerksState::new();
+    let mut ana3 = base;
+    ana3.own_row = None;
+    tp_s0.apply_tab_analysis(ana3);
+    let (_, wire3) = tp_s0.export_swf_perks().unwrap();
+    assert_eq!(wire3.rows.len(), 3);
+    assert!(!tp_s0.pending_rows_allow_slot0);
+    let rev_before = tp_s0.swf_revision();
+    assert!(tp_s0.apply_swf_perks(&wire3, "Peer"));
+    assert!(tp_s0.pending_rows_allow_slot0);
+    assert_ne!(
+        tp_s0.swf_revision(),
+        rev_before,
+        "flipping pending_rows_allow_slot0 must bump swf_revision"
+    );
+}

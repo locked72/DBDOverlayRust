@@ -323,6 +323,7 @@ fn apply_tab_map_outcome(
 
 pub(in crate::ui) struct LazyHudNameJob {
     pub(in crate::ui) revision: TabRevision,
+    pub(in crate::ui) swf_rev: u64,
     pub(in crate::ui) hud: Frame,
     pub(in crate::ui) hud_scale: i32,
     pub(in crate::ui) tab_names: Vec<Vec<String>>,
@@ -334,6 +335,7 @@ pub(in crate::ui) struct LazyHudNameJob {
 
 struct TabQueueState {
     pending: Option<(TabJob, Option<GameViewport>)>,
+    pending_followup: Option<(TabJob, Option<GameViewport>)>,
     lazy_hud: Option<LazyHudNameJob>,
     in_flight: bool,
     closed: bool,
@@ -350,6 +352,7 @@ impl Drop for TabWorker {
         let (lock, cvar) = &*self.queue;
         if let Ok(mut q) = lock.lock() {
             q.pending = None;
+            q.pending_followup = None;
             q.lazy_hud = None;
             q.closed = true;
             cvar.notify_all();
@@ -385,6 +388,7 @@ impl TabWorker {
         let queue = Arc::new((
             Mutex::new(TabQueueState {
                 pending: None,
+                pending_followup: None,
                 lazy_hud: None,
                 in_flight: false,
                 closed: false,
@@ -419,7 +423,11 @@ impl TabWorker {
                 let item = {
                     let mut q = lock.lock_or_recover();
                     loop {
-                        if q.pending.is_some() || q.lazy_hud.is_some() || q.closed {
+                        if q.pending.is_some()
+                            || q.pending_followup.is_some()
+                            || q.lazy_hud.is_some()
+                            || q.closed
+                        {
                             break;
                         }
                         if prewarm_pending {
@@ -447,12 +455,19 @@ impl TabWorker {
                         }
                         q = cvar.wait_or_recover(q);
                     }
-                    if q.closed && q.pending.is_none() {
+                    if q.closed && q.pending.is_none() && q.pending_followup.is_none() {
                         break;
                     }
                     prewarm_pending = false;
                     q.in_flight = true;
-                    if let Some((job, stretch_vp)) = q.pending.take() {
+                    if let Some((job, stretch_vp)) =
+                        q.pending.take().or_else(|| q.pending_followup.take())
+                    {
+                        // Promote any retained post-release followup into `pending` so deferral
+                        // checks see it immediately and the queue preserves FIFO anchor -> followup order.
+                        if q.pending.is_none() {
+                            q.pending = q.pending_followup.take();
+                        }
                         WorkItem::Tab(job, stretch_vp)
                     } else {
                         WorkItem::LazyHud(q.lazy_hud.take().unwrap())
@@ -503,11 +518,16 @@ impl TabWorker {
                                 let mut repaint_lazy = false;
                                 {
                                     let mut s = shared_bg.write_or_recover();
-                                    if s.cfg.tp_enabled && s.accepts_tab_revision(lazy.revision, lazy.hud.captured_at) {
-                                        if s.tp.apply_lazy_name_slots(matched) {
-                                            s.tp_dirty = true;
-                                            repaint_lazy = true;
-                                        }
+                                    if s.cfg.tp_enabled
+                                        && s.accepts_tab_revision(lazy.revision, lazy.hud.captured_at)
+                                        && s.tp.apply_lazy_name_slots_checked(
+                                            matched,
+                                            lazy.swf_rev,
+                                            &lazy.tab_names,
+                                        )
+                                    {
+                                        s.tp_dirty = true;
+                                        repaint_lazy = true;
                                     }
                                 }
                                 if repaint_lazy {
@@ -678,9 +698,13 @@ impl TabWorker {
                         if defer_slow_ocr {
                             // Keep this valid analysis as a fallback in case the queued probe turns
                             // out to be a closed-scoreboard frame (e.g. Esc or short Hold-Tab release).
+                            // On equal perk counts for the same revision, preserve the earlier
+                            // sharper anchor instead of overwriting it with a later fading probe.
                             let should_keep = deferred_name_ocr
                                 .as_ref()
-                                .is_none_or(|(_, _, prev)| analysis.read_perks >= prev.read_perks);
+                                .is_none_or(|(rev, _, prev)| {
+                                    *rev != job.revision || analysis.read_perks > prev.read_perks
+                                });
                             if should_keep && analysis.read_perks > 0 {
                                 deferred_name_ocr = Some((job.revision, job.frame.captured_at, analysis));
                             }
@@ -697,7 +721,9 @@ impl TabWorker {
                                     pending_name_ocr = Some((prev_analysis, prev_at));
                                 }
                             } else {
-                                deferred_name_ocr = None;
+                                // Keep `deferred_name_ocr` available through Step 3 so if OCR on
+                                // this equal/richer frame's nickname crops returns empty/unmatched
+                                // (e.g. fading/closing Tab), missing rows can still be rescued.
                                 pending_name_ocr = Some((analysis, job.frame.captured_at));
                             }
                         }
@@ -923,6 +949,35 @@ impl TabWorker {
 
                 // 3. Finish slow nickname OCR ONLY for rows that are STILL unresolved after Map OCR!
                 if let Some((mut analysis, analysis_captured_at)) = pending_name_ocr {
+                    let pending_meta_after_map = lock
+                        .lock_or_recover()
+                        .pending
+                        .as_ref()
+                        .map(|(p, _)| (p.press_seq, p.revision));
+                    if should_defer_slow_ocr(
+                        analysis.read_perks,
+                        analysis.is_confirmed_killer_scoreboard(),
+                        job.since_press_ms,
+                        job.press_seq,
+                        job.revision,
+                        pending_meta_after_map,
+                    ) {
+                        // A fresher same-press frame arrived while Map OCR was running; preserve
+                        // this partial analysis as fallback (keeping an earlier same-revision
+                        // anchor on equal perk counts) and let the newer frame run first.
+                        let should_keep = deferred_name_ocr.as_ref().is_none_or(|(rev, _, prev)| {
+                            *rev != job.revision || analysis.read_perks > prev.read_perks
+                        });
+                        if should_keep && analysis.read_perks > 0 {
+                            deferred_name_ocr = Some((job.revision, analysis_captured_at, analysis));
+                        }
+                    } else {
+                    let backup_name_ocr = deferred_name_ocr
+                        .take()
+                        .filter(|(rev, at, _)| {
+                            *rev == job.revision && at.elapsed() <= Duration::from_millis(3500)
+                        })
+                        .map(|(_, _, prev)| prev);
                     // Re-check live HUD portraits in case the engine loop populated them during Map OCR!
                     let (mask_for_names, hud_and_mask, swf_own_dup_only) = {
                         let s = shared_bg.read_or_recover();
@@ -952,29 +1007,45 @@ impl TabWorker {
                     };
                     if let Some((hud, scale, mask, taken, occ)) = hud_and_mask {
                         let ocr_t0 = crate::perf_diag::start();
+                        let ocr_eng = ocr.get_or_insert_with(WinOcr::new);
                         analysis.resolve_names_for_rows_masked(
                             &hud,
                             scale,
-                            ocr.get_or_insert_with(WinOcr::new),
+                            ocr_eng,
                             mask,
                             taken,
                             &occ,
                         );
+                        if let Some(prev) = backup_name_ocr.as_ref() {
+                            analysis.rescue_missing_names_from(
+                                prev,
+                                Some((&hud, scale, taken, &occ)),
+                                ocr_eng,
+                                mask,
+                            );
+                        }
                         crate::perf_diag::record(crate::perf_diag::PerfMetric::Ocr, ocr_t0);
                     } else if mask_for_names.iter().any(|&b| b) {
                         // No HUD snapshot yet (e.g. Tab pressed during match intro): still cache Tab
                         // nicknames so lazy HUD OCR resolves duplicate portraits automatically later!
                         let ocr_t0 = crate::perf_diag::start();
-                        analysis.extract_unresolved_tab_names(
-                            ocr.get_or_insert_with(WinOcr::new),
-                            mask_for_names,
-                        );
+                        let ocr_eng = ocr.get_or_insert_with(WinOcr::new);
+                        analysis.extract_unresolved_tab_names(ocr_eng, mask_for_names);
+                        if let Some(prev) = backup_name_ocr.as_ref() {
+                            analysis.rescue_missing_names_from(prev, None, ocr_eng, mask_for_names);
+                        }
                         crate::perf_diag::record(crate::perf_diag::PerfMetric::Ocr, ocr_t0);
                     } else if swf_own_dup_only {
                         // All 3 local teammates resolved visually, but own character duplicates a
                         // teammate's character: cache Tab names for those two rows for SWF friends!
                         let ocr_t0 = crate::perf_diag::start();
-                        analysis.extract_own_duplicate_tab_name(ocr.get_or_insert_with(WinOcr::new));
+                        let ocr_eng = ocr.get_or_insert_with(WinOcr::new);
+                        analysis.extract_own_duplicate_tab_name(ocr_eng);
+                        if analysis.own_duplicates_teammate() {
+                            if let Some(prev) = backup_name_ocr.as_ref() {
+                                analysis.rescue_missing_names_from(prev, None, ocr_eng, [false; 4]);
+                            }
+                        }
                         crate::perf_diag::record(crate::perf_diag::PerfMetric::Ocr, ocr_t0);
                     }
 
@@ -1055,10 +1126,24 @@ impl TabWorker {
                         crate::ui::request_ui_repaint_if_visible(&egui_ctx);
                         repaint = false;
                     }
+                    }
                 }
 
                 if perks_done && (job.map_generation.is_none() || map_done) {
                     completed_bg.store(job.press_seq, Ordering::Release);
+                    let mut q = lock.lock_or_recover();
+                    if q.pending_followup
+                        .as_ref()
+                        .is_some_and(|(p, _)| p.press_seq == job.press_seq)
+                    {
+                        q.pending_followup = None;
+                    }
+                    if q.pending
+                        .as_ref()
+                        .is_some_and(|(p, _)| p.press_seq == job.press_seq)
+                    {
+                        q.pending = q.pending_followup.take();
+                    }
                 }
                 if repaint {
                     crate::ui::request_ui_repaint_if_visible(&egui_ctx);
@@ -1114,13 +1199,27 @@ impl TabWorker {
         }
         let (lock, cvar) = &*self.queue;
         let mut q = lock.lock_or_recover();
-        if !q.closed
-            && q.pending.as_ref().is_none_or(|(pending, _)| {
+        if !q.closed {
+            let replace_pending = q.pending.as_ref().is_none_or(|(pending, _)| {
                 tab_down || pending.press_seq != job.press_seq || pending.since_press_ms < 120
-            })
-        {
-            q.pending = Some((job, stretch_vp));
-            cvar.notify_one();
+            });
+            if replace_pending {
+                if tab_down
+                    || q.pending
+                        .as_ref()
+                        .is_some_and(|(pending, _)| pending.press_seq != job.press_seq)
+                {
+                    q.pending_followup = None;
+                }
+                q.pending = Some((job, stretch_vp));
+                cvar.notify_one();
+            } else {
+                // Keep the first >=120ms open-Tab anchor in `pending` AND retain the newest
+                // post-release candidate in `pending_followup` so a fuller 240ms/340ms capture
+                // can upgrade a partial 140ms capture without clobbering the open-Tab anchor.
+                q.pending_followup = Some((job, stretch_vp));
+                cvar.notify_one();
+            }
         }
     }
 
@@ -1134,16 +1233,25 @@ impl TabWorker {
     pub(in crate::ui) fn clear_pending(&self) {
         if let Ok(mut q) = self.queue.0.lock() {
             q.pending = None;
+            q.pending_followup = None;
             q.lazy_hud = None;
         }
     }
 
-    pub(in crate::ui) fn submit_lazy_hud_names(&self, job: LazyHudNameJob) {
+    pub(in crate::ui) fn submit_lazy_hud_names(&self, job: LazyHudNameJob) -> bool {
         let (lock, cvar) = &*self.queue;
         let mut q = lock.lock_or_recover();
-        if !q.closed && !q.in_flight && q.pending.is_none() && q.lazy_hud.is_none() {
+        if !q.closed
+            && !q.in_flight
+            && q.pending.is_none()
+            && q.pending_followup.is_none()
+            && q.lazy_hud.is_none()
+        {
             q.lazy_hud = Some(job);
             cvar.notify_one();
+            true
+        } else {
+            false
         }
     }
 
@@ -1157,7 +1265,8 @@ impl TabWorker {
 
     #[cfg(test)]
     pub(in crate::ui) fn queued_len(&self) -> usize {
-        usize::from(self.queue.0.lock_or_recover().pending.is_some())
+        let q = self.queue.0.lock_or_recover();
+        usize::from(q.pending.is_some()) + usize::from(q.pending_followup.is_some())
     }
 
     #[cfg(test)]
@@ -1165,13 +1274,22 @@ impl TabWorker {
         let deadline = Instant::now() + timeout;
         let (lock, cvar) = &*self.queue;
         let mut q = lock.lock_or_recover();
-        while q.in_flight || q.pending.is_some() {
+        while q.in_flight
+            || q.pending.is_some()
+            || q.pending_followup.is_some()
+            || q.lazy_hud.is_some()
+        {
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 return false;
             };
             let (next_q, res) = cvar.wait_timeout_or_recover(q, rem);
             q = next_q;
-            if res.timed_out() && (q.in_flight || q.pending.is_some()) {
+            if res.timed_out()
+                && (q.in_flight
+                    || q.pending.is_some()
+                    || q.pending_followup.is_some()
+                    || q.lazy_hud.is_some())
+            {
                 return false;
             }
         }

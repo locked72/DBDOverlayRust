@@ -1,5 +1,7 @@
 use super::*;
 
+pub type HudNameRetryCtx<'a> = (&'a Frame, i32, u8, &'a [(i32, i32, i32, i32)]);
+
 #[derive(Clone)]
 pub struct TabReadAnalysis {
     pub frame_w: u32,
@@ -382,51 +384,100 @@ fn enhance_tab_name_for_ocr_padded(region: &Frame, compact_pad: bool) -> Frame {
     Frame::from_bgra_at(out_w as u32, out_h as u32, out, up.origin_x, up.origin_y, up.captured_at)
 }
 
-pub(super) fn strip_tab_ping_suffix(line: &str) -> Option<&str> {
-    let line = line.trim_end();
-    for unit in ["ms", "мс", "m5", "rn5", "тв", "тs", "год"] {
+#[inline]
+fn is_ambiguous_ping_unit(unit: &str) -> bool {
+    matches!(unit, "mc" | "m c" | "m5" | "м5" | "rn5" | "тв" | "тs" | "год")
+}
+
+fn strip_tab_ping_suffix_with_unit(line: &str) -> Option<(&str, &'static str)> {
+    let line = line.trim_end_matches(|c: char| !c.is_alphanumeric());
+    for unit in [
+        "ms", "мс", "mс", "мc", "мs", "m5", "м5", "rn5", "тв", "тs", "год", "mc", "м с", "m s",
+        "m c",
+    ] {
         if let Some(before_unit) = line.strip_suffix(unit) {
             let before_unit = before_unit.trim_end();
-            // Strip trailing ping digits, only treating `'o'`/`'c'` as misread `'0'` when they sit
-            // inside or after digits/whitespace — never eating trailing letters of nicknames like `"senshirro44ms"`!
-            let bytes = before_unit.as_bytes();
-            let mut cut = bytes.len();
-            let mut saw_digit = false;
-            while cut > 0 {
-                let c = bytes[cut - 1];
-                if c.is_ascii_digit() {
-                    saw_digit = true;
-                    cut -= 1;
-                } else if (c == b'o' || c == b'c')
-                    && (cut == 1 || bytes[cut - 2].is_ascii_digit() || bytes[cut - 2].is_ascii_whitespace())
+            // Strip trailing ping digits, only treating Latin/Cyrillic `'o'`/`'c'`/`'о'`/`'с'` as
+            // misread `'0'` when they sit inside or after digits/whitespace — never eating trailing
+            // letters of nicknames like `"senshirro44ms"`!
+            let chars: Vec<(usize, char)> = before_unit.char_indices().collect();
+            let mut cut = before_unit.len();
+            let mut digit_count = 0usize;
+            let mut idx = chars.len();
+            while idx > 0 {
+                let (pos, ch) = chars[idx - 1];
+                if ch.is_ascii_digit() {
+                    digit_count += 1;
+                    cut = pos;
+                    idx -= 1;
+                } else if matches!(ch, 'o' | 'c' | 'о' | 'с')
+                    && (idx == 1
+                        || chars[idx - 2].1.is_ascii_digit()
+                        || chars[idx - 2].1.is_whitespace())
                 {
-                    cut -= 1;
+                    cut = pos;
+                    idx -= 1;
                 } else {
                     break;
                 }
             }
-            if saw_digit && cut < before_unit.len() {
-                return Some(before_unit[..cut].trim_end());
+            let separated = idx == 0 || chars[idx - 1].1.is_whitespace();
+            // Latin `"mc"` / `"m c"` is a frequent EN-OCR misread of Russian `"мс"`; require >=2
+            // ping digits or whitespace before the ping number so `"r2mc"` stays intact.
+            let unit_ok = !matches!(unit, "mc" | "m c") || digit_count >= 2 || separated;
+            if digit_count > 0 && unit_ok && cut < before_unit.len() {
+                return Some((before_unit[..cut].trim_end(), unit));
             }
         }
     }
     None
 }
 
+pub(super) fn strip_tab_ping_suffix(line: &str) -> Option<&str> {
+    strip_tab_ping_suffix_with_unit(line).map(|(name, _)| name)
+}
+
 pub(super) fn extract_tab_names_from_lines(raw_lines: &[String]) -> Vec<String> {
-    let mut names: Vec<String> = raw_lines
-        .iter()
-        .filter_map(|line| {
-            let lower = line.trim_end().to_lowercase();
-            strip_tab_ping_suffix(&lower).map(normalize_ocr_nick)
-        })
-        .filter(|s| s.chars().count() >= 3)
-        .collect();
+    fn push_unique(names: &mut Vec<String>, cand: String) {
+        if !names.contains(&cand) {
+            names.push(cand);
+        }
+    }
+    let mut unambiguous: Vec<String> = Vec::new();
+    let mut ambiguous: Vec<String> = Vec::new();
+    for line in raw_lines {
+        let lower = line.trim_end().to_lowercase();
+        if let Some((stripped, unit)) = strip_tab_ping_suffix_with_unit(&lower) {
+            let norm_stripped = normalize_ocr_nick(stripped);
+            if is_ambiguous_ping_unit(unit) {
+                if norm_stripped.chars().count() >= 3 {
+                    push_unique(&mut ambiguous, norm_stripped);
+                }
+                // Keep both the stripped and original full normalized candidates when stripping an
+                // ambiguous ping unit so nicknames like `"Alex 12 mc"` / `"Alex12mc"` stay
+                // matchable if the real ping wasn't captured on this OCR line.
+                let norm_full = normalize_ocr_nick(&lower);
+                if norm_full.chars().count() >= 3 && norm_full.chars().any(|c| c.is_alphabetic()) {
+                    push_unique(&mut ambiguous, norm_full);
+                }
+            } else if norm_stripped.chars().count() >= 3 {
+                push_unique(&mut unambiguous, norm_stripped);
+            }
+        }
+    }
+    // Prefer lines where an unambiguous ping unit (`ms`, `мс`, etc.) was captured so multi-pass
+    // OCR seeing both `"Alex 12 mc"` and `"Alex 12 mc 44 ms"` keeps the exact `"alex12mc"`
+    // without carrying a speculative `"alex"` strip.
+    let mut names = if !unambiguous.is_empty() {
+        unambiguous
+    } else {
+        ambiguous
+    };
     if names.is_empty() {
         for line in raw_lines {
             let norm = normalize_ocr_nick(line);
             if norm.chars().count() >= 3 && norm.chars().any(|c| c.is_alphabetic()) {
-                names.push(norm);
+                push_unique(&mut names, norm);
             }
         }
     }
@@ -603,13 +654,146 @@ pub(super) fn read_hud_nick_lines(region: &Frame, ocr: &WinOcr) -> Vec<String> {
     out
 }
 
-fn read_hud_slot_names_range(
+fn read_hud_name_band_with_reader(
+    hud: &Frame,
+    (rx0, orig_rx1, ry0, rh): (i32, i32, i32, i32),
+    min_unoccluded_w: i32,
+    excluded_rects: &[(i32, i32, i32, i32)],
+    read_lines: &impl Fn(&Frame) -> Vec<String>,
+) -> Vec<(String, bool)> {
+    let mut rx1 = orig_rx1;
+    for &(ex, ey, ew, eh) in excluded_rects {
+        if ry0 < ey + eh && ry0 + rh > ey && ex < rx1 && ex + ew > rx0 {
+            if ex >= rx0 + min_unoccluded_w {
+                rx1 = rx1.min(ex);
+            } else if ex <= rx0 && ex + ew >= rx1 {
+                return Vec::new();
+            }
+        }
+    }
+    let rw = rx1 - rx0;
+    if rw < min_unoccluded_w {
+        return Vec::new();
+    }
+    let clipped = rx1 < orig_rx1;
+    let region = hud.crop(rx0, ry0, rw, rh);
+    read_lines(&region)
+        .iter()
+        .filter_map(|line| {
+            let trimmed = line.trim_end();
+            let truncated = clipped || trimmed.ends_with('.') || trimmed.ends_with('…');
+            let norm = normalize_ocr_nick(line);
+            (norm.chars().count() >= 3).then_some((norm, truncated))
+        })
+        .collect()
+}
+
+fn hud_slot_row_score(row_tab_names: &[String], candidates: &[(String, bool)]) -> f32 {
+    let mut best = 0.0f32;
+    for (hname, truncated) in candidates {
+        let min_req = if hname.chars().count() <= 4 { 0.80 } else { 0.65 };
+        for tname in row_tab_names {
+            let sim = fuzzy_suffix_similarity_opt(tname, hname, *truncated);
+            if sim >= min_req {
+                best = best.max(sim);
+            }
+        }
+    }
+    best
+}
+
+fn hud_candidates_match_unique_tab_row(
+    candidates: &[(String, bool)],
+    tab_names_per_row: &[Vec<String>],
+    row_mask: [bool; 4],
+) -> bool {
+    let n = tab_names_per_row.len().min(4);
+    let mut has_target = false;
+    let mut has_unnamed_masked_row = false;
+    let mut best_sc = 0.0f32;
+    let mut second_sc = 0.0f32;
+    for ri in 0..n {
+        if !row_mask[ri] {
+            continue;
+        }
+        if tab_names_per_row[ri].is_empty() {
+            has_unnamed_masked_row = true;
+            continue;
+        }
+        has_target = true;
+        let sc = hud_slot_row_score(&tab_names_per_row[ri], candidates);
+        if sc > best_sc {
+            second_sc = best_sc;
+            best_sc = sc;
+        } else if sc > second_sc {
+            second_sc = sc;
+        }
+    }
+    if !has_target {
+        return !candidates.is_empty();
+    }
+    // Mirror `match_tab_names_to_hud_slots_n`: only short-circuit the primary HUD band when it
+    // uniquely identifies a single target row with >= 0.15 separation over the runner-up row.
+    // If another masked row has empty/unknown `tab_names`, also require a near-exact match
+    // (`>= 0.92`) so a shared partial prefix (`"Player"` at 0.75) never suppresses the alternate band.
+    let min_best = if has_unnamed_masked_row { 0.92 } else { 0.65 };
+    best_sc >= min_best && best_sc - second_sc >= 0.15
+}
+
+/// Detects a bounded thin horizontal hooked/bleedout (red) or mending (amber) progress bar
+/// (`2..=11px` tall at 1080p, with non-bar rows above and below) beneath a shifted HUD nickname
+/// so OCR targets the upper nickname band (`y - 15..y + 10`) first without false-triggering on
+/// solid red/amber Borgo walls, fires, or 1px scratch marks.
+pub(super) fn hud_slot_has_status_bar(hud: &Frame, rx0: i32, y: f32, scale: f32) -> bool {
+    let x0 = rx0.max(0) as u32;
+    let x1 = ((rx0 as f32 + 145.0 * scale).round() as i32)
+        .clamp(0, hud.width as i32) as u32;
+    let y0 = ((y + 9.0 * scale).round() as i32).clamp(0, hud.height as i32) as u32;
+    let y1 = ((y + 30.0 * scale).round() as i32).clamp(0, hud.height as i32) as u32;
+    let min_run = (28.0 * scale).round().max(12.0) as u32;
+    let min_h = (2.0 * scale).round().max(2.0) as u32;
+    let max_h = (11.0 * scale).round().max(6.0) as u32;
+    if x1 <= x0 + min_run || y1 < y0 + min_h + 2 {
+        return false;
+    }
+    let mut run_start: Option<u32> = None;
+    for py in y0..y1 {
+        let mut run = 0u32;
+        let mut row_hit = false;
+        for px in x0..x1 {
+            let (b, g, r) = hud.pixel_bgr(px, py);
+            let is_red_bar = r >= 165 && r.saturating_sub(g) >= 100 && r.saturating_sub(b) >= 100;
+            let is_yellow_bar = r >= 185 && g >= 145 && b <= 65 && r.saturating_sub(b) >= 120;
+            if is_red_bar || is_yellow_bar {
+                run += 1;
+                if run >= min_run {
+                    row_hit = true;
+                    break;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        if row_hit {
+            run_start.get_or_insert(py);
+        } else if let Some(start) = run_start.take() {
+            let h = py - start;
+            if start > y0 && (min_h..=max_h).contains(&h) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn read_hud_slot_names_range_with_reader(
     hud: &Frame,
     hud_scale: i32,
-    ocr: &WinOcr,
     taken_hud_slots: u8,
     excluded_rects: &[(i32, i32, i32, i32)],
     start_slot: usize,
+    (tab_names_per_row, row_mask): (&[Vec<String>], [bool; 4]),
+    read_lines: impl Fn(&Frame) -> Vec<String>,
 ) -> Vec<Vec<(String, bool)>> {
     let scale = hud.ui_ref_scale() * (hud_scale as f32 / 100.0).clamp(0.65, 1.15);
     HUD_PORTRAIT_Y[start_slot..]
@@ -622,40 +806,73 @@ fn read_hud_slot_names_range(
             }
             let y = hud.hud_y_px(y, hud_scale);
             let rx0 = (184.0 * scale).round() as i32;
-            let ry0 = (y + 3.0 * scale).round() as i32;
             let orig_rx1 = rx0 + (216.0 * scale).round() as i32;
-            let mut rx1 = orig_rx1;
-            let rh = (23.0 * scale).round() as i32;
             let min_unoccluded_w = (44.0 * scale).round() as i32;
-            for &(ex, ey, ew, eh) in excluded_rects {
-                if ry0 < ey + eh && ry0 + rh > ey && ex < rx1 && ex + ew > rx0 {
-                    if ex >= rx0 + min_unoccluded_w {
-                        rx1 = rx1.min(ex);
-                    } else if ex <= rx0 && ex + ew >= rx1 {
-                        return Vec::new();
-                    }
+            let normal_band = ((y + 3.0 * scale).round() as i32, (23.0 * scale).round() as i32);
+            // Hooked, dying, and mending survivors shift their nickname above the progress bar
+            // (`y + 12..y + 20`), so keep the upper crop cleanly above `y + 10` to avoid pulling
+            // bright red bar pixels into `likely_red_nick` / ink thresholding.
+            let shifted_band = ((y - 15.0 * scale).round() as i32, (25.0 * scale).round() as i32);
+            let (first, second) = if hud_slot_has_status_bar(hud, rx0, y, scale) {
+                (shifted_band, normal_band)
+            } else {
+                (normal_band, shifted_band)
+            };
+            let mut primary = read_hud_name_band_with_reader(
+                hud,
+                (rx0, orig_rx1, first.0, first.1),
+                min_unoccluded_w,
+                excluded_rects,
+                &read_lines,
+            );
+            if hud_candidates_match_unique_tab_row(&primary, tab_names_per_row, row_mask) {
+                return primary;
+            }
+            let secondary = read_hud_name_band_with_reader(
+                hud,
+                (rx0, orig_rx1, second.0, second.1),
+                min_unoccluded_w,
+                excluded_rects,
+                &read_lines,
+            );
+            // If the alternate band uniquely identifies a target row while the primary band was
+            // ambiguous across two rows (e.g. `"longplayername"` matching both `"longplayername01"`
+            // and `"longplayername02"` at 0.875), return `secondary` directly so the ambiguous
+            // primary candidate cannot poison the runner-up separation in `match_tab_names_to_hud_slots_n`.
+            if hud_candidates_match_unique_tab_row(&secondary, tab_names_per_row, row_mask) {
+                return secondary;
+            }
+            for extra in secondary {
+                if !primary.contains(&extra) {
+                    primary.push(extra);
                 }
             }
-            let rw = rx1 - rx0;
-            if rw < min_unoccluded_w {
-                return Vec::new();
-            }
-            let clipped = rx1 < orig_rx1;
-            let region = hud.crop(rx0, ry0, rw, rh);
-            read_hud_nick_lines(&region, ocr)
-                .iter()
-                .filter_map(|line| {
-                    let trimmed = line.trim_end();
-                    let truncated = clipped || trimmed.ends_with('.') || trimmed.ends_with('…');
-                    let norm = normalize_ocr_nick(line);
-                    (norm.chars().count() >= 3).then_some((norm, truncated))
-                })
-                .collect()
+            primary
         })
         .collect()
 }
 
-fn match_tab_names_to_hud_slots_n(
+fn read_hud_slot_names_range(
+    hud: &Frame,
+    hud_scale: i32,
+    ocr: &WinOcr,
+    taken_hud_slots: u8,
+    excluded_rects: &[(i32, i32, i32, i32)],
+    start_slot: usize,
+    targets: (&[Vec<String>], [bool; 4]),
+) -> Vec<Vec<(String, bool)>> {
+    read_hud_slot_names_range_with_reader(
+        hud,
+        hud_scale,
+        taken_hud_slots,
+        excluded_rects,
+        start_slot,
+        targets,
+        |region| read_hud_nick_lines(region, ocr),
+    )
+}
+
+pub(super) fn match_tab_names_to_hud_slots_n(
     tab_names_per_row: &[Vec<String>],
     hud_names: &[Vec<(String, bool)>],
     row_mask: [bool; 4],
@@ -670,17 +887,7 @@ fn match_tab_names_to_hud_slots_n(
         }
         let names = &tab_names_per_row[ri];
         for (hi, slot_names) in hud_names.iter().enumerate().take(m) {
-            let mut best = 0.0f32;
-            for (hname, truncated) in slot_names {
-                let min_req = if hname.chars().count() <= 4 { 0.80 } else { 0.65 };
-                for tname in names {
-                    let sim = fuzzy_suffix_similarity_opt(tname, hname, *truncated);
-                    if sim >= min_req {
-                        best = best.max(sim);
-                    }
-                }
-            }
-            sim_matrix[ri][hi] = best;
+            sim_matrix[ri][hi] = hud_slot_row_score(names, slot_names);
         }
     }
     let mut out = [None; 4];
@@ -756,8 +963,6 @@ impl TabReadAnalysis {
             return;
         }
         let start_slot = if n == 4 { 0 } else { 1 };
-        let hud_names =
-            read_hud_slot_names_range(hud, hud_scale, ocr, taken_hud_slots, excluded_rects, start_slot);
         let mut tab_names_per_row: Vec<Vec<String>> = vec![Vec::new(); n];
         for (ri, row) in self.rows.iter_mut().enumerate() {
             if !row_mask[ri] {
@@ -769,11 +974,26 @@ impl TabReadAnalysis {
             }
             tab_names_per_row[ri] = row.tab_names.clone();
         }
-        let matched =
-            match_tab_names_to_hud_slots_n(&tab_names_per_row, &hud_names, row_mask, start_slot);
-        for (ri, slot) in matched.into_iter().take(n).enumerate() {
-            if let Some(s) = slot {
-                self.rows[ri].name_slot = Some(s);
+        let has_target = tab_names_per_row
+            .iter()
+            .enumerate()
+            .any(|(ri, names)| ri < 4 && row_mask[ri] && !names.is_empty());
+        if has_target {
+            let hud_names = read_hud_slot_names_range(
+                hud,
+                hud_scale,
+                ocr,
+                taken_hud_slots,
+                excluded_rects,
+                start_slot,
+                (&tab_names_per_row, row_mask),
+            );
+            let matched =
+                match_tab_names_to_hud_slots_n(&tab_names_per_row, &hud_names, row_mask, start_slot);
+            for (ri, slot) in matched.into_iter().take(n).enumerate() {
+                if let Some(s) = slot {
+                    self.rows[ri].name_slot = Some(s);
+                }
             }
         }
         self.extract_own_duplicate_tab_name(ocr);
@@ -849,6 +1069,257 @@ impl TabReadAnalysis {
         }
         self.extract_own_duplicate_tab_name(ocr);
     }
+
+    /// Rescues missing (or still-unbound) Tab nicknames from an earlier sharp `prev` analysis of
+    /// the same scoreboard when a fresher equal-perk frame had fading/blank/garbled nickname crops,
+    /// and optionally retries HUD nickname matching for any still-unbound rows that gained names.
+    pub fn rescue_missing_names_from(
+        &mut self,
+        prev: &TabReadAnalysis,
+        hud: Option<HudNameRetryCtx<'_>>,
+        ocr: &WinOcr,
+        row_mask: [bool; 4],
+    ) -> bool {
+        let (gained, rescued_clean) = self.rescue_tab_names_from_with_reader_ex(
+            prev,
+            row_mask,
+            true,
+            |region| read_tab_nick_lines(region, ocr),
+        );
+        if !gained {
+            return false;
+        }
+        if let Some((hud_frame, hud_scale, taken_hud_slots, excluded_rects)) = hud {
+            let n = self.rows.len();
+            if hud_frame.is_valid() && matches!(n, 3 | 4) {
+                let start_slot = if n == 4 { 0 } else { 1 };
+                let mut retry_mask = [false; 4];
+                let mut retry_taken = taken_hud_slots;
+                let mut clean_names: Vec<Vec<String>> = vec![Vec::new(); n];
+                let mut merged_names: Vec<Vec<String>> = vec![Vec::new(); n];
+                for ri in 0..n {
+                    if let Some(slot) = self.rows[ri].name_slot.filter(|&s| s < 4) {
+                        retry_taken |= 1 << slot;
+                    } else if ri < 4 && row_mask[ri] && !self.rows[ri].tab_names.is_empty() {
+                        retry_mask[ri] = true;
+                        clean_names[ri] = if !rescued_clean[ri].is_empty() {
+                            rescued_clean[ri].clone()
+                        } else {
+                            self.rows[ri].tab_names.clone()
+                        };
+                        merged_names[ri] = self.rows[ri].tab_names.clone();
+                    }
+                }
+                if retry_mask.iter().any(|&b| b) {
+                    // Read HUD slots once using clean rescued names as target hints, then try
+                    // matching clean rescued names first (so a failed fading prefix from the newer
+                    // frame cannot poison runner-up separation) before falling back to merged names.
+                    let hud_names = read_hud_slot_names_range(
+                        hud_frame,
+                        hud_scale,
+                        ocr,
+                        retry_taken,
+                        excluded_rects,
+                        start_slot,
+                        (&clean_names, retry_mask),
+                    );
+                    let clean_matched = match_tab_names_to_hud_slots_n(
+                        &clean_names,
+                        &hud_names,
+                        retry_mask,
+                        start_slot,
+                    );
+                    for (ri, slot) in clean_matched.into_iter().take(n).enumerate() {
+                        if let Some(s) = slot {
+                            self.rows[ri].name_slot = Some(s);
+                            if !rescued_clean[ri].is_empty() {
+                                self.rows[ri].tab_names = rescued_clean[ri].clone();
+                            }
+                            retry_mask[ri] = false;
+                        }
+                    }
+                    if retry_mask.iter().any(|&b| b) {
+                        let merged_matched = match_tab_names_to_hud_slots_n(
+                            &merged_names,
+                            &hud_names,
+                            retry_mask,
+                            start_slot,
+                        );
+                        for (ri, slot) in merged_matched.into_iter().take(n).enumerate() {
+                            if let Some(s) = slot {
+                                self.rows[ri].name_slot = Some(s);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn rescue_tab_names_from_with_reader(
+        &mut self,
+        prev: &TabReadAnalysis,
+        row_mask: [bool; 4],
+        retry_unbound: bool,
+        read_lines: impl Fn(&Frame) -> Vec<String>,
+    ) -> bool {
+        self.rescue_tab_names_from_with_reader_ex(prev, row_mask, retry_unbound, read_lines)
+            .0
+    }
+
+    fn rescue_tab_names_from_with_reader_ex(
+        &mut self,
+        prev: &TabReadAnalysis,
+        row_mask: [bool; 4],
+        retry_unbound: bool,
+        read_lines: impl Fn(&Frame) -> Vec<String>,
+    ) -> (bool, Vec<Vec<String>>) {
+        fn rows_index_compatible(cur: &TabRow, old: &TabRow) -> bool {
+            if let (Some(a), Some(b)) = (cur.portrait.as_ref(), old.portrait.as_ref()) {
+                if a.similarity(b) < 0.72 {
+                    return false;
+                }
+            }
+            for (ta, tb) in cur.tiles.iter().zip(&old.tiles) {
+                if let (Some(ca), Some(cb)) = (
+                    ta.as_ref().and_then(|t| t.catalog_id),
+                    tb.as_ref().and_then(|t| t.catalog_id),
+                ) {
+                    if ca != cb {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+
+        let n = self.rows.len();
+        let mut prev_pool: Vec<&TabRow> = prev.rows.iter().collect();
+        if n == 4 && prev.rows.len() == 3 {
+            if let Some(prev_own) = prev.own_row.as_ref() {
+                prev_pool.push(prev_own);
+            }
+        }
+        let mut pairs: Vec<Option<usize>> = vec![None; n];
+        let mut used_prev = vec![false; prev_pool.len()];
+        if n == 4 && prev.rows.len() == 3 {
+            let owned_pool: Vec<TabRow> = prev_pool.iter().map(|r| (*r).clone()).collect();
+            for (ri, cur) in self.rows.iter().enumerate() {
+                if let Some(matched) = previous_tab_player(cur, &self.rows, &owned_pool) {
+                    if let Some(pi) = owned_pool.iter().position(|r| std::ptr::eq(r, matched)) {
+                        pairs[ri] = Some(pi);
+                        used_prev[pi] = true;
+                    }
+                }
+            }
+        } else {
+            for (ri, cur) in self.rows.iter().enumerate() {
+                if let Some(matched) = previous_tab_player(cur, &self.rows, &prev.rows) {
+                    if let Some(pi) = prev.rows.iter().position(|r| std::ptr::eq(r, matched)) {
+                        pairs[ri] = Some(pi);
+                        used_prev[pi] = true;
+                    }
+                }
+            }
+        }
+        // Per-row index fallback when both analyses have the same row count: an unrelated degraded
+        // row must never block compatible duplicate rows from pairing with their earlier slot!
+        if n == prev.rows.len() {
+            for ri in 0..n {
+                if pairs[ri].is_none()
+                    && !used_prev[ri]
+                    && rows_index_compatible(&self.rows[ri], &prev.rows[ri])
+                {
+                    pairs[ri] = Some(ri);
+                    used_prev[ri] = true;
+                }
+            }
+        }
+
+        let merge_from = |dst: &mut TabRow, src: &TabRow| -> (bool, Vec<String>) {
+            let candidates: Vec<String> = if !src.tab_names.is_empty() {
+                src.tab_names.clone()
+            } else if src.name_region.is_valid() {
+                extract_tab_names_from_lines(&read_lines(&src.name_region))
+            } else {
+                Vec::new()
+            };
+            if candidates.is_empty() {
+                return (false, candidates);
+            }
+            // Drop any failed fading prefix/suffix that a rescued candidate strictly extends
+            // (e.g. `"longplayername"` -> `"longplayername01"`) so lazy retries aren't poisoned.
+            let before_len = dst.tab_names.len();
+            dst.tab_names.retain(|old| {
+                candidates.contains(old)
+                    || !candidates.iter().any(|c| {
+                        c.len() > old.len()
+                            && (c.starts_with(old.as_str()) || c.ends_with(old.as_str()))
+                    })
+            });
+            let mut changed = dst.tab_names.len() != before_len;
+            for name in &candidates {
+                if !dst.tab_names.contains(name) {
+                    dst.tab_names.push(name.clone());
+                    changed = true;
+                }
+            }
+            (changed, candidates)
+        };
+
+        let own_dup_rows: Vec<usize> = self
+            .own_row
+            .as_ref()
+            .and_then(|own| own.portrait.as_ref())
+            .map(|op| {
+                self.rows
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(ri, r)| {
+                        r.portrait
+                            .as_ref()
+                            .is_some_and(|rp| op.similarity(rp) >= 0.86)
+                            .then_some(ri)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut gained = false;
+        let mut rescued_clean = vec![Vec::new(); n];
+        for ri in 0..n {
+            let want_masked = ri < 4
+                && row_mask[ri]
+                && (self.rows[ri].tab_names.is_empty()
+                    || (retry_unbound && self.rows[ri].name_slot.is_none()));
+            let want_own_dup = own_dup_rows.contains(&ri) && self.rows[ri].tab_names.is_empty();
+            if !(want_masked || want_own_dup) {
+                continue;
+            }
+            if let Some(pi) = pairs[ri] {
+                let (added, cands) = merge_from(&mut self.rows[ri], prev_pool[pi]);
+                if !cands.is_empty() {
+                    rescued_clean[ri] = cands;
+                }
+                if added {
+                    gained = true;
+                }
+            }
+        }
+        if !own_dup_rows.is_empty() {
+            if let (Some(own), Some(prev_own)) = (self.own_row.as_mut(), prev.own_row.as_ref()) {
+                if own.tab_names.is_empty()
+                    && rows_index_compatible(own, prev_own)
+                    && merge_from(own, prev_own).0
+                {
+                    gained = true;
+                }
+            }
+        }
+        (gained, rescued_clean)
+    }
 }
 
 /// Runs HUD-only nickname OCR against already-cached Tab nicknames for unresolved duplicate-portrait
@@ -874,7 +1345,21 @@ pub fn resolve_cached_tab_names_against_hud(
         return [None; 4];
     }
     let start_slot = if allow_slot0 || n == 4 { 0 } else { 1 };
-    let hud_names =
-        read_hud_slot_names_range(hud, hud_scale, ocr, taken_hud_slots, excluded_rects, start_slot);
+    let has_target = tab_names_per_row
+        .iter()
+        .enumerate()
+        .any(|(ri, names)| ri < 4 && row_mask[ri] && !names.is_empty());
+    if !has_target {
+        return [None; 4];
+    }
+    let hud_names = read_hud_slot_names_range(
+        hud,
+        hud_scale,
+        ocr,
+        taken_hud_slots,
+        excluded_rects,
+        start_slot,
+        (tab_names_per_row, row_mask),
+    );
     match_tab_names_to_hud_slots_n(tab_names_per_row, &hud_names, row_mask, start_slot)
 }

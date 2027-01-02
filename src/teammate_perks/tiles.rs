@@ -224,17 +224,15 @@ fn is_saturated_red_notification_pixel(b: u8, g: u8, r: u8, max_c: u8, diff: u8,
     !(14..=165).contains(&hue)
 }
 
-/// Fast check used on already-locked scoreboard grid slots before direct-frame artwork matching:
-/// rejects empty dark slate slots (`luma_std < 13`) and saturated red notification overlays.
-pub(super) fn slot_is_empty_or_red_notification(
+fn inner_diamond_stats(
     frame: &Frame,
     cx: i32,
     cy: i32,
     half_x: i32,
     half_y: i32,
-) -> bool {
+) -> Option<(u32, u32, f64)> {
     if !frame.is_valid() || half_x <= 0 || half_y <= 0 {
-        return true;
+        return None;
     }
     let x0 = (cx - half_x).clamp(0, frame.width as i32);
     let y0 = (cy - half_y).clamp(0, frame.height as i32);
@@ -243,7 +241,7 @@ pub(super) fn slot_is_empty_or_red_notification(
     let cw = (x1 - x0) as usize;
     let ch = (y1 - y0) as usize;
     if cw < 12 || ch < 12 {
-        return true;
+        return None;
     }
     let hw = cw as f32 * 0.5;
     let hh = ch as f32 * 0.5;
@@ -280,12 +278,222 @@ pub(super) fn slot_is_empty_or_red_notification(
             }
         }
     }
-    if cnt < 24 || red_px * 8 > cnt {
-        return true;
+    if cnt < 24 {
+        return None;
     }
     let mean = luma_sum / cnt as f64;
     let std_dev = (luma_sq / cnt as f64 - mean * mean).max(0.0).sqrt();
-    std_dev < 13.0
+    Some((cnt, red_px, std_dev))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LockedSlotKind {
+    FlatEmpty,
+    Clean,
+    RedContaminated,
+}
+
+/// Classifies an already-locked scoreboard grid slot before direct-frame `resolve_strict`:
+/// skips flat empty dark slate slots (`luma_std < 13`) and tags heavily red-contaminated cells
+/// (`red_px * 8 > cnt`) so callers require independent 45° diamond-border geometry and stricter
+/// template matching (recovering translucent perks over red auras while rejecting red Borgo scenery).
+pub(super) fn classify_locked_slot(
+    frame: &Frame,
+    cx: i32,
+    cy: i32,
+    half_x: i32,
+    half_y: i32,
+) -> LockedSlotKind {
+    match inner_diamond_stats(frame, cx, cy, half_x, half_y) {
+        None => LockedSlotKind::FlatEmpty,
+        Some((_, _, std_dev)) if std_dev < 13.0 => LockedSlotKind::FlatEmpty,
+        Some((cnt, red_px, _)) if red_px * 8 > cnt => LockedSlotKind::RedContaminated,
+        Some(_) => LockedSlotKind::Clean,
+    }
+}
+
+fn red_diamond_border_at(
+    frame: &Frame,
+    cx: i32,
+    cy: i32,
+    half_x: i32,
+    half_y: i32,
+) -> bool {
+    if !frame.is_valid() || half_x <= 0 || half_y <= 0 {
+        return false;
+    }
+    let ext_x = ((half_x as f32 * 1.12).ceil() as i32).max(half_x + 3).max(12);
+    let ext_y = ((half_y as f32 * 1.12).ceil() as i32).max(half_y + 3).max(12);
+    let x0 = cx - ext_x;
+    let y0 = cy - ext_y;
+    let side_w = ext_x * 2;
+    let side_h = ext_y * 2;
+    if x0 < 0
+        || y0 < 0
+        || x0 + side_w > frame.width as i32
+        || y0 + side_h > frame.height as i32
+    {
+        return false;
+    }
+    let c_x = ext_x as f32;
+    let c_y = ext_y as f32;
+    let inv_hx = 1.0 / half_x as f32;
+    let inv_hy = 1.0 / half_y as f32;
+    let mut in_sum = [0.0f32; 4];
+    let mut in_cnt = [0u32; 4];
+    let mut b_sum = [0.0f32; 4];
+    let mut b_cnt = [0u32; 4];
+    let mut b_raw_sum = [0.0f32; 4];
+    let mut b_raw_cnt = [0u32; 4];
+    let mut out_sum = [0.0f32; 4];
+    let mut out_cnt = [0u32; 4];
+    let mut out_any = [false; 4];
+    let step = (((half_x.min(half_y) + 6) / 18).max(1)) as usize;
+    let sw_u = side_w as usize;
+    let sh_u = side_h as usize;
+    let x0_u = x0 as usize;
+    for y in (0..sh_u).step_by(step) {
+        let dy = y as f32 + 0.5 - c_y;
+        let nay = dy.abs() * inv_hy;
+        let q_y = usize::from(dy >= 0.0) << 1;
+        let row = frame.row_bytes((y0 + y as i32) as u32);
+        for x in (0..sw_u).step_by(step) {
+            let dx = x as f32 + 0.5 - c_x;
+            let nd = dx.abs() * inv_hx + nay;
+            let in_band = (0.50..=0.74).contains(&nd);
+            let border_band = !in_band && (0.80..=0.92).contains(&nd);
+            let out_band = !in_band && !border_band && (0.98..=1.12).contains(&nd);
+            if !in_band && !border_band && !out_band {
+                continue;
+            }
+            let off = (x0_u + x) * 4;
+            let (b, g, r) = (row[off], row[off + 1], row[off + 2]);
+            // Pure luminance stays linearly proportional under translucent red aura blending.
+            let luma = 0.114 * b as f32 + 0.587 * g as f32 + 0.299 * r as f32;
+            let q = q_y | usize::from(dx >= 0.0);
+            if in_band {
+                in_sum[q] += luma;
+                in_cnt[q] += 1;
+            } else {
+                let max_c = b.max(g).max(r);
+                let min_c = b.min(g).min(r);
+                let is_white_tick = (g.min(b) >= 120 && luma >= 145.0)
+                    || (max_c >= 165 && max_c - min_c <= 52);
+                if border_band {
+                    b_raw_sum[q] += luma;
+                    b_raw_cnt[q] += 1;
+                    if q == 1 && is_white_tick {
+                        continue;
+                    }
+                    b_sum[q] += luma;
+                    b_cnt[q] += 1;
+                } else {
+                    out_any[q] = true;
+                    if q_y == 0 && is_white_tick {
+                        continue;
+                    }
+                    out_sum[q] += luma.min(160.0);
+                    out_cnt[q] += 1;
+                }
+            }
+        }
+    }
+    let mut sum_in = 0.0f32;
+    let mut sum_out = 0.0f32;
+    let mut sum_in_out = 0.0f32;
+    let mut max_border = 0.0f32;
+    let mut max_out = 0.0f32;
+    let mut quads_in_ok = 0u8;
+    let mut quads_io_ok = 0u8;
+    for q in 0..4 {
+        if in_cnt[q] == 0 || b_raw_cnt[q] == 0 || !out_any[q] {
+            return false;
+        }
+        let in_mean = in_sum[q] / in_cnt[q] as f32;
+        let b_mean = if b_cnt[q] > 0 {
+            b_sum[q] / b_cnt[q] as f32
+        } else {
+            b_raw_sum[q] / b_raw_cnt[q] as f32
+        };
+        let out_mean = if out_cnt[q] > 0 {
+            out_sum[q] / out_cnt[q] as f32
+        } else {
+            150.0
+        };
+        let in_drop = in_mean - b_mean;
+        let in_vs_out = in_mean - out_mean;
+        sum_in += in_drop;
+        sum_out += out_mean - b_mean;
+        sum_in_out += in_vs_out;
+        max_border = max_border.max(b_mean);
+        max_out = max_out.max(out_mean);
+        if in_drop >= 8.0 {
+            quads_in_ok += 1;
+        }
+        if in_vs_out >= 8.0 {
+            quads_io_ok += 1;
+        }
+    }
+    let mean_in = sum_in * 0.25;
+    let mean_out = sum_out * 0.25;
+    let mean_in_out = sum_in_out * 0.25;
+    // Standard/bright backdrop dark diamond groove, mid-fade red groove, OR dark indoor exterior
+    // where both border and exterior sit dark (`<= 68`) while interior rises sharply in >=3 quadrants.
+    let standard_groove =
+        mean_in >= 22.0 && mean_out >= 0.5 && max_border <= 120.0 && quads_in_ok >= 3;
+    let faded_groove =
+        mean_in >= 14.0 && mean_out >= 8.0 && max_border <= 72.0 && quads_in_ok >= 3;
+    let dark_exterior_diamond = mean_in >= 18.0
+        && mean_in_out >= 18.0
+        && max_border <= 68.0
+        && max_out <= 68.0
+        && quads_in_ok >= 3
+        && quads_io_ok >= 3;
+    standard_groove || faded_groove || dark_exterior_diamond
+}
+
+/// Verifies independent 45° dark diamond-frame geometry around a heavily red-contaminated
+/// candidate (allowing a small `±2px` local offset for 720p shifted perks) so random red-tinted
+/// Borgo scenery cannot impersonate a translucent perk.
+pub(super) fn red_slot_has_diamond_border(
+    frame: &Frame,
+    cx: i32,
+    cy: i32,
+    half_x: i32,
+    half_y: i32,
+) -> bool {
+    if red_diamond_border_at(frame, cx, cy, half_x, half_y) {
+        return true;
+    }
+    let r = if half_x.min(half_y) >= 14 { 2 } else { 1 };
+    for (dx, dy) in [
+        (-r, -r),
+        (0, -r),
+        (r, -r),
+        (-r, 0),
+        (r, 0),
+        (-r, r),
+        (0, r),
+        (r, r),
+    ] {
+        if red_diamond_border_at(frame, cx + dx, cy + dy, half_x, half_y) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Rejects empty dark slate slots (`luma_std < 13`) and saturated red notification overlays.
+#[cfg(test)]
+pub(super) fn slot_is_empty_or_red_notification(
+    frame: &Frame,
+    cx: i32,
+    cy: i32,
+    half_x: i32,
+    half_y: i32,
+) -> bool {
+    inner_diamond_stats(frame, cx, cy, half_x, half_y)
+        .is_none_or(|(cnt, red_px, std_dev)| red_px * 8 > cnt || std_dev < 13.0)
 }
 
 pub(super) fn perk_diamond_score_aniso(

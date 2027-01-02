@@ -2,6 +2,29 @@ use super::super::*;
 use super::{AsyncHudMode, EngineState, TickInput};
 use crate::capture::{AsyncEnqueueResult, AsyncHudBatch, AsyncHudReadback};
 
+pub(in crate::ui) type LazyTpOcrKey = (TabRevision, Option<Instant>, u64);
+
+pub(in crate::ui) fn lazy_tp_ocr_backoff_ms(attempts: u8) -> Option<u64> {
+    match attempts {
+        0 => Some(1200),
+        1 => Some(2000),
+        2 => Some(4000),
+        3 => Some(8000),
+        4..=7 => Some(15_000),
+        _ => None,
+    }
+}
+
+pub(in crate::ui) fn lazy_tp_ocr_attempts_for(
+    state: Option<(LazyTpOcrKey, u8)>,
+    cur_key: LazyTpOcrKey,
+) -> u8 {
+    match state {
+        Some((prev_key, n)) if prev_key == cur_key => n,
+        _ => 0,
+    }
+}
+
 /// Pure guard deciding whether automatic Pablo chase detection MUST reject a fresh chase start:
 /// - Always blocks on Menu/Lobby/Tally bars (`menu_or_lobby`) or confirmed `Lobby`.
 /// - Blocks whenever live survivor HUD is NOT visible (`!pablo_hud_vis`) AND either we have not
@@ -1381,15 +1404,27 @@ impl EngineState {
                                 });
                         let need_portrait_extract = portrait_scan_due && !s.tp.all_teammates_assigned();
                         let rev_before = s.tab_revision();
-                        // Peek read-only whether lazy HUD-name OCR might be needed after portrait/obsession
-                        // updates so we can compact `frame` outside the write lock without burning attempts early.
-                        let lazy_ocr_might_run = s.tp.pending_lazy_name_ocr_spec().is_some();
+                        // Peek read-only whether lazy HUD-name OCR is actually due right now so we
+                        // compact `frame` outside the write lock without cloning 8 MB frames during backoff.
+                        // Including `swf_revision()` resets exhausted retries whenever an SWF update
+                        // delivers fresher cached nicknames or changes pending row metadata.
+                        let lazy_ocr_due = s.tp.pending_lazy_name_ocr_spec().is_some() && {
+                            let cur_key: LazyTpOcrKey = (
+                                rev_before,
+                                s.match_state.tp_last_tab_at,
+                                s.tp.swf_revision(),
+                            );
+                            let attempts =
+                                lazy_tp_ocr_attempts_for(self.lazy_tp_ocr_state, cur_key);
+                            lazy_tp_ocr_backoff_ms(attempts)
+                                .is_some_and(|ms| self.last_lazy_tp_ocr.elapsed() >= Duration::from_millis(ms))
+                        };
 
                         let need_heavy_outside_lock =
-                            tp_copy_rev.is_some() || need_portrait_extract || lazy_ocr_might_run;
+                            tp_copy_rev.is_some() || need_portrait_extract || lazy_ocr_due;
                         let (compact_hud, extracted_portraits) = if need_heavy_outside_lock {
                             drop(s);
-                            let compact = (tp_copy_rev.is_some() || lazy_ocr_might_run)
+                            let compact = (tp_copy_rev.is_some() || lazy_ocr_due)
                                 .then(|| frame.clone().into_compact());
                             let extracted = need_portrait_extract.then(|| {
                                 crate::teammate_perks::TeammatePerksState::extract_hud_portraits(
@@ -1450,30 +1485,20 @@ impl EngineState {
                             if let Some((tab_names, row_mask, taken_hud_slots, allow_slot0)) =
                                 s.tp.pending_lazy_name_ocr_spec()
                             {
-                                let cur_key = (s.tab_revision(), s.match_state.tp_last_tab_at);
-                                let attempts = match self.lazy_tp_ocr_state {
-                                    Some((rev, tab_at, n)) if (rev, tab_at) == cur_key => n,
-                                    _ => {
-                                        self.lazy_tp_ocr_state = Some((cur_key.0, cur_key.1, 0));
-                                        0
-                                    }
-                                };
-                                const MAX_LAZY_OCR_ATTEMPTS: u8 = 8;
-                                if attempts < MAX_LAZY_OCR_ATTEMPTS {
-                                    let backoff_ms = match attempts {
-                                        0 => 1200,
-                                        1 => 2000,
-                                        2 => 4000,
-                                        3 => 8000,
-                                        _ => 15_000,
-                                    };
+                                let swf_rev = s.tp.swf_revision();
+                                let cur_key: LazyTpOcrKey =
+                                    (s.tab_revision(), s.match_state.tp_last_tab_at, swf_rev);
+                                let attempts =
+                                    lazy_tp_ocr_attempts_for(self.lazy_tp_ocr_state, cur_key);
+                                if self.lazy_tp_ocr_state.is_none_or(|(k, _)| k != cur_key) {
+                                    self.lazy_tp_ocr_state = Some((cur_key, 0));
+                                }
+                                if let Some(backoff_ms) = lazy_tp_ocr_backoff_ms(attempts) {
                                     if self.last_lazy_tp_ocr.elapsed() >= Duration::from_millis(backoff_ms) {
                                         if let Some(compact) = compact_hud {
-                                            self.last_lazy_tp_ocr = Instant::now();
-                                            self.lazy_tp_ocr_state =
-                                                Some((cur_key.0, cur_key.1, attempts + 1));
-                                            self.tab_worker.submit_lazy_hud_names(LazyHudNameJob {
+                                            if self.tab_worker.submit_lazy_hud_names(LazyHudNameJob {
                                                 revision: cur_key.0,
+                                                swf_rev,
                                                 hud: compact,
                                                 hud_scale,
                                                 tab_names,
@@ -1481,7 +1506,11 @@ impl EngineState {
                                                 taken_hud_slots,
                                                 excluded_rects: own_occluders.clone(),
                                                 allow_slot0,
-                                            });
+                                            }) {
+                                                self.last_lazy_tp_ocr = Instant::now();
+                                                self.lazy_tp_ocr_state =
+                                                    Some((cur_key, attempts + 1));
+                                            }
                                         }
                                     }
                                 }

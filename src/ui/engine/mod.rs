@@ -13,9 +13,9 @@ mod swf_sync;
 pub(in crate::ui) use bg_workers::{HexOcrBackend, HexWorkerState};
 #[cfg(test)]
 pub(in crate::ui) use hud::{
-    resolve_pablo_slot, should_block_auto_chase_start, should_veto_menu_esc_bar,
-    step_hud_match_observation, step_pablo_slot, step_visual_lobby_bars, step_visual_perks_hide,
-    HudMatchAction,
+    lazy_tp_ocr_attempts_for, lazy_tp_ocr_backoff_ms, resolve_pablo_slot,
+    should_block_auto_chase_start, should_veto_menu_esc_bar, step_hud_match_observation,
+    step_pablo_slot, step_visual_lobby_bars, step_visual_perks_hide, HudMatchAction,
 };
 #[cfg(test)]
 pub(in crate::ui) use input::{
@@ -237,7 +237,7 @@ pub(super) struct EngineState {
     pub(super) last_tp_hud_copy: Instant,
     pub(super) last_tp_portrait_scan: Instant,
     pub(super) last_lazy_tp_ocr: Instant,
-    pub(super) lazy_tp_ocr_state: Option<(TabRevision, Option<Instant>, u8)>,
+    pub(super) lazy_tp_ocr_state: Option<(hud::LazyTpOcrKey, u8)>,
     pub(super) prev_hud_visible: bool,
     pub(super) prev_pablo_slot: usize,
     pub(super) prev_pablo_single_surv: bool,
